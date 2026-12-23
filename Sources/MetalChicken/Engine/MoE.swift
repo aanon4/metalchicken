@@ -9,6 +9,10 @@ public struct SwiGLUWeights: Sendable {
     public let down: GPUTensor   // [hidden, inter]
     public var intermediate: Int { gate.shape[0] }
 
+    init(gate: GPUTensor, up: GPUTensor, down: GPUTensor) {
+        self.gate = gate; self.up = up; self.down = down
+    }
+
     public init(weights: ModelWeights, prefix: String, hidden: Int, intermediate: Int) throws {
         gate = try weights.tensor("\(prefix).gate_proj.weight", shape: [intermediate, hidden])
         up = try weights.tensor("\(prefix).up_proj.weight", shape: [intermediate, hidden])
@@ -45,10 +49,16 @@ extension Ops {
             try zero(enc, out: out, count: rows * w.down.shape[0])
             return
         }
-        try linear(enc, x: x, weight: w.gate.rows(r), out: BufferSlice(s.gate), rows: rows)
-        try linear(enc, x: x, weight: w.up.rows(r), out: BufferSlice(s.up), rows: rows)
-        try swiglu(enc, gate: BufferSlice(s.gate), up: BufferSlice(s.up), out: BufferSlice(s.act),
-                   count: rows * r.count)
+        let gate = w.gate.rows(r), up = w.up.rows(r)
+        if fusedDecode && fastLinear && rows < matmulMinRows && fastLinearSupported(gate) && fastLinearSupported(up)
+            && gate.dtype == up.dtype && gate.rowStride == up.rowStride {
+            try linearSwiGLU(enc, x: x, gate: gate, up: up, out: BufferSlice(s.act), rows: rows)
+        } else {
+            try linear(enc, x: x, weight: gate, out: BufferSlice(s.gate), rows: rows)
+            try linear(enc, x: x, weight: up, out: BufferSlice(s.up), rows: rows)
+            try swiglu(enc, gate: BufferSlice(s.gate), up: BufferSlice(s.up), out: BufferSlice(s.act),
+                       count: rows * r.count)
+        }
         try linear(enc, x: BufferSlice(s.act), weight: w.down.columns(r), out: out, rows: rows)
     }
 }

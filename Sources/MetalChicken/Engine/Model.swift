@@ -264,10 +264,14 @@ public final class Session: @unchecked Sendable {
         cur.work.append { enc in
             try ops.embedding(enc, table: m.embedding, ids: idsIn, out: BufferSlice(self.x), tokens: n)
         }
+        // Each residual add is done with the norm that follows it: `pending`
+        // is the block output still to be added to x (nil before layer 0).
+        var pending: MTLBuffer? = nil
         for layer in m.layers {
+            let delta = pending
             cur.work.append { enc in
-                try ops.rmsNorm(enc, x: BufferSlice(self.x), weight: layer.attnNorm, out: BufferSlice(self.normed),
-                                rows: n, eps: a.rmsNormEps)
+                try ops.residualNorm(enc, x: BufferSlice(self.x), delta: delta.map { BufferSlice($0) },
+                                     weight: layer.attnNorm, out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
                 try m.attention.encode(enc, ops: ops, weights: layer.attention, x: BufferSlice(self.normed),
                                        out: BufferSlice(self.attnOut), tokens: n, startPosition: start,
                                        positions: posIn, cache: self.cache.layers[layer.index],
@@ -277,9 +281,8 @@ public final class Session: @unchecked Sendable {
             segs.append(cur)
             cur = Segment(label: "layer \(layer.index) ffn")
             cur.work.append { enc in
-                try ops.add(enc, BufferSlice(self.x), BufferSlice(self.attnOut), out: BufferSlice(self.x), count: n * h)
-                try ops.rmsNorm(enc, x: BufferSlice(self.x), weight: layer.ffnNorm, out: BufferSlice(self.normed),
-                                rows: n, eps: a.rmsNormEps)
+                try ops.residualNorm(enc, x: BufferSlice(self.x), delta: BufferSlice(self.attnOut), weight: layer.ffnNorm,
+                                     out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
                 switch layer.ffn {
                 case .dense(let w):
                     try ops.swiGLUMLP(enc, weights: w, x: BufferSlice(self.normed), out: BufferSlice(self.ffnOut),
@@ -292,16 +295,17 @@ public final class Session: @unchecked Sendable {
             cur.allReduce = (BufferSlice(ffnOut), n * h)
             segs.append(cur)
             cur = Segment(label: layer.index + 1 < m.layers.count ? "layer \(layer.index + 1) attention" : "head")
-            cur.work.append { enc in
-                try ops.add(enc, BufferSlice(self.x), BufferSlice(self.ffnOut), out: BufferSlice(self.x), count: n * h)
-            }
+            pending = ffnOut
         }
         if headRows > 0 {
             let first = n - headRows
             let v = a.vocabSize
+            let delta = pending
             cur.work.append { enc in
-                try ops.rmsNorm(enc, x: BufferSlice(self.x, offset: first * h * 4), weight: m.finalNorm,
-                                out: BufferSlice(self.normed), rows: headRows, eps: a.rmsNormEps)
+                // Only the head rows of x are still needed: add and norm just those.
+                try ops.residualNorm(enc, x: BufferSlice(self.x, offset: first * h * 4),
+                                     delta: delta.map { BufferSlice($0, offset: first * h * 4) }, weight: m.finalNorm,
+                                     out: BufferSlice(self.normed), rows: headRows, eps: a.rmsNormEps)
                 try ops.linear(enc, x: BufferSlice(self.normed), weight: m.head, out: BufferSlice(self.logits),
                                rows: headRows)
                 if let sample {

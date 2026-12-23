@@ -9,8 +9,10 @@ import Testing
     /// (cache pre-filled with random rows), with fast or reference kernels.
     static func run(_ m: ReferenceHarnessTests.Model, start: Int, tokens: Int, fast: Bool,
                     heads: Range<Int>? = nil, cacheScale: Float = 1, splitGroup: Int? = nil,
-                    garbagePastStart: Bool = false, tokensPerGroup: Int? = nil) throws -> [Float] {
+                    garbagePastStart: Bool = false, tokensPerGroup: Int? = nil, fused: Bool = true,
+                    withCache: Bool = false) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
+        ops.fusedDecode = fused
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
         guard case .mla(let spec) = arch.attention else { throw ConfigError.unsupported("mla") }
         let weights = ModelWeights(store: try WeightStore(directory: m.weights), device: ctx.device)
@@ -38,7 +40,20 @@ import Testing
                             startPosition: start, positions: BufferSlice(pos), cache: cache.layers[0],
                             scratch: scratch, heads: heads)
         }
-        return out.floats(count: tokens * h)
+        let result = out.floats(count: tokens * h)
+        return withCache ? result + cache.layers[0].floats(count: cache.layers[0].length / 4) : result
+    }
+
+    /// mla_prepare (fused norm + ropes) gives the same output and cache bits
+    /// as the separate dispatches, with all, some and no heads owned.
+    @Test(arguments: ReferenceHarnessTests.models)
+    func fusedPrepareIsBitIdentical(_ m: ReferenceHarnessTests.Model) throws {
+        try #require(m.available, "model weights not downloaded")
+        for (start, tokens, heads) in [(5, 1, nil), (300, 6, nil), (0, 40, nil), (10, 3, 1..<3), (7, 2, 0..<0)] as [(Int, Int, Range<Int>?)] {
+            let separate = try Self.run(m, start: start, tokens: tokens, fast: true, heads: heads, fused: false, withCache: true)
+            let fused = try Self.run(m, start: start, tokens: tokens, fast: true, heads: heads, fused: true, withCache: true)
+            #expect(fused.map(\.bitPattern) == separate.map(\.bitPattern), "start \(start) tokens \(tokens) heads \(String(describing: heads))")
+        }
     }
 
     struct Case: Sendable, CustomTestStringConvertible {

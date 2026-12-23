@@ -90,6 +90,49 @@ template [[host_name("rms_norm_f32")]] kernel void rms_norm<LoadF32>(
 template [[host_name("rms_norm_bf16")]] kernel void rms_norm<LoadBF16>(
     device const float *, device const ushort *, device float *, constant RMSNormParams &, uint, uint, uint, uint);
 
+// Residual add then RMSNorm (one dispatch for `add` + `rms_norm`, bit-identical
+// to them): x += d, written back, and out = rms_norm(x). Rows are dense
+// (stride dim) in x, d and out. One threadgroup of kNormThreads per row; each
+// thread touches the same elements as rms_norm, so no barrier is needed
+// between the add and the norm's reads.
+template <typename L>
+kernel void add_rms_norm(device float *x                         [[buffer(0)]],
+                         device const float *d                   [[buffer(1)]],
+                         device const typename L::storage *w     [[buffer(2)]],
+                         device float *out                       [[buffer(3)]],
+                         constant RMSNormParams &p               [[buffer(4)]],
+                         uint row  [[threadgroup_position_in_grid]],
+                         uint tid  [[thread_position_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg   [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.rows) return;
+    device float *xr = x + row * p.dim;
+    device const float *dr = d + row * p.dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.dim; i += kNormThreads) {
+        float v = xr[i] + dr[i];
+        xr[i] = v;
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    threadgroup float partial[kNormThreads / 32];
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint s = 0; s < kNormThreads / 32; ++s) total += partial[s];
+    float inv = rsqrt(total / float(p.dim) + p.eps);
+    device float *outr = out + row * p.dim;
+    for (uint i = tid; i < p.dim; i += kNormThreads) outr[i] = L::load(w, i) * (xr[i] * inv);
+}
+
+template [[host_name("add_rms_norm_f32")]] kernel void add_rms_norm<LoadF32>(
+    device float *, device const float *, device const float *, device float *, constant RMSNormParams &,
+    uint, uint, uint, uint);
+template [[host_name("add_rms_norm_bf16")]] kernel void add_rms_norm<LoadBF16>(
+    device float *, device const float *, device const ushort *, device float *, constant RMSNormParams &,
+    uint, uint, uint, uint);
+
 // ---- linear -----------------------------------------------------------------
 
 struct LinearParams {
@@ -186,6 +229,44 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
     for (uint r = 0; r < nr; ++r) {
         float s = simd_sum(acc[r]);
         if (lane == 0) y[(r0 + r) * p.outStride + o] = s;
+    }
+}
+
+// SwiGLU input half in one dispatch: y[r, o] = silu(gate[o] . x[r]) * (up[o] . x[r]),
+// each dot product computed exactly as linear_fast does, and silu as `swiglu`,
+// so the result is bit-identical to linear_fast (gate), linear_fast (up),
+// swiglu. Gate and up share wStride. Grid as linear_fast.
+template <typename L>
+kernel void linear_swiglu_fast(device const float *x                   [[buffer(0)]],
+                               device const typename L::storage *wg    [[buffer(1)]],
+                               device const typename L::storage *wu    [[buffer(2)]],
+                               device float *y                         [[buffer(3)]],
+                               constant LinearParams &p                [[buffer(4)]],
+                               uint2 tg   [[threadgroup_position_in_grid]],
+                               uint sg    [[simdgroup_index_in_threadgroup]],
+                               uint lane  [[thread_index_in_simdgroup]])
+{
+    uint o = tg.x * kLinOutsPerGroup + sg;
+    if (o >= p.outDim) return;
+    uint r0 = tg.y * kLinRows;
+    uint nr = min(kLinRows, p.rows - r0);
+    uint words = p.inDim / 8, base = o * p.wStride;
+    float accG[kLinRows], accU[kLinRows];
+    for (uint r = 0; r < kLinRows; ++r) { accG[r] = 0.0f; accU[r] = 0.0f; }
+    float gv[8], uv[8];
+    for (uint k = lane; k < words; k += 32) {
+        L::load(wg, base + 8 * k, gv);
+        L::load(wu, base + 8 * k, uv);
+        for (uint r = 0; r < nr; ++r) {
+            device const float *xr = x + (r0 + r) * p.inStride + 8 * k;
+            float a = accG[r], b = accU[r];
+            for (uint j = 0; j < 8; ++j) { a = fma(gv[j], xr[j], a); b = fma(uv[j], xr[j], b); }
+            accG[r] = a; accU[r] = b;
+        }
+    }
+    for (uint r = 0; r < nr; ++r) {
+        float g = simd_sum(accG[r]), u = simd_sum(accU[r]);
+        if (lane == 0) y[(r0 + r) * p.outStride + o] = (g / (1.0f + exp(-g))) * u;
     }
 }
 
@@ -363,6 +444,12 @@ template [[host_name("linear_fast_f32")]] kernel void linear_fast<Dot8F32>(
     device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
 template [[host_name("linear_fast_bf16")]] kernel void linear_fast<Dot8BF16>(
     device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
+template [[host_name("linear_swiglu_fast_f32")]] kernel void linear_swiglu_fast<Dot8F32>(
+    device const float *, device const float *, device const float *, device float *, constant LinearParams &,
+    uint2, uint, uint);
+template [[host_name("linear_swiglu_fast_bf16")]] kernel void linear_swiglu_fast<Dot8BF16>(
+    device const float *, device const ushort *, device const ushort *, device float *, constant LinearParams &,
+    uint2, uint, uint);
 
 // ---- element-wise -----------------------------------------------------------
 
