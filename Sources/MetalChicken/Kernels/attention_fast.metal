@@ -15,77 +15,114 @@ struct AbsorbQParams {
     uint kvLora;
 };
 
-struct MLAAttnParams {
-    uint tokens;
+constant uint kAttnThreads = 256;
+constant uint kAttnSimdgroups = kAttnThreads / 32;
+constant uint kSplitKeys = 256;   // keys per block (MLAAttention.splitKeys)
+
+struct SplitParams {
+    uint tokens;       // tokens in this group
     uint heads;
     uint kvLora;
     uint rope;
     uint entryWidth;
     uint qkHead;
     uint nope;
-    uint maxContext;
+    uint maxSplits;    // partial-buffer stride (blocks per (token, head))
     float scale;
 };
 
-constant uint kAttnThreads = 256;
-constant uint kAttnSimdgroups = kAttnThreads / 32;
-
-// Attention over the latent cache, one threadgroup per (head, token).
-// Scores: one simdgroup per key, lanes over the row (contiguous reads),
-// simd_sum. Softmax and the weighted sum of latent rows as in the reference.
-kernel void mla_attention_fast(device const float *qAbs       [[buffer(0)]],
-                               device const float *q          [[buffer(1)]],
-                               device const float *cache      [[buffer(2)]],
-                               device const int *positions    [[buffer(3)]],
-                               device float *scores           [[buffer(4)]],
-                               device float *outLatent        [[buffer(5)]],
-                               constant MLAAttnParams &p      [[buffer(6)]],
-                               uint2 tg   [[threadgroup_position_in_grid]],
-                               uint tid   [[thread_index_in_threadgroup]],
-                               uint lane  [[thread_index_in_simdgroup]],
-                               uint sg    [[simdgroup_index_in_threadgroup]])
+// Split-key attention over the latent cache (flash-decoding). One
+// threadgroup per (head, block of kSplitKeys keys, token); a block lies in
+// the token's causal range or the threadgroup does nothing. Writes the
+// block's unnormalised output sum_s e_s * latent_s with e_s = exp(score_s - m)
+// and (m, l = sum_s e_s). Block boundaries are absolute key positions, so a
+// token's result does not depend on how a prompt was chunked.
+// Grid: (heads, blocks, tokens) x kAttnThreads.
+kernel void mla_attention_split(device const float *qAbs       [[buffer(0)]],
+                                device const float *q          [[buffer(1)]],
+                                device const float *cache      [[buffer(2)]],
+                                device const int *positions    [[buffer(3)]],
+                                device float *partO            [[buffer(4)]],
+                                device float *partML           [[buffer(5)]],
+                                constant SplitParams &p        [[buffer(6)]],
+                                uint3 tg   [[threadgroup_position_in_grid]],
+                                uint tid   [[thread_index_in_threadgroup]],
+                                uint lane  [[thread_index_in_simdgroup]],
+                                uint sg    [[simdgroup_index_in_threadgroup]])
 {
-    uint h = tg.x, t = tg.y;
+    uint h = tg.x, blk = tg.y, t = tg.z;
     if (h >= p.heads || t >= p.tokens) return;
     uint n = uint(positions[t]) + 1;
+    uint s0 = blk * kSplitKeys;
+    if (s0 >= n) return;                       // block beyond this token's keys
+    uint len = min(kSplitKeys, n - s0);
     device const float *qa = qAbs + (t * p.heads + h) * p.kvLora;
     device const float *qr = q + (t * p.heads + h) * p.qkHead + p.nope;
-    device float *sc = scores + (t * p.heads + h) * p.maxContext;
+    threadgroup float sc[kSplitKeys];
     threadgroup float buf[kAttnSimdgroups];
 
     float localMax = -INFINITY;
-    for (uint s = sg; s < n; s += kAttnSimdgroups) {
-        device const float *row = cache + s * p.entryWidth;
+    for (uint i = sg; i < len; i += kAttnSimdgroups) {
+        device const float *row = cache + (s0 + i) * p.entryWidth;
         float acc = 0.0f;
         for (uint c = lane; c < p.kvLora; c += 32) acc = fma(qa[c], row[c], acc);
         for (uint j = lane; j < p.rope; j += 32) acc = fma(qr[j], row[p.kvLora + j], acc);
         float score = simd_sum(acc) * p.scale;
-        if (lane == 0) sc[s] = score;
+        if (lane == 0) sc[i] = score;
         localMax = max(localMax, score);
     }
     if (lane == 0) buf[sg] = localMax;
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float m = buf[0];
     for (uint s = 1; s < kAttnSimdgroups; ++s) m = max(m, buf[s]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float localSum = 0.0f;
-    for (uint s = tid; s < n; s += kAttnThreads) {
-        float e = exp(sc[s] - m);
-        sc[s] = e;
+    for (uint i = tid; i < len; i += kAttnThreads) {
+        float e = exp(sc[i] - m);
+        sc[i] = e;
         localSum += e;
     }
     localSum = simd_sum(localSum);
     if (lane == 0) buf[sg] = localSum;
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    float total = 0.0f;
-    for (uint s = 0; s < kAttnSimdgroups; ++s) total += buf[s];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float l = 0.0f;
+    for (uint s = 0; s < kAttnSimdgroups; ++s) l += buf[s];
 
-    float inv = 1.0f / total;
+    uint part = (t * p.heads + h) * p.maxSplits + blk;
+    device float *o = partO + part * p.kvLora;
+    for (uint c = tid; c < p.kvLora; c += kAttnThreads) {
+        float acc = 0.0f;
+        for (uint i = 0; i < len; ++i) acc = fma(sc[i], cache[(s0 + i) * p.entryWidth + c], acc);
+        o[c] = acc;
+    }
+    if (tid == 0) { partML[2 * part] = m; partML[2 * part + 1] = l; }
+}
+
+// Merges a token's blocks in block order: M = max m_b, L = sum l_b e^(m_b - M),
+// out = (sum o_b e^(m_b - M)) / L. Grid: (heads, tokens) x kAttnThreads.
+kernel void mla_attention_merge(device const float *partO      [[buffer(0)]],
+                                device const float *partML     [[buffer(1)]],
+                                device const int *positions    [[buffer(2)]],
+                                device float *outLatent        [[buffer(3)]],
+                                constant SplitParams &p        [[buffer(4)]],
+                                uint2 tg   [[threadgroup_position_in_grid]],
+                                uint tid   [[thread_index_in_threadgroup]])
+{
+    uint h = tg.x, t = tg.y;
+    if (h >= p.heads || t >= p.tokens) return;
+    uint blocks = (uint(positions[t]) + kSplitKeys) / kSplitKeys;   // ceil((pos + 1) / kSplitKeys)
+    uint base = (t * p.heads + h) * p.maxSplits;
+    float M = -INFINITY;
+    for (uint b = 0; b < blocks; ++b) M = max(M, partML[2 * (base + b)]);
+    float L = 0.0f;
+    for (uint b = 0; b < blocks; ++b) L += partML[2 * (base + b) + 1] * exp(partML[2 * (base + b)] - M);
+    float inv = 1.0f / L;
     device float *o = outLatent + (t * p.heads + h) * p.kvLora;
     for (uint c = tid; c < p.kvLora; c += kAttnThreads) {
         float acc = 0.0f;
-        for (uint s = 0; s < n; ++s) acc = fma(sc[s], cache[s * p.entryWidth + c], acc);
+        for (uint b = 0; b < blocks; ++b)
+            acc = fma(partO[(base + b) * p.kvLora + c], exp(partML[2 * (base + b)] - M), acc);
         o[c] = acc * inv;
     }
 }

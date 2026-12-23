@@ -53,11 +53,25 @@ public final class MLAScratch: @unchecked Sendable {
     public let maxTokens: Int
     public let maxContext: Int
     let kvA, qA, qANorm, q, qAbs, scores, outLatent, attnV: MTLBuffer
+    /// Split-key attention partials for `splitGroup` tokens at a time:
+    /// per (token, head, block) the unnormalised output [kvLora] and (m, l).
+    let partO, partML: MTLBuffer
+    let maxSplits: Int
+    let splitGroup: Int
+    /// Budget for the split-key partials.
+    static let splitBudgetBytes = 64 << 20
 
-    public init(context: MetalContext, spec m: MLASpec, maxTokens: Int, maxContext: Int) throws {
+    /// `splitGroup` overrides how many tokens share one split-key pass (tests).
+    public init(context: MetalContext, spec m: MLASpec, maxTokens: Int, maxContext: Int,
+                splitGroup group: Int? = nil) throws {
         self.maxTokens = maxTokens
         self.maxContext = maxContext
         let t = maxTokens, h = m.numHeads
+        maxSplits = (maxContext + MLAAttention.splitKeys - 1) / MLAAttention.splitKeys
+        let perToken = h * maxSplits * (m.kvLoraRank + 2) * 4
+        splitGroup = group ?? max(1, min(maxTokens, Self.splitBudgetBytes / max(perToken, 1)))
+        partO = try context.floatBuffer(count: splitGroup * h * maxSplits * m.kvLoraRank)
+        partML = try context.floatBuffer(count: splitGroup * h * maxSplits * 2)
         kvA = try context.floatBuffer(count: t * m.kvCacheEntryWidth)
         qA = try context.floatBuffer(count: t * (m.qLoraRank ?? 1))
         qANorm = try context.floatBuffer(count: t * (m.qLoraRank ?? 1))
@@ -79,6 +93,12 @@ public final class MLAAttention: @unchecked Sendable {
     /// runs the reference kernels only (tests compare the two).
     public var fastKernels = true
     static let fastFile = "attention_fast"
+    /// Keys per block in split-key attention (kSplitKeys in attention_fast.metal).
+    static let splitKeys = 256
+    struct SplitParams {
+        var tokens, heads, kvLora, rope, entryWidth, qkHead, nope, maxSplits: UInt32
+        var scale: Float
+    }
 
     public init(context: MetalContext, spec: MLASpec, rope: RopeSpec, eps: Float) throws {
         precondition(rope.dim == spec.qkRopeHeadDim, "rope dim must equal qk_rope_head_dim")
@@ -169,21 +189,55 @@ public final class MLAAttention: @unchecked Sendable {
         dispatch3D(enc, pq, m.kvLoraRank, h, t)
 
         // Attention over the latent cache.
-        let pa = fastKernels ? try ops.pipeline("mla_attention_fast", file: Self.fastFile)
-                             : try ops.pipeline("mla_attention", file: Self.file)
-        enc.setComputePipelineState(pa)
-        ops.bind(enc, BufferSlice(scratch.qAbs), 0)
-        ops.bind(enc, q, 1)
-        enc.setBuffer(cache, offset: 0, index: 2)
-        ops.bind(enc, positions, 3)
-        ops.bind(enc, BufferSlice(scratch.scores), 4)
-        ops.bind(enc, BufferSlice(scratch.outLatent), 5)
-        ops.set(enc, AttnParams(tokens: UInt32(t), heads: UInt32(h), kvLora: UInt32(m.kvLoraRank),
-                                rope: UInt32(m.qkRopeHeadDim), entryWidth: UInt32(width), qkHead: UInt32(m.qkHeadDim),
-                                nope: UInt32(m.qkNopeHeadDim), maxContext: UInt32(scratch.maxContext),
-                                scale: m.softmaxScale), index: 6)
-        enc.dispatchThreadgroups(MTLSize(width: h, height: t, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        if fastKernels {
+            // Split-key: blocks of splitKeys keys in parallel, then a fixed-order
+            // merge; tokens in groups so the partials fit their scratch.
+            let ps = try ops.pipeline("mla_attention_split", file: Self.fastFile)
+            let pm = try ops.pipeline("mla_attention_merge", file: Self.fastFile)
+            let tg = MTLSize(width: 256, height: 1, depth: 1)
+            var g0 = 0
+            while g0 < t {
+                let g = min(scratch.splitGroup, t - g0)
+                let blocks = (startPosition + g0 + g + Self.splitKeys - 1) / Self.splitKeys
+                let params = SplitParams(tokens: UInt32(g), heads: UInt32(h), kvLora: UInt32(m.kvLoraRank),
+                                         rope: UInt32(m.qkRopeHeadDim), entryWidth: UInt32(width),
+                                         qkHead: UInt32(m.qkHeadDim), nope: UInt32(m.qkNopeHeadDim),
+                                         maxSplits: UInt32(scratch.maxSplits), scale: m.softmaxScale)
+                let pos = positions.advanced(byBytes: g0 * 4)
+                enc.setComputePipelineState(ps)
+                ops.bind(enc, BufferSlice(scratch.qAbs, offset: g0 * h * m.kvLoraRank * 4), 0)
+                ops.bind(enc, q.advanced(byBytes: g0 * h * m.qkHeadDim * 4), 1)
+                enc.setBuffer(cache, offset: 0, index: 2)
+                ops.bind(enc, pos, 3)
+                ops.bind(enc, BufferSlice(scratch.partO), 4)
+                ops.bind(enc, BufferSlice(scratch.partML), 5)
+                ops.set(enc, params, index: 6)
+                enc.dispatchThreadgroups(MTLSize(width: h, height: blocks, depth: g), threadsPerThreadgroup: tg)
+                enc.setComputePipelineState(pm)
+                ops.bind(enc, BufferSlice(scratch.partO), 0)
+                ops.bind(enc, BufferSlice(scratch.partML), 1)
+                ops.bind(enc, pos, 2)
+                ops.bind(enc, BufferSlice(scratch.outLatent, offset: g0 * h * m.kvLoraRank * 4), 3)
+                ops.set(enc, params, index: 4)
+                enc.dispatchThreadgroups(MTLSize(width: h, height: g, depth: 1), threadsPerThreadgroup: tg)
+                g0 += g
+            }
+        } else {
+            let pa = try ops.pipeline("mla_attention", file: Self.file)
+            enc.setComputePipelineState(pa)
+            ops.bind(enc, BufferSlice(scratch.qAbs), 0)
+            ops.bind(enc, q, 1)
+            enc.setBuffer(cache, offset: 0, index: 2)
+            ops.bind(enc, positions, 3)
+            ops.bind(enc, BufferSlice(scratch.scores), 4)
+            ops.bind(enc, BufferSlice(scratch.outLatent), 5)
+            ops.set(enc, AttnParams(tokens: UInt32(t), heads: UInt32(h), kvLora: UInt32(m.kvLoraRank),
+                                    rope: UInt32(m.qkRopeHeadDim), entryWidth: UInt32(width), qkHead: UInt32(m.qkHeadDim),
+                                    nope: UInt32(m.qkNopeHeadDim), maxContext: UInt32(scratch.maxContext),
+                                    scale: m.softmaxScale), index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: h, height: t, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
 
         // Expand latent output to per-head values, then project (partial over owned heads).
         let fastExpand = fastKernels && m.kvLoraRank % 8 == 0

@@ -70,8 +70,8 @@ extension Model {
         func bytes(_ ts: GPUTensor?...) -> Int { ts.compactMap { $0 }.reduce(0) { $0 + $1.byteCount } }
 
         // Whole step, as a session runs it.
-        let session = try makeSession(maxContext: ctxLen + 1 + reps + 1, maxChunk: 1)
-        _ = try session.forward([Int](repeating: 1, count: ctxLen))   // fill the cache (prefill one by one)
+        let session = try makeSession(maxContext: ctxLen + 1 + reps + 1, maxChunk: 256)
+        _ = try session.forward([Int](repeating: 1, count: ctxLen))   // fill the cache
         var stepTimes: [Double] = [], wallTimes: [Double] = []
         for _ in 0...reps {
             let t0 = Date()

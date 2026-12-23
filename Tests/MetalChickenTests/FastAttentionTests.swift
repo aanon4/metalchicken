@@ -8,7 +8,7 @@ import Testing
     /// Runs one MLA layer for `tokens` new positions after `start` cached ones
     /// (cache pre-filled with random rows), with fast or reference kernels.
     static func run(_ m: ReferenceHarnessTests.Model, start: Int, tokens: Int, fast: Bool,
-                    heads: Range<Int>? = nil, cacheScale: Float = 1) throws -> [Float] {
+                    heads: Range<Int>? = nil, cacheScale: Float = 1, splitGroup: Int? = nil) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
         guard case .mla(let spec) = arch.attention else { throw ConfigError.unsupported("mla") }
@@ -21,7 +21,7 @@ import Testing
         var rng = SplitMix(seed: 3)
         let cp = cache.layers[0].contents().bindMemory(to: Float.self, capacity: start * spec.kvCacheEntryWidth)
         for i in 0..<(start * spec.kvCacheEntryWidth) { cp[i] = cacheScale * Float(rng.normal()) }
-        let scratch = try MLAScratch(context: ctx, spec: spec, maxTokens: tokens, maxContext: maxCtx)
+        let scratch = try MLAScratch(context: ctx, spec: spec, maxTokens: tokens, maxContext: maxCtx, splitGroup: splitGroup)
         let h = arch.hiddenSize
         let x = try ctx.floatBuffer((0..<(tokens * h)).map { _ in Float(rng.normal()) })
         let pos = try ctx.int32Buffer((0..<tokens).map { Int32(start + $0) })
@@ -54,6 +54,17 @@ import Testing
         let fast = try Self.run(c.model, start: c.start, tokens: c.tokens, fast: true, heads: c.heads)
         let cmp = Comparison(fast, ref, atol: 1e-5, rtol: 1e-4)
         #expect(cmp.passed, "\(c.testDescription): \(cmp)")
+    }
+
+    /// Tokens split into several split-key groups (group 3 over 10 tokens,
+    /// spanning a block boundary at 256) give the same bits as one group.
+    @Test func tokenGroupsAreBitExact() throws {
+        let m = ReferenceHarnessTests.models[0]
+        let one = try Self.run(m, start: 250, tokens: 10, fast: true)
+        let grouped = try Self.run(m, start: 250, tokens: 10, fast: true, splitGroup: 3)
+        #expect(one == grouped)
+        let ref = try Self.run(m, start: 250, tokens: 10, fast: false)
+        #expect(Comparison(one, ref, atol: 1e-5, rtol: 1e-4).passed)
     }
 
     /// Scores large enough that exp overflows unless the true maximum over all
