@@ -1,0 +1,122 @@
+# MetalChicken
+
+A custom LLM inference engine for Apple Silicon, written in Swift + Metal.
+Owner: Tim. This file carries the design context from the planning discussion;
+read it before making structural decisions.
+
+## Goals
+
+- **Library first.** All engine logic lives in the `MetalChicken` library target.
+  The `chicken` CLI is a thin front end (arg parsing, streaming output). A GUI
+  will be added later as another front end without changing the library.
+- **General, not model-specific.** Started from Kimi K2.6 (DeepSeek-V3-style
+  architecture), but the engine must not hard-code any model. Config parsing
+  produces an architecture description (attention type, FFN type per layer,
+  router style, dimensions); the engine builds its kernel chain from that.
+- **Single machine first, cluster later.** Nothing done for one Mac may preclude
+  the eventual target: a 4x Mac Studio M5 Ultra 256 GB cluster over
+  Thunderbolt 5 RDMA.
+
+## Package layout
+
+- `Package.swift` — Swift package `MetalChicken`
+- `Sources/MetalChicken/` — library (Swift) + `Kernels/*.metal` as resources
+- `Sources/chicken/` — CLI executable
+- `Tests/MetalChickenTests/` — correctness tests against reference outputs
+- Build/test via `swift build`, `swift test`, `xcodebuild`; Xcode is the
+  editor/debugger (Metal debugger, Instruments Metal System Trace).
+
+## Dev machine and test models
+
+Dev Mac has 32 GB unified memory. Test models, in tiers:
+
+1. **Tiny random DeepSeek-V3-shaped model** (MBs, random weights) — unit tests,
+   shapes and code paths. Can generate our own with chosen dims.
+2. **shibatch/tinydeepseekv3-3m** (MIT, safetensors, ~2.8M params, trained on
+   TinyStories) — first end-to-end "it talks" milestone. hidden 216, 5 layers
+   (layer 0 dense, 4 MoE), 8 heads, q_lora 64, kv_lora 64, qk_nope 16,
+   qk_rope 16, v 32, 4 routed experts top-1 + 1 shared, expert inter 128,
+   sigmoid routing, normalized, routed_scaling 2.5, correction bias, custom
+   1k-token BPE tokenizer.
+3. **moonshotai/Moonlight-16B-A3B, quantized to 4-bit (~9-10 GB)** — real dev
+   target. DeepseekV3 arch, 27 layers, hidden 2048, 16 heads, 64 routed + 2
+   shared experts, top-6, kv_lora 512, **no q_lora** (q compression must be
+   optional), vocab 163840 (Kimi tokenizer), rope theta 50000, 8k context.
+   BF16 (~32 GB) does not fit on the dev Mac.
+4. **Kimi K2.6** on the cluster: ~1.04T params, 32B active, 61 layers, hidden
+   7168, 64 heads, MLA (kv_lora 512 + rope 64 = 576-wide cache entry, q_lora
+   1536, qk_nope 128, v 128), 384 routed experts top-8 + 1 shared, expert
+   inter 2048, layer 0 dense, native INT4 (group 32, BF16 scale) experts.
+
+Always read dims from config.json; never hard-code them. Kernels are templated
+/ function-constant-parameterized over dims and instantiated per model.
+
+## Cluster-readiness rules (apply from day one)
+
+- **`Collective` protocol** for every cross-node op (all-reduce, all-gather,
+  partial exchange). Single-machine implementation is a no-op/identity.
+- **Partition plan**: what this node owns (heads, experts, KV slices).
+  Single machine owns everything.
+- **Per-step manifest** (token IDs, positions, request order) produced by the
+  scheduler and consumed by the engine, even locally.
+- **Segment chains with gates**: work is pre-queued as event-gated command
+  buffer segments (2-3 per layer, window of 2-3 steps ahead). Locally the gates
+  are trivially satisfied.
+- **Determinism**: fixed reduction orders, lowest-index tie-breaking in top-k,
+  so replicated routers on every node produce bit-identical choices.
+
+## Target cluster design (for reference)
+
+- 2x2 hybrid: tensor parallel within pairs, expert parallel across pairs.
+- Replicated deterministic router on every node: each node queues tokens for
+  its local experts and drops the rest — no dispatch messages.
+- KV layout by context length: Layout A (replicated KV, heads split, 2
+  syncs/layer, best below ~15k ctx) or Layout B (sequence-split KV, 3
+  syncs/layer, adds a query all-gather; merge partial attention with online
+  softmax in fixed order).
+- TB5 RDMA (macOS 26.2+, TN3205): Verbs API, two-sided send/recv only (no RDMA
+  write/read/atomics), UC queue pairs, pre-posted fixed-size receives, CPU
+  polls the CQ, seq number + checksum in headers, no hardware ACKs.
+- A real-time CPU sync thread per node polls RDMA and signals Metal shared
+  events; GPU work never waits on remote data inside a kernel.
+- Ingress (API, templating, tokenizer, scheduler, manifest, egress) on one
+  node or a small separate box; keep it from jittering the sync thread.
+- Scheduler: interactive requests first, chunked prefill (4k-16k tokens per
+  step), per-step token budget, preemption, prefix caching.
+
+## Kernels drafted so far (in `Kernels/`, NOT yet compiled — expect fixes)
+
+Written against Metal 4 TensorOps / MetalPerformancePrimitives with K2.6
+constants hard-coded; must be templated over dims. Lines marked `VERIFY` are
+API guesses to check against the real headers.
+
+- `expert_simple.metal` — one expert, FP16, fused gate+up SwiGLU + down.
+- `expert_quant.metal` — templated weight loader policy, FP16 and
+  INT4_BF16_G32 (low nibble = even k, offset 8, w=(q-8)*scale).
+- `expert_interleaved.metal` — BK=128, gate/up half-step interleaved double
+  buffer.
+- `int4_coop_loader.metal` — dequant directly into cooperative tensors via a
+  coordinate probe (layout is undocumented).
+- `router.metal` — TensorOps logits (split-K), sigmoid + bias top-k with
+  deterministic ties, worklist builder, gather.
+- `mla_attention.metal` — absorbed-MLA attention for prefill+decode chunks
+  with causal mask, online softmax, multi-slice + fixed-order merge.
+- `expert_swiglu.metal` — earlier split-expert version, superseded; keep for
+  reference only.
+
+## Milestones
+
+1. Package skeleton; Metal library builds and loads; trivial kernel test passes.
+2. safetensors loader, config parsing, tokenizer, reference-comparison harness
+   (reference outputs generated with HF transformers / MLX, saved as fixtures).
+3. Layer-by-layer correctness: embedding -> attention -> dense/MoE FFN ->
+   head, each checked against reference on tiny models.
+4. Working CLI generating text (unoptimized).
+5. Performance: fused segments, pre-queued chains, TensorOps tuning,
+   quantized weights.
+
+## Working style
+
+- Correctness before speed: every kernel gets a reference test first.
+- Prefer small, verifiable steps; build and run tests after each change.
+- Ask before large structural changes to these decisions.
