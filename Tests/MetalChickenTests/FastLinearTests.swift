@@ -175,3 +175,51 @@ import Testing
         }
     }
 }
+
+/// `linear_mm_batched` against a CPU product, both weight layouts.
+@Suite struct BatchedLinearTests {
+    @Test(arguments: [false, true], [DType.f32, .bf16])
+    func matchesCPU(kMajor: Bool, dtype: DType) throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let batches = 3, rows = 37, outDim = 40, inDim = 24
+        let xRow = batches * inDim + 5, yRow = batches * outDim + 3
+        // Weight per batch: [outDim, inDim] (k contiguous) or [inDim, outDim] (o contiguous), padded rows.
+        let wLine = (kMajor ? outDim : inDim) + 2, wLines = kMajor ? inDim : outDim
+        let wBatch = wLine * wLines + 4
+        var rng = SplitMix(seed: 21)
+        var wv = (0..<(batches * wBatch)).map { _ in Float(rng.normal()) }
+        if dtype == .bf16 { wv = wv.map { Float(bitPattern: $0.bitPattern & 0xffff0000) } }
+        let xs = (0..<(rows * xRow)).map { _ in Float(rng.normal()) }
+        let wb: MTLBuffer
+        if dtype == .bf16 {
+            let raw = wv.map { UInt16($0.bitPattern >> 16) }
+            wb = ctx.device.makeBuffer(bytes: raw, length: raw.count * 2, options: .storageModeShared)!
+        } else {
+            wb = try ctx.floatBuffer(wv)
+        }
+        let b = Ops.BatchedLinear(batches: batches, rows: rows, outDim: outDim, inDim: inDim,
+                                  xRow: xRow, xBatch: inDim, yRow: yRow, yBatch: outDim,
+                                  wBatch: wBatch, wOut: kMajor ? 1 : wLine, wK: kMajor ? wLine : 1)
+        #expect(ops.batchedLinearSupported(b, dtype: dtype, offset: 0))
+        let x = try ctx.floatBuffer(xs)
+        let y = try ctx.floatBuffer([Float](repeating: -7, count: rows * yRow))
+        try ctx.run { enc in
+            try ops.batchedLinear(enc, x: BufferSlice(x), weights: wb, offset: 0, dtype: dtype, out: BufferSlice(y), b)
+        }
+        let got = y.floats(count: rows * yRow)
+        for bi in 0..<batches {
+            for r in 0..<rows {
+                let expected = (0..<outDim).map { o in
+                    (0..<inDim).reduce(Float(0)) { acc, k in
+                        acc + xs[r * xRow + bi * inDim + k] * wv[bi * wBatch + o * b.wOut + k * b.wK]
+                    }
+                }
+                let start = r * yRow + bi * outDim
+                expectClose(Array(got[start..<(start + outDim)]), expected, atol: 1e-4, rtol: 1e-4, "batch \(bi) row \(r)")
+            }
+        }
+        for r in 0..<rows {
+            #expect(got[(r * yRow + batches * outDim)..<((r + 1) * yRow)].allSatisfy { $0 == -7 }, "row \(r) padding")
+        }
+    }
+}

@@ -136,10 +136,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   fast router is bit-identical to the reference; the others are close.
   Attention is split-key (64-key blocks at absolute positions, fixed-order
   merge, partials capped at 64 MB); with heads % 8 == 0 one threadgroup
-  per block computes all heads on simdgroup matrices (KV cache padded to
-  whole blocks). Prefill chunks (>= 16 rows: `Ops.matmulMinRows`,
+  per block computes all heads of up to 64 / heads tokens on simdgroup
+  matrices (KV cache padded to whole blocks; bit-identical for any tokens
+  per group). Prefill chunks (>= 16 rows: `Ops.matmulMinRows`,
   `MoEFFN.batchMinTokens`) use tiled simdgroup-matrix kernels: `linear_mm`,
-  and routed experts batched by expert (`moe_worklist` + `moe_*_mm`).
+  `linear_mm_batched` (MLA q absorb / v expand, one batch per head), and
+  routed experts batched by expert (`moe_worklist` + `moe_*_mm`).
+  Metal shader validation doubles threadgroup memory, so kernels keep it
+  at or below half the device limit (`KernelLimitsTests`).
   `chicken profile <dir> [context]` gives the per-block GPU breakdown for a
   decode step and a 512-token prefill chunk.
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed

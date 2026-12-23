@@ -9,7 +9,7 @@ import Testing
     /// (cache pre-filled with random rows), with fast or reference kernels.
     static func run(_ m: ReferenceHarnessTests.Model, start: Int, tokens: Int, fast: Bool,
                     heads: Range<Int>? = nil, cacheScale: Float = 1, splitGroup: Int? = nil,
-                    garbagePastStart: Bool = false) throws -> [Float] {
+                    garbagePastStart: Bool = false, tokensPerGroup: Int? = nil) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
         guard case .mla(let spec) = arch.attention else { throw ConfigError.unsupported("mla") }
@@ -17,6 +17,7 @@ import Testing
         let w = try MLAWeights(weights: weights, layer: arch.numLayers - 1, spec: spec, hidden: arch.hiddenSize)
         let attn = try MLAAttention(context: ctx, spec: spec, rope: arch.rope, eps: arch.rmsNormEps)
         attn.fastKernels = fast
+        if let tokensPerGroup { attn.attentionTokensPerGroup = tokensPerGroup }
         let maxCtx = start + tokens
         let cache = try KVCache(context: ctx, spec: spec, numLayers: 1, maxPositions: maxCtx)
         var rng = SplitMix(seed: 3)
@@ -49,7 +50,8 @@ import Testing
         ReferenceHarnessTests.models.flatMap { m in
             [Case(model: m, start: 0, tokens: 1), Case(model: m, start: 5, tokens: 1),
              Case(model: m, start: 700, tokens: 1), Case(model: m, start: 300, tokens: 6),
-             Case(model: m, start: 10, tokens: 3, heads: 1..<3)]
+             Case(model: m, start: 10, tokens: 3, heads: 1..<3),
+             Case(model: m, start: 100, tokens: 40), Case(model: m, start: 0, tokens: 50, heads: 1..<3)]   // prefill kernels
         }
     }
 
@@ -78,10 +80,24 @@ import Testing
     @Test(arguments: [10, 60, 64, 100])
     func keysPastPositionAreIgnored(start: Int) throws {
         for m in ReferenceHarnessTests.models where m.available {
-            let ref = try Self.run(m, start: start, tokens: 1, fast: false, garbagePastStart: true)
-            let fast = try Self.run(m, start: start, tokens: 1, fast: true, garbagePastStart: true)
-            let cmp = Comparison(fast, ref, atol: 1e-5, rtol: 1e-4)
-            #expect(cmp.passed, "\(m.name) start \(start): \(cmp)")
+            for tokens in [1, 13] {
+                let ref = try Self.run(m, start: start, tokens: tokens, fast: false, garbagePastStart: true)
+                let fast = try Self.run(m, start: start, tokens: tokens, fast: true, garbagePastStart: true)
+                let cmp = Comparison(fast, ref, atol: 1e-5, rtol: 1e-4)
+                #expect(cmp.passed, "\(m.name) start \(start) tokens \(tokens): \(cmp)")
+            }
+        }
+    }
+
+    /// Head-batched attention gives the same bits however many tokens share a
+    /// threadgroup (30 tokens from 50: across a block boundary, ragged groups).
+    @Test func tokensPerGroupIsBitExact() throws {
+        for m in ReferenceHarnessTests.models where m.available {
+            let one = try Self.run(m, start: 50, tokens: 30, fast: true, garbagePastStart: true, tokensPerGroup: 1)
+            for per in [3, 8] {
+                let other = try Self.run(m, start: 50, tokens: 30, fast: true, garbagePastStart: true, tokensPerGroup: per)
+                #expect(one == other, "\(m.name) tokens per group \(per)")
+            }
         }
     }
 
@@ -99,7 +115,7 @@ import Testing
     @Test func moonlightShapes() throws {
         try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded")
         let m = ReferenceHarnessTests.Model(name: "moonlight", weights: TestPaths.moonlightInt4, available: true)
-        for (start, tokens) in [(31, 1), (1000, 1), (40, 4)] {
+        for (start, tokens) in [(31, 1), (1000, 1), (40, 4), (100, 30)] {
             let ref = try Self.run(m, start: start, tokens: tokens, fast: false)
             let fast = try Self.run(m, start: start, tokens: tokens, fast: true)
             let cmp = Comparison(fast, ref, atol: 1e-4, rtol: 1e-4)

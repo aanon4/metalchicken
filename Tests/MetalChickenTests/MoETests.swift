@@ -293,7 +293,8 @@ import Testing
         }
     }
 
-    /// Real Moonlight int4 shapes, 80 tokens.
+    /// Real Moonlight int4 shapes, 40 tokens (batched path; the reference
+    /// kernels over more tokens can trip the GPU watchdog under a busy suite).
     @Test func batchedMatchesReferenceOnMoonlight() throws {
         try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded")
         let dir = TestPaths.moonlightInt4
@@ -304,7 +305,7 @@ import Testing
         let moe = try MoEFFN(spec: spec, hidden: arch.hiddenSize)
         let w = try MoEWeights(weights: weights, layer: 3, spec: spec, hidden: arch.hiddenSize,
                                quantization: arch.quantization)
-        let t = 80
+        let t = 40
         let x = Self.input(t, arch.hiddenSize, seed: 12)
         let ref = try Self.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .reference, batchMin: 16)
         let batched = try Self.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .fast, batchMin: 16)

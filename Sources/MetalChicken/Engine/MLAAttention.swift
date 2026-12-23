@@ -98,10 +98,14 @@ public final class MLAAttention: @unchecked Sendable {
     static let fastFile = "attention_fast"
     /// Keys per block in split-key attention (kSplitKeys in attention_fast.metal).
     static let splitKeys = 64
-    static let headBatchedMaxHeads = 64   // kHBMaxHeads
+    static let headBatchedMaxRows = 64    // kHBMaxRows: heads x tokens per threadgroup
+    /// Tokens per head-batched attention threadgroup, at most (fewer when
+    /// heads x tokens would pass `headBatchedMaxRows`). Results do not depend on it.
+    public var attentionTokensPerGroup = 8
     struct SplitParams {
         var tokens, heads, kvLora, rope, entryWidth, qkHead, nope, maxSplits: UInt32
         var scale: Float
+        var tokensPerGroup: UInt32 = 1
     }
 
     public init(context: MetalContext, spec: MLASpec, rope: RopeSpec, eps: Float) throws {
@@ -183,20 +187,40 @@ public final class MLAAttention: @unchecked Sendable {
 
         let absorb = AbsorbParams(tokens: UInt32(t), heads: UInt32(h), nope: UInt32(m.qkNopeHeadDim),
                                   vDim: UInt32(m.vHeadDim), qkHead: UInt32(m.qkHeadDim), kvLora: UInt32(m.kvLoraRank))
+        // Prefill chunks: absorb and expand as one tiled matrix product per head.
+        let perHead = (m.qkNopeHeadDim + m.vHeadDim) * kvB.rowStride   // kvB elements per head
+        let absorbMM = Ops.BatchedLinear(batches: h, rows: t, outDim: m.kvLoraRank, inDim: m.qkNopeHeadDim,
+                                         xRow: h * m.qkHeadDim, xBatch: m.qkHeadDim,
+                                         yRow: h * m.kvLoraRank, yBatch: m.kvLoraRank,
+                                         wBatch: perHead, wOut: 1, wK: kvB.rowStride)
+        let expandMM = Ops.BatchedLinear(batches: h, rows: t, outDim: m.vHeadDim, inDim: m.kvLoraRank,
+                                         xRow: h * m.kvLoraRank, xBatch: m.kvLoraRank,
+                                         yRow: h * m.vHeadDim, yBatch: m.vHeadDim,
+                                         wBatch: perHead, wOut: kvB.rowStride, wK: 1)
+        let vOffset = kvB.offset + m.qkNopeHeadDim * kvB.rowStride * kvB.dtype.byteSize
+        let prefill = fastKernels && ops.fastLinear && t >= ops.matmulMinRows
+        let absorbBatched = prefill && ops.batchedLinearSupported(absorbMM, dtype: kvB.dtype, offset: kvB.offset)
+        let expandBatched = prefill && ops.batchedLinearSupported(expandMM, dtype: kvB.dtype, offset: vOffset)
+
         // Absorb q_nope into latent space.
-        let pq = try ops.weightPipeline("mla_absorb_q", kvB, file: Self.file)
-        enc.setComputePipelineState(pq)
-        ops.bind(enc, q, 0)
-        enc.setBuffer(kvB.buffer, offset: kvB.offset, index: 1)
-        ops.bind(enc, BufferSlice(scratch.qAbs), 2)
-        ops.set(enc, absorb, index: 3)
-        dispatch3D(enc, pq, m.kvLoraRank, h, t)
+        if absorbBatched {
+            try ops.batchedLinear(enc, x: q, weights: kvB.buffer, offset: kvB.offset, dtype: kvB.dtype,
+                                  out: BufferSlice(scratch.qAbs), absorbMM)
+        } else {
+            let pq = try ops.weightPipeline("mla_absorb_q", kvB, file: Self.file)
+            enc.setComputePipelineState(pq)
+            ops.bind(enc, q, 0)
+            enc.setBuffer(kvB.buffer, offset: kvB.offset, index: 1)
+            ops.bind(enc, BufferSlice(scratch.qAbs), 2)
+            ops.set(enc, absorb, index: 3)
+            dispatch3D(enc, pq, m.kvLoraRank, h, t)
+        }
 
         // Attention over the latent cache.
         if fastKernels {
             // Split-key: blocks of splitKeys keys in parallel, then a fixed-order
             // merge; tokens in groups so the partials fit their scratch.
-            let headBatched = h % 8 == 0 && h <= Self.headBatchedMaxHeads && m.kvLoraRank % 8 == 0
+            let headBatched = h % 8 == 0 && h <= Self.headBatchedMaxRows && m.kvLoraRank % 8 == 0
                 && m.qkRopeHeadDim % 8 == 0
             let ps = try ops.pipeline(headBatched ? "mla_attention_split_hb" : "mla_attention_split", file: Self.fastFile)
             let pm = try ops.pipeline("mla_attention_merge", file: Self.fastFile)
@@ -205,10 +229,12 @@ public final class MLAAttention: @unchecked Sendable {
             while g0 < t {
                 let g = min(scratch.splitGroup, t - g0)
                 let blocks = (startPosition + g0 + g + Self.splitKeys - 1) / Self.splitKeys
+                let perGroup = max(1, min(attentionTokensPerGroup, Self.headBatchedMaxRows / max(h, 1)))
                 let params = SplitParams(tokens: UInt32(g), heads: UInt32(h), kvLora: UInt32(m.kvLoraRank),
                                          rope: UInt32(m.qkRopeHeadDim), entryWidth: UInt32(width),
                                          qkHead: UInt32(m.qkHeadDim), nope: UInt32(m.qkNopeHeadDim),
-                                         maxSplits: UInt32(scratch.maxSplits), scale: m.softmaxScale)
+                                         maxSplits: UInt32(scratch.maxSplits), scale: m.softmaxScale,
+                                         tokensPerGroup: UInt32(perGroup))
                 let pos = positions.advanced(byBytes: g0 * 4)
                 enc.setComputePipelineState(ps)
                 ops.bind(enc, BufferSlice(scratch.qAbs, offset: g0 * h * m.kvLoraRank * 4), 0)
@@ -219,7 +245,8 @@ public final class MLAAttention: @unchecked Sendable {
                 ops.bind(enc, BufferSlice(scratch.partML), 5)
                 ops.set(enc, params, index: 6)
                 if headBatched {
-                    enc.dispatchThreadgroups(MTLSize(width: blocks, height: g, depth: 1), threadsPerThreadgroup: tg)
+                    enc.dispatchThreadgroups(MTLSize(width: blocks, height: (g + perGroup - 1) / perGroup, depth: 1),
+                                             threadsPerThreadgroup: tg)
                 } else {
                     enc.dispatchThreadgroups(MTLSize(width: h, height: blocks, depth: g), threadsPerThreadgroup: tg)
                 }
@@ -250,6 +277,12 @@ public final class MLAAttention: @unchecked Sendable {
         }
 
         // Expand latent output to per-head values, then project (partial over owned heads).
+        if expandBatched {
+            try ops.batchedLinear(enc, x: BufferSlice(scratch.outLatent), weights: kvB.buffer, offset: vOffset,
+                                  dtype: kvB.dtype, out: BufferSlice(scratch.attnV), expandMM)
+            try ops.linear(enc, x: BufferSlice(scratch.attnV), weight: o, out: out, rows: t)
+            return
+        }
         let fastExpand = fastKernels && m.kvLoraRank % 8 == 0
             && (kvB.dtype == .f32 || (kvB.dtype == .bf16 && kvB.offset % 4 == 0))
         let pv = fastExpand ? try ops.weightPipeline("mla_expand_v_fast", kvB, file: Self.fastFile)

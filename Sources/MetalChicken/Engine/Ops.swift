@@ -101,6 +101,56 @@ public final class Ops: @unchecked Sendable {
     }
 
     /// y = x @ w^T with w of shape [outDim, inDim].
+    /// Strides of one batched matrix product (see linear_mm_batched in ops.metal),
+    /// in elements: Y_b[r, o] = sum_k X_b[r, k] W_b(o, k).
+    public struct BatchedLinear: Sendable {
+        public var batches, rows, outDim, inDim: Int
+        public var xRow, xBatch, yRow, yBatch: Int
+        public var wBatch, wOut, wK: Int
+        public init(batches: Int, rows: Int, outDim: Int, inDim: Int, xRow: Int, xBatch: Int, yRow: Int, yBatch: Int,
+                    wBatch: Int, wOut: Int, wK: Int) {
+            self.batches = batches; self.rows = rows; self.outDim = outDim; self.inDim = inDim
+            self.xRow = xRow; self.xBatch = xBatch; self.yRow = yRow; self.yBatch = yBatch
+            self.wBatch = wBatch; self.wOut = wOut; self.wK = wK
+        }
+        var kMajor: Bool { wOut == 1 && wK != 1 }
+    }
+
+    /// Whether `batchedLinear` can run these strides on a weight of this
+    /// dtype starting at byte `offset` (8-element runs, 4-byte aligned BF16).
+    public func batchedLinearSupported(_ b: BatchedLinear, dtype: DType, offset: Int) -> Bool {
+        guard b.inDim % 8 == 0, b.wOut == 1 || b.wK == 1 else { return false }
+        if b.kMajor && b.outDim % 8 != 0 { return false }
+        switch dtype {
+        case .f32: return true
+        case .bf16:
+            let strides = b.kMajor ? [b.wBatch, b.wK] : [b.wBatch, b.wOut]
+            return offset % 4 == 0 && strides.allSatisfy { $0 % 2 == 0 }
+        default: return false
+        }
+    }
+
+    /// Batched tiled matrix product (one per batch), weights `w` at `offset`
+    /// bytes in `buffer`. Check `batchedLinearSupported` first.
+    public func batchedLinear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weights buffer: MTLBuffer, offset: Int,
+                              dtype: DType, out: BufferSlice, _ b: BatchedLinear) throws {
+        precondition(batchedLinearSupported(b, dtype: dtype, offset: offset), "unsupported batched linear")
+        let suffix = dtype == .bf16 ? "bf16" : "f32"
+        let p = try pipeline((b.kMajor ? "linear_mm_batched_kmajor_" : "linear_mm_batched_") + suffix)
+        struct Params { var rows, outDim, inDim, xRow, xBatch, yRow, yBatch, wBatch, wOut, wK: UInt32 }
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0)
+        enc.setBuffer(buffer, offset: offset, index: 1)
+        bind(enc, out, 2)
+        set(enc, Params(rows: UInt32(b.rows), outDim: UInt32(b.outDim), inDim: UInt32(b.inDim), xRow: UInt32(b.xRow),
+                        xBatch: UInt32(b.xBatch), yRow: UInt32(b.yRow), yBatch: UInt32(b.yBatch),
+                        wBatch: UInt32(b.wBatch), wOut: UInt32(b.wOut), wK: UInt32(b.wK)), index: 3)
+        let tile = 32   // kMMRows = kMMOuts
+        enc.dispatchThreadgroups(MTLSize(width: (b.outDim + tile - 1) / tile, height: (b.rows + tile - 1) / tile,
+                                         depth: b.batches),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+    }
+
     public func linear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
                        rows: Int, inStride: Int? = nil, outStride: Int? = nil) throws {
         let outDim = w.shape[0], inDim = w.shape[1]

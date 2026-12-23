@@ -267,6 +267,82 @@ kernel void linear_mm(device const float *x                   [[buffer(0)]],
     }
 }
 
+// Batched form, one matrix product per batch b (grid z), general strides:
+//   Y_b[r, o] = sum_k X_b[r, k] W_b(o, k)
+//   X_b[r, k] = x[b * xBatch + r * xRow + k],  Y_b[r, o] = y[b * yBatch + r * yRow + o]
+//   W_b(o, k) = w[b * wBatch + o * wOut + k * wK]
+// KMajor = false: W rows contiguous along k (wK == 1); true: contiguous along
+// o (wOut == 1), e.g. a transposed weight. Same tiles and k order as
+// linear_mm. Requires inDim % 8 == 0 (and outDim % 8 == 0 when KMajor), BF16
+// strides and offsets keeping 8-element runs 4-byte aligned (host checks).
+struct BMMParams {
+    uint rows, outDim, inDim;
+    uint xRow, xBatch, yRow, yBatch;
+    uint wBatch, wOut, wK;
+};
+
+template <typename L, bool KMajor>
+kernel void linear_mm_batched(device const float *x                   [[buffer(0)]],
+                              device const typename L::storage *w     [[buffer(1)]],
+                              device float *y                         [[buffer(2)]],
+                              constant BMMParams &p                   [[buffer(3)]],
+                              uint3 tg   [[threadgroup_position_in_grid]],
+                              uint tid   [[thread_index_in_threadgroup]],
+                              uint sg    [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float As[kMMRows * kMMK];
+    threadgroup float Bs[kMMOuts * kMMK];      // [out][k]
+    threadgroup float Cs[kMMRows * kMMOuts];
+    uint o0 = tg.x * kMMOuts, r0 = tg.y * kMMRows, b = tg.z;
+    x += b * p.xBatch; y += b * p.yBatch; w += b * p.wBatch;
+    uint sr = (sg / 2) * 16, so = (sg % 2) * 16;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+    uint r = tid / 4, kw = 8 * (tid % 4);      // X: row r, word kw; W (k contiguous): output r, word kw
+    bool rowOk = r0 + r < p.rows;
+    device const float *xr = x + (rowOk ? r0 + r : 0) * p.xRow;
+    for (uint k0 = 0; k0 < p.inDim; k0 += kMMK) {
+        float v[8];
+        bool kOk = k0 + kw < p.inDim;
+        for (uint j = 0; j < 8; ++j) As[r * kMMK + kw + j] = rowOk && kOk ? xr[k0 + kw + j] : 0.0f;
+        if (KMajor) {
+            // Thread: k = k0 + r, outputs o0 + kw .. +8 (contiguous in memory).
+            bool ok = k0 + r < p.inDim && o0 + kw < p.outDim;
+            if (ok) L::load8(w, (o0 + kw) * p.wOut + (k0 + r) * p.wK, v);
+            for (uint j = 0; j < 8; ++j) Bs[(kw + j) * kMMK + r] = ok ? v[j] : 0.0f;
+        } else {
+            bool ok = o0 + r < p.outDim && kOk;
+            if (ok) L::load8(w, (o0 + r) * p.wOut + (k0 + kw) * p.wK, v);
+            for (uint j = 0; j < 8; ++j) Bs[r * kMMK + kw + j] = ok ? v[j] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < kMMK; kk += 8) {
+            simdgroup_float8x8 a[2], bm[2];
+            for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], As, kMMK, ulong2(kk, sr + 8 * i));
+            for (uint j = 0; j < 2; ++j) simdgroup_load(bm[j], Bs, kMMK, ulong2(kk, so + 8 * j), true);
+            for (uint i = 0; i < 2; ++i)
+                for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Cs, kMMOuts, ulong2(so + 8 * j, sr + 8 * i));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < kMMRows * kMMOuts; e += 128) {
+        uint rr = e / kMMOuts, o = e % kMMOuts;
+        if (r0 + rr < p.rows && o0 + o < p.outDim) y[(r0 + rr) * p.yRow + o0 + o] = Cs[e];
+    }
+}
+
+#define INSTANTIATE_BMM(NAME, L, T, KM)                                                          \
+template [[host_name(NAME)]] kernel void linear_mm_batched<L, KM>(                              \
+    device const float *, device const T *, device float *, constant BMMParams &, uint3, uint, uint);
+INSTANTIATE_BMM("linear_mm_batched_f32", MMLoadF32, float, false)
+INSTANTIATE_BMM("linear_mm_batched_bf16", MMLoadBF16, ushort, false)
+INSTANTIATE_BMM("linear_mm_batched_kmajor_f32", MMLoadF32, float, true)
+INSTANTIATE_BMM("linear_mm_batched_kmajor_bf16", MMLoadBF16, ushort, true)
+
 template [[host_name("linear_mm_f32")]] kernel void linear_mm<MMLoadF32>(
     device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
 template [[host_name("linear_mm_bf16")]] kernel void linear_mm<MMLoadBF16>(
