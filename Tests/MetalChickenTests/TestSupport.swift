@@ -31,6 +31,8 @@ enum TestPaths {
     }
     /// Moonlight-16B-A3B with int4 experts (tools/fetch_models.sh moonlight).
     static var moonlightInt4: URL { models.appendingPathComponent("moonlight-16b-a3b/int4") }
+    /// tools/reference/moonlight_reference.py output.
+    static var moonlightReference: URL { models.appendingPathComponent("moonlight-16b-a3b/reference") }
     static var hasMoonlightInt4: Bool {
         FileManager.default.fileExists(atPath: moonlightInt4.appendingPathComponent("model.safetensors.index.json").path)
     }
@@ -42,9 +44,10 @@ struct ReferenceFixture {
     let manifest: [String: Any]
     let tensors: SafeTensorsFile
 
-    init(_ name: String) throws {
+    init(_ name: String) throws { try self.init(name: name, directory: TestPaths.reference(name)) }
+
+    init(name: String, directory dir: URL) throws {
         self.name = name
-        let dir = TestPaths.reference(name)
         let data = try Data(contentsOf: dir.appendingPathComponent("manifest.json"))
         self.manifest = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         self.tensors = try SafeTensorsFile(url: dir.appendingPathComponent("forward.safetensors"))

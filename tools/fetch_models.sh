@@ -42,6 +42,10 @@ fetch_moonlight() {
     local repo=moonshotai/Moonlight-16B-A3B
     local dest="$ROOT/Models/moonlight-16b-a3b"
     local src="$dest/bf16"
+    if [ -f "$dest/int4/model.safetensors.index.json" ]; then
+        echo "INT4 model already at $dest/int4 (delete it to rebuild from BF16)"
+        return
+    fi
     mkdir -p "$src"
     local base="https://huggingface.co/$repo/resolve/$MOONLIGHT_REVISION"
     curl -sfL -o "$dest/tree.json" "https://huggingface.co/api/models/$repo/tree/$MOONLIGHT_REVISION"

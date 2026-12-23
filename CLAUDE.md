@@ -70,6 +70,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   k of a word at bits 4k, stored q+8; `weight_scale` BF16 [out, in/32] =
   max|w|/7.5; `weight_shape` I32 [2]); everything else stays BF16, matching
   K2.6's `ignore` list. K2.6 tensor names carry a `language_model.` prefix.
+- `.venv/bin/python -I tools/reference/moonlight_reference.py` writes the
+  Moonlight reference to `Models/moonlight-16b-a3b/reference` (git-ignored;
+  ~8 min, ~14 GB peak): transformers on a meta-device model whose layers are
+  loaded one at a time (BF16 -> fp32, int4 experts dequantised exactly).
+  `MoonlightTests` (opt-in, METALCHICKEN_SLOW_TESTS=1, use -c release) check
+  last-token logits (max abs err 2.5e-4) and 16 greedy tokens.
 - `.venv/` (git-ignored, Homebrew python3.14) holds torch + transformers 5.x
   from `tools/reference/requirements.txt`.
 - `.venv/bin/python tools/reference/make_fixtures.py` regenerates
