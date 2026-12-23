@@ -8,7 +8,8 @@ import Testing
     /// Runs one MLA layer for `tokens` new positions after `start` cached ones
     /// (cache pre-filled with random rows), with fast or reference kernels.
     static func run(_ m: ReferenceHarnessTests.Model, start: Int, tokens: Int, fast: Bool,
-                    heads: Range<Int>? = nil, cacheScale: Float = 1, splitGroup: Int? = nil) throws -> [Float] {
+                    heads: Range<Int>? = nil, cacheScale: Float = 1, splitGroup: Int? = nil,
+                    garbagePastStart: Bool = false) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
         guard case .mla(let spec) = arch.attention else { throw ConfigError.unsupported("mla") }
@@ -21,6 +22,11 @@ import Testing
         var rng = SplitMix(seed: 3)
         let cp = cache.layers[0].contents().bindMemory(to: Float.self, capacity: start * spec.kvCacheEntryWidth)
         for i in 0..<(start * spec.kvCacheEntryWidth) { cp[i] = cacheScale * Float(rng.normal()) }
+        if garbagePastStart {   // every row past the cached ones, padding included
+            let all = cache.layers[0].length / 4
+            let gp = cache.layers[0].contents().bindMemory(to: Float.self, capacity: all)
+            for i in (start * spec.kvCacheEntryWidth)..<all { gp[i] = 5 * Float(rng.normal()) }
+        }
         let scratch = try MLAScratch(context: ctx, spec: spec, maxTokens: tokens, maxContext: maxCtx, splitGroup: splitGroup)
         let h = arch.hiddenSize
         let x = try ctx.floatBuffer((0..<(tokens * h)).map { _ in Float(rng.normal()) })
@@ -65,6 +71,18 @@ import Testing
         #expect(one == grouped)
         let ref = try Self.run(m, start: 250, tokens: 10, fast: false)
         #expect(Comparison(one, ref, atol: 1e-5, rtol: 1e-4).passed)
+    }
+
+    /// Rows past a token's position (later tokens' slots, block padding) hold
+    /// garbage; attention must ignore them exactly as the reference does.
+    @Test(arguments: [10, 60, 64, 100])
+    func keysPastPositionAreIgnored(start: Int) throws {
+        for m in ReferenceHarnessTests.models where m.available {
+            let ref = try Self.run(m, start: start, tokens: 1, fast: false, garbagePastStart: true)
+            let fast = try Self.run(m, start: start, tokens: 1, fast: true, garbagePastStart: true)
+            let cmp = Comparison(fast, ref, atol: 1e-5, rtol: 1e-4)
+            #expect(cmp.passed, "\(m.name) start \(start): \(cmp)")
+        }
     }
 
     /// Scores large enough that exp overflows unless the true maximum over all

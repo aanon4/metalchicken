@@ -9,7 +9,7 @@ import Testing
     func profilesADecodeStep(_ m: ReferenceHarnessTests.Model) throws {
         try #require(m.available, "model weights not downloaded")
         let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
-        let p = try model.profileDecode(context: 8, reps: 3)
+        let p = try model.profileDecode(context: 8, reps: 3, prefill: 16)
         #expect(p.stepSeconds > 0 && p.wallSeconds >= p.stepSeconds * 0.5)
         #expect(p.entries.contains { $0.name.hasPrefix("attention") } && p.entries.contains { $0.name.contains("lm_head") })
         #expect(p.entries.contains { $0.name.hasPrefix("MoE routed") })

@@ -41,7 +41,10 @@ public final class KVCache: @unchecked Sendable {
     public init(context: MetalContext, spec: MLASpec, numLayers: Int, maxPositions: Int) throws {
         self.spec = spec
         self.maxPositions = maxPositions
-        layers = try (0..<numLayers).map { _ in try context.floatBuffer(count: maxPositions * spec.kvCacheEntryWidth) }
+        // Padded to whole split-key blocks (floatBuffer zero-fills): head-batched
+        // attention reads a block's rows past the last position (masked).
+        let rows = (maxPositions + MLAAttention.splitKeys - 1) / MLAAttention.splitKeys * MLAAttention.splitKeys
+        layers = try (0..<numLayers).map { _ in try context.floatBuffer(count: rows * spec.kvCacheEntryWidth) }
     }
 
     /// Byte offset of a position's row.
@@ -94,7 +97,8 @@ public final class MLAAttention: @unchecked Sendable {
     public var fastKernels = true
     static let fastFile = "attention_fast"
     /// Keys per block in split-key attention (kSplitKeys in attention_fast.metal).
-    static let splitKeys = 256
+    static let splitKeys = 64
+    static let headBatchedMaxHeads = 64   // kHBMaxHeads
     struct SplitParams {
         var tokens, heads, kvLora, rope, entryWidth, qkHead, nope, maxSplits: UInt32
         var scale: Float
@@ -192,7 +196,9 @@ public final class MLAAttention: @unchecked Sendable {
         if fastKernels {
             // Split-key: blocks of splitKeys keys in parallel, then a fixed-order
             // merge; tokens in groups so the partials fit their scratch.
-            let ps = try ops.pipeline("mla_attention_split", file: Self.fastFile)
+            let headBatched = h % 8 == 0 && h <= Self.headBatchedMaxHeads && m.kvLoraRank % 8 == 0
+                && m.qkRopeHeadDim % 8 == 0
+            let ps = try ops.pipeline(headBatched ? "mla_attention_split_hb" : "mla_attention_split", file: Self.fastFile)
             let pm = try ops.pipeline("mla_attention_merge", file: Self.fastFile)
             let tg = MTLSize(width: 256, height: 1, depth: 1)
             var g0 = 0
@@ -212,7 +218,11 @@ public final class MLAAttention: @unchecked Sendable {
                 ops.bind(enc, BufferSlice(scratch.partO), 4)
                 ops.bind(enc, BufferSlice(scratch.partML), 5)
                 ops.set(enc, params, index: 6)
-                enc.dispatchThreadgroups(MTLSize(width: h, height: blocks, depth: g), threadsPerThreadgroup: tg)
+                if headBatched {
+                    enc.dispatchThreadgroups(MTLSize(width: blocks, height: g, depth: 1), threadsPerThreadgroup: tg)
+                } else {
+                    enc.dispatchThreadgroups(MTLSize(width: h, height: blocks, depth: g), threadsPerThreadgroup: tg)
+                }
                 enc.setComputePipelineState(pm)
                 ops.bind(enc, BufferSlice(scratch.partO), 0)
                 ops.bind(enc, BufferSlice(scratch.partML), 1)

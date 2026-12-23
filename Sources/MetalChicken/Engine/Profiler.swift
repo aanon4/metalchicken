@@ -25,12 +25,17 @@ public struct DecodeProfile: CustomStringConvertible, Sendable {
     public let stepSeconds: Double
     /// Wall time of a step (encode on the CPU, GPU, wait), seconds.
     public let wallSeconds: Double
+    /// Prefill of `prefillTokens` tokens from an empty cache (one chunk), wall seconds.
+    public let prefillTokens: Int
+    public let prefillSeconds: Double
     public let context: Int
 
     public var description: String {
         let sum = entries.filter { !$0.isPart }.reduce(0) { $0 + $1.total }
         var lines = [String(format: "decode step at context %d: %.1f ms GPU, %.1f ms wall (%.2f tok/s); blocks below sum to %.1f ms",
                             context, stepSeconds * 1e3, wallSeconds * 1e3, 1 / wallSeconds, sum * 1e3)]
+        lines.append(String(format: "prefill of %d tokens: %.0f ms (%.0f tok/s)",
+                            prefillTokens, prefillSeconds * 1e3, Double(prefillTokens) / prefillSeconds))
         lines.append("block                         each ms   x  total ms   share   weights   GB/s")
         for e in entries {
             let gbs = e.bytes > 0 ? String(format: "%6.1f", Double(e.bytes) / e.seconds / 1e9) : "     -"
@@ -48,7 +53,7 @@ public struct DecodeProfile: CustomStringConvertible, Sendable {
 
 extension Model {
     /// Profiles a decode step at `context` cached positions (single node).
-    public func profileDecode(context ctxLen: Int = 32, reps: Int = 5) throws -> DecodeProfile {
+    public func profileDecode(context ctxLen: Int = 32, reps: Int = 5, prefill: Int = 512) throws -> DecodeProfile {
         precondition(plan.worldSize == 1, "profile on a single-node model")
         let ctx = context, h = arch.hiddenSize, v = arch.vocabSize
 
@@ -83,6 +88,15 @@ extension Model {
         }
         let step = stepTimes.dropFirst().sorted()[reps / 2]
         let wall = wallTimes.dropFirst().sorted()[reps / 2]
+
+        // Prefill: one chunk of `prefill` tokens into an empty cache (after a warm-up run).
+        let pre = try makeSession(maxContext: prefill, maxChunk: prefill)
+        let prompt = (0..<prefill).map { 2 + ($0 * 7919) % max(arch.vocabSize - 2, 1) }
+        _ = try pre.forward(prompt)
+        pre.reset()
+        let p0 = Date()
+        _ = try pre.forward(prompt)
+        let prefillTime = Date().timeIntervalSince(p0)
 
         // Building blocks, on real weights.
         let x = try ctx.floatBuffer((0..<h).map { Float(($0 % 7) - 3) * 0.1 })
@@ -166,6 +180,7 @@ extension Model {
             try ops.linear(enc, x: BufferSlice(x), weight: head, out: BufferSlice(out), rows: 1)
         }, count: 1, bytes: head.byteCount))
 
-        return DecodeProfile(entries: entries, stepSeconds: step, wallSeconds: wall, context: ctxLen)
+        return DecodeProfile(entries: entries, stepSeconds: step, wallSeconds: wall, prefillTokens: prefill,
+                             prefillSeconds: prefillTime, context: ctxLen)
     }
 }
