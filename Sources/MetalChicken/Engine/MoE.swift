@@ -32,15 +32,24 @@ public final class SwiGLUScratch: @unchecked Sendable {
 }
 
 extension Ops {
-    /// out = down(silu(gate(x)) * up(x)).
+    /// out = down(silu(gate(x)) * up(x)). With `intermediate`, only that
+    /// slice of the intermediate units is computed and `out` is this node's
+    /// partial sum (the sum over a partition of slices is the full output).
     public func swiGLUMLP(_ enc: MTLComputeCommandEncoder, weights w: SwiGLUWeights, x: BufferSlice,
-                          out: BufferSlice, rows: Int, scratch s: SwiGLUScratch) throws {
-        precondition(rows <= s.maxTokens && w.intermediate <= s.intermediate, "MLP scratch too small")
-        try linear(enc, x: x, weight: w.gate, out: BufferSlice(s.gate), rows: rows)
-        try linear(enc, x: x, weight: w.up, out: BufferSlice(s.up), rows: rows)
+                          out: BufferSlice, rows: Int, scratch s: SwiGLUScratch,
+                          intermediate range: Range<Int>? = nil) throws {
+        let r = range ?? 0..<w.intermediate
+        precondition(r.lowerBound >= 0 && r.upperBound <= w.intermediate, "intermediate range out of bounds")
+        precondition(rows <= s.maxTokens && r.count <= s.intermediate, "MLP scratch too small")
+        guard !r.isEmpty else {
+            try zero(enc, out: out, count: rows * w.down.shape[0])
+            return
+        }
+        try linear(enc, x: x, weight: w.gate.rows(r), out: BufferSlice(s.gate), rows: rows)
+        try linear(enc, x: x, weight: w.up.rows(r), out: BufferSlice(s.up), rows: rows)
         try swiglu(enc, gate: BufferSlice(s.gate), up: BufferSlice(s.up), out: BufferSlice(s.act),
-                   count: rows * w.intermediate)
-        try linear(enc, x: BufferSlice(s.act), weight: w.down, out: out, rows: rows)
+                   count: rows * r.count)
+        try linear(enc, x: BufferSlice(s.act), weight: w.down.columns(r), out: out, rows: rows)
     }
 }
 
@@ -48,18 +57,28 @@ extension Ops {
 
 /// Router and expert weights of one MoE layer. Routed experts are reached
 /// through a table of GPU addresses (gate, up, down per expert), so experts
-/// may live anywhere in any shard file without copying.
+/// may live anywhere in any shard file without copying. Under a partition
+/// plan, entries of experts this node does not own are null (they contribute
+/// zero); owned experts are whole.
 public final class MoEWeights: @unchecked Sendable {
     public let spec: MoESpec
     public let router: GPUTensor           // [experts, hidden]
     public let bias: GPUTensor?            // [experts] e_score_correction_bias
     public let expertDType: DType
     public let shared: SwiGLUWeights?
-    let expertTable: MTLBuffer             // experts x 3 UInt64 addresses
+    let expertTable: MTLBuffer             // experts x 3 UInt64 addresses (0 = not owned)
     let expertBuffers: [MTLBuffer]         // buffers the table points into (made resident)
+    /// Intermediate units computed per routed expert: the full size, or 0 if
+    /// this node owns no routed experts.
+    public let localExpertIntermediate: Int
+    /// This node's slice of the shared experts' intermediate dimension.
+    public let sharedIntermediate: Range<Int>
+    public let plan: PartitionPlan
 
-    public init(weights: ModelWeights, layer: Int, spec: MoESpec, hidden: Int) throws {
+    public init(weights: ModelWeights, layer: Int, spec: MoESpec, hidden: Int,
+                plan: PartitionPlan = .single) throws {
         self.spec = spec
+        self.plan = plan
         let p = "model.layers.\(layer).mlp"
         let e = spec.numRoutedExperts, inter = spec.expertIntermediateSize
         router = try weights.tensor("\(p).gate.weight", shape: [e, hidden])
@@ -73,16 +92,25 @@ public final class MoEWeights: @unchecked Sendable {
         addresses.reserveCapacity(e * 3)
         var buffers: [ObjectIdentifier: MTLBuffer] = [:]
         var dtype: DType? = nil
+        let owned = plan.experts(e)
         for i in 0..<e {
             let ew = try SwiGLUWeights(weights: weights, prefix: "\(p).experts.\(i)", hidden: hidden, intermediate: inter)
+            if dtype == nil { dtype = ew.gate.dtype }
+            for t in [ew.gate, ew.up, ew.down] where t.dtype != dtype {
+                throw EngineError.unsupportedDType(t.name, t.dtype)
+            }
+            guard owned.contains(i) else {
+                addresses += [0, 0, 0]
+                continue
+            }
             for t in [ew.gate, ew.up, ew.down] {
-                if dtype == nil { dtype = t.dtype }
-                guard t.dtype == dtype else { throw EngineError.unsupportedDType(t.name, t.dtype) }
                 addresses.append(t.buffer.gpuAddress + UInt64(t.offset))
                 buffers[ObjectIdentifier(t.buffer)] = t.buffer
             }
         }
         expertDType = dtype!
+        localExpertIntermediate = owned.isEmpty ? 0 : inter
+        sharedIntermediate = plan.intermediate(spec.sharedIntermediateSize)
         guard let table = weights.device.makeBuffer(bytes: addresses, length: addresses.count * 8,
                                                     options: .storageModeShared)
         else { throw EngineError.bufferCreationFailed("expert table") }
@@ -151,7 +179,7 @@ public final class MoEFFN: @unchecked Sendable {
                          indices: BufferSlice(s.indices), weights: BufferSlice(s.weights), tokens: tokens)
 
         let ep = ExpertParams(tokens: UInt32(tokens), topK: UInt32(spec.topK), hidden: UInt32(hidden),
-                              inter: UInt32(spec.expertIntermediateSize))
+                              inter: UInt32(w.localExpertIntermediate))
         let suffix: String
         switch w.expertDType {
         case .f32: suffix = "f32"
@@ -167,7 +195,7 @@ public final class MoEFFN: @unchecked Sendable {
         ops.bind(enc, BufferSlice(s.indices), 2)
         ops.bind(enc, BufferSlice(s.h), 3)
         ops.set(enc, ep, index: 4)
-        dispatch3D(enc, pg, spec.expertIntermediateSize, spec.topK, tokens)
+        dispatch3D(enc, pg, max(w.localExpertIntermediate, 1), spec.topK, tokens)
 
         let pd = try ops.pipeline("moe_down_" + suffix, file: Self.file)
         enc.setComputePipelineState(pd)
@@ -179,7 +207,8 @@ public final class MoEFFN: @unchecked Sendable {
         dispatch3D(enc, pd, hidden, spec.topK, tokens)
 
         if let shared = w.shared, let ss = s.shared {
-            try ops.swiGLUMLP(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss)
+            try ops.swiGLUMLP(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss,
+                              intermediate: w.sharedIntermediate)
         }
 
         let pc = try ops.pipeline("moe_combine", file: Self.file)

@@ -15,15 +15,42 @@ public struct BufferSlice: @unchecked Sendable {
 }
 
 /// A weight tensor resident on the GPU, usually aliasing the memory-mapped file.
+/// A 2-D tensor may be a view of a larger one: `rowStride` (elements between
+/// rows) can exceed `shape[1]` when the view selects a column range.
 public struct GPUTensor: @unchecked Sendable {
     public let name: String
     public let dtype: DType
     public let shape: [Int]
     public let slice: BufferSlice
+    public let rowStride: Int
+
+    public init(name: String, dtype: DType, shape: [Int], slice: BufferSlice, rowStride: Int? = nil) {
+        self.name = name
+        self.dtype = dtype
+        self.shape = shape
+        self.slice = slice
+        self.rowStride = rowStride ?? (shape.last ?? 1)
+    }
 
     public var elementCount: Int { shape.reduce(1, *) }
     public var buffer: MTLBuffer { slice.buffer }
     public var offset: Int { slice.offset }
+    /// true when rows are contiguous (not a column view).
+    public var isContiguous: Bool { rowStride == (shape.last ?? 1) }
+
+    /// View of rows `r` of a 2-D tensor (no copy).
+    public func rows(_ r: Range<Int>) -> GPUTensor {
+        precondition(shape.count == 2 && r.lowerBound >= 0 && r.upperBound <= shape[0], "row range out of bounds")
+        return GPUTensor(name: "\(name)[\(r.lowerBound)..<\(r.upperBound), :]", dtype: dtype, shape: [r.count, shape[1]],
+                         slice: slice.advanced(byBytes: r.lowerBound * rowStride * dtype.byteSize), rowStride: rowStride)
+    }
+
+    /// View of columns `c` of a 2-D tensor (no copy; rows become strided).
+    public func columns(_ c: Range<Int>) -> GPUTensor {
+        precondition(shape.count == 2 && c.lowerBound >= 0 && c.upperBound <= shape[1], "column range out of bounds")
+        return GPUTensor(name: "\(name)[:, \(c.lowerBound)..<\(c.upperBound)]", dtype: dtype, shape: [shape[0], c.count],
+                         slice: slice.advanced(byBytes: c.lowerBound * dtype.byteSize), rowStride: rowStride)
+    }
 }
 
 public enum EngineError: Error, CustomStringConvertible {

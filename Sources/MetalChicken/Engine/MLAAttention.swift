@@ -101,10 +101,19 @@ public final class MLAAttention: @unchecked Sendable {
     /// `startPosition`: writes their KV rows into `cache`, attends causally over
     /// cache rows 0...position, and writes [tokens, hidden] to `out`.
     /// `positions` holds Int32 startPosition + t for each token.
+    ///
+    /// `heads` restricts the computation to a range of heads (a partition
+    /// plan's share): `out` is then this node's partial sum of o_proj, and the
+    /// sum over all nodes' partials is the full output. The KV cache is always
+    /// written in full (it is replicated on every node).
     public func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MLAWeights,
                        x: BufferSlice, out: BufferSlice, tokens: Int, startPosition: Int,
-                       positions: BufferSlice, cache: MTLBuffer, scratch: MLAScratch) throws {
-        let m = spec, t = tokens, h = m.numHeads, width = m.kvCacheEntryWidth
+                       positions: BufferSlice, cache: MTLBuffer, scratch: MLAScratch,
+                       heads: Range<Int>? = nil) throws {
+        let m = spec, t = tokens, width = m.kvCacheEntryWidth
+        let owned = heads ?? 0..<m.numHeads
+        let h = owned.count
+        precondition(owned.lowerBound >= 0 && owned.upperBound <= m.numHeads, "head range out of bounds")
         precondition(t <= scratch.maxTokens, "chunk larger than scratch")
         precondition(startPosition + t <= scratch.maxContext, "context larger than scratch")
         precondition((startPosition + t) * width * 4 <= cache.length, "context larger than cache")
@@ -118,16 +127,26 @@ public final class MLAAttention: @unchecked Sendable {
                        out: cacheRow.advanced(byBytes: m.kvLoraRank * 4), positions: positions, rows: t, heads: 1,
                        inStride: width, inHeadStride: 0, outStride: width, outHeadStride: 0)
 
-        // Queries.
+        let hidden = w.o.shape[0]
+        guard h > 0 else {
+            try ops.zero(enc, out: out, count: t * hidden)
+            return
+        }
+        let qRows = (owned.lowerBound * m.qkHeadDim)..<(owned.upperBound * m.qkHeadDim)
+        let kvBRows = (owned.lowerBound * (m.qkNopeHeadDim + m.vHeadDim))..<(owned.upperBound * (m.qkNopeHeadDim + m.vHeadDim))
+        let kvB = w.kvB.rows(kvBRows)
+        let o = w.o.columns((owned.lowerBound * m.vHeadDim)..<(owned.upperBound * m.vHeadDim))
+
+        // Queries for the owned heads: [t, h, qkHead].
         let q = BufferSlice(scratch.q)
         switch w.query {
         case .direct(let wq):
-            try ops.linear(enc, x: x, weight: wq, out: q, rows: t)
+            try ops.linear(enc, x: x, weight: wq.rows(qRows), out: q, rows: t)
         case .compressed(let a, let norm, let b):
             try ops.linear(enc, x: x, weight: a, out: BufferSlice(scratch.qA), rows: t)
             try ops.rmsNorm(enc, x: BufferSlice(scratch.qA), weight: norm, out: BufferSlice(scratch.qANorm),
                             rows: t, eps: eps)
-            try ops.linear(enc, x: BufferSlice(scratch.qANorm), weight: b, out: q, rows: t)
+            try ops.linear(enc, x: BufferSlice(scratch.qANorm), weight: b.rows(qRows), out: q, rows: t)
         }
         let qRot = q.advanced(byBytes: m.qkNopeHeadDim * 4)
         try encodeRope(enc, ops: ops, in: qRot, out: qRot, positions: positions, rows: t, heads: h,
@@ -137,10 +156,10 @@ public final class MLAAttention: @unchecked Sendable {
         let absorb = AbsorbParams(tokens: UInt32(t), heads: UInt32(h), nope: UInt32(m.qkNopeHeadDim),
                                   vDim: UInt32(m.vHeadDim), qkHead: UInt32(m.qkHeadDim), kvLora: UInt32(m.kvLoraRank))
         // Absorb q_nope into latent space.
-        let pq = try ops.weightPipeline("mla_absorb_q", w.kvB, file: Self.file)
+        let pq = try ops.weightPipeline("mla_absorb_q", kvB, file: Self.file)
         enc.setComputePipelineState(pq)
         ops.bind(enc, q, 0)
-        enc.setBuffer(w.kvB.buffer, offset: w.kvB.offset, index: 1)
+        enc.setBuffer(kvB.buffer, offset: kvB.offset, index: 1)
         ops.bind(enc, BufferSlice(scratch.qAbs), 2)
         ops.set(enc, absorb, index: 3)
         dispatch3D(enc, pq, m.kvLoraRank, h, t)
@@ -161,16 +180,16 @@ public final class MLAAttention: @unchecked Sendable {
         enc.dispatchThreadgroups(MTLSize(width: h, height: t, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        // Expand latent output to per-head values, then project.
-        let pv = try ops.weightPipeline("mla_expand_v", w.kvB, file: Self.file)
+        // Expand latent output to per-head values, then project (partial over owned heads).
+        let pv = try ops.weightPipeline("mla_expand_v", kvB, file: Self.file)
         enc.setComputePipelineState(pv)
         ops.bind(enc, BufferSlice(scratch.outLatent), 0)
-        enc.setBuffer(w.kvB.buffer, offset: w.kvB.offset, index: 1)
+        enc.setBuffer(kvB.buffer, offset: kvB.offset, index: 1)
         ops.bind(enc, BufferSlice(scratch.attnV), 2)
         ops.set(enc, absorb, index: 3)
         dispatch3D(enc, pv, m.vHeadDim, h, t)
 
-        try ops.linear(enc, x: BufferSlice(scratch.attnV), weight: w.o, out: out, rows: t)
+        try ops.linear(enc, x: BufferSlice(scratch.attnV), weight: o, out: out, rows: t)
     }
 
     func encodeRope(_ enc: MTLComputeCommandEncoder, ops: Ops, in: BufferSlice, out: BufferSlice,

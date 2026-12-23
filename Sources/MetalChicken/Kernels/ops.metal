@@ -98,6 +98,7 @@ struct LinearParams {
     uint outDim;
     uint inStride;   // elements between rows of x
     uint outStride;  // elements between rows of y
+    uint wStride;    // elements between rows of w (> inDim for a column view)
 };
 
 // y[r, o] = sum_i x[r, i] * w[o, i]  (PyTorch Linear layout, w is [out, in]).
@@ -112,7 +113,7 @@ kernel void linear(device const float *x                   [[buffer(0)]],
     uint o = gid.x, r = gid.y;
     if (o >= p.outDim || r >= p.rows) return;
     device const float *xr = x + r * p.inStride;
-    uint base = o * p.inDim;
+    uint base = o * p.wStride;
     float acc = 0.0f;
     for (uint i = 0; i < p.inDim; ++i) acc = fma(xr[i], L::load(w, base + i), acc);
     y[r * p.outStride + o] = acc;
@@ -124,6 +125,14 @@ template [[host_name("linear_bf16")]] kernel void linear<LoadBF16>(
     device const float *, device const ushort *, device float *, constant LinearParams &, uint2);
 
 // ---- element-wise -----------------------------------------------------------
+
+// out[i] = 0
+kernel void zero(device float *out        [[buffer(0)]],
+                 constant uint &count     [[buffer(1)]],
+                 uint i [[thread_position_in_grid]])
+{
+    if (i < count) out[i] = 0.0f;
+}
 
 // out[i] = silu(gate[i]) * up[i]
 kernel void swiglu(device const float *gate [[buffer(0)]],

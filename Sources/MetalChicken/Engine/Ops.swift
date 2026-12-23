@@ -30,7 +30,7 @@ public final class Ops: @unchecked Sendable {
     // Parameter structs mirror ops.metal exactly.
     struct EmbeddingParams { var tokens, hidden, vocab: UInt32 }
     struct RMSNormParams { var rows, dim, inStride, outStride: UInt32; var eps: Float }
-    struct LinearParams { var rows, inDim, outDim, inStride, outStride: UInt32 }
+    struct LinearParams { var rows, inDim, outDim, inStride, outStride, wStride: UInt32 }
 
     static let normThreads = 256
 
@@ -92,7 +92,8 @@ public final class Ops: @unchecked Sendable {
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
         bind(enc, out, 2)
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim),
-                              inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim)), index: 3)
+                              inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
+                              wStride: UInt32(w.rowStride)), index: 3)
         dispatch2D(enc, p, width: outDim, height: rows)
     }
 
@@ -103,6 +104,16 @@ public final class Ops: @unchecked Sendable {
         enc.setComputePipelineState(p)
         bind(enc, gate, 0); bind(enc, up, 1); bind(enc, out, 2)
         set(enc, UInt32(count), index: 3)
+        dispatch1D(enc, p, count: count)
+    }
+
+    /// out = 0 over `count` floats.
+    public func zero(_ enc: MTLComputeCommandEncoder, out: BufferSlice, count: Int) throws {
+        guard count > 0 else { return }
+        let p = try pipeline("zero")
+        enc.setComputePipelineState(p)
+        bind(enc, out, 0)
+        set(enc, UInt32(count), index: 1)
         dispatch1D(enc, p, count: count)
     }
 

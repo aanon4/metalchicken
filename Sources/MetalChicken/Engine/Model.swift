@@ -3,6 +3,8 @@ import Metal
 
 /// A loaded model: architecture plus GPU weight views for every layer.
 /// Built entirely from `ModelArchitecture`; nothing model-specific here.
+/// `plan` says which share of the work this node computes (everything on a
+/// single machine).
 public final class Model: @unchecked Sendable {
     public enum FFN: Sendable {
         case dense(SwiGLUWeights)
@@ -17,6 +19,7 @@ public final class Model: @unchecked Sendable {
     }
 
     public let arch: ModelArchitecture
+    public let plan: PartitionPlan
     public let mla: MLASpec
     public let context: MetalContext
     public let ops: Ops
@@ -28,14 +31,16 @@ public final class Model: @unchecked Sendable {
     let attention: MLAAttention
     let moe: MoEFFN?
 
-    public convenience init(directory: URL, context: MetalContext) throws {
+    public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single) throws {
         let arch = try ModelArchitecture.load(contentsOf: directory.appendingPathComponent("config.json"))
-        try self.init(arch: arch, store: WeightStore(directory: directory), context: context)
+        try self.init(arch: arch, store: WeightStore(directory: directory), context: context, plan: plan)
     }
 
-    public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext) throws {
+    public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext,
+                plan: PartitionPlan = .single) throws {
         guard case .mla(let mla) = arch.attention else { throw ConfigError.unsupported("attention type") }
         self.arch = arch
+        self.plan = plan
         self.mla = mla
         self.context = context
         self.ops = Ops(context: context)
@@ -50,7 +55,7 @@ public final class Model: @unchecked Sendable {
             case .dense(let inter):
                 ffn = .dense(try SwiGLUWeights(weights: w, prefix: "\(p).mlp", hidden: h, intermediate: inter))
             case .moe(let spec):
-                ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h))
+                ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan))
             }
             return Layer(index: l.index,
                          attnNorm: try w.tensor("\(p).input_layernorm.weight", shape: [h]),
@@ -68,8 +73,9 @@ public final class Model: @unchecked Sendable {
         }.first.map { try MoEFFN(spec: $0, hidden: h) }
     }
 
-    public func makeSession(maxContext: Int, maxChunk: Int = 512) throws -> Session {
-        try Session(model: self, maxContext: maxContext, maxChunk: maxChunk)
+    public func makeSession(maxContext: Int, maxChunk: Int = 512,
+                            collective: Collective = LocalCollective()) throws -> Session {
+        try Session(model: self, maxContext: maxContext, maxChunk: maxChunk, collective: collective)
     }
 }
 
@@ -78,6 +84,7 @@ public final class Session: @unchecked Sendable {
     public let model: Model
     public let maxContext: Int
     public let maxChunk: Int
+    public let collective: Collective
     /// Number of tokens already in the cache.
     public private(set) var position = 0
 
@@ -88,8 +95,11 @@ public final class Session: @unchecked Sendable {
     let x, normed, attnOut, ffnOut, logits: MTLBuffer
     let ids, positions: MTLBuffer
 
-    init(model: Model, maxContext: Int, maxChunk: Int) throws {
+    init(model: Model, maxContext: Int, maxChunk: Int, collective: Collective) throws {
+        precondition(collective.rank == model.plan.rank && collective.worldSize == model.plan.worldSize,
+                     "collective \(collective.rank)/\(collective.worldSize) does not match plan \(model.plan)")
         self.model = model
+        self.collective = collective
         self.maxContext = maxContext
         self.maxChunk = maxChunk
         let ctx = model.context, a = model.arch, h = a.hiddenSize
@@ -134,9 +144,74 @@ public final class Session: @unchecked Sendable {
         return all
     }
 
+    /// GPU work between two sync points, and the partial result to all-reduce
+    /// once it has run.
+    struct Segment {
+        var label: String
+        var work: [(MTLComputeCommandEncoder) throws -> Void] = []
+        var allReduce: (slice: BufferSlice, count: Int)? = nil
+    }
+
+    /// Builds one chunk's work as segments separated by sync points: per layer,
+    /// [norm, attention partial] -> all-reduce -> [residual, norm, FFN partial]
+    /// -> all-reduce (Layout A: 2 syncs per layer). Residual adds, norms,
+    /// routers, embedding and head are replicated on every node.
+    func buildSegments(tokens n: Int, startPosition start: Int, headRows: Int) -> [Segment] {
+        let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, plan = m.plan
+        let heads = plan.heads(m.mla.numHeads)
+        var segs: [Segment] = []
+        var cur = Segment(label: "embed")
+        cur.work.append { enc in
+            try ops.embedding(enc, table: m.embedding, ids: BufferSlice(self.ids), out: BufferSlice(self.x), tokens: n)
+        }
+        for layer in m.layers {
+            cur.work.append { enc in
+                try ops.rmsNorm(enc, x: BufferSlice(self.x), weight: layer.attnNorm, out: BufferSlice(self.normed),
+                                rows: n, eps: a.rmsNormEps)
+                try m.attention.encode(enc, ops: ops, weights: layer.attention, x: BufferSlice(self.normed),
+                                       out: BufferSlice(self.attnOut), tokens: n, startPosition: start,
+                                       positions: BufferSlice(self.positions), cache: self.cache.layers[layer.index],
+                                       scratch: self.attnScratch, heads: heads)
+            }
+            cur.allReduce = (BufferSlice(attnOut), n * h)
+            segs.append(cur)
+            cur = Segment(label: "layer \(layer.index) ffn")
+            cur.work.append { enc in
+                try ops.add(enc, BufferSlice(self.x), BufferSlice(self.attnOut), out: BufferSlice(self.x), count: n * h)
+                try ops.rmsNorm(enc, x: BufferSlice(self.x), weight: layer.ffnNorm, out: BufferSlice(self.normed),
+                                rows: n, eps: a.rmsNormEps)
+                switch layer.ffn {
+                case .dense(let w):
+                    try ops.swiGLUMLP(enc, weights: w, x: BufferSlice(self.normed), out: BufferSlice(self.ffnOut),
+                                      rows: n, scratch: self.mlpScratch!, intermediate: plan.intermediate(w.intermediate))
+                case .moe(let w):
+                    try m.moe!.encode(enc, ops: ops, weights: w, x: BufferSlice(self.normed),
+                                      out: BufferSlice(self.ffnOut), tokens: n, scratch: self.moeScratch!)
+                }
+            }
+            cur.allReduce = (BufferSlice(ffnOut), n * h)
+            segs.append(cur)
+            cur = Segment(label: layer.index + 1 < m.layers.count ? "layer \(layer.index + 1) attention" : "head")
+            cur.work.append { enc in
+                try ops.add(enc, BufferSlice(self.x), BufferSlice(self.ffnOut), out: BufferSlice(self.x), count: n * h)
+            }
+        }
+        if headRows > 0 {
+            let first = n - headRows
+            cur.work.append { enc in
+                try ops.rmsNorm(enc, x: BufferSlice(self.x, offset: first * h * 4), weight: m.finalNorm,
+                                out: BufferSlice(self.normed), rows: headRows, eps: a.rmsNormEps)
+                try ops.linear(enc, x: BufferSlice(self.normed), weight: m.head, out: BufferSlice(self.logits),
+                               rows: headRows)
+            }
+        }
+        segs.append(cur)
+        return segs
+    }
+
     /// Runs one chunk; computes logits for the last `headRows` tokens.
     func forwardChunk(_ tokens: [Int], headRows: Int) throws -> [Float] {
-        let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, n = tokens.count
+        let m = model, n = tokens.count
         let start = position
         let idp = ids.contents().bindMemory(to: Int32.self, capacity: n)
         let pp = positions.contents().bindMemory(to: Int32.self, capacity: n)
@@ -144,37 +219,20 @@ public final class Session: @unchecked Sendable {
             idp[i] = Int32(tokens[i])
             pp[i] = Int32(start + i)
         }
-        try m.context.run { enc in
-            try ops.embedding(enc, table: m.embedding, ids: BufferSlice(ids), out: BufferSlice(x), tokens: n)
-            for layer in m.layers {
-                try ops.rmsNorm(enc, x: BufferSlice(x), weight: layer.attnNorm, out: BufferSlice(normed),
-                                rows: n, eps: a.rmsNormEps)
-                try m.attention.encode(enc, ops: ops, weights: layer.attention, x: BufferSlice(normed),
-                                       out: BufferSlice(attnOut), tokens: n, startPosition: start,
-                                       positions: BufferSlice(positions), cache: cache.layers[layer.index],
-                                       scratch: attnScratch)
-                try ops.add(enc, BufferSlice(x), BufferSlice(attnOut), out: BufferSlice(x), count: n * h)
-                try ops.rmsNorm(enc, x: BufferSlice(x), weight: layer.ffnNorm, out: BufferSlice(normed),
-                                rows: n, eps: a.rmsNormEps)
-                switch layer.ffn {
-                case .dense(let w):
-                    try ops.swiGLUMLP(enc, weights: w, x: BufferSlice(normed), out: BufferSlice(ffnOut),
-                                      rows: n, scratch: mlpScratch!)
-                case .moe(let w):
-                    try m.moe!.encode(enc, ops: ops, weights: w, x: BufferSlice(normed), out: BufferSlice(ffnOut),
-                                      tokens: n, scratch: moeScratch!)
-                }
-                try ops.add(enc, BufferSlice(x), BufferSlice(ffnOut), out: BufferSlice(x), count: n * h)
+        let segments = buildSegments(tokens: n, startPosition: start, headRows: headRows)
+        if collective.worldSize == 1 {
+            // Sync points are no-ops: run everything in one command buffer.
+            try m.context.run { enc in
+                for seg in segments { for w in seg.work { try w(enc) } }
             }
-            if headRows > 0 {
-                let first = n - headRows
-                try ops.rmsNorm(enc, x: BufferSlice(x, offset: first * h * 4), weight: m.finalNorm,
-                                out: BufferSlice(normed), rows: headRows, eps: a.rmsNormEps)
-                try ops.linear(enc, x: BufferSlice(normed), weight: m.head, out: BufferSlice(logits), rows: headRows)
+        } else {
+            for seg in segments {
+                try m.context.run { enc in for w in seg.work { try w(enc) } }
+                if let r = seg.allReduce { try collective.allReduceSum(r.slice, count: r.count) }
             }
         }
         position += n
-        return headRows > 0 ? logits.floats(count: headRows * a.vocabSize) : []
+        return headRows > 0 ? logits.floats(count: headRows * m.arch.vocabSize) : []
     }
 }
 

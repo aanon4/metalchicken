@@ -87,8 +87,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   chunks must be consecutive positions of one sequence.
 - Router: selections sorted by expert index, summed in that order, then
   shared experts. Results are bit-identical regardless of chunking.
-- Not yet: Collective / partition plan / manifest / segment gates (wire in
-  before optimising), batching across requests, quantised weights.
+- Partitioning (`Cluster/`): `PartitionPlan(rank, worldSize)` splits heads
+  and dense/shared-FFN intermediate units N ways; routed experts stay whole,
+  divided into contiguous ranges. The forward pass is segmented at 2 sync
+  points per layer; `Collective` all-reduces partials (`LocalCollective` is a
+  no-op, `InProcessGroup` simulates N ranks on threads in tests).
+  Decision 2026-12-22: no 2x2 hybrid and no splitting of experts for now.
+- Not yet: per-step manifest, event-gated pre-queued segments, batching
+  across requests, quantised weights.
 
 ## Cluster-readiness rules (apply from day one)
 

@@ -141,6 +141,7 @@ kernel void moe_gate_up(device const float *x                                  [
     uint i = gid.x, k = gid.y, t = gid.z;
     if (i >= p.inter || k >= p.topK || t >= p.tokens) return;
     ExpertPtrs<typename L::storage> e = experts[indices[t * p.topK + k]];
+    if (e.gate == nullptr) { h[(t * p.topK + k) * p.inter + i] = 0.0f; return; }   // expert not owned
     device const float *xt = x + t * p.hidden;
     float g = 0.0f, u = 0.0f;
     for (uint j = 0; j < p.hidden; ++j) {
@@ -162,6 +163,7 @@ kernel void moe_down(device const float *h                                    [[
     uint o = gid.x, k = gid.y, t = gid.z;
     if (o >= p.hidden || k >= p.topK || t >= p.tokens) return;
     ExpertPtrs<typename L::storage> e = experts[indices[t * p.topK + k]];
+    if (e.down == nullptr) { y[(t * p.topK + k) * p.hidden + o] = 0.0f; return; }   // expert not owned
     device const float *ht = h + (t * p.topK + k) * p.inter;
     float acc = 0.0f;
     for (uint i = 0; i < p.inter; ++i) acc = fma(ht[i], L::load(e.down, o * p.inter + i), acc);
