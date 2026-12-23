@@ -99,9 +99,14 @@ public final class MLAAttention: @unchecked Sendable {
     /// Keys per block in split-key attention (kSplitKeys in attention_fast.metal).
     static let splitKeys = 64
     static let headBatchedMaxRows = 64    // kHBMaxRows: heads x tokens per threadgroup
+    static let mergeThreads = 128         // kMergeThreads: latent columns per merge threadgroup
     /// Tokens per head-batched attention threadgroup, at most (fewer when
     /// heads x tokens would pass `headBatchedMaxRows`). Results do not depend on it.
     public var attentionTokensPerGroup = 8
+    /// Forces the head-batched kernel's shape (paired row tiles, threads per
+    /// threadgroup) instead of choosing by threadgroup count. Tests only:
+    /// every shape gives the same bits.
+    var headBatchedShape: (paired: Bool, threads: Int)? = nil
     struct SplitParams {
         var tokens, heads, kvLora, rope, entryWidth, qkHead, nope, maxSplits: UInt32
         var scale: Float
@@ -219,6 +224,17 @@ public final class MLAAttention: @unchecked Sendable {
         if absorbBatched {
             try ops.batchedLinear(enc, x: q, weights: kvB.buffer, offset: kvB.offset, dtype: kvB.dtype,
                                   out: BufferSlice(scratch.qAbs), absorbMM)
+        } else if fastKernels && m.kvLoraRank % 8 == 0
+                    && (kvB.dtype == .f32 || (kvB.dtype == .bf16 && kvB.offset % 4 == 0)) {
+            let pq = try ops.weightPipeline("mla_absorb_q_fast", kvB, file: Self.fastFile)
+            enc.setComputePipelineState(pq)
+            ops.bind(enc, q, 0)
+            enc.setBuffer(kvB.buffer, offset: kvB.offset, index: 1)
+            ops.bind(enc, BufferSlice(scratch.qAbs), 2)
+            ops.set(enc, absorb, index: 3)
+            let cols = 256   // kAbsorbCols
+            enc.dispatchThreadgroups(MTLSize(width: (m.kvLoraRank + cols - 1) / cols, height: h, depth: t),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else {
             let pq = try ops.weightPipeline("mla_absorb_q", kvB, file: Self.file)
             enc.setComputePipelineState(pq)
@@ -235,7 +251,8 @@ public final class MLAAttention: @unchecked Sendable {
             // merge; tokens in groups so the partials fit their scratch.
             let headBatched = h % 8 == 0 && h <= Self.headBatchedMaxRows && m.kvLoraRank % 8 == 0
                 && m.qkRopeHeadDim % 8 == 0
-            let ps = try ops.pipeline(headBatched ? "mla_attention_split_hb" : "mla_attention_split", file: Self.fastFile)
+            let ps0 = try ops.pipeline(headBatched ? "mla_attention_split_hb" : "mla_attention_split", file: Self.fastFile)
+            let psPaired = headBatched ? try ops.pipeline("mla_attention_split_hb_paired", file: Self.fastFile) : ps0
             let pm = try ops.pipeline("mla_attention_merge", file: Self.fastFile)
             let tg = MTLSize(width: 256, height: 1, depth: 1)
             var g0 = 0
@@ -249,6 +266,13 @@ public final class MLAAttention: @unchecked Sendable {
                                          maxSplits: UInt32(scratch.maxSplits), scale: m.softmaxScale,
                                          tokensPerGroup: UInt32(perGroup))
                 let pos = positions.advanced(byBytes: g0 * 4)
+                // Head-batched shape (identical results for every choice; swept on
+                // M1 Pro): few threadgroups -> unpaired row tiles, 512 threads;
+                // many -> paired row tiles, 256 threads from 64 threadgroups.
+                let groups = blocks * ((g + perGroup - 1) / perGroup)
+                let shape = headBatchedShape ?? (paired: groups >= 32, threads: groups < 64 ? 512 : 256)
+                let ps = shape.paired ? psPaired : ps0
+                let hbThreads = min(shape.threads, ps.maxTotalThreadsPerThreadgroup / 32 * 32)
                 enc.setComputePipelineState(ps)
                 ops.bind(enc, BufferSlice(scratch.qAbs, offset: g0 * h * m.kvLoraRank * 4), 0)
                 ops.bind(enc, q.advanced(byBytes: g0 * h * m.qkHeadDim * 4), 1)
@@ -259,7 +283,7 @@ public final class MLAAttention: @unchecked Sendable {
                 ops.set(enc, params, index: 6)
                 if headBatched {
                     enc.dispatchThreadgroups(MTLSize(width: blocks, height: (g + perGroup - 1) / perGroup, depth: 1),
-                                             threadsPerThreadgroup: tg)
+                                             threadsPerThreadgroup: MTLSize(width: hbThreads, height: 1, depth: 1))
                 } else {
                     enc.dispatchThreadgroups(MTLSize(width: h, height: blocks, depth: g), threadsPerThreadgroup: tg)
                 }
@@ -269,7 +293,9 @@ public final class MLAAttention: @unchecked Sendable {
                 ops.bind(enc, pos, 2)
                 ops.bind(enc, BufferSlice(scratch.outLatent, offset: g0 * h * m.kvLoraRank * 4), 3)
                 ops.set(enc, params, index: 4)
-                enc.dispatchThreadgroups(MTLSize(width: h, height: g, depth: 1), threadsPerThreadgroup: tg)
+                enc.dispatchThreadgroups(MTLSize(width: h, height: g,
+                                                 depth: (m.kvLoraRank + Self.mergeThreads - 1) / Self.mergeThreads),
+                                         threadsPerThreadgroup: MTLSize(width: Self.mergeThreads, height: 1, depth: 1))
                 g0 += g
             }
         } else {

@@ -116,9 +116,11 @@ kernel void mla_attention_split(device const float *qAbs       [[buffer(0)]],
 // block past any position (KVCache pads and zero-fills): keys past a
 // token's last position are masked to probability 0 and their (finite) rows
 // contribute nothing.
-// Grid: (blocks, ceil(tokens / tokensPerGroup)) x kAttnThreads.
+// Grid: (blocks, ceil(tokens / tokensPerGroup)) x any multiple of 32 threads
+// (results do not depend on it).
 constant uint kHBMaxRows = 64;
 
+template <bool Paired>
 kernel void mla_attention_split_hb(device const float *qAbs       [[buffer(0)]],
                                    device const float *q          [[buffer(1)]],
                                    device const float *cache      [[buffer(2)]],
@@ -128,7 +130,8 @@ kernel void mla_attention_split_hb(device const float *qAbs       [[buffer(0)]],
                                    constant SplitParams &p        [[buffer(6)]],
                                    uint2 tg   [[threadgroup_position_in_grid]],
                                    uint lane  [[thread_index_in_simdgroup]],
-                                   uint sg    [[simdgroup_index_in_threadgroup]])
+                                   uint sg    [[simdgroup_index_in_threadgroup]],
+                                   uint nsg   [[simdgroups_per_threadgroup]])
 {
     uint blk = tg.x, t0 = tg.y * p.tokensPerGroup;
     uint H = p.heads, W = p.entryWidth;
@@ -149,29 +152,45 @@ kernel void mla_attention_split_hb(device const float *qAbs       [[buffer(0)]],
     device const float *kb = cache + s0 * W;                           // block rows [keys, W]
     uint R = nt * H;
 
-    // Phase 1: S[r, s] = q_r . k_s (latent part, then rope part).
+    // Phase 1: S[r, s] = q_r . k_s (latent part, then rope part). Paired: a
+    // simdgroup takes row tiles (rt, rt + 1) for one key tile, loading each key
+    // tile once per k step for both (better with many threadgroups); unpaired:
+    // one row tile (more independent work when threadgroups are few). Each
+    // tile's own arithmetic is the same either way, so results are identical.
     uint rTiles = R / 8, sTiles = kSplitKeys / 8;
-    for (uint tile = sg; tile < rTiles * sTiles; tile += kAttnSimdgroups) {
-        uint rt = tile / sTiles, st = tile % sTiles;
-        if (lenOf(8 * rt / H) <= 8 * st) continue;           // keys all masked for this token
-        simdgroup_float8x8 acc = simdgroup_float8x8(0.0f);
-        simdgroup_float8x8 a, b;
+    uint step = Paired ? 2 : 1, rGroups = (rTiles + step - 1) / step;
+    for (uint tile = sg; tile < rGroups * sTiles; tile += nsg) {
+        uint rt = step * (tile / sTiles), st = tile % sTiles;
+        bool live0 = lenOf(8 * rt / H) > 8 * st;                              // else keys all masked
+        bool live1 = Paired && rt + 1 < rTiles && lenOf(8 * (rt + 1) / H) > 8 * st;
+        if (!live0 && !live1) continue;
+        simdgroup_float8x8 acc0 = simdgroup_float8x8(0.0f), acc1 = acc0;
+        simdgroup_float8x8 a0, a1, b;
         for (uint c = 0; c < p.kvLora; c += 8) {
-            simdgroup_load(a, qa, p.kvLora, ulong2(c, 8 * rt));
             simdgroup_load(b, kb, W, ulong2(c, 8 * st), true);
-            simdgroup_multiply_accumulate(acc, a, b, acc);
+            simdgroup_load(a0, qa, p.kvLora, ulong2(c, 8 * rt));
+            simdgroup_multiply_accumulate(acc0, a0, b, acc0);
+            if (live1) {
+                simdgroup_load(a1, qa, p.kvLora, ulong2(c, 8 * rt + 8));
+                simdgroup_multiply_accumulate(acc1, a1, b, acc1);
+            }
         }
         for (uint j = 0; j < p.rope; j += 8) {
-            simdgroup_load(a, qr, p.qkHead, ulong2(j, 8 * rt));
             simdgroup_load(b, kb + p.kvLora, W, ulong2(j, 8 * st), true);
-            simdgroup_multiply_accumulate(acc, a, b, acc);
+            simdgroup_load(a0, qr, p.qkHead, ulong2(j, 8 * rt));
+            simdgroup_multiply_accumulate(acc0, a0, b, acc0);
+            if (live1) {
+                simdgroup_load(a1, qr, p.qkHead, ulong2(j, 8 * rt + 8));
+                simdgroup_multiply_accumulate(acc1, a1, b, acc1);
+            }
         }
-        simdgroup_store(acc, S, kSplitKeys, ulong2(8 * st, 8 * rt));
+        if (live0) simdgroup_store(acc0, S, kSplitKeys, ulong2(8 * st, 8 * rt));
+        if (live1) simdgroup_store(acc1, S, kSplitKeys, ulong2(8 * st, 8 * rt + 8));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Phase 2: per row, softmax over the block (keys past the token's len masked).
-    for (uint r = sg; r < R; r += kAttnSimdgroups) {
+    for (uint r = sg; r < R; r += nsg) {
         uint len = lenOf(r / H);
         threadgroup float *row = S + r * kSplitKeys;
         if (len == 0) {                                      // block past this token: unused
@@ -203,31 +222,51 @@ kernel void mla_attention_split_hb(device const float *qAbs       [[buffer(0)]],
     // Phase 3: O[r, c] = sum_s P[r, s] v_s[c] into the partials.
     device float *po = partO + (t0 * H * p.maxSplits + blk) * p.kvLora;  // row r at stride maxSplits * kvLora
     uint cTiles = p.kvLora / 8;
-    for (uint tile = sg; tile < rTiles * cTiles; tile += kAttnSimdgroups) {
-        uint rt = tile / cTiles, ct = tile % cTiles;
-        if (lenOf(8 * rt / H) == 0) continue;
-        simdgroup_float8x8 acc = simdgroup_float8x8(0.0f);
-        simdgroup_float8x8 a, b;
+    for (uint tile = sg; tile < rGroups * cTiles; tile += nsg) {   // row tiles grouped as in phase 1
+        uint rt = step * (tile / cTiles), ct = tile % cTiles;
+        bool live0 = lenOf(8 * rt / H) > 0;
+        bool live1 = Paired && rt + 1 < rTiles && lenOf(8 * (rt + 1) / H) > 0;
+        if (!live0 && !live1) continue;
+        simdgroup_float8x8 acc0 = simdgroup_float8x8(0.0f), acc1 = acc0;
+        simdgroup_float8x8 a0, a1, b;
         for (uint s = 0; s < kSplitKeys; s += 8) {
-            simdgroup_load(a, S, kSplitKeys, ulong2(s, 8 * rt));
             simdgroup_load(b, kb, W, ulong2(8 * ct, s));
-            simdgroup_multiply_accumulate(acc, a, b, acc);
+            simdgroup_load(a0, S, kSplitKeys, ulong2(s, 8 * rt));
+            simdgroup_multiply_accumulate(acc0, a0, b, acc0);
+            if (live1) {
+                simdgroup_load(a1, S, kSplitKeys, ulong2(s, 8 * rt + 8));
+                simdgroup_multiply_accumulate(acc1, a1, b, acc1);
+            }
         }
-        simdgroup_store(acc, po, p.maxSplits * p.kvLora, ulong2(8 * ct, 8 * rt));
+        if (live0) simdgroup_store(acc0, po, p.maxSplits * p.kvLora, ulong2(8 * ct, 8 * rt));
+        if (live1) simdgroup_store(acc1, po, p.maxSplits * p.kvLora, ulong2(8 * ct, 8 * rt + 8));
     }
 }
 
+template [[host_name("mla_attention_split_hb")]] kernel void mla_attention_split_hb<false>(
+    device const float *, device const float *, device const float *, device const int *, device float *,
+    device float *, constant SplitParams &, uint2, uint, uint, uint);
+template [[host_name("mla_attention_split_hb_paired")]] kernel void mla_attention_split_hb<true>(
+    device const float *, device const float *, device const float *, device const int *, device float *,
+    device float *, constant SplitParams &, uint2, uint, uint, uint);
+
+constant uint kMergeThreads = 128;   // columns per threadgroup (one per thread)
+
 // Merges a token's blocks in block order: M = max m_b, L = sum l_b e^(m_b - M),
-// out = (sum o_b e^(m_b - M)) / L. Grid: (heads, tokens) x kAttnThreads.
+// out = (sum o_b e^(m_b - M)) / L. The block weights e^(m_b - M) are computed
+// once per chunk of kMergeThreads blocks into threadgroup memory; each
+// column sums its blocks in order. Grid: (heads, tokens, ceil(kvLora /
+// kMergeThreads)) x kMergeThreads (columns split over threadgroups so a
+// decode step's few heads still fill the GPU).
 kernel void mla_attention_merge(device const float *partO      [[buffer(0)]],
                                 device const float *partML     [[buffer(1)]],
                                 device const int *positions    [[buffer(2)]],
                                 device float *outLatent        [[buffer(3)]],
                                 constant SplitParams &p        [[buffer(4)]],
-                                uint2 tg   [[threadgroup_position_in_grid]],
+                                uint3 tg   [[threadgroup_position_in_grid]],
                                 uint tid   [[thread_index_in_threadgroup]])
 {
-    uint h = tg.x, t = tg.y;
+    uint h = tg.x, t = tg.y, c = tg.z * kMergeThreads + tid;
     if (h >= p.heads || t >= p.tokens) return;
     uint blocks = (uint(positions[t]) + kSplitKeys) / kSplitKeys;   // ceil((pos + 1) / kSplitKeys)
     uint base = (t * p.heads + h) * p.maxSplits;
@@ -235,14 +274,17 @@ kernel void mla_attention_merge(device const float *partO      [[buffer(0)]],
     for (uint b = 0; b < blocks; ++b) M = max(M, partML[2 * (base + b)]);
     float L = 0.0f;
     for (uint b = 0; b < blocks; ++b) L += partML[2 * (base + b) + 1] * exp(partML[2 * (base + b)] - M);
-    float inv = 1.0f / L;
-    device float *o = outLatent + (t * p.heads + h) * p.kvLora;
-    for (uint c = tid; c < p.kvLora; c += kAttnThreads) {
-        float acc = 0.0f;
-        for (uint b = 0; b < blocks; ++b)
-            acc = fma(partO[(base + b) * p.kvLora + c], exp(partML[2 * (base + b)] - M), acc);
-        o[c] = acc * inv;
+    threadgroup float wgt[kMergeThreads];
+    float acc = 0.0f;
+    for (uint b0 = 0; b0 < blocks; b0 += kMergeThreads) {
+        uint nb = min(kMergeThreads, blocks - b0);
+        if (tid < nb) wgt[tid] = exp(partML[2 * (base + b0 + tid)] - M);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (c < p.kvLora)
+            for (uint b = 0; b < nb; ++b) acc = fma(partO[(base + b0 + b) * p.kvLora + c], wgt[b], acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (c < p.kvLora) outLatent[(t * p.heads + h) * p.kvLora + c] = acc * (1.0f / L);
 }
 
 // out[t, h*v + i] = sum_c outLatent[t, h, c] * W_UV[h][i, c].
@@ -293,6 +335,55 @@ template [[host_name("mla_expand_v_fast_f32")]] kernel void mla_expand_v_fast<Ro
     device const float *, device const float *, device float *, constant AbsorbQParams &, uint3, uint, uint);
 template [[host_name("mla_expand_v_fast_bf16")]] kernel void mla_expand_v_fast<Row8BF16>(
     device const float *, device const ushort *, device float *, constant AbsorbQParams &, uint3, uint, uint);
+
+// qAbs[t, h, c] = sum_n q[t, h, n] W_UK[h][n, c] (decode). W_UK rows run
+// along c, so each thread owns 8 consecutive c (one 8-element word per n)
+// and the threadgroup's 8 simdgroups take n = sg, sg + 8, ...; their partial
+// sums are added in simdgroup order through threadgroup memory. Fixed order:
+// deterministic. Threadgroups: (ceil(kvLora / kAbsorbCols), heads, tokens)
+// x 256. Requires kvLora % 8 == 0 and, for BF16, 4-byte aligned rows.
+constant uint kAbsorbCols = 256;              // 32 lanes x 8 columns
+constant uint kAbsorbSimdgroups = 8;
+
+template <typename L>
+kernel void mla_absorb_q_fast(device const float *q                  [[buffer(0)]],
+                              device const typename L::storage *w    [[buffer(1)]],
+                              device float *qAbs                     [[buffer(2)]],
+                              constant AbsorbQParams &p              [[buffer(3)]],
+                              uint3 tg   [[threadgroup_position_in_grid]],
+                              uint tid   [[thread_index_in_threadgroup]],
+                              uint sg    [[simdgroup_index_in_threadgroup]],
+                              uint lane  [[thread_index_in_simdgroup]])
+{
+    uint h = tg.y, t = tg.z;
+    uint c0 = tg.x * kAbsorbCols + 8 * lane;
+    bool ok = c0 < p.kvLora;
+    device const float *qh = q + (t * p.heads + h) * p.qkHead;
+    uint row0 = h * (p.nope + p.vDim);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (ok) {
+        float wv[8];
+        for (uint n = sg; n < p.nope; n += kAbsorbSimdgroups) {
+            L::load(w, (row0 + n) * p.kvLora + c0, wv);
+            float qn = qh[n];
+            for (uint j = 0; j < 8; ++j) acc[j] = fma(qn, wv[j], acc[j]);
+        }
+    }
+    threadgroup float part[kAbsorbSimdgroups * kAbsorbCols];
+    for (uint j = 0; j < 8; ++j) part[sg * kAbsorbCols + 8 * lane + j] = acc[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint c = tg.x * kAbsorbCols + tid;
+    if (c < p.kvLora) {
+        float sum = 0.0f;
+        for (uint s = 0; s < kAbsorbSimdgroups; ++s) sum += part[s * kAbsorbCols + tid];
+        qAbs[(t * p.heads + h) * p.kvLora + c] = sum;
+    }
+}
+
+template [[host_name("mla_absorb_q_fast_f32")]] kernel void mla_absorb_q_fast<Row8F32>(
+    device const float *, device const float *, device float *, constant AbsorbQParams &, uint3, uint, uint, uint);
+template [[host_name("mla_absorb_q_fast_bf16")]] kernel void mla_absorb_q_fast<Row8BF16>(
+    device const float *, device const ushort *, device float *, constant AbsorbQParams &, uint3, uint, uint, uint);
 
 // ---- fused KV/query preparation --------------------------------------------
 //

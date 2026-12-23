@@ -154,6 +154,13 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (`int4_value`, exact) and scales indexed by shift (int4 groups must be
   powers of two for the fast paths), giving 145 GB/s with identical
   results. Wider loads and several rows per simdgroup did not help.
+  Decode attention (2026-12-23): `mla_absorb_q_fast` replaced the reference
+  absorb (47 -> ~130 GB/s); the merge splits columns over threadgroups and
+  computes block weights once; the head-batched split kernel picks its
+  shape by threadgroup count (unpaired row tiles x 512 threads when few,
+  paired x 256 when many; identical bits for every shape, tested). It is
+  latency-bound (one block = one threadgroup at short context); at 8k
+  context it reads the fp32 cache at ~65 GB/s.
   Metal shader validation doubles threadgroup memory, so kernels keep it
   at or below half the device limit (`KernelLimitsTests`).
   Tried 2026-12-23 and dropped: half staging in the prefill matrix kernels

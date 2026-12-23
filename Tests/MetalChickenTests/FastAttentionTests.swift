@@ -10,7 +10,7 @@ import Testing
     static func run(_ m: ReferenceHarnessTests.Model, start: Int, tokens: Int, fast: Bool,
                     heads: Range<Int>? = nil, cacheScale: Float = 1, splitGroup: Int? = nil,
                     garbagePastStart: Bool = false, tokensPerGroup: Int? = nil, fused: Bool = true,
-                    withCache: Bool = false) throws -> [Float] {
+                    withCache: Bool = false, shape: (paired: Bool, threads: Int)? = nil) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         ops.fusedDecode = fused
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
@@ -20,6 +20,7 @@ import Testing
         let attn = try MLAAttention(context: ctx, spec: spec, rope: arch.rope, eps: arch.rmsNormEps)
         attn.fastKernels = fast
         if let tokensPerGroup { attn.attentionTokensPerGroup = tokensPerGroup }
+        attn.headBatchedShape = shape
         let maxCtx = start + tokens
         let cache = try KVCache(context: ctx, spec: spec, numLayers: 1, maxPositions: maxCtx)
         var rng = SplitMix(seed: 3)
@@ -44,6 +45,29 @@ import Testing
         return withCache ? result + cache.layers[0].floats(count: cache.layers[0].length / 4) : result
     }
 
+    /// The head-batched kernel's shapes (paired or single row tiles, 256 or
+    /// 512 threads) give the same bits, for decode and multi-token chunks.
+    /// (Models with heads % 8 == 0: the tiny model, Moonlight.)
+    @Test func headBatchedShapesAreBitIdentical() throws {
+        var models = ReferenceHarnessTests.models.filter { $0.available && $0.name.hasPrefix("tiny") }
+        if TestPaths.hasMoonlightInt4 {
+            models.append(.init(name: "moonlight", weights: TestPaths.moonlightInt4, available: true))
+        }
+        try #require(!models.isEmpty, "needs the tiny model or Moonlight (heads % 8 == 0)")
+        // 1, 12, 40 and 70 blocks: every automatic choice, plus a multi-token chunk.
+        for m in models { for (start, tokens) in [(5, 1), (700, 1), (2500, 1), (4400, 1), (300, 6), (100, 40)] {
+            let auto = try Self.run(m, start: start, tokens: tokens, fast: true)
+            #expect(auto.contains { $0 != 0 })
+            for paired in [false, true] {
+                for threads in [256, 512] {
+                    let forced = try Self.run(m, start: start, tokens: tokens, fast: true, shape: (paired, threads))
+                    #expect(forced.map(\.bitPattern) == auto.map(\.bitPattern),
+                            "\(m.name) start \(start) tokens \(tokens) paired \(paired) threads \(threads)")
+                }
+            }
+        } }
+    }
+
     /// mla_prepare (fused norm + ropes) gives the same output and cache bits
     /// as the separate dispatches, with all, some and no heads owned.
     @Test(arguments: ReferenceHarnessTests.models)
@@ -66,7 +90,8 @@ import Testing
             [Case(model: m, start: 0, tokens: 1), Case(model: m, start: 5, tokens: 1),
              Case(model: m, start: 700, tokens: 1), Case(model: m, start: 300, tokens: 6),
              Case(model: m, start: 10, tokens: 3, heads: 1..<3),
-             Case(model: m, start: 100, tokens: 40), Case(model: m, start: 0, tokens: 50, heads: 1..<3)]   // prefill kernels
+             Case(model: m, start: 100, tokens: 40), Case(model: m, start: 0, tokens: 50, heads: 1..<3),   // prefill kernels
+             Case(model: m, start: 8300, tokens: 2)]   // > 128 blocks: several merge weight chunks
         }
     }
 
