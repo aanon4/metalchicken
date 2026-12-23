@@ -33,6 +33,7 @@ public struct GPUTensor: @unchecked Sendable {
     }
 
     public var elementCount: Int { shape.reduce(1, *) }
+    public var byteCount: Int { elementCount * dtype.byteSize }
     public var buffer: MTLBuffer { slice.buffer }
     public var offset: Int { slice.offset }
     /// true when rows are contiguous (not a column view).

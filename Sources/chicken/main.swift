@@ -14,6 +14,7 @@ func usage() -> Never {
       inspect <model-dir>        parse config.json and summarise the weights
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
       generate <model-dir> TEXT [-n N]
+      profile <model-dir> [context]   GPU time per block of one decode step
                                  greedy continuation of TEXT (default 64 tokens)
     """)
     exit(2)
@@ -65,6 +66,10 @@ do {
         let ids = try tok.encode(args[2...].joined(separator: " "), addBOS: true)
         print(ids.map(String.init).joined(separator: " "))
         print(ids.map { tok.decode([$0]).debugDescription }.joined(separator: " "))
+    case "profile":
+        let model = try Model(directory: modelDir(1), context: MetalContext())
+        let n = args.count > 2 ? Int(args[2]) ?? 32 : 32
+        print(try model.profileDecode(context: n))
     case "generate":
         let dir = modelDir(1)
         var rest = Array(args.dropFirst(2))
