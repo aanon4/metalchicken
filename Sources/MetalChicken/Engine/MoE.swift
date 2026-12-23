@@ -231,7 +231,22 @@ public final class MoEFFN: @unchecked Sendable {
     struct ExpertParams { var tokens, topK, hidden, inter, group: UInt32 }
 
     static let file = "moe_ref"
+    static let fastFile = "moe_fast"
     static let maxTopK = 16, maxGroups = 64
+
+    /// Which routed-expert kernels to run. `.fast` (moe_fast.metal, one
+    /// simdgroup per output row) is used when the shapes allow it; the
+    /// reference kernels (moe_ref.metal) remain the oracle in tests.
+    public enum ExpertKernels: Sendable { case reference, fast }
+    public var expertKernels: ExpertKernels = .fast
+
+    /// Whether the fast kernels can run these shapes: row lengths in whole
+    /// 8-element words, and int4 scale groups that never split a word.
+    func fastSupported(_ format: ExpertFormat, inter: Int) -> Bool {
+        guard hidden % 8 == 0, inter % 8 == 0 else { return false }
+        if case .int4(let g) = format { return g % 8 == 0 }
+        return true
+    }
 
     public init(spec: MoESpec, hidden: Int) throws {
         guard spec.router.scoring == .sigmoid else {
@@ -257,24 +272,48 @@ public final class MoEFFN: @unchecked Sendable {
         if case .int4(let g) = w.expertFormat { groupParams.group = UInt32(g) }
         let suffix = w.expertFormat.kernelSuffix
         enc.useResources(w.expertBuffers, usage: .read)
+        let fast = expertKernels == .fast && fastSupported(w.expertFormat, inter: w.localExpertIntermediate)
 
-        let pg = try ops.pipeline("moe_gate_up_" + suffix, file: Self.file)
-        enc.setComputePipelineState(pg)
-        ops.bind(enc, x, 0)
-        enc.setBuffer(w.expertTable, offset: 0, index: 1)
-        ops.bind(enc, BufferSlice(s.indices), 2)
-        ops.bind(enc, BufferSlice(s.h), 3)
-        ops.set(enc, groupParams, index: 4)
-        dispatch3D(enc, pg, max(w.localExpertIntermediate, 1), spec.topK, tokens)
+        if fast {
+            let rows = 4   // kRowsPerGroup in moe_fast.metal
+            let tg = MTLSize(width: 32 * rows, height: 1, depth: 1)
+            let pg = try ops.pipeline("moe_gate_up_fast_" + suffix, file: Self.fastFile)
+            enc.setComputePipelineState(pg)
+            ops.bind(enc, x, 0)
+            enc.setBuffer(w.expertTable, offset: 0, index: 1)
+            ops.bind(enc, BufferSlice(s.indices), 2)
+            ops.bind(enc, BufferSlice(s.h), 3)
+            ops.set(enc, groupParams, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: (max(w.localExpertIntermediate, 1) + rows - 1) / rows,
+                                             height: spec.topK, depth: tokens), threadsPerThreadgroup: tg)
+            let pd = try ops.pipeline("moe_down_fast_" + suffix, file: Self.fastFile)
+            enc.setComputePipelineState(pd)
+            ops.bind(enc, BufferSlice(s.h), 0)
+            enc.setBuffer(w.expertTable, offset: 0, index: 1)
+            ops.bind(enc, BufferSlice(s.indices), 2)
+            ops.bind(enc, BufferSlice(s.y), 3)
+            ops.set(enc, groupParams, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: (hidden + rows - 1) / rows, height: spec.topK, depth: tokens),
+                                     threadsPerThreadgroup: tg)
+        } else {
+            let pg = try ops.pipeline("moe_gate_up_" + suffix, file: Self.file)
+            enc.setComputePipelineState(pg)
+            ops.bind(enc, x, 0)
+            enc.setBuffer(w.expertTable, offset: 0, index: 1)
+            ops.bind(enc, BufferSlice(s.indices), 2)
+            ops.bind(enc, BufferSlice(s.h), 3)
+            ops.set(enc, groupParams, index: 4)
+            dispatch3D(enc, pg, max(w.localExpertIntermediate, 1), spec.topK, tokens)
 
-        let pd = try ops.pipeline("moe_down_" + suffix, file: Self.file)
-        enc.setComputePipelineState(pd)
-        ops.bind(enc, BufferSlice(s.h), 0)
-        enc.setBuffer(w.expertTable, offset: 0, index: 1)
-        ops.bind(enc, BufferSlice(s.indices), 2)
-        ops.bind(enc, BufferSlice(s.y), 3)
-        ops.set(enc, groupParams, index: 4)
-        dispatch3D(enc, pd, hidden, spec.topK, tokens)
+            let pd = try ops.pipeline("moe_down_" + suffix, file: Self.file)
+            enc.setComputePipelineState(pd)
+            ops.bind(enc, BufferSlice(s.h), 0)
+            enc.setBuffer(w.expertTable, offset: 0, index: 1)
+            ops.bind(enc, BufferSlice(s.indices), 2)
+            ops.bind(enc, BufferSlice(s.y), 3)
+            ops.set(enc, groupParams, index: 4)
+            dispatch3D(enc, pd, hidden, spec.topK, tokens)
+        }
 
         if let shared = w.shared, let ss = s.shared {
             try ops.swiGLUMLP(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss,

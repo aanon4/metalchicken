@@ -105,3 +105,56 @@ import Testing
         expectClose(n.weights[0], [2 * sig(0.5) / sum, 2 * sig(2) / sum], atol: 1e-6, rtol: 1e-6, "normalized weights")
     }
 }
+
+/// Fast routed-expert kernels against the reference kernels on the same
+/// inputs (summation order differs, so close rather than bit-identical).
+@Suite struct FastExpertKernelTests {
+    static func run(_ moe: MoEFFN, _ w: MoEWeights, ctx: MetalContext, ops: Ops, x: [Float], tokens t: Int,
+                    kernels: MoEFFN.ExpertKernels) throws -> [Float] {
+        moe.expertKernels = kernels
+        let s = try MoEScratch(context: ctx, spec: w.spec, hidden: moe.hidden, maxTokens: t)
+        let xb = try ctx.floatBuffer(x), out = try ctx.floatBuffer(count: t * moe.hidden)
+        try ctx.run { enc in
+            try moe.encode(enc, ops: ops, weights: w, x: BufferSlice(xb), out: BufferSlice(out), tokens: t, scratch: s)
+        }
+        return out.floats(count: t * moe.hidden)
+    }
+
+    @Test(arguments: GPUOpsTests.models)
+    func fastMatchesReference(_ model: ReferenceHarnessTests.Model) throws {
+        try #require(model.available, "model weights not downloaded")
+        let s = try GPUOpsTests.Setup(model)
+        for layer in s.arch.layers {
+            guard case .moe(let spec) = layer.ffn else { continue }
+            let moe = try MoEFFN(spec: spec, hidden: s.hidden)
+            let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
+                                   quantization: s.arch.quantization)
+            #expect(moe.fastSupported(w.expertFormat, inter: w.localExpertIntermediate), "\(model.name): fast path not used")
+            let x = try s.input("layers.\(layer.index).ffn_norm").floats(count: s.tokens * s.hidden)
+            let ref = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: s.tokens, kernels: .reference)
+            let fast = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: s.tokens, kernels: .fast)
+            let c = Comparison(fast, ref, atol: 1e-5, rtol: 1e-4)
+            #expect(c.passed, "\(model.name) layer \(layer.index): \(c)")
+        }
+    }
+
+    /// Real Moonlight int4 shapes (2048 x 1408, 64 experts, top-6).
+    @Test func fastMatchesReferenceOnMoonlight() throws {
+        try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded")
+        let dir = TestPaths.moonlightInt4
+        let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let weights = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
+        guard case .moe(let spec) = arch.layers[3].ffn else { return }
+        let moe = try MoEFFN(spec: spec, hidden: arch.hiddenSize)
+        let w = try MoEWeights(weights: weights, layer: 3, spec: spec, hidden: arch.hiddenSize,
+                               quantization: arch.quantization)
+        var rng = SplitMix(seed: 11)
+        let t = 5
+        let x = (0..<(t * arch.hiddenSize)).map { _ in Float(rng.normal()) }
+        let ref = try Self.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .reference)
+        let fast = try Self.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .fast)
+        let c = Comparison(fast, ref, atol: 1e-4, rtol: 1e-4)
+        #expect(c.passed, "Moonlight layer 3: \(c)")
+    }
+}
