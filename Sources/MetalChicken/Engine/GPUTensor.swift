@@ -95,6 +95,12 @@ public final class ModelWeights: @unchecked Sendable {
 
     public func contains(_ name: String) -> Bool { store.contains(name) }
 
+    /// Files wrapped as GPU buffers so far (only those holding a GPU tensor).
+    var gpuFileNames: Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        return Set(store.files.filter { fileBuffers[ObjectIdentifier($0)] != nil }.map { $0.url.lastPathComponent })
+    }
+
     /// Looks up a tensor, optionally checking its shape.
     public func tensor(_ name: String, shape: [Int]? = nil,
                        alignment: Int = ModelWeights.defaultAlignment) throws -> GPUTensor {

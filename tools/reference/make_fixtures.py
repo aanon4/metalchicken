@@ -36,6 +36,7 @@ Models:
                      executing that downloaded code.
 """
 import json
+import shutil
 import math
 import base64
 import sys
@@ -565,6 +566,117 @@ def synthetic_int4_model():
     write_greedy("synthetic-int4", model, ids[0, :6].tolist(), 32)
 
 
+def check_fused_experts(src, converted):
+    """The published Qwen4 checkpoint fuses experts (gate_up_proj [E, 2I, H],
+    down_proj [E, H, I]); save_pretrained writes them per expert. Builds the
+    fused layout from `src`, checks transformers loads it to the same logits
+    (so the converter's gate-rows-first split is transformers' reading), and
+    that converting it gives exactly the tensors in `converted`."""
+    import re
+    import subprocess
+    import tempfile
+    from safetensors.torch import load_file
+    t = load_file(str(src / "model.safetensors"))
+    per = re.compile(r"^(.*\.mlp\.experts\.)(\d+)\.(gate|up|down)_proj\.weight$")
+    groups = {}
+    fused = {}
+    for n, v in t.items():
+        m = per.match(n)
+        if m:
+            groups.setdefault(m.group(1), {})[(int(m.group(2)), m.group(3))] = v
+        else:
+            fused[n] = v
+    for prefix, g in groups.items():
+        e = 1 + max(i for i, _ in g)
+        fused[prefix + "gate_up_proj"] = torch.stack([torch.cat([g[(i, "gate")], g[(i, "up")]]) for i in range(e)])
+        fused[prefix + "down_proj"] = torch.stack([g[(i, "down")] for i in range(e)])
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b = Path(tmp) / "fused", Path(tmp) / "fused-int4"
+        a.mkdir()
+        for f in ["config.json", "generation_config.json"]:
+            shutil.copy2(src / f, a / f)
+        save_file({k: v.contiguous() for k, v in fused.items()}, str(a / "model.safetensors"), metadata={"format": "pt"})
+        ids = torch.tensor([[1, 5, 9, 200, 31, 77, 1, 3]])
+        with torch.inference_mode():
+            l1 = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32).eval()(input_ids=ids).logits
+            l2 = AutoModelForCausalLM.from_pretrained(a, dtype=torch.float32).eval()(input_ids=ids).logits
+        assert torch.equal(l1, l2), "fused layout loads differently"
+        subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), str(a), str(b)],
+                       check=True, capture_output=True)
+        names = sorted(f.name for f in b.glob("*.safetensors"))
+        assert names == sorted(f.name for f in converted.glob("*.safetensors")), names
+        for f in names:
+            x, y = load_file(str(b / f)), load_file(str(converted / f))
+            assert x.keys() == y.keys() and all(torch.equal(x[k], y[k]) for k in x), f"fused conversion differs: {f}"
+    print("fused experts: transformers logits identical, conversion identical")
+
+
+def synthetic_qwen4_int4_model():
+    """synthetic-qwen4 through tools/quantize_int4.py: int4 routed experts and
+    the int8-per-row n-gram table in its own file. The reference is
+    transformers on the exactly dequantised weights."""
+    import subprocess
+    import tempfile
+    from safetensors import safe_open
+    deterministic_indexer()
+    src = FIXTURES / "models" / "synthetic-qwen4"
+    dst = FIXTURES / "models" / "synthetic-qwen4-int4"
+    if dst.exists():
+        for f in dst.iterdir():
+            f.unlink()
+    subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), str(src), str(dst)], check=True)
+    cfg = json.loads((dst / "config.json").read_text())
+    group = cfg["quantization_config"]["config_groups"]["group_0"]["weights"]["group_size"]
+    assert (dst / "ngram-model.safetensors").exists()
+    check_fused_experts(src, dst)
+
+    tensors = {}
+    for f in sorted(dst.glob("*.safetensors")):
+        with safe_open(str(f), framework="pt") as fh:
+            for n in fh.keys():
+                tensors[n] = fh.get_tensor(n)
+    deq = {}
+    for n, t in tensors.items():
+        if n.endswith(".weight_packed"):
+            base = n[: -len("_packed")]
+            deq[base] = dequantize_int4(t, tensors[base + "_scale"], tensors[base + "_shape"].tolist(), group)
+        elif t.dtype == torch.int8:   # n-gram rows (written independently of the converter)
+            deq[n] = t.to(torch.float32) * tensors[n + "_scale"].to(torch.float32)[:, None]
+        elif n.endswith((".weight_scale", ".weight_shape")):
+            continue
+        else:
+            deq[n] = t if t.dtype == torch.int64 else t.to(torch.float32)
+    with tempfile.TemporaryDirectory() as tmp:
+        plain = {k: v for k, v in cfg.items() if k != "quantization_config"}
+        (Path(tmp) / "config.json").write_text(json.dumps(plain))
+        save_file({k: v.contiguous() for k, v in deq.items()}, str(Path(tmp) / "model.safetensors"),
+                  metadata={"format": "pt"})
+        model = AutoModelForCausalLM.from_pretrained(tmp, dtype=torch.float32)
+    model.eval()
+    ref = json.loads((FIXTURES / "reference" / "synthetic-qwen4" / "manifest.json").read_text())
+    ids = torch.tensor([ref["input_ids"]])
+    out_dir = FIXTURES / "reference" / "synthetic-qwen4-int4"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with torch.inference_mode():
+        logits = model(input_ids=ids, use_cache=False).logits[0].to(torch.float32).contiguous()
+    save_file({"input_ids": ids[0].to(torch.int32).contiguous(), "logits": logits},
+              str(out_dir / "forward.safetensors"), metadata={"generator": "make_fixtures.py"})
+    (out_dir / "manifest.json").write_text(json.dumps({
+        "model": "synthetic-qwen4-int4",
+        "transformers_version": transformers.__version__,
+        "torch_version": torch.__version__,
+        "compute_dtype": "float32",
+        "input_ids": ids[0].tolist(),
+        "prompt": None,
+        "prompt_prefixed_with_bos": True,
+        "tensors": {"input_ids": list(ids[0].shape), "logits": list(logits.shape)},
+        "notes": ["routed experts int4 (group %d) and n-gram table int8 per row, dequantised exactly to"
+                  " float32; deterministic indexer selection." % group],
+    }, indent=1) + "\n")
+    print(f"wrote {out_dir}")
+    write_greedy("synthetic-qwen4-int4", model, ids[0, :10].tolist(), 24)
+
+
 def split_whitespaces_or_nonwhitespaces(s, max_len):
     """Copy of Moonshot's _split_whitespaces_or_nonwhitespaces."""
     cur_len = 0
@@ -683,7 +795,8 @@ def qwen4_tokenizer(name="qwen4-35b-a3b"):
 
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
-    parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "tokenizers"]
+    parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
+                             "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -692,6 +805,8 @@ if __name__ == "__main__":
         synthetic_int4_model()
     if "synthetic-qwen4" in parts:
         synthetic_qwen4_model()
+    if "synthetic-qwen4-int4" in parts:
+        synthetic_qwen4_int4_model()
     if "tokenizers" in parts:
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")

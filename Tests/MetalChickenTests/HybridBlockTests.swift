@@ -180,4 +180,17 @@ import Testing
         expectClose(streams.floats(count: s.t * s.n * s.h), zip(input, try s.act("\(a).ple_out")).map(+),
                     atol: 1e-5, rtol: 1e-4, "streams after n-gram injection \(chunking)")
     }
+
+    /// The converted model's int8 n-gram table lives in its own file, read on
+    /// the CPU: that file never becomes a GPU buffer (the real table is ~20 GB).
+    @Test func int8TableStaysOffTheGPU() throws {
+        let dir = TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4")
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        guard case .int4Grouped(_, _, let rows) = model.arch.quantization else { Issue.record("not int4"); return }
+        #expect(!rows.isEmpty)
+        _ = try model.makeSession(maxContext: 64).forward(try ReferenceFixture("synthetic-qwen4-int4").inputIDs)
+        #expect(model.weights.gpuFileNames == ["model.safetensors", "embed-model.safetensors"])
+        #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("ngram-model.safetensors").path))
+        #expect(model.ngram?.table.shards.allSatisfy { $0.dtype == .i8 } == true)
+    }
 }

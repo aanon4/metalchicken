@@ -52,7 +52,7 @@ import Testing
     /// exactly what a fresh step-by-step session gives.
     @Test(arguments: [1, 2, 3])
     func stopKeepsRecurrentStateConsistent(window: Int) throws {
-        let m = ReferenceHarnessTests.endToEndModels.last!
+        let m = ReferenceHarnessTests.endToEndModels.first { $0.name == Qwen4ReferenceTests.name }!
         let g = try GreedyReference.load(m.name)
         let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
         #expect(model.isHybrid)

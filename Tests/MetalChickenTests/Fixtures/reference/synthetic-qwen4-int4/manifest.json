@@ -1,0 +1,62 @@
+{
+ "model": "synthetic-qwen4-int4",
+ "transformers_version": "5.27.1",
+ "torch_version": "2.16.0",
+ "compute_dtype": "float32",
+ "input_ids": [
+  1,
+  13,
+  250,
+  90,
+  95,
+  201,
+  158,
+  93,
+  38,
+  45,
+  237,
+  155,
+  138,
+  109,
+  226,
+  239,
+  130,
+  70,
+  204,
+  110,
+  87,
+  1,
+  144,
+  3,
+  220,
+  123,
+  227,
+  139,
+  59,
+  87,
+  20,
+  103,
+  189,
+  70,
+  74,
+  45,
+  102,
+  128,
+  185,
+  160
+ ],
+ "prompt": null,
+ "prompt_prefixed_with_bos": true,
+ "tensors": {
+  "input_ids": [
+   40
+  ],
+  "logits": [
+   40,
+   256
+  ]
+ },
+ "notes": [
+  "routed experts int4 (group 32) and n-gram table int8 per row, dequantised exactly to float32; deterministic indexer selection."
+ ]
+}

@@ -80,22 +80,40 @@ public enum WeightQuantization: Sendable, Equatable {
     /// becomes `<p>.weight_packed` (I32 [out, in/8], value k of a word at bits
     /// 4k, stored q+8), `<p>.weight_scale` (BF16 [out, in/groupSize]) and
     /// `<p>.weight_shape` (I32 [2]). `ignore` lists the modules left
-    /// unquantised (regexes prefixed "re:", or exact names).
-    case int4Grouped(groupSize: Int, ignore: [String])
+    /// unquantised (regexes prefixed "re:", or exact names). `int8Rows` are
+    /// the targets of int8 per-row groups (symmetric, F32 scale per row:
+    /// `<p>.weight` I8 [rows, d] and `<p>.weight_scale` F32 [rows]); the
+    /// converter uses one for Qwen4's n-gram table, which is read on the CPU.
+    case int4Grouped(groupSize: Int, ignore: [String], int8Rows: [String] = [])
     /// A scheme this engine does not read yet (e.g. "fp8").
     case unsupported(String)
 
     static func parse(_ q: Fields) -> WeightQuantization {
         let method = q.optString("quant_method") ?? "unknown"
+        let unsupported = WeightQuantization.unsupported(method + (q.optString("format").map { " / " + $0 } ?? ""))
         guard method == "compressed-tensors", q.optString("format") == "pack-quantized",
-              let groups = q.optObject("config_groups"), groups.dict.count == 1,
-              let g = groups.optObject(groups.dict.keys.first!), let w = g.optObject("weights"),
-              w.optInt("num_bits") == 4, w.optString("type") == "int", w.optBool("symmetric") == true,
-              w.optString("strategy") == "group", let size = w.optInt("group_size"), size > 0,
-              w.optBool("dynamic") != true
-        else { return .unsupported(method + (q.optString("format").map { " / " + $0 } ?? "")) }
+              let groups = q.optObject("config_groups") else { return unsupported }
+        // One int4 group (the routed experts), plus any int8 per-row groups.
+        var groupSize: Int? = nil
+        var int8Rows: [String] = []
+        for key in groups.dict.keys.sorted() {
+            guard let g = groups.optObject(key), let w = g.optObject("weights"),
+                  w.optString("type") == "int", w.optBool("symmetric") == true, w.optBool("dynamic") != true
+            else { return unsupported }
+            if w.optInt("num_bits") == 4, w.optString("strategy") == "group", let size = w.optInt("group_size"),
+               size > 0, groupSize == nil, (g.optString("format") ?? "pack-quantized") == "pack-quantized" {
+                groupSize = size
+            } else if w.optInt("num_bits") == 8, w.optString("strategy") == "channel",
+                      g.optString("format") == "int-quantized", (w.optString("scale_dtype") ?? "float32") == "float32",
+                      let targets = g.dict["targets"] as? [String] {
+                int8Rows += targets
+            } else {
+                return unsupported
+            }
+        }
+        guard let size = groupSize else { return unsupported }
         let ignore = (q.dict["ignore"] as? [String]) ?? []
-        return .int4Grouped(groupSize: size, ignore: ignore)
+        return .int4Grouped(groupSize: size, ignore: ignore, int8Rows: int8Rows)
     }
 }
 

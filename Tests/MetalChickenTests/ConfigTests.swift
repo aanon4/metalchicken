@@ -107,7 +107,7 @@ import Testing
         let e = try #require(moe(a, layer: 1))
         #expect(e.numRoutedExperts == 384 && e.topK == 8 && e.expertIntermediateSize == 2048)
         #expect(a.quantMethod == "compressed-tensors")
-        guard case .int4Grouped(let group, let ignore) = a.quantization else {
+        guard case .int4Grouped(let group, let ignore, _) = a.quantization else {
             Issue.record("expected int4: \(String(describing: a.quantization))"); return
         }
         #expect(group == 32 && ignore.contains("re:.*shared_experts.*"))

@@ -25,6 +25,8 @@ import Testing
     /// hyper-connection Qwen4 fixture.
     static let endToEndModels = models + [
         Model(name: Qwen4ReferenceTests.name, weights: Qwen4ReferenceTests.weights, available: true),
+        Model(name: "synthetic-qwen4-int4", weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4"),
+              available: true),
     ]
 
     @Test(arguments: models)

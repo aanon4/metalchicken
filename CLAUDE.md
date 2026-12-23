@@ -249,6 +249,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Scores are sums of ReLUs, so exact ties (0) are common; transformers'
   default torch.topk order among ties is unspecified, so fixtures are made
   with its deterministic mode (stable sort, same rule).
+- Qwen4 conversion: `tools/quantize_int4.py` also takes fused experts
+  (`experts.gate_up_proj` [E, 2I, H], gate rows first, `down_proj`
+  [E, H, I]) and writes them per expert; n-gram table shards become int8
+  per row (`shard_K.weight` I8 + `weight_scale` F32 [rows], a second
+  quantization_config group, `WeightQuantization.int4Grouped.int8Rows`) in
+  `ngram-*` files, which never become GPU buffers (buffers are made per
+  file, lazily); MTP weights go to `mtp-*` and the token embedding to
+  `embed-*` files (so either can later stay unmapped or move to the CPU
+  without re-downloading); vision tensors are dropped. `--shard FILE DST` / `--finish
+  SRC DST` convert one file at a time: `fetch_models.sh qwen4` downloads,
+  checks, converts and deletes each of the 33 shards (~114 GB in, ~46 GB
+  out, resumable, checks free disk). Committed fixture
+  `synthetic-qwen4-int4` (in the end-to-end model list) is synthetic-qwen4
+  converted; the fixture script checks that the fused layout loads to the
+  same transformers logits and converts to identical tensors.
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 

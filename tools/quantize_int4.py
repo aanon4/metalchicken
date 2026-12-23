@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
-"""Quantise a DeepseekV3-style checkpoint's routed experts to INT4 in the
-format Kimi K2 / K2.6 ship natively (compressed-tensors "pack-quantized",
-symmetric int4, group 32, BF16 scales). Every other tensor is copied as is.
+"""Quantise a checkpoint's routed experts to INT4 in the format Kimi K2 /
+K2.6 ship natively (compressed-tensors "pack-quantized", symmetric int4,
+group 32, BF16 scales), and a hashed n-gram embedding table (Qwen4) to
+symmetric int8 per row. Vision tensors are dropped; every other tensor is
+copied as is.
 
-Usage: quantize_int4.py SRC_DIR DST_DIR
+Usage: quantize_int4.py SRC_DIR DST_DIR             whole checkpoint
+       quantize_int4.py --shard SRC_FILE DST_DIR    one source file (so a
+                                                    huge download can be
+                                                    converted file by file)
+       quantize_int4.py --finish SRC_DIR DST_DIR    index + config afterwards
        quantize_int4.py --selftest
 
-Per quantised Linear `<p>.weight` [out, in] the output holds
+Routed experts come per expert (`<p>.experts.E.{gate,up,down}_proj.weight`,
+DeepSeek) or fused (`<p>.experts.gate_up_proj` [E, 2I, H], gate rows first,
+and `<p>.experts.down_proj` [E, H, I], Qwen4 as published); both are written
+per expert. Per quantised Linear `<p>.weight` [out, in] the output holds
   <p>.weight_packed  I32  [out, in/8]   8 values per word, value k of a word
                                         at bits 4k..4k+3 (low nibble first),
                                         each stored as q+8 (q in -8..7)
@@ -16,7 +25,16 @@ and dequantises as w = q * scale (= (nibble - 8) * scale). This mirrors
 compressed_tensors' pack_to_int32 and symmetric min-max scale (checked
 against compressed-tensors 0.21.0 source and K2.6's shard headers).
 Which tensors are quantised follows K2.6's `ignore` list: only routed
-experts (attention, shared experts, dense MLPs, router, head stay BF16).
+experts (attention, shared experts, dense MLPs, router, head stay float).
+
+N-gram table shards `...ngram_embedding.shard_K.weight` [rows, d] become
+  ...shard_K.weight        I8  [rows, d]   q = round(w / scale), |q| <= 127
+  ...shard_K.weight_scale  F32 [rows]      scale = max|w| / 127 over the row
+written to separate `ngram-*.safetensors` files: the engine reads the
+table on the CPU, and a file holding only table rows is never wrapped
+as a GPU buffer. Likewise MTP weights (`mtp.*`) go to `mtp-*` files and the
+token embedding to `embed-*` files, so each can stay unmapped when unused
+or be read on the CPU, without converting again.
 """
 import json
 import re
@@ -31,8 +49,24 @@ from safetensors.torch import save_file
 
 GROUP = 32
 ROUTED = re.compile(r"(^|\.)mlp\.experts\.\d+\.(gate|up|down)_proj\.weight$")
-SHARD_BYTES = 2 << 30
+FUSED = re.compile(r"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)$")
+TABLE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")
+VISION = re.compile(r"(^|\.)visual\.")
+MTP = re.compile(r"^mtp\.")
+EMBED = re.compile(r"(^|\.)embed_tokens\.weight$")
 COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer_config.json"]
+INT8_ROWS_GROUP = {
+    "format": "int-quantized",
+    "input_activations": None,
+    "output_activations": None,
+    "targets": ["re:.*\\.ngram_embedding\\.shard_\\d+$"],
+    "weights": {
+        "actorder": None, "block_structure": None, "dynamic": False,
+        "group_size": None, "num_bits": 8, "observer": "minmax",
+        "observer_kwargs": {}, "strategy": "channel", "symmetric": True,
+        "type": "int", "scale_dtype": "float32",
+    },
+}
 QUANT_CONFIG = {
     "config_groups": {
         "group_0": {
@@ -108,85 +142,168 @@ def selftest():
     print("selftest ok")
 
 
-def main(src: Path, dst: Path):
+def quantize_rows_int8(w: torch.Tensor):
+    """w [rows, d] -> (int8 [rows, d], float32 scale [rows])."""
+    w = w.float()
+    scale = w.abs().amax(dim=1) / 127
+    s = torch.where(scale > 0, scale, 1).unsqueeze(1)
+    q = torch.round(w / s).clamp(-127, 127).to(torch.int8)
+    return q.contiguous(), scale.contiguous()
+
+
+def dequantize_rows_int8(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    return q.float() * scale.unsqueeze(1)
+
+
+def selftest_int8():
+    w = torch.tensor([[0.0, 1.27, -2.54, 0.005], [0.0, 0.0, 0.0, 0.0]])
+    q, s = quantize_rows_int8(w)
+    assert q[0].tolist() == [0, 64, -127, 0] and q[1].tolist() == [0, 0, 0, 0], q
+    assert abs(s[0].item() - 0.02) < 1e-7 and s[1].item() == 0
+    torch.manual_seed(1)
+    w = torch.randn(100, 128)
+    q, s = quantize_rows_int8(w)
+    assert ((dequantize_rows_int8(q, s) - w).abs() <= s.unsqueeze(1) * 0.5 + 1e-6).all()
+
+
+def int4_outputs(base: str, w: torch.Tensor, stats):
+    """`base` + weight_{packed,scale,shape} for one Linear weight."""
+    packed, scale = quantize(w)
+    if stats["quantized"] % 997 == 0:     # spot-check the round trip
+        wf = w.float()
+        rel = ((dequantize(packed, scale) - wf).norm() / wf.norm()).item()
+        stats["max_rel_err"] = max(stats["max_rel_err"], rel)
+    stats["quantized"] += 1
+    return [(base + "weight_packed", packed), (base + "weight_scale", scale),
+            (base + "weight_shape", torch.tensor(list(w.shape), dtype=torch.int32))]
+
+
+def file_group(name: str) -> str:
+    """Output file prefix for a written tensor ("" = the main files)."""
+    if TABLE.search(name) or TABLE.search(name[: -len("_scale")] if name.endswith("_scale") else ""):
+        return "ngram-"
+    if MTP.search(name):
+        return "mtp-"
+    if EMBED.search(name):
+        return "embed-"
+    return ""
+
+
+def transform(name: str, t: torch.Tensor, stats):
+    """-> (main tensors, table tensors) to write for source tensor `name`."""
+    if VISION.search(name):
+        stats["dropped"] += 1
+        return [], []
+    if ROUTED.search(name):
+        assert t.ndim == 2, name
+        return int4_outputs(name[: -len("weight")], t, stats), []
+    m = FUSED.search(name)
+    if m:
+        assert t.ndim == 3, name
+        prefix = name[: -len(m.group(2))]          # "...mlp.experts."
+        out = []
+        for e in range(t.shape[0]):
+            if m.group(2) == "gate_up_proj":
+                inter = t.shape[1] // 2
+                out += int4_outputs(f"{prefix}{e}.gate_proj.", t[e, :inter], stats)
+                out += int4_outputs(f"{prefix}{e}.up_proj.", t[e, inter:], stats)
+            else:
+                out += int4_outputs(f"{prefix}{e}.down_proj.", t[e], stats)
+        return out, []
+    if TABLE.search(name):
+        assert t.ndim == 2, name
+        q, scale = quantize_rows_int8(t)
+        stats["table_rows"] += t.shape[0]
+        return [], [(name, q), (name[: -len("weight")] + "weight_scale", scale)]
+    stats["copied"] += 1
+    return [(name, t.contiguous())], []
+
+
+def new_stats():
+    return {"quantized": 0, "copied": 0, "dropped": 0, "table_rows": 0, "max_rel_err": 0.0}
+
+
+def convert_shard(src_file: Path, dst: Path, stats=None):
+    """Converts one source file into dst/<name> and dst/{ngram,mtp,embed}-<name>."""
+    stats = stats if stats is not None else new_stats()
     dst.mkdir(parents=True, exist_ok=True)
+    groups = {}
+    with safe_open(str(src_file), framework="pt") as fh:
+        for name in fh.keys():
+            a, b = transform(name, fh.get_tensor(name), stats)
+            for n, t in a + b:
+                groups.setdefault(file_group(n), {})[n] = t
+    for prefix, tensors in sorted(groups.items()):
+        out_name = prefix + src_file.name
+        if tensors:
+            tmp = dst / (out_name + ".tmp")
+            save_file(tensors, str(tmp), metadata={"format": "pt"})
+            tmp.rename(dst / out_name)
+    return stats
+
+
+def finish(src: Path, dst: Path):
+    """Writes the index (from the converted files' headers) and the config."""
     config = json.loads((src / "config.json").read_text())
-    config["quantization_config"] = QUANT_CONFIG
-    for k in ["auto_map"]:
-        config.pop(k, None)
-    index_path = src / "model.safetensors.index.json"
-    if index_path.exists():
-        names = set(json.loads(index_path.read_text())["weight_map"].values())
-    else:
-        names = {p.name for p in src.glob("*.safetensors")}
-    files = sorted(names, key=lambda f: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", f)])
-
-    out_map, shard, shard_bytes, shard_names = {}, {}, 0, []
-    stats = {"quantized": 0, "copied": 0, "src_bytes": 0, "dst_bytes": 0, "max_rel_err": 0.0}
-
-    def flush():
-        nonlocal shard, shard_bytes
-        if not shard:
-            return
-        name = f"model-{len(shard_names) + 1:05d}.safetensors"
-        save_file(shard, str(dst / name), metadata={"format": "pt"})
-        for k in shard:
-            out_map[k] = name
-        shard_names.append(name)
-        shard, shard_bytes = {}, 0
-
-    def add(name, t):
-        nonlocal shard_bytes
-        shard[name] = t
-        shard_bytes += t.numel() * t.element_size()
-        stats["dst_bytes"] += t.numel() * t.element_size()
-        if shard_bytes >= SHARD_BYTES:
-            flush()
-
-    t0 = time.time()
-    for i, f in enumerate(files):
-        with safe_open(str(src / f), framework="pt") as fh:
-            for name in fh.keys():
-                t = fh.get_tensor(name)
-                stats["src_bytes"] += t.numel() * t.element_size()
-                if ROUTED.search(name):
-                    assert t.ndim == 2, name
-                    packed, scale = quantize(t)
-                    if stats["quantized"] % 997 == 0:     # spot-check the round trip
-                        w = t.float()
-                        rel = ((dequantize(packed, scale) - w).norm() / w.norm()).item()
-                        stats["max_rel_err"] = max(stats["max_rel_err"], rel)
-                    base = name[: -len("weight")]
-                    add(base + "weight_packed", packed)
-                    add(base + "weight_scale", scale)
-                    add(base + "weight_shape", torch.tensor(list(t.shape), dtype=torch.int32))
-                    stats["quantized"] += 1
-                else:
-                    add(name, t.contiguous())
-                    stats["copied"] += 1
-        print(f"[{i + 1}/{len(files)}] {f}  ({time.time() - t0:.0f}s)", flush=True)
-    flush()
-
-    total = sum((dst / n).stat().st_size for n in shard_names)
-    renamed = {f"model-{i + 1:05d}.safetensors": f"model-{i + 1:05d}-of-{len(shard_names):05d}.safetensors"
-               for i in range(len(shard_names))}
-    for a, b in renamed.items():
-        (dst / a).rename(dst / b)
-    index = {"metadata": {"total_size": total}, "weight_map": {k: renamed[v] for k, v in sorted(out_map.items())}}
+    config.pop("auto_map", None)
+    weight_map, total, has_table = {}, 0, False
+    for f in sorted(dst.glob("*.safetensors")):
+        with safe_open(str(f), framework="pt") as fh:
+            for k in fh.keys():
+                weight_map[k] = f.name
+                has_table |= bool(TABLE.search(k))
+        total += f.stat().st_size
+    quant = json.loads(json.dumps(QUANT_CONFIG))
+    if has_table:
+        quant["config_groups"]["group_1"] = INT8_ROWS_GROUP
+    config["quantization_config"] = quant
+    index = {"metadata": {"total_size": total}, "weight_map": dict(sorted(weight_map.items()))}
     (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=2) + "\n")
     (dst / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     for f in COPY_FILES:
         if (src / f).exists():
             shutil.copy2(src / f, dst / f)
-    print(f"quantised {stats['quantized']} expert matrices, copied {stats['copied']} tensors; "
-          f"{stats['src_bytes'] / 1e9:.2f} GB -> {total / 1e9:.2f} GB; "
+    return total
+
+
+def source_files(src: Path):
+    index_path = src / "model.safetensors.index.json"
+    if index_path.exists():
+        names = set(json.loads(index_path.read_text())["weight_map"].values())
+    else:
+        names = {p.name for p in src.glob("*.safetensors")}
+    return sorted(names, key=lambda f: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", f)])
+
+
+def main(src: Path, dst: Path):
+    stats = new_stats()
+    src_bytes = 0
+    t0 = time.time()
+    files = source_files(src)
+    for i, f in enumerate(files):
+        convert_shard(src / f, dst, stats)
+        src_bytes += (src / f).stat().st_size
+        print(f"[{i + 1}/{len(files)}] {f}  ({time.time() - t0:.0f}s)", flush=True)
+    total = finish(src, dst)
+    print(f"quantised {stats['quantized']} expert matrices, {stats['table_rows']} table rows; "
+          f"copied {stats['copied']} tensors, dropped {stats['dropped']}; "
+          f"{src_bytes / 1e9:.2f} GB -> {total / 1e9:.2f} GB; "
           f"spot-check max relative error {stats['max_rel_err']:.4f}")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--selftest"]:
+    a = sys.argv[1:]
+    if a == ["--selftest"]:
         selftest()
-    elif len(sys.argv) == 3:
-        main(Path(sys.argv[1]), Path(sys.argv[2]))
+        selftest_int8()
+        print("int8 selftest ok")
+    elif len(a) == 3 and a[0] == "--shard":
+        st = convert_shard(Path(a[1]), Path(a[2]))
+        print(f"{Path(a[1]).name}: {st['quantized']} expert matrices, {st['table_rows']} table rows, "
+              f"{st['copied']} copied, {st['dropped']} dropped")
+    elif len(a) == 3 and a[0] == "--finish":
+        print(f"index written ({finish(Path(a[1]), Path(a[2])) / 1e9:.2f} GB)")
+    elif len(a) == 2:
+        main(Path(a[0]), Path(a[1]))
     else:
         sys.exit(__doc__)

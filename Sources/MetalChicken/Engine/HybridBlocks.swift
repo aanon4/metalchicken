@@ -453,7 +453,13 @@ extension Ops {
 public final class NGramTable: @unchecked Sendable {
     public let spec: NGramSpec
     let multipliers, sizes, offsets: [Int64]
-    struct Shard { let firstRow: Int; let rows: Int; let base: UnsafeRawPointer; let dtype: DType }
+    /// Rows of one table shard: BF16 / F32, or int8 with a F32 scale per row.
+    struct Shard {
+        let firstRow: Int, rows: Int
+        let base: UnsafeRawPointer
+        let dtype: DType
+        let scales: UnsafePointer<Float>?
+    }
     let shards: [Shard]
     public let totalRows: Int
 
@@ -479,8 +485,21 @@ public final class NGramTable: @unchecked Sendable {
             guard info.shape.count == 2, info.shape[1] == g.headDim else {
                 throw EngineError.shapeMismatch(name, expected: [-1, g.headDim], actual: info.shape)
             }
-            guard info.dtype == .bf16 || info.dtype == .f32 else { throw EngineError.unsupportedDType(name, info.dtype) }
-            shards.append(Shard(firstRow: row, rows: info.shape[0], base: try store.bytes(name).baseAddress!, dtype: info.dtype))
+            var scales: UnsafePointer<Float>? = nil
+            switch info.dtype {
+            case .bf16, .f32: break
+            case .i8:
+                let sName = "\(e).ngram_embedding.shard_\(k).weight_scale"
+                let s = try store.info(sName)
+                guard s.dtype == .f32 else { throw EngineError.unsupportedDType(sName, s.dtype) }
+                guard s.shape == [info.shape[0]] || s.shape == [info.shape[0], 1] else {
+                    throw EngineError.shapeMismatch(sName, expected: [info.shape[0]], actual: s.shape)
+                }
+                scales = try store.bytes(sName).bindMemory(to: Float.self).baseAddress
+            default: throw EngineError.unsupportedDType(name, info.dtype)
+            }
+            shards.append(Shard(firstRow: row, rows: info.shape[0], base: try store.bytes(name).baseAddress!,
+                                dtype: info.dtype, scales: scales))
             row += info.shape[0]
         }
         self.shards = shards
@@ -526,6 +545,10 @@ public final class NGramTable: @unchecked Sendable {
             case .bf16:
                 let src = sh.base.assumingMemoryBound(to: UInt16.self) + local * hd
                 for i in 0..<hd { dst[i] = Float(bitPattern: UInt32(src[i]) << 16) }
+            case .i8:
+                let src = sh.base.assumingMemoryBound(to: Int8.self) + local * hd
+                let scale = sh.scales![local]
+                for i in 0..<hd { dst[i] = Float(src[i]) * scale }
             default:
                 let src = sh.base.assumingMemoryBound(to: Float.self) + local * hd
                 for i in 0..<hd { dst[i] = src[i] }

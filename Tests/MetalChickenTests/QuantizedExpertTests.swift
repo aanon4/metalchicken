@@ -79,7 +79,7 @@ import Testing
         try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded (tools/fetch_models.sh moonlight)")
         let dir = TestPaths.moonlightInt4
         let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
-        guard case .int4Grouped(let group, _) = arch.quantization else { Issue.record("not int4"); return }
+        guard case .int4Grouped(let group, _, _) = arch.quantization else { Issue.record("not int4"); return }
         let store = try WeightStore(directory: dir)
         let ctx = try MetalContext()
         let ops = Ops(context: ctx)

@@ -101,7 +101,7 @@ struct ExpertMatrix {
             default: throw EngineError.unsupportedDType(t.name, t.dtype)
             }
         }
-        guard case .int4Grouped(let group, _) = quantization else {
+        guard case .int4Grouped(let group, _, _) = quantization else {
             throw ConfigError.unsupported("'\(packedName)' present but config has no int4 quantization_config")
         }
         guard inn % 8 == 0, inn % group == 0 else {
