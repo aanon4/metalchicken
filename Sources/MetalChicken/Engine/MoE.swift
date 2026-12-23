@@ -1,0 +1,230 @@
+import Foundation
+import Metal
+
+// MARK: - SwiGLU MLP (dense FFN and shared experts)
+
+public struct SwiGLUWeights: Sendable {
+    public let gate: GPUTensor   // [inter, hidden]
+    public let up: GPUTensor     // [inter, hidden]
+    public let down: GPUTensor   // [hidden, inter]
+    public var intermediate: Int { gate.shape[0] }
+
+    public init(weights: ModelWeights, prefix: String, hidden: Int, intermediate: Int) throws {
+        gate = try weights.tensor("\(prefix).gate_proj.weight", shape: [intermediate, hidden])
+        up = try weights.tensor("\(prefix).up_proj.weight", shape: [intermediate, hidden])
+        down = try weights.tensor("\(prefix).down_proj.weight", shape: [hidden, intermediate])
+    }
+}
+
+/// Scratch for a SwiGLU MLP of up to `maxTokens` rows.
+public final class SwiGLUScratch: @unchecked Sendable {
+    let gate, up, act: MTLBuffer
+    public let maxTokens: Int
+    public let intermediate: Int
+
+    public init(context: MetalContext, maxTokens: Int, intermediate: Int) throws {
+        self.maxTokens = maxTokens
+        self.intermediate = intermediate
+        gate = try context.floatBuffer(count: maxTokens * intermediate)
+        up = try context.floatBuffer(count: maxTokens * intermediate)
+        act = try context.floatBuffer(count: maxTokens * intermediate)
+    }
+}
+
+extension Ops {
+    /// out = down(silu(gate(x)) * up(x)).
+    public func swiGLUMLP(_ enc: MTLComputeCommandEncoder, weights w: SwiGLUWeights, x: BufferSlice,
+                          out: BufferSlice, rows: Int, scratch s: SwiGLUScratch) throws {
+        precondition(rows <= s.maxTokens && w.intermediate <= s.intermediate, "MLP scratch too small")
+        try linear(enc, x: x, weight: w.gate, out: BufferSlice(s.gate), rows: rows)
+        try linear(enc, x: x, weight: w.up, out: BufferSlice(s.up), rows: rows)
+        try swiglu(enc, gate: BufferSlice(s.gate), up: BufferSlice(s.up), out: BufferSlice(s.act),
+                   count: rows * w.intermediate)
+        try linear(enc, x: BufferSlice(s.act), weight: w.down, out: out, rows: rows)
+    }
+}
+
+// MARK: - Mixture of experts
+
+/// Router and expert weights of one MoE layer. Routed experts are reached
+/// through a table of GPU addresses (gate, up, down per expert), so experts
+/// may live anywhere in any shard file without copying.
+public final class MoEWeights: @unchecked Sendable {
+    public let spec: MoESpec
+    public let router: GPUTensor           // [experts, hidden]
+    public let bias: GPUTensor?            // [experts] e_score_correction_bias
+    public let expertDType: DType
+    public let shared: SwiGLUWeights?
+    let expertTable: MTLBuffer             // experts x 3 UInt64 addresses
+    let expertBuffers: [MTLBuffer]         // buffers the table points into (made resident)
+
+    public init(weights: ModelWeights, layer: Int, spec: MoESpec, hidden: Int) throws {
+        self.spec = spec
+        let p = "model.layers.\(layer).mlp"
+        let e = spec.numRoutedExperts, inter = spec.expertIntermediateSize
+        router = try weights.tensor("\(p).gate.weight", shape: [e, hidden])
+        bias = spec.router.usesCorrectionBias
+            ? try weights.tensor("\(p).gate.e_score_correction_bias", shape: [e]) : nil
+        shared = spec.numSharedExperts > 0
+            ? try SwiGLUWeights(weights: weights, prefix: "\(p).shared_experts", hidden: hidden,
+                                intermediate: spec.sharedIntermediateSize) : nil
+
+        var addresses: [UInt64] = []
+        addresses.reserveCapacity(e * 3)
+        var buffers: [ObjectIdentifier: MTLBuffer] = [:]
+        var dtype: DType? = nil
+        for i in 0..<e {
+            let ew = try SwiGLUWeights(weights: weights, prefix: "\(p).experts.\(i)", hidden: hidden, intermediate: inter)
+            for t in [ew.gate, ew.up, ew.down] {
+                if dtype == nil { dtype = t.dtype }
+                guard t.dtype == dtype else { throw EngineError.unsupportedDType(t.name, t.dtype) }
+                addresses.append(t.buffer.gpuAddress + UInt64(t.offset))
+                buffers[ObjectIdentifier(t.buffer)] = t.buffer
+            }
+        }
+        expertDType = dtype!
+        guard let table = weights.device.makeBuffer(bytes: addresses, length: addresses.count * 8,
+                                                    options: .storageModeShared)
+        else { throw EngineError.bufferCreationFailed("expert table") }
+        expertTable = table
+        expertBuffers = Array(buffers.values)
+    }
+}
+
+/// Scratch for one MoE call of up to `maxTokens` tokens.
+public final class MoEScratch: @unchecked Sendable {
+    public let maxTokens: Int
+    let logits, indices, weights, h, y, sharedOut: MTLBuffer
+    let shared: SwiGLUScratch?
+
+    public init(context: MetalContext, spec: MoESpec, hidden: Int, maxTokens: Int) throws {
+        self.maxTokens = maxTokens
+        let t = maxTokens, k = spec.topK
+        logits = try context.floatBuffer(count: t * spec.numRoutedExperts)
+        indices = try context.floatBuffer(count: t * k)   // Int32 storage, same size
+        weights = try context.floatBuffer(count: t * k)
+        h = try context.floatBuffer(count: t * k * spec.expertIntermediateSize)
+        y = try context.floatBuffer(count: t * k * hidden)
+        sharedOut = try context.floatBuffer(count: t * hidden)
+        shared = spec.numSharedExperts > 0
+            ? try SwiGLUScratch(context: context, maxTokens: t, intermediate: spec.sharedIntermediateSize) : nil
+    }
+
+    /// Router outputs of the last call (for tests and diagnostics).
+    public func routedExperts(tokens: Int, topK: Int) -> (indices: [Int32], weights: [Float]) {
+        let ip = indices.contents().bindMemory(to: Int32.self, capacity: tokens * topK)
+        return (Array(UnsafeBufferPointer(start: ip, count: tokens * topK)), weights.floats(count: tokens * topK))
+    }
+    public func routerLogits(tokens: Int, experts: Int) -> [Float] { logits.floats(count: tokens * experts) }
+}
+
+/// Reference MoE FFN: router, routed experts, shared experts, combine.
+public final class MoEFFN: @unchecked Sendable {
+    public let spec: MoESpec
+    public let hidden: Int
+
+    struct RouterParams {
+        var tokens, experts, topK, groups, topKGroups, hasBias, normalize: UInt32
+        var scaling: Float
+    }
+    struct ExpertParams { var tokens, topK, hidden, inter: UInt32 }
+
+    static let file = "moe_ref"
+    static let maxTopK = 16, maxGroups = 64
+
+    public init(spec: MoESpec, hidden: Int) throws {
+        guard spec.router.scoring == .sigmoid else {
+            throw ConfigError.unsupported("router scoring \(spec.router.scoring.rawValue) (sigmoid only)")
+        }
+        guard spec.topK <= Self.maxTopK, spec.router.numGroups <= Self.maxGroups else {
+            throw ConfigError.unsupported("top-k \(spec.topK) / groups \(spec.router.numGroups) above kernel limits")
+        }
+        self.spec = spec
+        self.hidden = hidden
+    }
+
+    public func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MoEWeights, x: BufferSlice,
+                       out: BufferSlice, tokens: Int, scratch s: MoEScratch) throws {
+        precondition(tokens <= s.maxTokens, "MoE scratch too small")
+        try ops.linear(enc, x: x, weight: w.router, out: BufferSlice(s.logits), rows: tokens)
+        try encodeSelect(enc, ops: ops, logits: BufferSlice(s.logits), bias: w.bias,
+                         indices: BufferSlice(s.indices), weights: BufferSlice(s.weights), tokens: tokens)
+
+        let ep = ExpertParams(tokens: UInt32(tokens), topK: UInt32(spec.topK), hidden: UInt32(hidden),
+                              inter: UInt32(spec.expertIntermediateSize))
+        let suffix: String
+        switch w.expertDType {
+        case .f32: suffix = "f32"
+        case .bf16: suffix = "bf16"
+        default: throw EngineError.unsupportedDType("experts", w.expertDType)
+        }
+        enc.useResources(w.expertBuffers, usage: .read)
+
+        let pg = try ops.pipeline("moe_gate_up_" + suffix, file: Self.file)
+        enc.setComputePipelineState(pg)
+        ops.bind(enc, x, 0)
+        enc.setBuffer(w.expertTable, offset: 0, index: 1)
+        ops.bind(enc, BufferSlice(s.indices), 2)
+        ops.bind(enc, BufferSlice(s.h), 3)
+        ops.set(enc, ep, index: 4)
+        dispatch3D(enc, pg, spec.expertIntermediateSize, spec.topK, tokens)
+
+        let pd = try ops.pipeline("moe_down_" + suffix, file: Self.file)
+        enc.setComputePipelineState(pd)
+        ops.bind(enc, BufferSlice(s.h), 0)
+        enc.setBuffer(w.expertTable, offset: 0, index: 1)
+        ops.bind(enc, BufferSlice(s.indices), 2)
+        ops.bind(enc, BufferSlice(s.y), 3)
+        ops.set(enc, ep, index: 4)
+        dispatch3D(enc, pd, hidden, spec.topK, tokens)
+
+        if let shared = w.shared, let ss = s.shared {
+            try ops.swiGLUMLP(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss)
+        }
+
+        let pc = try ops.pipeline("moe_combine", file: Self.file)
+        enc.setComputePipelineState(pc)
+        ops.bind(enc, BufferSlice(s.y), 0)
+        ops.bind(enc, BufferSlice(s.weights), 1)
+        ops.bind(enc, BufferSlice(s.sharedOut), 2)
+        ops.bind(enc, out, 3)
+        ops.set(enc, ep, index: 4)
+        ops.set(enc, UInt32(w.shared != nil ? 1 : 0), index: 5)
+        dispatch3D(enc, pc, hidden, tokens, 1)
+    }
+
+    /// Router selection from precomputed logits [tokens, experts]. Writes
+    /// Int32 indices and float weights [tokens, topK], sorted by expert index.
+    public func encodeSelect(_ enc: MTLComputeCommandEncoder, ops: Ops, logits: BufferSlice, bias: GPUTensor?,
+                             indices: BufferSlice, weights: BufferSlice, tokens: Int) throws {
+        let r = spec.router
+        let p: MTLComputePipelineState
+        if let bias {
+            switch bias.dtype {
+            case .f32: p = try ops.pipeline("router_select_f32", file: Self.file)
+            case .bf16: p = try ops.pipeline("router_select_bf16", file: Self.file)
+            default: throw EngineError.unsupportedDType(bias.name, bias.dtype)
+            }
+        } else {
+            p = try ops.pipeline("router_select_f32", file: Self.file)
+        }
+        enc.setComputePipelineState(p)
+        ops.bind(enc, logits, 0)
+        if let bias { enc.setBuffer(bias.buffer, offset: bias.offset, index: 1) }
+        else { ops.bind(enc, logits, 1) }   // unused when hasBias == 0
+        ops.bind(enc, indices, 2)
+        ops.bind(enc, weights, 3)
+        ops.set(enc, RouterParams(tokens: UInt32(tokens), experts: UInt32(spec.numRoutedExperts),
+                                  topK: UInt32(spec.topK), groups: UInt32(r.numGroups),
+                                  topKGroups: UInt32(r.topKGroups), hasBias: bias != nil ? 1 : 0,
+                                  normalize: r.normalizeTopK ? 1 : 0, scaling: r.routedScalingFactor), index: 4)
+        dispatch3D(enc, p, tokens, 1, 1)
+    }
+
+    func dispatch3D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ x: Int, _ y: Int, _ z: Int) {
+        let w = min(p.threadExecutionWidth, max(x, 1))
+        let hh = max(1, min(p.maxTotalThreadsPerThreadgroup / w, y))
+        enc.dispatchThreads(MTLSize(width: x, height: y, depth: z),
+                            threadsPerThreadgroup: MTLSize(width: w, height: hh, depth: 1))
+    }
+}

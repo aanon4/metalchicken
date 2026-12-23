@@ -1,0 +1,198 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Reference MoE: router selection and routed-expert SwiGLU, all on the GPU
+// (no CPU round trip between routing and experts).
+//
+// Determinism rules (CLAUDE.md): top-k breaks ties toward the lowest index;
+// selected experts are emitted sorted by expert index; the routed sum runs
+// in that order. Replicated routers on every node therefore agree exactly.
+
+struct LoadF32 {
+    typedef float storage;
+    static float load(device const float *p, uint i) { return p[i]; }
+};
+struct LoadBF16 {
+    typedef ushort storage;
+    static float load(device const ushort *p, uint i) { return as_type<float>(uint(p[i]) << 16); }
+};
+
+constant uint kMaxTopK = 16;
+constant uint kMaxGroups = 64;
+
+// ---- router selection -------------------------------------------------------
+
+struct RouterParams {
+    uint tokens;
+    uint experts;
+    uint topK;
+    uint groups;
+    uint topKGroups;
+    uint hasBias;
+    uint normalize;
+    float scaling;
+};
+
+static inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
+
+// One thread per token. Sigmoid scores; selection uses score + bias; groups
+// are ranked by the sum of their top-2 biased scores (transformers'
+// DeepseekV3TopkRouter); weights use the unbiased scores.
+template <typename L>
+kernel void router_select(device const float *logits              [[buffer(0)]],
+                          device const typename L::storage *bias  [[buffer(1)]],
+                          device int *outIndices                  [[buffer(2)]],
+                          device float *outWeights                [[buffer(3)]],
+                          constant RouterParams &p                [[buffer(4)]],
+                          uint t [[thread_position_in_grid]])
+{
+    if (t >= p.tokens) return;
+    device const float *lg = logits + t * p.experts;
+    uint perGroup = p.experts / p.groups;
+
+    // Group mask: pick topKGroups groups by top-2 sum, lowest index on ties.
+    ulong groupMask = 0;
+    if (p.topKGroups >= p.groups) {
+        groupMask = (p.groups >= 64) ? ~0ul : ((1ul << p.groups) - 1);
+    } else {
+        for (uint pick = 0; pick < p.topKGroups; ++pick) {
+            int best = -1;
+            float bestScore = -INFINITY;
+            for (uint g = 0; g < p.groups; ++g) {
+                if (groupMask & (1ul << g)) continue;
+                float m1 = -INFINITY, m2 = -INFINITY;
+                for (uint e = g * perGroup; e < (g + 1) * perGroup; ++e) {
+                    float c = sigmoid_f(lg[e]) + (p.hasBias ? L::load(bias, e) : 0.0f);
+                    if (c > m1) { m2 = m1; m1 = c; } else if (c > m2) { m2 = c; }
+                }
+                float s = (perGroup >= 2) ? m1 + m2 : m1;
+                if (best < 0 || s > bestScore) { best = int(g); bestScore = s; }
+            }
+            groupMask |= (1ul << uint(best));
+        }
+    }
+
+    // Top-k experts within the chosen groups, lowest index on ties.
+    uint chosen[kMaxTopK];
+    for (uint k = 0; k < p.topK; ++k) {
+        int best = -1;
+        float bestScore = -INFINITY;
+        for (uint e = 0; e < p.experts; ++e) {
+            if (!(groupMask & (1ul << (e / perGroup)))) continue;
+            bool taken = false;
+            for (uint j = 0; j < k; ++j) taken |= (chosen[j] == e);
+            if (taken) continue;
+            float c = sigmoid_f(lg[e]) + (p.hasBias ? L::load(bias, e) : 0.0f);
+            if (best < 0 || c > bestScore) { best = int(e); bestScore = c; }
+        }
+        chosen[k] = uint(best);
+    }
+
+    // Emit sorted by expert index (insertion sort, k is small).
+    for (uint i = 1; i < p.topK; ++i) {
+        uint v = chosen[i];
+        int j = int(i) - 1;
+        while (j >= 0 && chosen[j] > v) { chosen[j + 1] = chosen[j]; --j; }
+        chosen[j + 1] = v;
+    }
+    float w[kMaxTopK];
+    float sum = 0.0f;
+    for (uint k = 0; k < p.topK; ++k) { w[k] = sigmoid_f(lg[chosen[k]]); sum += w[k]; }
+    float denom = p.normalize ? (sum + 1e-20f) : 1.0f;
+    for (uint k = 0; k < p.topK; ++k) {
+        outIndices[t * p.topK + k] = int(chosen[k]);
+        outWeights[t * p.topK + k] = (w[k] / denom) * p.scaling;
+    }
+}
+
+template [[host_name("router_select_f32")]] kernel void router_select<LoadF32>(
+    device const float *, device const float *, device int *, device float *, constant RouterParams &, uint);
+template [[host_name("router_select_bf16")]] kernel void router_select<LoadBF16>(
+    device const float *, device const ushort *, device int *, device float *, constant RouterParams &, uint);
+
+// ---- routed experts ---------------------------------------------------------
+
+// Per expert: GPU addresses of its gate [inter, hidden], up [inter, hidden]
+// and down [hidden, inter] weights.
+template <typename T>
+struct ExpertPtrs {
+    device const T *gate;
+    device const T *up;
+    device const T *down;
+};
+
+struct ExpertParams {
+    uint tokens;
+    uint topK;
+    uint hidden;
+    uint inter;
+};
+
+// h[t, k, i] = silu(x[t] . gate_e[i]) * (x[t] . up_e[i]), e = indices[t, k].
+// Grid: (inter, topK, tokens).
+template <typename L>
+kernel void moe_gate_up(device const float *x                                  [[buffer(0)]],
+                        device const ExpertPtrs<typename L::storage> *experts  [[buffer(1)]],
+                        device const int *indices                              [[buffer(2)]],
+                        device float *h                                        [[buffer(3)]],
+                        constant ExpertParams &p                               [[buffer(4)]],
+                        uint3 gid [[thread_position_in_grid]])
+{
+    uint i = gid.x, k = gid.y, t = gid.z;
+    if (i >= p.inter || k >= p.topK || t >= p.tokens) return;
+    ExpertPtrs<typename L::storage> e = experts[indices[t * p.topK + k]];
+    device const float *xt = x + t * p.hidden;
+    float g = 0.0f, u = 0.0f;
+    for (uint j = 0; j < p.hidden; ++j) {
+        g = fma(xt[j], L::load(e.gate, i * p.hidden + j), g);
+        u = fma(xt[j], L::load(e.up, i * p.hidden + j), u);
+    }
+    h[(t * p.topK + k) * p.inter + i] = (g / (1.0f + exp(-g))) * u;
+}
+
+// y[t, k, o] = h[t, k, :] . down_e[o, :]. Grid: (hidden, topK, tokens).
+template <typename L>
+kernel void moe_down(device const float *h                                    [[buffer(0)]],
+                     device const ExpertPtrs<typename L::storage> *experts    [[buffer(1)]],
+                     device const int *indices                                [[buffer(2)]],
+                     device float *y                                          [[buffer(3)]],
+                     constant ExpertParams &p                                 [[buffer(4)]],
+                     uint3 gid [[thread_position_in_grid]])
+{
+    uint o = gid.x, k = gid.y, t = gid.z;
+    if (o >= p.hidden || k >= p.topK || t >= p.tokens) return;
+    ExpertPtrs<typename L::storage> e = experts[indices[t * p.topK + k]];
+    device const float *ht = h + (t * p.topK + k) * p.inter;
+    float acc = 0.0f;
+    for (uint i = 0; i < p.inter; ++i) acc = fma(ht[i], L::load(e.down, o * p.inter + i), acc);
+    y[(t * p.topK + k) * p.hidden + o] = acc;
+}
+
+#define INSTANTIATE_EXPERTS(SUFFIX, L, T)                                                        \
+template [[host_name("moe_gate_up_" SUFFIX)]] kernel void moe_gate_up<L>(                        \
+    device const float *, device const ExpertPtrs<T> *, device const int *, device float *,      \
+    constant ExpertParams &, uint3);                                                             \
+template [[host_name("moe_down_" SUFFIX)]] kernel void moe_down<L>(                              \
+    device const float *, device const ExpertPtrs<T> *, device const int *, device float *,      \
+    constant ExpertParams &, uint3);
+
+INSTANTIATE_EXPERTS("f32", LoadF32, float)
+INSTANTIATE_EXPERTS("bf16", LoadBF16, ushort)
+
+// out[t, o] = (sum over k, in expert-index order, of w[t, k] * y[t, k, o]) + shared[t, o].
+// `shared` may be null (hasShared = 0). Grid: (hidden, tokens).
+kernel void moe_combine(device const float *y        [[buffer(0)]],
+                        device const float *weights  [[buffer(1)]],
+                        device const float *shared   [[buffer(2)]],
+                        device float *out            [[buffer(3)]],
+                        constant ExpertParams &p     [[buffer(4)]],
+                        constant uint &hasShared     [[buffer(5)]],
+                        uint2 gid [[thread_position_in_grid]])
+{
+    uint o = gid.x, t = gid.y;
+    if (o >= p.hidden || t >= p.tokens) return;
+    float acc = 0.0f;
+    for (uint k = 0; k < p.topK; ++k) acc += weights[t * p.topK + k] * y[(t * p.topK + k) * p.hidden + o];
+    if (hasShared) acc += shared[t * p.hidden + o];
+    out[t * p.hidden + o] = acc;
+}

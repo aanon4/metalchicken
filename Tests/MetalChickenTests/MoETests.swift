@@ -1,0 +1,106 @@
+import Foundation
+import Metal
+import Testing
+@testable import MetalChicken
+
+@Suite struct MoETests {
+    typealias Model = ReferenceHarnessTests.Model
+
+    @Test(arguments: GPUOpsTests.models)
+    func moeLayersMatchReference(_ model: Model) throws {
+        try #require(model.available, "model weights not downloaded")
+        let s = try GPUOpsTests.Setup(model)
+        let t = s.tokens
+        for layer in s.arch.layers {
+            guard case .moe(let spec) = layer.ffn else { continue }
+            let p = "layers.\(layer.index)"
+            let moe = try MoEFFN(spec: spec, hidden: s.hidden)
+            let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden)
+            let scratch = try MoEScratch(context: s.ctx, spec: spec, hidden: s.hidden, maxTokens: t)
+            let x = try s.input("\(p).ffn_norm")
+            let out = try s.ctx.floatBuffer(count: t * s.hidden)
+            try s.ctx.run { enc in
+                try moe.encode(enc, ops: s.ops, weights: w, x: BufferSlice(x), out: BufferSlice(out),
+                               tokens: t, scratch: scratch)
+            }
+            expectClose(scratch.routerLogits(tokens: t, experts: spec.numRoutedExperts),
+                        try s.expected("\(p).router.logits"), atol: 1e-5, rtol: 1e-4, "\(model.name) \(p) router logits")
+            let routed = scratch.routedExperts(tokens: t, topK: spec.topK)
+            let refIdx = try s.expected("\(p).router.indices").map { Int32($0) }
+            #expect(routed.indices == refIdx, "\(model.name) \(p) chosen experts")
+            expectClose(routed.weights, try s.expected("\(p).router.weights"), atol: 1e-6, rtol: 1e-5,
+                        "\(model.name) \(p) routing weights")
+            expectClose(out.floats(count: t * s.hidden), try s.expected("\(p).ffn_out"), atol: 2e-5, rtol: 1e-4,
+                        "\(model.name) \(p) moe output")
+        }
+    }
+
+    // MARK: Router selection on constructed logits
+
+    static func spec(experts: Int, topK: Int, groups: Int, topKGroups: Int, normalize: Bool = true,
+                     scaling: Float = 1) -> MoESpec {
+        MoESpec(numRoutedExperts: experts, numSharedExperts: 0, topK: topK, expertIntermediateSize: 1,
+                router: RouterSpec(scoring: .sigmoid, usesCorrectionBias: false, normalizeTopK: normalize,
+                                   routedScalingFactor: scaling, numGroups: groups, topKGroups: topKGroups))
+    }
+
+    /// Runs router selection only, on the given logits rows.
+    static func select(_ spec: MoESpec, logits: [[Float]]) throws -> (indices: [[Int32]], weights: [[Float]]) {
+        let ctx = try MetalContext()
+        let ops = Ops(context: ctx)
+        let moe = try MoEFFN(spec: spec, hidden: 1)
+        let t = logits.count, k = spec.topK
+        let lb = try ctx.floatBuffer(logits.flatMap { $0 })
+        let ib = try ctx.floatBuffer(count: t * k), wb = try ctx.floatBuffer(count: t * k)
+        try ctx.run { enc in
+            try moe.encodeSelect(enc, ops: ops, logits: BufferSlice(lb), bias: nil,
+                                 indices: BufferSlice(ib), weights: BufferSlice(wb), tokens: t)
+        }
+        let ip = ib.contents().bindMemory(to: Int32.self, capacity: t * k)
+        let idx = Array(UnsafeBufferPointer(start: ip, count: t * k))
+        let w = wb.floats(count: t * k)
+        return ((0..<t).map { Array(idx[($0 * k)..<($0 * k + k)]) }, (0..<t).map { Array(w[($0 * k)..<($0 * k + k)]) })
+    }
+
+    @Test func tiesBreakTowardLowestIndex() throws {
+        // K2-shaped: 384 experts, top-8, one group; all scores equal.
+        let k2 = try Self.select(Self.spec(experts: 384, topK: 8, groups: 1, topKGroups: 1, scaling: 2.827),
+                                 logits: [[Float](repeating: 0, count: 384)])
+        #expect(k2.indices[0] == Array(0..<8))
+        #expect(k2.weights[0].allSatisfy { abs($0 - 2.827 / 8) < 1e-6 })
+
+        // Partial tie: experts 5 and 9 tie for best, 2 and 7 tie for next.
+        var row = [Float](repeating: -5, count: 16)
+        row[9] = 3; row[5] = 3; row[7] = 1; row[2] = 1
+        let r = try Self.select(Self.spec(experts: 16, topK: 3, groups: 1, topKGroups: 1), logits: [row])
+        #expect(r.indices[0] == [2, 5, 9])   // 5, 9 then the lower of 2/7; emitted sorted
+    }
+
+    @Test func groupLimitUsesTopTwoSum() throws {
+        // Two groups of four. Expert 4 has the single best score, but group 0's
+        // top-2 sum is larger, so with topk_group = 1 only group 0 is eligible.
+        let row: [Float] = [2, 2, -9, -9, 3, -9, -9, -9]
+        let r = try Self.select(Self.spec(experts: 8, topK: 2, groups: 2, topKGroups: 1), logits: [row])
+        #expect(r.indices[0] == [0, 1])
+        // With both groups eligible, expert 4 wins outright.
+        let all = try Self.select(Self.spec(experts: 8, topK: 2, groups: 2, topKGroups: 2), logits: [row])
+        #expect(all.indices[0] == [0, 4])
+        // Group ties go to the lower group.
+        let tied = try Self.select(Self.spec(experts: 8, topK: 1, groups: 2, topKGroups: 1),
+                                   logits: [[1, 0, -9, -9, 1, 0, -9, -9]])
+        #expect(tied.indices[0] == [0])
+    }
+
+    @Test func weightsUseUnbiasedScoresAndNormalization() throws {
+        let row: [Float] = [0.5, -1, 2, 0]
+        let r = try Self.select(Self.spec(experts: 4, topK: 2, groups: 1, topKGroups: 1, normalize: false, scaling: 2),
+                                logits: [row])
+        func sig(_ x: Float) -> Float { 1 / (1 + exp(-x)) }
+        #expect(r.indices[0] == [0, 2])
+        expectClose(r.weights[0], [2 * sig(0.5), 2 * sig(2)], atol: 1e-6, rtol: 1e-6, "unnormalized weights")
+        let n = try Self.select(Self.spec(experts: 4, topK: 2, groups: 1, topKGroups: 1, normalize: true, scaling: 2),
+                                logits: [row])
+        let sum = sig(0.5) + sig(2)
+        expectClose(n.weights[0], [2 * sig(0.5) / sum, 2 * sig(2) / sum], atol: 1e-6, rtol: 1e-6, "normalized weights")
+    }
+}
