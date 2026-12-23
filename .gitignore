@@ -3,3 +3,7 @@
 .swiftpm/
 *.xcodeproj/xcuserdata/
 DerivedData/
+.venv/
+__pycache__/
+# Model weights are downloaded by tools/fetch_models.sh, never committed.
+/Models/

@@ -1,0 +1,373 @@
+{
+ "model": "tinydeepseekv3-3m",
+ "transformers_version": "5.27.1",
+ "torch_version": "2.16.0",
+ "compute_dtype": "float32",
+ "input_ids": [
+  1000,
+  431,
+  445,
+  258,
+  394,
+  11,
+  400,
+  281,
+  258,
+  398
+ ],
+ "rope_attention_scaling": 1.0,
+ "attention_scaling": 0.1767766952966369,
+ "tensors": {
+  "embed": [
+   10,
+   216
+  ],
+  "final_norm": [
+   10,
+   216
+  ],
+  "input_ids": [
+   10
+  ],
+  "layers.0.attn_norm": [
+   10,
+   216
+  ],
+  "layers.0.attn_out": [
+   10,
+   216
+  ],
+  "layers.0.ffn_norm": [
+   10,
+   216
+  ],
+  "layers.0.ffn_out": [
+   10,
+   216
+  ],
+  "layers.0.input": [
+   10,
+   216
+  ],
+  "layers.0.output": [
+   10,
+   216
+  ],
+  "layers.0.self_attn.kv_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.0.self_attn.kv_a_proj_with_mqa": [
+   10,
+   80
+  ],
+  "layers.0.self_attn.kv_b_proj": [
+   10,
+   384
+  ],
+  "layers.0.self_attn.o_proj": [
+   10,
+   216
+  ],
+  "layers.0.self_attn.q_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.0.self_attn.q_a_proj": [
+   10,
+   64
+  ],
+  "layers.0.self_attn.q_b_proj": [
+   10,
+   256
+  ],
+  "layers.1.attn_norm": [
+   10,
+   216
+  ],
+  "layers.1.attn_out": [
+   10,
+   216
+  ],
+  "layers.1.ffn_norm": [
+   10,
+   216
+  ],
+  "layers.1.ffn_out": [
+   10,
+   216
+  ],
+  "layers.1.input": [
+   10,
+   216
+  ],
+  "layers.1.output": [
+   10,
+   216
+  ],
+  "layers.1.router.indices": [
+   10,
+   1
+  ],
+  "layers.1.router.logits": [
+   10,
+   4
+  ],
+  "layers.1.router.weights": [
+   10,
+   1
+  ],
+  "layers.1.self_attn.kv_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.1.self_attn.kv_a_proj_with_mqa": [
+   10,
+   80
+  ],
+  "layers.1.self_attn.kv_b_proj": [
+   10,
+   384
+  ],
+  "layers.1.self_attn.o_proj": [
+   10,
+   216
+  ],
+  "layers.1.self_attn.q_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.1.self_attn.q_a_proj": [
+   10,
+   64
+  ],
+  "layers.1.self_attn.q_b_proj": [
+   10,
+   256
+  ],
+  "layers.1.shared_out": [
+   10,
+   216
+  ],
+  "layers.2.attn_norm": [
+   10,
+   216
+  ],
+  "layers.2.attn_out": [
+   10,
+   216
+  ],
+  "layers.2.ffn_norm": [
+   10,
+   216
+  ],
+  "layers.2.ffn_out": [
+   10,
+   216
+  ],
+  "layers.2.input": [
+   10,
+   216
+  ],
+  "layers.2.output": [
+   10,
+   216
+  ],
+  "layers.2.router.indices": [
+   10,
+   1
+  ],
+  "layers.2.router.logits": [
+   10,
+   4
+  ],
+  "layers.2.router.weights": [
+   10,
+   1
+  ],
+  "layers.2.self_attn.kv_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.2.self_attn.kv_a_proj_with_mqa": [
+   10,
+   80
+  ],
+  "layers.2.self_attn.kv_b_proj": [
+   10,
+   384
+  ],
+  "layers.2.self_attn.o_proj": [
+   10,
+   216
+  ],
+  "layers.2.self_attn.q_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.2.self_attn.q_a_proj": [
+   10,
+   64
+  ],
+  "layers.2.self_attn.q_b_proj": [
+   10,
+   256
+  ],
+  "layers.2.shared_out": [
+   10,
+   216
+  ],
+  "layers.3.attn_norm": [
+   10,
+   216
+  ],
+  "layers.3.attn_out": [
+   10,
+   216
+  ],
+  "layers.3.ffn_norm": [
+   10,
+   216
+  ],
+  "layers.3.ffn_out": [
+   10,
+   216
+  ],
+  "layers.3.input": [
+   10,
+   216
+  ],
+  "layers.3.output": [
+   10,
+   216
+  ],
+  "layers.3.router.indices": [
+   10,
+   1
+  ],
+  "layers.3.router.logits": [
+   10,
+   4
+  ],
+  "layers.3.router.weights": [
+   10,
+   1
+  ],
+  "layers.3.self_attn.kv_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.3.self_attn.kv_a_proj_with_mqa": [
+   10,
+   80
+  ],
+  "layers.3.self_attn.kv_b_proj": [
+   10,
+   384
+  ],
+  "layers.3.self_attn.o_proj": [
+   10,
+   216
+  ],
+  "layers.3.self_attn.q_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.3.self_attn.q_a_proj": [
+   10,
+   64
+  ],
+  "layers.3.self_attn.q_b_proj": [
+   10,
+   256
+  ],
+  "layers.3.shared_out": [
+   10,
+   216
+  ],
+  "layers.4.attn_norm": [
+   10,
+   216
+  ],
+  "layers.4.attn_out": [
+   10,
+   216
+  ],
+  "layers.4.ffn_norm": [
+   10,
+   216
+  ],
+  "layers.4.ffn_out": [
+   10,
+   216
+  ],
+  "layers.4.input": [
+   10,
+   216
+  ],
+  "layers.4.output": [
+   10,
+   216
+  ],
+  "layers.4.router.indices": [
+   10,
+   1
+  ],
+  "layers.4.router.logits": [
+   10,
+   4
+  ],
+  "layers.4.router.weights": [
+   10,
+   1
+  ],
+  "layers.4.self_attn.kv_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.4.self_attn.kv_a_proj_with_mqa": [
+   10,
+   80
+  ],
+  "layers.4.self_attn.kv_b_proj": [
+   10,
+   384
+  ],
+  "layers.4.self_attn.o_proj": [
+   10,
+   216
+  ],
+  "layers.4.self_attn.q_a_layernorm": [
+   10,
+   64
+  ],
+  "layers.4.self_attn.q_a_proj": [
+   10,
+   64
+  ],
+  "layers.4.self_attn.q_b_proj": [
+   10,
+   256
+  ],
+  "layers.4.shared_out": [
+   10,
+   216
+  ],
+  "logits": [
+   10,
+   1024
+  ],
+  "rope.inv_freq": [
+   1,
+   8
+  ]
+ },
+ "notes": [
+  "Activations are reshaped to [tokens, features] (batch 1).",
+  "router.indices/weights are sorted by expert index per token.",
+  "self_attn.* entries are outputs of the named Linear/RMSNorm submodules.",
+  "Interleaved rope: transformers outputs rotated pairs de-interleaved (evens then odds); q.k is unaffected."
+ ],
+ "prompt": "Once upon a time, there was a little",
+ "prompt_prefixed_with_bos": true
+}

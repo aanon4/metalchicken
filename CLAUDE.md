@@ -51,6 +51,24 @@ Dev Mac has 32 GB unified memory. Test models, in tiers:
 Always read dims from config.json; never hard-code them. Kernels are templated
 / function-constant-parameterized over dims and instantiated per model.
 
+## Test data and reference harness
+
+- `tools/fetch_models.sh tiny` downloads the tiny model to `Models/`
+  (git-ignored, checksum-verified). Tests needing it skip when absent;
+  `METALCHICKEN_MODELS` overrides the location.
+- `.venv/` (git-ignored, Homebrew python3.14) holds torch + transformers 5.x
+  from `tools/reference/requirements.txt`.
+- `.venv/bin/python tools/reference/make_fixtures.py` regenerates
+  `Tests/MetalChickenTests/Fixtures/reference/*` (manifest.json +
+  forward.safetensors of every activation, tokenizer cases) and the committed
+  random model `Fixtures/models/synthetic-mla` (BF16; no q_lora, YaRN, grouped
+  top-2 routing — the paths the tiny model doesn't cover).
+- Reference conventions: activations are [tokens, features]; router
+  indices/weights sorted by expert index; transformers' interleaved rope
+  outputs de-interleaved (evens then odds).
+- Rope/router semantics follow transformers 5.x DeepseekV3 (router always
+  sigmoid + correction bias; group score = sum of top-2 per group).
+
 ## Cluster-readiness rules (apply from day one)
 
 - **`Collective` protocol** for every cross-node op (all-reduce, all-gather,

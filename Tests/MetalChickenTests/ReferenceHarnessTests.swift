@@ -1,0 +1,80 @@
+import Foundation
+import Testing
+@testable import MetalChicken
+
+/// Checks the reference fixtures against straightforward CPU maths on weights
+/// read by our loader. This validates the loader, the harness, and our reading
+/// of the transformers conventions (Linear layout, RMSNorm, tying) before any
+/// GPU kernel is compared against the same fixtures in milestone 3.
+@Suite struct ReferenceHarnessTests {
+    struct Model: Sendable {
+        let name: String
+        let weights: URL
+        let available: Bool
+    }
+
+    static let models = [
+        Model(name: "synthetic-mla", weights: TestPaths.syntheticModel, available: true),
+        Model(name: "tinydeepseekv3-3m", weights: TestPaths.tinyModel, available: TestPaths.hasTinyModel),
+    ]
+
+    @Test(arguments: models)
+    func embeddingNormsAndHead(_ model: Model) throws {
+        try #require(model.available, "model weights not downloaded")
+        let arch = try ModelArchitecture.load(contentsOf: model.weights.appendingPathComponent("config.json"))
+        let w = try WeightStore(directory: model.weights)
+        let ref = try ReferenceFixture(model.name)
+        let ids = ref.inputIDs
+        let h = arch.hiddenSize, t = ids.count
+
+        // Embedding lookup.
+        let table = try w.floats("model.embed_tokens.weight")
+        let embed = ids.flatMap { table[($0 * h)..<($0 * h + h)] }
+        expectClose(embed, try ref.activation("embed").values, atol: 0, rtol: 0, "embed")
+
+        // Every layer: input RMSNorm, post-attention RMSNorm, and the residual
+        // sum layer.output = layer.input + attn_out + ffn_out.
+        for i in 0..<arch.numLayers {
+            let p = "layers.\(i)"
+            let x = try ref.activation("\(p).input").values
+            let n1 = rmsNorm(x, rows: t, dim: h, try w.floats("model.\(p).input_layernorm.weight"), eps: arch.rmsNormEps)
+            expectClose(n1, try ref.activation("\(p).attn_norm").values, atol: 1e-5, rtol: 1e-5, "\(p) attn_norm")
+
+            let attn = try ref.activation("\(p).attn_out").values
+            let mid = zip(x, attn).map(+)
+            let n2 = rmsNorm(mid, rows: t, dim: h, try w.floats("model.\(p).post_attention_layernorm.weight"),
+                             eps: arch.rmsNormEps)
+            expectClose(n2, try ref.activation("\(p).ffn_norm").values, atol: 1e-5, rtol: 1e-5, "\(p) ffn_norm")
+
+            let out = zip(mid, try ref.activation("\(p).ffn_out").values).map(+)
+            expectClose(out, try ref.activation("\(p).output").values, atol: 1e-5, rtol: 1e-5, "\(p) residual")
+        }
+
+        // First MLA projection of layer 0: kv_a_proj_with_mqa(attn_norm), checking
+        // the [out, in] weight layout. Width = kv_lora + rope.
+        guard case .mla(let mla) = arch.attention else { Issue.record("expected MLA"); return }
+        let n0 = try ref.activation("layers.0.attn_norm").values
+        let kvA = linear(n0, rows: t, inDim: h, try w.floats("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
+                         outDim: mla.kvCacheEntryWidth)
+        expectClose(kvA, try ref.activation("layers.0.self_attn.kv_a_proj_with_mqa").values,
+                    atol: 1e-5, rtol: 1e-4, "kv_a_proj")
+
+        // LM head (tied to the embedding when configured).
+        let headName = arch.tieWordEmbeddings ? "model.embed_tokens.weight" : "lm_head.weight"
+        let logits = linear(try ref.activation("final_norm").values, rows: t, inDim: h,
+                            try w.floats(headName), outDim: arch.vocabSize)
+        expectClose(logits, try ref.activation("logits").values, atol: 1e-4, rtol: 1e-4, "logits")
+    }
+
+    @Test func routerFixtureIsCanonical() throws {
+        let ref = try ReferenceFixture("synthetic-mla")
+        let idx = try ref.activation("layers.1.router.indices")
+        #expect(idx.cols == 2 && idx.rows == ref.inputIDs.count)
+        for r in 0..<idx.rows {
+            let a = idx.values[r * 2], b = idx.values[r * 2 + 1]
+            #expect(a < b)  // sorted by expert index, distinct
+            // n_group 2, topk_group 1: both experts come from the same group of 4.
+            #expect(Int(a) / 4 == Int(b) / 4)
+        }
+    }
+}

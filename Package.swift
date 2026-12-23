@@ -22,7 +22,8 @@ let package = Package(
         ),
         .testTarget(
             name: "MetalChickenTests",
-            dependencies: ["MetalChicken"]
+            dependencies: ["MetalChicken"],
+            resources: [.copy("Fixtures")]
         ),
     ]
 )
