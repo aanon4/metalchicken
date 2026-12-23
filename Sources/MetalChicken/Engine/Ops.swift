@@ -8,18 +8,34 @@ public final class Ops: @unchecked Sendable {
     private var pipelines: [String: MTLComputePipelineState] = [:]
     private let lock = NSLock()
 
-    /// Use `linear_fast` where the shapes allow (default); `false` forces the
-    /// reference `linear` kernel (tests compare the two).
-    public var fastLinear = true
+    // Defaults come from `context.tuning`; tests override them per object.
+    /// Linear kernels: `.fast` uses `linear_fast` / `linear_mm` where the
+    /// shapes allow; `.reference` forces the reference `linear` kernel.
+    public var linearKernels: KernelFamily
     /// Row count from which `linear` uses the tiled matrix kernel
     /// (`linear_mm`); below it, `linear_fast`. `Int.max` disables it.
-    public var matmulMinRows = 16
+    public var matmulMinRows: Int
     /// Use fused decode kernels (`linear_swiglu_fast`, ...) where they
     /// apply; `false` runs the separate dispatches they replace (tests
     /// compare the two: results are bit-identical).
-    public var fusedDecode = true
+    public var fusedDecode: Bool
 
-    public init(context: MetalContext) { self.context = context }
+    public init(context: MetalContext) {
+        self.context = context
+        let t = context.tuning
+        linearKernels = t.numerics.linearKernels
+        matmulMinRows = t.numerics.matmulMinRows
+        fusedDecode = t.performance.fusedDecode
+    }
+
+    /// Whether `linear` runs the fast kernel family (and which shapes it takes
+    /// is up to `fastLinearSupported`).
+    var fastLinear: Bool {
+        switch linearKernels {
+        case .reference: false
+        case .fast: true
+        }
+    }
 
     /// Whether `linear_fast` can read this weight: whole 8-element words per
     /// row and, for BF16, 4-byte aligned rows.

@@ -1,0 +1,182 @@
+import Foundation
+
+/// Which implementation of an operation runs. `reference` is the oracle
+/// (attention_ref, moe_ref, ops.metal's plain kernels); `fast` the tuned
+/// simdgroup kernels, which run on every Apple GPU this engine supports.
+/// A new variant (for example Metal 4 TensorOps on GPUs with neural
+/// accelerators) becomes a new case: every selection point then has to say
+/// what it does with it, and `KernelTuning.validate(for:)` says which devices
+/// may pick it.
+public enum KernelFamily: String, Sendable, Codable, CaseIterable {
+    case reference, fast
+}
+
+/// Every kernel choice and tuning value in one place. A `MetalContext` holds
+/// one: tile sizes become preprocessor macros of the compiled kernels, and
+/// `Ops`, `MoEFFN` and `MLAAttention` take their defaults from it (tests may
+/// still override those per object).
+///
+/// Values come from `builtIn(for:)`, then an optional JSON file (`resolve`).
+/// Settings are split by whether they can change results:
+/// - `numerics` choose kernels whose arithmetic differs (results agree within
+///   tolerance, not bit for bit). All nodes of a cluster must use the same
+///   values (`numericsFingerprint`).
+/// - `performance` only change speed: every value gives identical bits
+///   (each is covered by a bit-identity test). Each node may tune these
+///   for itself.
+public struct KernelTuning: Sendable, Equatable, Codable {
+    public struct Numerics: Sendable, Equatable, Codable {
+        /// Linear layers: `Ops.linear`.
+        public var linearKernels: KernelFamily = .fast
+        /// Rows from which `linear` uses the tiled matrix kernel (`linear_mm`).
+        public var matmulMinRows = 16
+        /// MLA attention: `MLAAttention`.
+        public var attentionKernels: KernelFamily = .fast
+        /// Routed experts: `MoEFFN`.
+        public var expertKernels: KernelFamily = .fast
+        /// Tokens from which routed experts run batched by expert.
+        public var batchedExpertMinTokens = 16
+        public init() {}
+    }
+
+    public struct Performance: Sendable, Equatable, Codable {
+        /// Fused decode kernels (add_rms_norm, linear_swiglu_fast, mla_prepare).
+        public var fusedDecode = true
+        /// Router selection (the fast kernel is bit-identical to the reference).
+        public var routerKernels: KernelFamily = .fast
+        /// Tokens per head-batched attention threadgroup, at most.
+        public var attentionTokensPerGroup = 8
+        /// Head-batched attention: threadgroup count from which row tiles are paired.
+        public var attentionPairedFrom = 32
+        /// Head-batched attention: threadgroup count from which the narrow size is used.
+        public var attentionNarrowFrom = 64
+        /// Head-batched attention threads per threadgroup below / from `attentionNarrowFrom`.
+        public var attentionWideThreads = 512
+        public var attentionNarrowThreads = 256
+        /// Batched expert tile: rows (slots) per threadgroup (EMM_ROWS).
+        public var expertTileRows = 32
+        /// Batched expert tile: k slice staged per step (EMM_K).
+        public var expertTileK = 16
+        public init() {}
+    }
+
+    public var numerics = Numerics()
+    public var performance = Performance()
+
+    public init(numerics: Numerics = Numerics(), performance: Performance = Performance()) {
+        self.numerics = numerics
+        self.performance = performance
+    }
+
+    /// The engine's defaults: measured on Apple M1 Pro (2026-12, perf steps 7-13).
+    public static let defaults = KernelTuning()
+
+    /// Built-in values for a device. Only M1 Pro has been measured, so every
+    /// device starts from `defaults`; entries for other chips go here as
+    /// they are measured on that hardware (or come from `chicken tune` files).
+    public static func builtIn(for device: DeviceInfo) -> KernelTuning {
+        var t = defaults
+        // Hard limits, not tuning: never ask for more threads than the device has.
+        let maxThreads = device.maxThreadsPerThreadgroup / 32 * 32
+        t.performance.attentionWideThreads = min(t.performance.attentionWideThreads, maxThreads)
+        t.performance.attentionNarrowThreads = min(t.performance.attentionNarrowThreads, maxThreads)
+        return t
+    }
+
+    /// Preprocessor macros for the kernel sources.
+    public var kernelMacros: [String: NSObject] {
+        ["EMM_ROWS": "\(performance.expertTileRows)u" as NSString,
+         "EMM_K": "\(performance.expertTileK)u" as NSString]
+    }
+
+    public enum TuningError: Error, CustomStringConvertible, Equatable {
+        case invalid(String)
+        case badFile(String)
+        public var description: String {
+            switch self {
+            case .invalid(let m): "invalid kernel tuning: \(m)"
+            case .badFile(let m): "bad kernel tuning file: \(m)"
+            }
+        }
+    }
+
+    /// Checks values against what the kernels and this device support.
+    public func validate(for device: DeviceInfo) throws {
+        let p = performance, n = numerics
+        func require(_ ok: Bool, _ what: String) throws { if !ok { throw TuningError.invalid(what) } }
+        try require(n.matmulMinRows >= 1, "matmulMinRows must be >= 1")
+        try require(n.batchedExpertMinTokens >= 1, "batchedExpertMinTokens must be >= 1")
+        try require(p.attentionTokensPerGroup >= 1, "attentionTokensPerGroup must be >= 1")
+        try require(p.attentionPairedFrom >= 1 && p.attentionNarrowFrom >= 1, "attention thresholds must be >= 1")
+        for (name, threads) in [("attentionWideThreads", p.attentionWideThreads),
+                                ("attentionNarrowThreads", p.attentionNarrowThreads)] {
+            try require(threads >= 32 && threads % 32 == 0 && threads <= device.maxThreadsPerThreadgroup,
+                        "\(name) \(threads): a multiple of 32, at most \(device.maxThreadsPerThreadgroup)")
+        }
+        // moe_fast.metal: 4 threads per row, simdgroups own 16-row blocks;
+        // k slices of whole 8-element words (32 and above spill registers on M1 Pro).
+        try require([16, 32, 64].contains(p.expertTileRows), "expertTileRows \(p.expertTileRows): 16, 32 or 64")
+        try require([8, 16, 32].contains(p.expertTileK), "expertTileK \(p.expertTileK): 8, 16 or 32")
+    }
+
+    /// Built-in values, overlaid with a JSON file if one applies: the file
+    /// named by METALCHICKEN_TUNING, else `defaultFile(for:)` if it exists.
+    /// Returns the tuning and a note of where it came from.
+    public static func resolve(for device: DeviceInfo,
+                               environment: [String: String] = ProcessInfo.processInfo.environment)
+        throws -> (tuning: KernelTuning, source: String) {
+        var t = builtIn(for: device)
+        var source = "built-in (measured on Apple M1 Pro)"
+        let file = environment["METALCHICKEN_TUNING"].map { URL(fileURLWithPath: $0) }
+            ?? defaultFile(for: device)
+        if let file, environment["METALCHICKEN_TUNING"] != nil || FileManager.default.fileExists(atPath: file.path) {
+            t = try t.overlaid(with: Data(contentsOf: file))
+            source = "built-in + \(file.path)"
+        }
+        try t.validate(for: device)
+        return (t, source)
+    }
+
+    /// Per-machine file written by `chicken tune`:
+    /// ~/Library/Application Support/MetalChicken/tuning/<device identifier>.json
+    public static func defaultFile(for device: DeviceInfo) -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("MetalChicken/tuning/\(device.identifier).json")
+    }
+
+    /// These values with the keys present in `json` replaced, e.g.
+    /// {"performance": {"expertTileK": 8}}. Unknown keys are an error (typos
+    /// must not be silently ignored).
+    public func overlaid(with json: Data) throws -> KernelTuning {
+        guard let patch = try JSONSerialization.jsonObject(with: json) as? [String: Any] else {
+            throw TuningError.badFile("not a JSON object")
+        }
+        let base = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as! [String: Any]
+        func merge(_ a: [String: Any], _ b: [String: Any], path: String) throws -> [String: Any] {
+            var out = a
+            for (k, v) in b {
+                guard let old = a[k] else { throw TuningError.badFile("unknown key '\(path)\(k)'") }
+                if let oldObj = old as? [String: Any] {
+                    guard let newObj = v as? [String: Any] else { throw TuningError.badFile("'\(path)\(k)' must be an object") }
+                    out[k] = try merge(oldObj, newObj, path: path + k + ".")
+                } else {
+                    out[k] = v
+                }
+            }
+            return out
+        }
+        let merged = try merge(base, patch, path: "")
+        do {
+            return try JSONDecoder().decode(KernelTuning.self, from: JSONSerialization.data(withJSONObject: merged))
+        } catch {
+            throw TuningError.badFile("bad value: \(error)")
+        }
+    }
+
+    /// Pretty JSON of all values (the format `overlaid(with:)` reads).
+    public var json: String {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return String(decoding: try! e.encode(self), as: UTF8.self)
+    }
+}

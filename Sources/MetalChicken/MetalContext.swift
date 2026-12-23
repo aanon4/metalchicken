@@ -21,20 +21,36 @@ public enum MetalChickenError: Error, CustomStringConvertible {
     }
 }
 
-/// Owns the Metal device and command queue, and compiles kernel libraries
-/// from the `.metal` sources bundled with the package.
+/// Owns the Metal device and command queue, the device description and the
+/// kernel tuning, and compiles kernel libraries from the `.metal` sources
+/// bundled with the package (with the tuning's macros).
 public final class MetalContext: @unchecked Sendable {
     public let device: MTLDevice
     public let queue: MTLCommandQueue
+    public let info: DeviceInfo
+    /// Kernel choices and tuning for everything built on this context.
+    public let tuning: KernelTuning
+    /// Where `tuning` came from (built-in, file).
+    public let tuningSource: String
 
     private var libraries: [String: MTLLibrary] = [:]
     private let lock = NSLock()
 
-    public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) throws {
+    /// `tuning` nil: `KernelTuning.resolve` (built-in values for this device,
+    /// overlaid with a tuning file if one applies).
+    public init(device: MTLDevice? = MTLCreateSystemDefaultDevice(), tuning: KernelTuning? = nil) throws {
         guard let device else { throw MetalChickenError.noDevice }
         guard let queue = device.makeCommandQueue() else { throw MetalChickenError.noCommandQueue }
         self.device = device
         self.queue = queue
+        info = DeviceInfo(device: device)
+        if let tuning {
+            try tuning.validate(for: info)
+            self.tuning = tuning
+            tuningSource = "explicit"
+        } else {
+            (self.tuning, tuningSource) = try KernelTuning.resolve(for: info)
+        }
     }
 
     /// Source text of a bundled kernel file, e.g. `kernelSource("basic")`.
@@ -51,6 +67,7 @@ public final class MetalContext: @unchecked Sendable {
         if let lib = libraries[name] { return lib }
         let options = MTLCompileOptions()
         options.mathMode = .safe
+        options.preprocessorMacros = tuning.kernelMacros
         let lib = try device.makeLibrary(source: try Self.kernelSource(name), options: options)
         libraries[name] = lib
         return lib
@@ -66,13 +83,5 @@ public final class MetalContext: @unchecked Sendable {
     }
 
     /// Short human-readable description of the device.
-    public var deviceSummary: String {
-        let gb = Double(device.recommendedMaxWorkingSetSize) / 1_073_741_824
-        var families: [String] = []
-        for (fam, name) in [(MTLGPUFamily.apple7, "apple7"), (.apple8, "apple8"), (.apple9, "apple9"), (.apple10, "apple10"), (.metal4, "metal4")]
-        where device.supportsFamily(fam) {
-            families.append(name)
-        }
-        return "\(device.name), max working set \(String(format: "%.1f", gb)) GB, families: \(families.joined(separator: " "))"
-    }
+    public var deviceSummary: String { info.summary }
 }

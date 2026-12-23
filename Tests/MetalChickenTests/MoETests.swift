@@ -110,7 +110,7 @@ import Testing
 /// inputs (summation order differs, so close rather than bit-identical).
 @Suite struct FastExpertKernelTests {
     static func run(_ moe: MoEFFN, _ w: MoEWeights, ctx: MetalContext, ops: Ops, x: [Float], tokens t: Int,
-                    kernels: MoEFFN.ExpertKernels, poisonScratch: Bool = false) throws -> [Float] {
+                    kernels: KernelFamily, poisonScratch: Bool = false) throws -> [Float] {
         moe.expertKernels = kernels
         let s = try MoEScratch(context: ctx, spec: w.spec, hidden: moe.hidden, maxTokens: t)
         if poisonScratch {   // stale values from earlier calls must never leak into the result
@@ -202,7 +202,7 @@ import Testing
         let biasBuf = ctx.device.makeBuffer(bytes: biasValues, length: biasValues.count * 2, options: .storageModeShared)!
         let bias = c.bias ? GPUTensor(name: "bias", dtype: .bf16, shape: [c.experts], slice: BufferSlice(biasBuf)) : nil
         let lb = try ctx.floatBuffer(logits)
-        func run(_ k: MoEFFN.ExpertKernels) throws -> ([Int32], [Float]) {
+        func run(_ k: KernelFamily) throws -> ([Int32], [Float]) {
             moe.routerKernels = k
             let ib = try ctx.floatBuffer(count: t * c.topK), wb = try ctx.floatBuffer(count: t * c.topK)
             try ctx.run { enc in
@@ -221,7 +221,7 @@ import Testing
 /// Routed experts batched by expert (prefill path: moe_worklist + moe_*_mm).
 @Suite struct BatchedExpertTests {
     static func run(_ moe: MoEFFN, _ w: MoEWeights, ctx: MetalContext, ops: Ops, x: [Float], tokens t: Int,
-                    kernels: MoEFFN.ExpertKernels, batchMin: Int) throws -> [Float] {
+                    kernels: KernelFamily, batchMin: Int) throws -> [Float] {
         moe.batchMinTokens = batchMin
         defer { moe.batchMinTokens = 16 }
         return try FastExpertKernelTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: kernels,

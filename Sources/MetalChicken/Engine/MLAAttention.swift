@@ -92,9 +92,18 @@ public final class MLAAttention: @unchecked Sendable {
     public let rope: RopeSpec
     public let eps: Float
     let invFreq: MTLBuffer
-    /// Use attention_fast.metal kernels where possible (default); `false`
-    /// runs the reference kernels only (tests compare the two).
-    public var fastKernels = true
+    /// Attention kernels: `.fast` uses attention_fast.metal where possible,
+    /// `.reference` the reference kernels only (tests compare the two).
+    /// Defaults to the context's tuning.
+    public var kernels: KernelFamily
+    var fastKernels: Bool {
+        switch kernels {
+        case .reference: false
+        case .fast: true
+        }
+    }
+    /// Shape thresholds of the head-batched kernel (performance-only).
+    var tuning: KernelTuning.Performance
     static let fastFile = "attention_fast"
     /// Keys per block in split-key attention (kSplitKeys in attention_fast.metal).
     static let splitKeys = 64
@@ -102,7 +111,7 @@ public final class MLAAttention: @unchecked Sendable {
     static let mergeThreads = 128         // kMergeThreads: latent columns per merge threadgroup
     /// Tokens per head-batched attention threadgroup, at most (fewer when
     /// heads x tokens would pass `headBatchedMaxRows`). Results do not depend on it.
-    public var attentionTokensPerGroup = 8
+    public var attentionTokensPerGroup: Int
     /// Forces the head-batched kernel's shape (paired row tiles, threads per
     /// threadgroup) instead of choosing by threadgroup count. Tests only:
     /// every shape gives the same bits.
@@ -119,6 +128,9 @@ public final class MLAAttention: @unchecked Sendable {
         self.rope = rope
         self.eps = eps
         invFreq = try context.floatBuffer(rope.inverseFrequencies().map(Float.init))
+        kernels = context.tuning.numerics.attentionKernels
+        tuning = context.tuning.performance
+        attentionTokensPerGroup = tuning.attentionTokensPerGroup
     }
 
     // Mirrors of the Metal parameter structs.
@@ -266,11 +278,14 @@ public final class MLAAttention: @unchecked Sendable {
                                          maxSplits: UInt32(scratch.maxSplits), scale: m.softmaxScale,
                                          tokensPerGroup: UInt32(perGroup))
                 let pos = positions.advanced(byBytes: g0 * 4)
-                // Head-batched shape (identical results for every choice; swept on
-                // M1 Pro): few threadgroups -> unpaired row tiles, 512 threads;
-                // many -> paired row tiles, 256 threads from 64 threadgroups.
+                // Head-batched shape (identical results for every choice; tuning
+                // values swept on M1 Pro): few threadgroups -> unpaired row tiles,
+                // wide threadgroups; many -> paired row tiles, then narrow ones.
                 let groups = blocks * ((g + perGroup - 1) / perGroup)
-                let shape = headBatchedShape ?? (paired: groups >= 32, threads: groups < 64 ? 512 : 256)
+                let shape = headBatchedShape
+                    ?? (paired: groups >= tuning.attentionPairedFrom,
+                        threads: groups < tuning.attentionNarrowFrom ? tuning.attentionWideThreads
+                                                                     : tuning.attentionNarrowThreads)
                 let ps = shape.paired ? psPaired : ps0
                 let hbThreads = min(shape.threads, ps.maxTotalThreadsPerThreadgroup / 32 * 32)
                 enc.setComputePipelineState(ps)

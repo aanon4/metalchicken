@@ -19,3 +19,23 @@ import Testing
         }
     }
 }
+
+extension KernelLimitsTests {
+    /// Every expert tile shape `KernelTuning.validate` accepts compiles and
+    /// fits the same half-limit (moe_fast.metal is compiled with its macros).
+    @Test func everyAllowedExpertTileFits() throws {
+        for rows in [16, 32, 64] {
+            for k in [8, 16, 32] {
+                var t = KernelTuning.defaults
+                t.performance.expertTileRows = rows
+                t.performance.expertTileK = k
+                let ctx = try MetalContext(tuning: t)
+                for name in try ctx.library("moe_fast").functionNames.sorted() {
+                    let p = try ctx.pipeline(file: "moe_fast", function: name)
+                    #expect(2 * p.staticThreadgroupMemoryLength <= ctx.device.maxThreadgroupMemoryLength,
+                            "tile \(rows)x\(k) moe_fast/\(name): \(p.staticThreadgroupMemoryLength) bytes")
+                }
+            }
+        }
+    }
+}

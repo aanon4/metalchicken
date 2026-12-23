@@ -131,8 +131,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - Fast kernels (`moe_fast`, `attention_fast`, `linear_fast` in ops.metal):
   decode-oriented, one simdgroup per output row, fixed reduction order;
   default wherever shapes allow, each with a switch back to the reference
-  (`Ops.fastLinear`, `MoEFFN.expertKernels/routerKernels`,
-  `MLAAttention.fastKernels`) and tests against the reference kernels. The
+  (`KernelFamily`: `Ops.linearKernels`, `MoEFFN.expertKernels/routerKernels`,
+  `MLAAttention.kernels`) and tests against the reference kernels. The
   fast router is bit-identical to the reference; the others are close.
   Attention is split-key (64-key blocks at absolute positions, fixed-order
   merge, partials capped at 64 MB); with heads % 8 == 0 one threadgroup
@@ -169,6 +169,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (near-tie router flips); float staging matches decode within 1e-4.
   `chicken profile <dir> [context]` gives the per-block GPU breakdown for a
   decode step and a 512-token prefill chunk.
+- Device and tuning (`Device/`): `DeviceInfo` (chip name and generation /
+  tier, GPU architecture, IORegistry core count, families, limits) and
+  `KernelTuning`, owned by `MetalContext`: every kernel choice and tuning
+  value in one place. `numerics` settings change results (within
+  tolerance) and must match on every cluster node; `performance` settings
+  give identical bits for every value (each has a bit-identity test). Values
+  come from `KernelTuning.builtIn(for:)` (only M1 Pro measured so far: add
+  per-chip entries when measured on that hardware), overlaid by a partial
+  JSON file (METALCHICKEN_TUNING, else ~/Library/Application Support/
+  MetalChicken/tuning/<device id>.json); unknown keys and invalid values are
+  errors. Tile sizes are compile-time macros of the kernels (EMM_ROWS,
+  EMM_K), and Swift reads the same values. A new kernel variant (e.g.
+  TensorOps on M5) is a new `KernelFamily` case: every selection point is a
+  switch, so each must decide; `validate(for:)` gates it by device.
+  `chicken info` prints the device and its resolved tuning.
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 

@@ -220,7 +220,8 @@ public final class MoEScratch: @unchecked Sendable {
         y = try context.floatBuffer(count: t * k * hidden)
         sharedOut = try context.floatBuffer(count: t * hidden)
         slotList = try context.floatBuffer(count: t * k)
-        tiles = try context.floatBuffer(count: 4 * ((t * k + MoEFFN.batchRows - 1) / MoEFFN.batchRows + spec.numRoutedExperts))
+        let rows = MoEFFN.batchRows(context)
+        tiles = try context.floatBuffer(count: 4 * ((t * k + rows - 1) / rows + spec.numRoutedExperts))
         dispatchArgs = try context.floatBuffer(count: 6)
         shared = spec.numSharedExperts > 0
             ? try SwiGLUScratch(context: context, maxTokens: t, intermediate: spec.sharedIntermediateSize) : nil
@@ -249,20 +250,21 @@ public final class MoEFFN: @unchecked Sendable {
     static let fastFile = "moe_fast"
     static let maxTopK = 16, maxGroups = 64
 
+    // Defaults come from the tuning given at init; tests override them per object.
     /// Which routed-expert kernels to run. `.fast` (moe_fast.metal, one
     /// simdgroup per output row) is used when the shapes allow it; the
     /// reference kernels (moe_ref.metal) remain the oracle in tests.
-    public enum ExpertKernels: Sendable { case reference, fast }
-    public var expertKernels: ExpertKernels = .fast
+    public var expertKernels: KernelFamily
     /// Router selection kernel: `.fast` (one simdgroup per token,
     /// bit-identical to the reference) or `.reference`.
-    public var routerKernels: ExpertKernels = .fast
+    public var routerKernels: KernelFamily
     static let fastRouterMaxExperts = 1024   // kRouterMaxExperts in moe_fast.metal
     /// From this many tokens, `.fast` runs the routed experts batched by
     /// expert (moe_worklist + moe_*_mm): each expert's weights are read once
     /// per tile of `batchRows` of its tokens. `Int.max` disables it.
-    public var batchMinTokens = 16
-    static let batchRows = 32                // kEMMRows (EMM_ROWS) in moe_fast.metal
+    public var batchMinTokens: Int
+    /// Batched tile rows: EMM_ROWS, which the context compiled moe_fast.metal with.
+    static func batchRows(_ context: MetalContext) -> Int { context.tuning.performance.expertTileRows }
     static let batchOuts = 32                // kEMMOuts
     static let worklistMaxExperts = 1024     // kWorklistMaxExperts
 
@@ -275,7 +277,7 @@ public final class MoEFFN: @unchecked Sendable {
         return true
     }
 
-    public init(spec: MoESpec, hidden: Int) throws {
+    public init(spec: MoESpec, hidden: Int, tuning: KernelTuning = .defaults) throws {
         guard spec.router.scoring == .sigmoid else {
             throw ConfigError.unsupported("router scoring \(spec.router.scoring.rawValue) (sigmoid only)")
         }
@@ -284,6 +286,9 @@ public final class MoEFFN: @unchecked Sendable {
         }
         self.spec = spec
         self.hidden = hidden
+        expertKernels = tuning.numerics.expertKernels
+        routerKernels = tuning.performance.routerKernels
+        batchMinTokens = tuning.numerics.batchedExpertMinTokens
     }
 
     public func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MoEWeights, x: BufferSlice,
@@ -299,7 +304,11 @@ public final class MoEFFN: @unchecked Sendable {
         if case .int4(let g) = w.expertFormat { groupParams.group = UInt32(g) }
         let suffix = w.expertFormat.kernelSuffix
         enc.useResources(w.expertBuffers, usage: .read)
-        let fast = expertKernels == .fast && fastSupported(w.expertFormat, inter: w.localExpertIntermediate)
+        let fast: Bool
+        switch expertKernels {
+        case .reference: fast = false
+        case .fast: fast = fastSupported(w.expertFormat, inter: w.localExpertIntermediate)
+        }
 
         let batched = fast && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
         if batched {
@@ -317,7 +326,7 @@ public final class MoEFFN: @unchecked Sendable {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
                                                                     height: 1, depth: 1))
-            let tg = MTLSize(width: 4 * Self.batchRows, height: 1, depth: 1)   // kEMMThreads
+            let tg = MTLSize(width: 4 * Self.batchRows(ops.context), height: 1, depth: 1)   // kEMMThreads
             for (name, input, output, argOffset) in [("moe_gate_up_mm_", x, BufferSlice(s.h), 0),
                                                       ("moe_down_mm_", BufferSlice(s.h), BufferSlice(s.y), 12)] {
                 let pm = try ops.pipeline(name + suffix, file: Self.fastFile)
@@ -393,7 +402,11 @@ public final class MoEFFN: @unchecked Sendable {
     public func encodeSelect(_ enc: MTLComputeCommandEncoder, ops: Ops, logits: BufferSlice, bias: GPUTensor?,
                              indices: BufferSlice, weights: BufferSlice, tokens: Int) throws {
         let r = spec.router
-        let fast = routerKernels == .fast && spec.numRoutedExperts <= Self.fastRouterMaxExperts
+        let fast: Bool
+        switch routerKernels {
+        case .reference: fast = false
+        case .fast: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts
+        }
         let (name, file) = fast ? ("router_select_fast_", Self.fastFile) : ("router_select_", Self.file)
         let p: MTLComputePipelineState
         if let bias {

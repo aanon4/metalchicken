@@ -9,7 +9,7 @@ func usage() -> Never {
     usage: chicken <command>
 
     commands:
-      info                       print Metal device info
+      info                       print the Metal device and its kernel tuning
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir>        parse config.json and summarise the weights
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
@@ -30,6 +30,9 @@ do {
     case "info":
         let ctx = try MetalContext()
         print(ctx.deviceSummary)
+        print("kernel tuning: \(ctx.tuningSource)")
+        if let file = KernelTuning.defaultFile(for: ctx.info) { print("tuning file:   \(file.path)") }
+        print(ctx.tuning.json)
     case "selftest":
         let ctx = try MetalContext()
         let n = 1 << 20

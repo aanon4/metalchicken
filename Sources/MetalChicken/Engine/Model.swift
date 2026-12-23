@@ -72,7 +72,7 @@ public final class Model: @unchecked Sendable {
         // All MoE layers share one spec in this architecture description.
         moe = try arch.layers.lazy.compactMap { l -> MoESpec? in
             if case .moe(let s) = l.ffn { return s } else { return nil }
-        }.first.map { try MoEFFN(spec: $0, hidden: h) }
+        }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
     }
 
     public func makeSession(maxContext: Int, maxChunk: Int = 512, requestID: Int = 0, maxWindow: Int = 3,

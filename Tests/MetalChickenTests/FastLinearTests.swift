@@ -42,7 +42,7 @@ import Testing
         let inDim = w.shape[1]
         let x = try ctx.floatBuffer((0..<(s.rows * inDim)).map { _ in Float(rng.normal()) })
         func run(_ fast: Bool) throws -> [Float] {
-            ops.fastLinear = fast
+            ops.linearKernels = fast ? .fast : .reference
             let y = try ctx.floatBuffer(count: s.rows * s.out)
             try ctx.run { enc in try ops.linear(enc, x: BufferSlice(x), weight: w, out: BufferSlice(y), rows: s.rows) }
             return y.floats(count: s.rows * s.out)
@@ -64,7 +64,7 @@ import Testing
 
     func stridedRows(fast: Bool, rows: Int) throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
-        ops.fastLinear = fast
+        ops.linearKernels = fast ? .fast : .reference
         var rng = SplitMix(seed: 9)
         let out = 12, inDim = 64, inStride = 80, outStride = 20
         let wv = (0..<(out * inDim)).map { _ in Float(rng.normal()) }
@@ -145,7 +145,7 @@ import Testing
         var rng = SplitMix(seed: 1)
         let x = try ctx.floatBuffer((0..<(s.rows * w.shape[1])).map { _ in Float(rng.normal()) })
         func run(_ mm: Bool) throws -> [Float] {
-            ops.fastLinear = mm
+            ops.linearKernels = mm ? .fast : .reference
             ops.matmulMinRows = mm ? 1 : Int.max
             let y = try ctx.floatBuffer(count: s.rows * s.out)
             try ctx.run { enc in try ops.linear(enc, x: BufferSlice(x), weight: w, out: BufferSlice(y), rows: s.rows) }

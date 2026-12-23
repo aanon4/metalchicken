@@ -18,7 +18,7 @@ import Testing
         let weights = ModelWeights(store: try WeightStore(directory: m.weights), device: ctx.device)
         let w = try MLAWeights(weights: weights, layer: arch.numLayers - 1, spec: spec, hidden: arch.hiddenSize)
         let attn = try MLAAttention(context: ctx, spec: spec, rope: arch.rope, eps: arch.rmsNormEps)
-        attn.fastKernels = fast
+        attn.kernels = fast ? .fast : .reference
         if let tokensPerGroup { attn.attentionTokensPerGroup = tokensPerGroup }
         attn.headBatchedShape = shape
         let maxCtx = start + tokens

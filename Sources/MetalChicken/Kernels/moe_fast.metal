@@ -400,8 +400,8 @@ struct W8Int4 {
 // 16 * (sg % 2). Measured on M1 Pro, Moonlight 512-token chunk (2026-12-23):
 // rows x k = 32 x 16 best (31.6 ms/layer); 32 x 32 34.2, 64 x 16 35.1,
 // 64 x 32 40.8, 16 x 16 37.2; 5+ words per thread spill (~92). Splitting
-// gate and up over 8 simdgroups: no gain. EMM_ROWS must match
-// MoEFFN.batchRows.
+// gate and up over 8 simdgroups: no gain. EMM_ROWS and EMM_K are set by
+// KernelTuning (MetalContext compiles with them; MoEFFN reads the same value).
 
 static inline void emm_step(threadgroup const float *As, threadgroup const float *Bs, uint sg,
                             thread simdgroup_float8x8 (&acc)[2][2]) {
