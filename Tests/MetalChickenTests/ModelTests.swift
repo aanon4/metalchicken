@@ -21,7 +21,7 @@ struct GreedyReference: Decodable {
         try MetalChicken.Model(directory: m.weights, context: MetalContext())
     }
 
-    @Test(arguments: GPUOpsTests.models)
+    @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func forwardMatchesReferenceLogits(_ m: Model) throws {
         try #require(m.available, "model weights not downloaded")
         let model = try Self.load(m)
@@ -42,7 +42,7 @@ struct GreedyReference: Decodable {
     /// Chunkings above the matrix-kernel threshold round differently but agree
     /// within tolerance (decision 2026-12-23), and the same chunking repeats
     /// bit for bit.
-    @Test(arguments: GPUOpsTests.models)
+    @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func longPromptChunkingsAgree(_ m: Model) throws {
         try #require(m.available, "model weights not downloaded")
         let model = try Self.load(m)
@@ -76,7 +76,7 @@ struct GreedyReference: Decodable {
         #expect(whole == stepwise)
     }
 
-    @Test(arguments: GPUOpsTests.models)
+    @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func greedyMatchesReference(_ m: Model) throws {
         try #require(m.available, "model weights not downloaded")
         let model = try Self.load(m)

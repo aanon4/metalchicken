@@ -1,0 +1,152 @@
+import Foundation
+import Metal
+
+/// Per-session buffers of a hyper-connection (Qwen4-style) model: streams,
+/// block scratch, attention caches, and the recurrent state in `slots`
+/// copies (step k reads slot k % slots and writes slot (k + 1) % slots, so
+/// decode steps queued past a stop can be dropped without corrupting it).
+final class HybridResources: @unchecked Sendable {
+    let slots: Int
+    let streams, mixed, blockOut: MTLBuffer
+    let hyper: HyperScratch
+    let delta: DeltaNetScratch?
+    let attn: IndexedAttentionScratch?
+    let ngram: NGramScratch?
+    let deltaStates: [Int: DeltaNetState]
+    let attnCaches: [Int: IndexedAttentionCache]
+    /// N-gram convolution history, one per slot.
+    let ngramConv: [MTLBuffer]
+    /// Tokens by position (the n-gram hashes look back across chunks).
+    let history: UnsafeMutablePointer<Int32>
+    let maxContext: Int
+
+    init(model m: Model, maxContext: Int, maxChunk t: Int, slots: Int) throws {
+        let a = m.arch, ctx = m.context, h = a.hiddenSize
+        guard case .hyper(let n, let rank) = a.residual else { throw ConfigError.unsupported("hybrid without streams") }
+        self.slots = slots
+        self.maxContext = maxContext
+        streams = try ctx.floatBuffer(count: t * n * h)
+        mixed = try ctx.floatBuffer(count: t * h)
+        blockOut = try ctx.floatBuffer(count: t * h)
+        hyper = try HyperScratch(context: ctx, maxTokens: t, hidden: h, streams: n, rank: rank)
+        var deltaSpec: GatedDeltaNetSpec? = nil, attnSpec: IndexedAttentionSpec? = nil
+        var states: [Int: DeltaNetState] = [:], caches: [Int: IndexedAttentionCache] = [:]
+        for l in a.layers {
+            switch l.mixer {
+            case .gatedDeltaNet(let d):
+                guard deltaSpec == nil || deltaSpec == d else { throw ConfigError.unsupported("DeltaNet layers of different shapes") }
+                deltaSpec = d
+                states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: slots)
+            case .indexedAttention(let s):
+                guard attnSpec == nil || attnSpec == s else { throw ConfigError.unsupported("attention layers of different shapes") }
+                attnSpec = s
+                caches[l.index] = try IndexedAttentionCache(context: ctx, spec: s, maxPositions: maxContext)
+            case .mla:
+                throw ConfigError.unsupported("MLA layers in a hyper-connection model")
+            }
+        }
+        delta = try deltaSpec.map { try DeltaNetScratch(context: ctx, spec: $0, maxTokens: t) }
+        attn = try attnSpec.map { try IndexedAttentionScratch(context: ctx, spec: $0, maxTokens: t, maxPositions: maxContext) }
+        deltaStates = states
+        attnCaches = caches
+        if let g = a.ngram {
+            ngram = try NGramScratch(context: ctx, spec: g, maxTokens: t, hidden: h, streams: n)
+            ngramConv = try (0..<slots).map { _ in try ctx.floatBuffer(count: (g.convKernel - 1) * g.convDilation * n * h) }
+        } else {
+            ngram = nil
+            ngramConv = []
+        }
+        history = .allocate(capacity: max(maxContext, 1))
+        history.initialize(repeating: 0, count: max(maxContext, 1))
+        for s in 0..<slots { clear(slot: s) }
+    }
+
+    deinit { history.deallocate() }
+
+    /// Zeroes the recurrent state in `slot` (the start of a sequence).
+    func clear(slot: Int) {
+        for s in deltaStates.values { s.clear(slot: slot) }
+        if slot < ngramConv.count { memset(ngramConv[slot].contents(), 0, ngramConv[slot].length) }
+    }
+}
+
+extension Session {
+    /// Looks up the n-gram rows of a chunk on the CPU, once its token ids
+    /// are final (they may come from the GPU sampler of the previous step).
+    func lookupNGrams(slot: Int, start: Int, count n: Int) {
+        guard let g = model.ngram, let r = hybrid, let scratch = r.ngram else { return }
+        let ids = (self.ids.contents() + idsSlot(slot).offset).bindMemory(to: Int32.self, capacity: n)
+        for i in 0..<n { r.history[start + i] = ids[i] }
+        let emb = scratch.embedding.contents().bindMemory(to: Float.self, capacity: n * g.spec.embedDim)
+        for i in 0..<n { g.table.embed(history: r.history, pos: start + i, out: emb + i * g.spec.embedDim) }
+    }
+
+    /// One chunk of a hyper-connection model. Per layer: [n-gram injection],
+    /// streams -> mixed -> mixer -> streams, streams -> mixed -> MoE ->
+    /// streams. The n-gram rows are looked up on the CPU between the segment
+    /// before their layer and the rest (a host action at a sync point).
+    /// Recurrent state goes from slot `from` to slot `to`.
+    func buildHybridSegments(tokens n: Int, slot: Int, startPosition start: Int, headRows: Int,
+                             sample: SampleTarget?, from: Int, to: Int) -> [Segment] {
+        let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, r = hybrid!, sN = a.residual.streams
+        let eps = a.rmsNormEps
+        let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
+        let streams = BufferSlice(r.streams), mixed = BufferSlice(r.mixed), y = BufferSlice(r.blockOut)
+        var segs: [Segment] = []
+        var cur = Segment(label: "embed")
+        cur.work.append { enc in
+            try ops.embedding(enc, table: m.embedding, ids: idsIn, out: BufferSlice(self.x), tokens: n)
+            try ops.hyperExpand(enc, x: BufferSlice(self.x), streams: streams, tokens: n, hidden: h, count: sN)
+        }
+        for layer in m.layers {
+            if let g = m.ngram, g.spec.layer == layer.index {
+                cur.host = { [unowned self] in self.lookupNGrams(slot: slot, start: start, count: n) }
+                segs.append(cur)
+                cur = Segment(label: "layer \(layer.index) n-gram")
+                cur.work.append { enc in
+                    try ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streams, tokens: n, hidden: h, count: sN,
+                                        eps: eps, convIn: BufferSlice(r.ngramConv[from]),
+                                        convOut: BufferSlice(r.ngramConv[to]), scratch: r.ngram!)
+                }
+            }
+            let hp = layer.hyper!
+            cur.work.append { enc in
+                try ops.hyperRead(enc, w: hp.attn, streams: streams, mixed: mixed, tokens: n, hidden: h, count: sN,
+                                  eps: eps, scratch: r.hyper)
+                switch layer.mixer {
+                case .gatedDeltaNet(let w):
+                    try ops.deltaNet(enc, w: w, x: mixed, out: y, tokens: n, state: r.deltaStates[layer.index]!,
+                                     from: from, to: to, eps: eps, scratch: r.delta!)
+                case .indexedAttention(let w):
+                    try ops.indexedAttention(enc, w: w, x: mixed, out: y, tokens: n, start: start, positions: posIn,
+                                             invFreq: m.invFreq!, ropeDim: a.rope.dim, cache: r.attnCaches[layer.index]!,
+                                             eps: eps, scratch: r.attn!)
+                case .mla:
+                    throw ConfigError.unsupported("MLA layer in a hyper-connection model")
+                }
+                try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper)
+                try ops.hyperRead(enc, w: hp.ffn, streams: streams, mixed: mixed, tokens: n, hidden: h, count: sN,
+                                  eps: eps, scratch: r.hyper)
+                guard case .moe(let w) = layer.ffn else { throw ConfigError.unsupported("dense FFN in a hybrid model") }
+                try m.moe!.encode(enc, ops: ops, weights: w, x: mixed, out: y, tokens: n, scratch: self.moeScratch!)
+                try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper)
+            }
+        }
+        if headRows > 0 {
+            let first = n - headRows, v = a.vocabSize
+            cur.work.append { enc in
+                try ops.hyperRead(enc, w: m.finalMixer!, streams: BufferSlice(r.streams, offset: first * sN * h * 4),
+                                  mixed: BufferSlice(self.normed), tokens: headRows, hidden: h, count: sN, eps: eps,
+                                  scratch: r.hyper)
+                try ops.linear(enc, x: BufferSlice(self.normed), weight: m.head, out: BufferSlice(self.logits), rows: headRows)
+                if let sample {
+                    try ops.argmaxSample(enc, logits: BufferSlice(self.logits, offset: (headRows - 1) * v * 4),
+                                         vocab: v, nextID: self.idsSlot(sample.nextSlot),
+                                         generated: BufferSlice(self.generated), outIndex: sample.outIndex)
+                }
+            }
+        }
+        segs.append(cur)
+        return segs
+    }
+}

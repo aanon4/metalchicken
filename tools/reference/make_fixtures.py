@@ -391,7 +391,25 @@ def capture_qwen4(model, input_ids):
     return caps
 
 
+def deterministic_indexer():
+    """Qwen4's indexer scores are sums of ReLUs, so groups often tie exactly
+    (all heads negative: score 0). transformers' default selection uses
+    torch.topk, whose order among ties is unspecified; its deterministic
+    mode (a stable descending sort: the lowest index wins) is the rule the
+    engine follows, so references are generated with it."""
+    import transformers.models.qwen4_moe.modeling_qwen4_moe as q4
+    if getattr(q4.select_topk_indices, "_deterministic", False):
+        return
+    original = q4.select_topk_indices
+
+    def select(scores, budget, deterministic=False):
+        return original(scores, budget, deterministic=True)
+    select._deterministic = True
+    q4.select_topk_indices = select
+
+
 def synthetic_qwen4_model():
+    deterministic_indexer()
     cfg = Qwen4MoeTextConfig(
         vocab_size=256, hidden_size=64, num_hidden_layers=5,
         layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention",
@@ -461,7 +479,8 @@ def synthetic_qwen4_model():
             "layers.N.input/output are the hyper-connection streams; attn_in/ffn_in the mixed block inputs;"
             " attn_inject/ffn_inject the per-stream injection weights.",
             "router.indices/weights are sorted by expert index per token (softmax router, top-k renormalised).",
-            "indexer.indices: selected KV positions per token (-1 = none), in transformers' order.",
+            "indexer.indices: selected KV positions per token (-1 = none), in transformers' order;"
+            " ties between groups go to the lowest index (deterministic selection).",
             "shared_out is before the sigmoid gate; shared_gate is the gate's logit.",
         ],
     }

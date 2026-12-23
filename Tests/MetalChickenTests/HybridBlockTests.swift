@@ -1,0 +1,183 @@
+import Foundation
+import Metal
+import Testing
+@testable import MetalChicken
+
+/// GPU reference kernels for the Qwen4 blocks, each fed the fixture's own
+/// inputs and compared with the fixture's outputs (synthetic-qwen4).
+@Suite struct HybridBlockTests {
+    final class Setup {
+        let ctx: MetalContext
+        let ops: Ops
+        let arch: ModelArchitecture
+        let w: ModelWeights
+        let ref: ReferenceFixture
+        let invFreq: MTLBuffer
+        var h: Int { arch.hiddenSize }
+        var n: Int { arch.residual.streams }
+        var t: Int { ref.inputIDs.count }
+        var eps: Float { arch.rmsNormEps }
+
+        init() throws {
+            ctx = try MetalContext()
+            ops = Ops(context: ctx)
+            ops.linearKernels = .reference
+            let dir = Qwen4ReferenceTests.weights
+            arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
+            w = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
+            ref = try ReferenceFixture(Qwen4ReferenceTests.name)
+            invFreq = try ctx.floatBuffer(arch.rope.inverseFrequencies().map(Float.init))
+        }
+        func act(_ name: String) throws -> [Float] { try ref.activation(name).values }
+        func run(_ body: (MTLComputeCommandEncoder) throws -> Void) throws {
+            let cmd = ctx.queue.makeCommandBuffer()!, enc = cmd.makeComputeCommandEncoder()!
+            try body(enc)
+            enc.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()
+            if let e = cmd.error { throw e }
+        }
+        func positions(_ range: Range<Int>) throws -> MTLBuffer { try ctx.int32Buffer(range.map(Int32.init)) }
+    }
+
+    @Test func hyperConnections() throws {
+        let s = try Setup()
+        guard case .hyper(let n, let rank) = s.arch.residual else { Issue.record("residual"); return }
+        let scratch = try HyperScratch(context: s.ctx, maxTokens: s.t, hidden: s.h, streams: n, rank: rank)
+        let mixed = try s.ctx.floatBuffer(count: s.t * s.h)
+        for l in s.arch.layers {
+            let a = "layers.\(l.index)", p = "model.layers.\(l.index)"
+            var input = try s.act("\(a).input")
+            if s.arch.ngram?.layer == l.index { input = zip(input, try s.act("\(a).ple_out")).map(+) }
+            let streams = try s.ctx.floatBuffer(input)
+            let hw = try HyperWeights(weights: s.w, prefix: "\(p).attn_hyper_connection", hidden: s.h, streams: n,
+                                      rank: rank, inject: true)
+            try s.run { enc in
+                try s.ops.hyperRead(enc, w: hw, streams: BufferSlice(streams), mixed: BufferSlice(mixed), tokens: s.t,
+                                    hidden: s.h, count: n, eps: s.eps, scratch: scratch)
+            }
+            expectClose(mixed.floats(count: s.t * s.h), try s.act("\(a).attn_in"), atol: 1e-5, rtol: 1e-4, "\(a) attn_in")
+            let inj = scratch.inject.floats(count: s.t * n).map { 2 / (1 + exp(-$0 / Float(n))) }
+            expectClose(inj, try s.act("\(a).attn_inject"), atol: 1e-6, rtol: 1e-5, "\(a) attn_inject")
+            // Write the reference block output back with these weights.
+            let y = try s.ctx.floatBuffer(try s.act("\(a).attn_out"))
+            try s.run { enc in
+                try s.ops.hyperWrite(enc, streams: BufferSlice(streams), y: BufferSlice(y), tokens: s.t, hidden: s.h,
+                                     count: n, scratch: scratch)
+            }
+            let want = Qwen4ReferenceTests.hyperWrite(input, try s.act("\(a).attn_out"), try s.act("\(a).attn_inject"),
+                                                      h: s.h, n: n)
+            expectClose(streams.floats(count: s.t * n * s.h), want, atol: 1e-5, rtol: 1e-5, "\(a) write")
+        }
+    }
+
+    /// Runs `body(start, count, from, to)` over the sequence in these chunks.
+    static func chunks(_ sizes: [Int], total: Int) -> [(start: Int, count: Int)] {
+        var out: [(Int, Int)] = [], start = 0
+        for c in sizes where start < total { out.append((start, min(c, total - start))); start += min(c, total - start) }
+        while start < total { out.append((start, 1)); start += 1 }
+        return out
+    }
+
+    @Test(arguments: [[40], [7, 9, 4], [13, 2]])
+    func deltaNet(chunking: [Int]) throws {
+        let s = try Setup()
+        for l in s.arch.layers {
+            guard case .gatedDeltaNet(let d) = l.mixer else { continue }
+            let a = "layers.\(l.index)"
+            let dw = try DeltaNetWeights(weights: s.w, prefix: "model.layers.\(l.index).linear_attn", spec: d, hidden: s.h)
+            let state = try DeltaNetState(context: s.ctx, spec: d, slots: 3)
+            for k in 0..<3 { state.clear(slot: k) }
+            let scratch = try DeltaNetScratch(context: s.ctx, spec: d, maxTokens: s.t)
+            let x = try s.ctx.floatBuffer(try s.act("\(a).attn_in"))
+            let out = try s.ctx.floatBuffer(count: s.t * s.h)
+            for (i, c) in Self.chunks(chunking, total: s.t).enumerated() {
+                try s.run { enc in
+                    try s.ops.deltaNet(enc, w: dw, x: BufferSlice(x, offset: c.start * s.h * 4),
+                                       out: BufferSlice(out, offset: c.start * s.h * 4), tokens: c.count, state: state,
+                                       from: i % 3, to: (i + 1) % 3, eps: s.eps, scratch: scratch)
+                }
+            }
+            expectClose(out.floats(count: s.t * s.h), try s.act("\(a).attn_out"), atol: 1e-4, rtol: 1e-3,
+                        "\(a) deltanet \(chunking)")
+        }
+    }
+
+    @Test(arguments: [[40], [7, 9, 4], [13, 2]])
+    func indexedAttention(chunking: [Int]) throws {
+        let s = try Setup()
+        for l in s.arch.layers {
+            guard case .indexedAttention(let spec) = l.mixer else { continue }
+            let a = "layers.\(l.index)"
+            let aw = try IndexedAttentionWeights(weights: s.w, prefix: "model.layers.\(l.index).self_attn", spec: spec,
+                                                 hidden: s.h)
+            let cache = try IndexedAttentionCache(context: s.ctx, spec: spec, maxPositions: 64)
+            let scratch = try IndexedAttentionScratch(context: s.ctx, spec: spec, maxTokens: s.t, maxPositions: 64)
+            let x = try s.ctx.floatBuffer(try s.act("\(a).attn_in"))
+            let out = try s.ctx.floatBuffer(count: s.t * s.h)
+            for c in Self.chunks(chunking, total: s.t) {
+                let pos = try s.positions(c.start..<(c.start + c.count))
+                try s.run { enc in
+                    try s.ops.indexedAttention(enc, w: aw, x: BufferSlice(x, offset: c.start * s.h * 4),
+                                               out: BufferSlice(out, offset: c.start * s.h * 4), tokens: c.count,
+                                               start: c.start, positions: BufferSlice(pos), invFreq: s.invFreq,
+                                               ropeDim: s.arch.rope.dim, cache: cache, eps: s.eps, scratch: scratch)
+                }
+            }
+            expectClose(out.floats(count: s.t * s.h), try s.act("\(a).attn_out"), atol: 1e-4, rtol: 1e-3,
+                        "\(a) attention \(chunking)")
+        }
+    }
+
+    @Test func moe() throws {
+        let s = try Setup()
+        for l in s.arch.layers {
+            guard case .moe(let spec) = l.ffn else { continue }
+            let a = "layers.\(l.index)"
+            let mw = try MoEWeights(weights: s.w, layer: l.index, spec: spec, hidden: s.h)
+            let ffn = try MoEFFN(spec: spec, hidden: s.h)
+            ffn.expertKernels = .reference
+            let scratch = try MoEScratch(context: s.ctx, spec: spec, hidden: s.h, maxTokens: s.t)
+            let x = try s.ctx.floatBuffer(try s.act("\(a).ffn_in"))
+            let out = try s.ctx.floatBuffer(count: s.t * s.h)
+            try s.run { enc in
+                try ffn.encode(enc, ops: s.ops, weights: mw, x: BufferSlice(x), out: BufferSlice(out), tokens: s.t,
+                               scratch: scratch)
+            }
+            let (idx, wts) = scratch.routedExperts(tokens: s.t, topK: spec.topK)
+            #expect(idx.map(Int.init) == (try s.act("\(a).router.indices")).map(Int.init), "\(a) router indices")
+            expectClose(wts, try s.act("\(a).router.weights"), atol: 1e-6, rtol: 1e-5, "\(a) router weights")
+            expectClose(out.floats(count: s.t * s.h), try s.act("\(a).ffn_out"), atol: 1e-5, rtol: 1e-4, "\(a) ffn")
+        }
+    }
+
+    @Test(arguments: [[40], [7, 9, 4]])
+    func ngramEmbedding(chunking: [Int]) throws {
+        let s = try Setup()
+        let g = try #require(s.arch.ngram)
+        let p = "model.layers.\(g.layer).ple", a = "layers.\(g.layer)"
+        let table = try NGramTable(store: s.w.store, prefix: p, spec: g)
+        let nw = try NGramWeights(weights: s.w, prefix: p, spec: g, hidden: s.h, streams: s.n)
+        let scratch = try NGramScratch(context: s.ctx, spec: g, maxTokens: s.t, hidden: s.h, streams: s.n)
+        let stateRows = (g.convKernel - 1) * g.convDilation
+        let states = try (0..<2).map { _ in try s.ctx.floatBuffer(count: stateRows * s.n * s.h) }
+        let ids = s.ref.inputIDs.map(Int32.init)
+        let input = try s.act("\(a).input")
+        let streams = try s.ctx.floatBuffer(input)
+        var rows: [Float] = []
+        for (i, c) in Self.chunks(chunking, total: s.t).enumerated() {
+            let emb = scratch.embedding.contents().bindMemory(to: Float.self, capacity: c.count * g.embedDim)
+            ids.withUnsafeBufferPointer { hist in
+                for r in 0..<c.count { table.embed(history: hist.baseAddress!, pos: c.start + r, out: emb + r * g.embedDim) }
+            }
+            rows += scratch.embedding.floats(count: c.count * g.embedDim)
+            try s.run { enc in
+                try s.ops.ngramInject(enc, w: nw, spec: g, streams: BufferSlice(streams, offset: c.start * s.n * s.h * 4),
+                                      tokens: c.count, hidden: s.h, count: s.n, eps: s.eps,
+                                      convIn: BufferSlice(states[i % 2]), convOut: BufferSlice(states[(i + 1) % 2]),
+                                      scratch: scratch)
+            }
+        }
+        expectClose(rows, try s.act("\(a).ple.ngram"), atol: 0, rtol: 0, "n-gram rows")
+        expectClose(streams.floats(count: s.t * s.n * s.h), zip(input, try s.act("\(a).ple_out")).map(+),
+                    atol: 1e-5, rtol: 1e-4, "streams after n-gram injection \(chunking)")
+    }
+}

@@ -84,7 +84,7 @@ public final class MetalContext: @unchecked Sendable {
     }
 
     /// Kernel files the engine compiles (the drafted TensorOps files are not among them yet).
-    public static let engineKernelFiles = ["ops", "attention_ref", "attention_fast", "moe_ref", "moe_fast"]
+    public static let engineKernelFiles = ["ops", "attention_ref", "attention_fast", "moe_ref", "moe_fast", "qwen4_ref"]
 
     /// SHA-256 (hex) of everything that decides this context's arithmetic:
     /// the `numerics` settings, the engine's kernel sources, the GPU

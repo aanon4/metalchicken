@@ -68,6 +68,7 @@ extension Model {
     /// Profiles a decode step at `context` cached positions (single node).
     public func profileDecode(context ctxLen: Int = 32, reps: Int = 5, prefill: Int = 512) throws -> DecodeProfile {
         precondition(plan.worldSize == 1, "profile on a single-node model")
+        guard !isHybrid else { throw ConfigError.unsupported("profiling \(arch.modelType): only MLA models so far") }
         let ctx = context, h = arch.hiddenSize, v = arch.vocabSize
 
         func time(_ body: (MTLComputeCommandEncoder) throws -> Void) throws -> Double {
@@ -126,7 +127,7 @@ extension Model {
             let cache = try KVCache(context: ctx, spec: mla, numLayers: 1, maxPositions: ctxLen + n)
             let scratch = try MLAScratch(context: ctx, spec: mla, maxTokens: n, maxContext: ctxLen + n)
             let pos = try ctx.int32Buffer((0..<n).map { Int32(ctxLen + $0) })
-            let aw = attnLayer.attention
+            let aw: MLAWeights = attnLayer.attention
             let qBytes: Int
             switch aw.query {
             case .direct(let q): qBytes = q.byteCount

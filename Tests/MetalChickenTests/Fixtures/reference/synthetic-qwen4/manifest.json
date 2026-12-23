@@ -484,7 +484,7 @@
   "Activations are reshaped to [tokens, features] (batch 1); streams are [tokens, hc_count*hidden].",
   "layers.N.input/output are the hyper-connection streams; attn_in/ffn_in the mixed block inputs; attn_inject/ffn_inject the per-stream injection weights.",
   "router.indices/weights are sorted by expert index per token (softmax router, top-k renormalised).",
-  "indexer.indices: selected KV positions per token (-1 = none), in transformers' order.",
+  "indexer.indices: selected KV positions per token (-1 = none), in transformers' order; ties between groups go to the lowest index (deterministic selection).",
   "shared_out is before the sigmoid gate; shared_gate is the gate's logit."
  ]
 }

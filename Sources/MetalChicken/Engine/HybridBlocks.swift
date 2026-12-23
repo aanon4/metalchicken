@@ -1,0 +1,590 @@
+import Foundation
+import Metal
+
+// Blocks of Qwen3-Next / Qwen4-style models (hyper-connections, Gated
+// DeltaNet, indexed attention, n-gram embedding), encoded with the
+// reference kernels in Kernels/qwen4_ref.metal. Shapes come from the
+// architecture description; weight names follow transformers.
+
+/// Weight-name root: "model.language_model." (published multimodal
+/// checkpoints) or "model." (text-only).
+func weightRoot(_ w: ModelWeights) -> String {
+    w.contains("model.language_model.embed_tokens.weight") ? "model.language_model." : "model."
+}
+
+// MARK: - Kernel wrappers
+
+extension Ops {
+    static let hybridFile = "qwen4_ref"
+
+    struct NormRowsParams { var rows, dim, groups, inStride, outStride: UInt32; var eps, offset: Float }
+    struct HyperParams { var tokens, hidden, streams: UInt32 }
+    struct ConvParams { var tokens, channels, taps, dilation, stateRows: UInt32 }
+    struct DeltaParams { var tokens, kHeads, vHeads, kDim, vDim, convDim: UInt32 }
+    struct MulSigmoidParams { var rows, cols, xStride, gStride: UInt32 }
+    struct CompressParams { var firstGroup, groups, ratio, dim, ropeDim: UInt32; var eps, offset: Float }
+    struct ScoreParams { var tokens, heads, dim, ratio, groups, startPos: UInt32; var scale: Float }
+    struct SelectParams { var tokens, groups, budgetGroups, startPos, ratio: UInt32 }
+    struct QSAParams { var tokens, heads, kvHeads, headDim, startPos, ratio, hasIndexer, groups: UInt32; var scale: Float }
+    struct RopeParams {
+        var rows, heads, dim, inStride, inHeadStride, outStride, outHeadStride, interleaved: UInt32
+        var attnFactor: Float
+    }
+
+    func hybridPipeline(_ name: String) throws -> MTLComputePipelineState { try pipeline(name, file: Self.hybridFile) }
+
+    func grid(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ width: Int, _ height: Int = 1) {
+        let w = min(p.threadExecutionWidth, max(width, 1))
+        let h = max(1, min(p.maxTotalThreadsPerThreadgroup / w, height))
+        enc.dispatchThreads(MTLSize(width: max(width, 1), height: max(height, 1), depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+    }
+
+    func simdgroups(_ enc: MTLComputeCommandEncoder, _ width: Int, _ height: Int) {
+        enc.dispatchThreadgroups(MTLSize(width: width, height: height, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+    }
+
+    /// RMSNorm of `dim`-wide rows times (offset + w); the weight may hold
+    /// several dim-wide parts (row r uses part r % parts).
+    public func normRows(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
+                         rows: Int, dim: Int, eps: Float, offset: Float,
+                         inStride: Int? = nil, outStride: Int? = nil) throws {
+        precondition(w.elementCount % dim == 0, "norm weight is not a whole number of rows")
+        let p = try weightPipeline("norm_rows", w, file: Self.hybridFile)
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); enc.setBuffer(w.buffer, offset: w.offset, index: 1); bind(enc, out, 2)
+        set(enc, NormRowsParams(rows: UInt32(rows), dim: UInt32(dim), groups: UInt32(w.elementCount / dim),
+                                inStride: UInt32(inStride ?? dim), outStride: UInt32(outStride ?? dim),
+                                eps: eps, offset: offset), index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    public func scaleSiLU(_ enc: MTLComputeCommandEncoder, x: BufferSlice, scale: Float, count: Int) throws {
+        let p = try hybridPipeline("scale_silu")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); set(enc, scale, index: 1); set(enc, UInt32(count), index: 2)
+        grid(enc, p, count)
+    }
+
+    /// x[r, c] *= sigmoid(g[r, c]).
+    public func mulSigmoid(_ enc: MTLComputeCommandEncoder, x: BufferSlice, gate: BufferSlice, rows: Int, cols: Int,
+                           xStride: Int? = nil, gateStride: Int? = nil) throws {
+        let p = try hybridPipeline("mul_sigmoid")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); bind(enc, gate, 1)
+        set(enc, MulSigmoidParams(rows: UInt32(rows), cols: UInt32(cols), xStride: UInt32(xStride ?? cols),
+                                  gStride: UInt32(gateStride ?? cols)), index: 2)
+        grid(enc, p, cols, rows)
+    }
+
+    /// x += a + b.
+    public func addSum(_ enc: MTLComputeCommandEncoder, x: BufferSlice, _ a: BufferSlice, _ b: BufferSlice, count: Int) throws {
+        let p = try hybridPipeline("add_sum")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); bind(enc, a, 1); bind(enc, b, 2); set(enc, UInt32(count), index: 3)
+        grid(enc, p, count)
+    }
+
+    func hyperParams(_ tokens: Int, _ hidden: Int, _ streams: Int) -> HyperParams {
+        HyperParams(tokens: UInt32(tokens), hidden: UInt32(hidden), streams: UInt32(streams))
+    }
+
+    /// Copies x [tokens, hidden] into every stream of [tokens, streams * hidden].
+    public func hyperExpand(_ enc: MTLComputeCommandEncoder, x: BufferSlice, streams: BufferSlice, tokens: Int,
+                            hidden: Int, count: Int) throws {
+        let p = try hybridPipeline("hc_expand")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); bind(enc, streams, 1); set(enc, hyperParams(tokens, hidden, count), index: 2)
+        grid(enc, p, count * hidden, tokens)
+    }
+
+    /// Rotates the first `dim` dims of each head (half-split) in place or into `out`.
+    public func ropeHalf(_ enc: MTLComputeCommandEncoder, x: BufferSlice, out: BufferSlice? = nil, positions: BufferSlice,
+                         invFreq: MTLBuffer, rows: Int, heads: Int, headStride: Int, dim: Int, rowStride: Int) throws {
+        let p = try pipeline("rope", file: "attention_ref")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); bind(enc, out ?? x, 1); bind(enc, positions, 2); enc.setBuffer(invFreq, offset: 0, index: 3)
+        set(enc, RopeParams(rows: UInt32(rows), heads: UInt32(heads), dim: UInt32(dim), inStride: UInt32(rowStride),
+                            inHeadStride: UInt32(headStride), outStride: UInt32(rowStride),
+                            outHeadStride: UInt32(headStride), interleaved: 0, attnFactor: 1), index: 4)
+        let tw = min(p.threadExecutionWidth, max(dim / 2, 1))
+        enc.dispatchThreads(MTLSize(width: dim / 2, height: heads, depth: rows),
+                            threadsPerThreadgroup: MTLSize(width: tw, height: 1, depth: 1))
+    }
+
+    /// Causal depthwise conv + SiLU over `tokens` rows with `state` holding
+    /// the previous (kernel - 1) * dilation inputs; writes the next state.
+    public func causalConv(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
+                           stateIn: BufferSlice, stateOut: BufferSlice, tokens: Int, channels: Int, kernel: Int,
+                           dilation: Int) throws {
+        let cp = ConvParams(tokens: UInt32(tokens), channels: UInt32(channels), taps: UInt32(kernel),
+                            dilation: UInt32(dilation), stateRows: UInt32((kernel - 1) * dilation))
+        let p = try weightPipeline("causal_conv_silu", w, file: Self.hybridFile)
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); bind(enc, stateIn, 1); enc.setBuffer(w.buffer, offset: w.offset, index: 2); bind(enc, out, 3)
+        set(enc, cp, index: 4)
+        grid(enc, p, channels, tokens)
+        let pu = try hybridPipeline("conv_state_update")
+        enc.setComputePipelineState(pu)
+        bind(enc, x, 0); bind(enc, stateIn, 1); bind(enc, stateOut, 2); set(enc, cp, index: 3)
+        grid(enc, pu, channels, (kernel - 1) * dilation)
+    }
+}
+
+// MARK: - Hyper-connections
+
+public struct HyperWeights: Sendable {
+    public let norm: GPUTensor      // [streams * hidden]
+    public let down: GPUTensor      // [rank, streams * hidden]
+    public let up: GPUTensor        // [streams * hidden, rank]
+    public let inject: GPUTensor?   // [streams, streams * hidden]
+
+    init(weights w: ModelWeights, prefix p: String, hidden: Int, streams: Int, rank: Int, inject: Bool) throws {
+        let width = streams * hidden
+        norm = try w.tensor("\(p).hc_norm.weight", shape: [width])
+        down = try w.tensor("\(p).input_mix_weight_down.weight", shape: [rank, width])
+        up = try w.tensor("\(p).input_mix_weight_up.weight", shape: [width, rank])
+        self.inject = inject ? try w.tensor("\(p).block_inject_weight.weight", shape: [streams, width]) : nil
+    }
+}
+
+/// Scratch for hyper-connection reads of up to `maxTokens` rows.
+final class HyperScratch: @unchecked Sendable {
+    let xn, up, down, inject: MTLBuffer
+    init(context: MetalContext, maxTokens t: Int, hidden: Int, streams: Int, rank: Int) throws {
+        xn = try context.floatBuffer(count: t * streams * hidden)
+        up = try context.floatBuffer(count: t * streams * hidden)
+        down = try context.floatBuffer(count: t * rank)
+        inject = try context.floatBuffer(count: t * streams)
+    }
+}
+
+extension Ops {
+    /// Block input from the streams: mixed [tokens, hidden]; with injection
+    /// weights, their logits go to `s.inject` [tokens, streams].
+    func hyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice,
+                   tokens: Int, hidden: Int, count n: Int, eps: Float, scratch s: HyperScratch) throws {
+        try normRows(enc, x: x, weight: w.norm, out: BufferSlice(s.xn), rows: tokens * n, dim: hidden, eps: eps, offset: 1)
+        try linear(enc, x: BufferSlice(s.xn), weight: w.down, out: BufferSlice(s.down), rows: tokens)
+        try scaleSiLU(enc, x: BufferSlice(s.down), scale: 1 / Float(n), count: tokens * w.down.shape[0])
+        try linear(enc, x: BufferSlice(s.down), weight: w.up, out: BufferSlice(s.up), rows: tokens)
+        let p = try hybridPipeline("hc_mix")
+        enc.setComputePipelineState(p)
+        bind(enc, BufferSlice(s.xn), 0); bind(enc, BufferSlice(s.up), 1); bind(enc, mixed, 2)
+        set(enc, hyperParams(tokens, hidden, n), index: 3)
+        grid(enc, p, hidden, tokens)
+        if let inj = w.inject {
+            try linear(enc, x: BufferSlice(s.xn), weight: inj, out: BufferSlice(s.inject), rows: tokens)
+        }
+    }
+
+    /// streams += y * 2 sigmoid(inject / streams), per stream.
+    func hyperWrite(_ enc: MTLComputeCommandEncoder, streams x: BufferSlice, y: BufferSlice, tokens: Int, hidden: Int,
+                    count n: Int, scratch s: HyperScratch) throws {
+        let p = try hybridPipeline("hc_write")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); bind(enc, y, 1); bind(enc, BufferSlice(s.inject), 2)
+        set(enc, hyperParams(tokens, hidden, n), index: 3)
+        grid(enc, p, n * hidden, tokens)
+    }
+}
+
+// MARK: - Gated DeltaNet
+
+public struct DeltaNetWeights: Sendable {
+    public let spec: GatedDeltaNetSpec
+    public let qkv, z, b, a: GPUTensor
+    public let conv: GPUTensor          // [convDim, 1, kernel]
+    public let aLog, dtBias: GPUTensor  // [vHeads]
+    public let norm: GPUTensor          // [vDim per head]
+    public let out: GPUTensor           // [hidden, valueDim]
+
+    init(weights w: ModelWeights, prefix p: String, spec d: GatedDeltaNetSpec, hidden: Int) throws {
+        spec = d
+        qkv = try w.tensor("\(p).in_proj_qkv.weight", shape: [d.convDim, hidden])
+        z = try w.tensor("\(p).in_proj_z.weight", shape: [d.valueDim, hidden])
+        b = try w.tensor("\(p).in_proj_b.weight", shape: [d.numValueHeads, hidden])
+        a = try w.tensor("\(p).in_proj_a.weight", shape: [d.numValueHeads, hidden])
+        conv = try w.tensor("\(p).conv1d.weight", shape: [d.convDim, 1, d.convKernel])
+        aLog = try w.tensor("\(p).A_log", shape: [d.numValueHeads])
+        dtBias = try w.tensor("\(p).dt_bias", shape: [d.numValueHeads])
+        norm = try w.tensor("\(p).norm.weight", shape: [d.valueHeadDim])
+        out = try w.tensor("\(p).out_proj.weight", shape: [hidden, d.valueDim])
+        guard aLog.dtype == dtBias.dtype else { throw ConfigError.unsupported("\(p): A_log and dt_bias dtypes differ") }
+    }
+}
+
+final class DeltaNetScratch: @unchecked Sendable {
+    let qkv, conv, z, a, b, beta, decay, qn, kn, core, normed: MTLBuffer
+    init(context c: MetalContext, spec d: GatedDeltaNetSpec, maxTokens t: Int) throws {
+        qkv = try c.floatBuffer(count: t * d.convDim)
+        conv = try c.floatBuffer(count: t * d.convDim)
+        z = try c.floatBuffer(count: t * d.valueDim)
+        a = try c.floatBuffer(count: t * d.numValueHeads)
+        b = try c.floatBuffer(count: t * d.numValueHeads)
+        beta = try c.floatBuffer(count: t * d.numValueHeads)
+        decay = try c.floatBuffer(count: t * d.numValueHeads)
+        qn = try c.floatBuffer(count: t * d.keyDim)
+        kn = try c.floatBuffer(count: t * d.keyDim)
+        core = try c.floatBuffer(count: t * d.valueDim)
+        normed = try c.floatBuffer(count: t * d.valueDim)
+    }
+}
+
+/// Per-sequence DeltaNet state of one layer: the recurrent state and the
+/// convolution history, one copy per state slot (a step reads slot k and
+/// writes slot k + 1, so steps queued past a stop can be dropped).
+final class DeltaNetState: @unchecked Sendable {
+    let recurrent: [MTLBuffer]   // [vHeads, kDim, vDim]
+    let conv: [MTLBuffer]        // [kernel - 1, convDim]
+    init(context c: MetalContext, spec d: GatedDeltaNetSpec, slots: Int) throws {
+        recurrent = try (0..<slots).map { _ in try c.floatBuffer(count: d.numValueHeads * d.keyHeadDim * d.valueHeadDim) }
+        conv = try (0..<slots).map { _ in try c.floatBuffer(count: (d.convKernel - 1) * d.convDim) }
+    }
+    func clear(slot: Int) {
+        memset(recurrent[slot].contents(), 0, recurrent[slot].length)
+        memset(conv[slot].contents(), 0, conv[slot].length)
+    }
+}
+
+extension Ops {
+    /// Gated DeltaNet on x [tokens, hidden] -> out [tokens, hidden], reading
+    /// state slot `from` and writing slot `to`.
+    func deltaNet(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, x: BufferSlice, out: BufferSlice, tokens n: Int,
+                  state: DeltaNetState, from: Int, to: Int, eps: Float, scratch s: DeltaNetScratch) throws {
+        let d = w.spec
+        try linear(enc, x: x, weight: w.qkv, out: BufferSlice(s.qkv), rows: n)
+        try linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n)
+        try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n)
+        try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n)
+        try causalConv(enc, x: BufferSlice(s.qkv), weight: w.conv, out: BufferSlice(s.conv),
+                       stateIn: BufferSlice(state.conv[from]), stateOut: BufferSlice(state.conv[to]),
+                       tokens: n, channels: d.convDim, kernel: d.convKernel, dilation: 1)
+        let dp = DeltaParams(tokens: UInt32(n), kHeads: UInt32(d.numKeyHeads), vHeads: UInt32(d.numValueHeads),
+                             kDim: UInt32(d.keyHeadDim), vDim: UInt32(d.valueHeadDim), convDim: UInt32(d.convDim))
+        let pg = try weightPipeline("deltanet_gates", w.aLog, file: Self.hybridFile)
+        enc.setComputePipelineState(pg)
+        bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
+        enc.setBuffer(w.aLog.buffer, offset: w.aLog.offset, index: 2)
+        enc.setBuffer(w.dtBias.buffer, offset: w.dtBias.offset, index: 3)
+        bind(enc, BufferSlice(s.beta), 4); bind(enc, BufferSlice(s.decay), 5); set(enc, dp, index: 6)
+        grid(enc, pg, d.numValueHeads, n)
+        let pn = try hybridPipeline("deltanet_qk_norm")
+        enc.setComputePipelineState(pn)
+        bind(enc, BufferSlice(s.conv), 0); bind(enc, BufferSlice(s.qn), 1); bind(enc, BufferSlice(s.kn), 2)
+        set(enc, dp, index: 3)
+        simdgroups(enc, d.numKeyHeads, n)
+        let pr = try hybridPipeline("deltanet_recurrent")
+        enc.setComputePipelineState(pr)
+        for (i, b) in [s.qn, s.kn, s.conv, s.beta, s.decay, state.recurrent[from], state.recurrent[to], s.core].enumerated() {
+            bind(enc, BufferSlice(b), i)
+        }
+        set(enc, dp, index: 8)
+        grid(enc, pr, d.valueHeadDim, d.numValueHeads)
+        try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
+                     rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0)
+        try mulSigmoid(enc, x: BufferSlice(s.normed), gate: BufferSlice(s.z), rows: n, cols: d.valueDim)
+        try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
+    }
+}
+
+// MARK: - Indexed attention
+
+public struct IndexedAttentionWeights: Sendable {
+    public let spec: IndexedAttentionSpec
+    public let q, k, v, o: GPUTensor
+    public let qNorm, kNorm: GPUTensor
+    /// Indexer: query rows and key row of index_qk_proj, and their norms.
+    public let indexQ, indexK, indexQNorm, indexKNorm: GPUTensor?
+
+    init(weights w: ModelWeights, prefix p: String, spec a: IndexedAttentionSpec, hidden: Int) throws {
+        spec = a
+        let hd = a.headDim
+        q = try w.tensor("\(p).q_proj.weight", shape: [a.numHeads * hd * (a.outputGate ? 2 : 1), hidden])
+        k = try w.tensor("\(p).k_proj.weight", shape: [a.numKVHeads * hd, hidden])
+        v = try w.tensor("\(p).v_proj.weight", shape: [a.numKVHeads * hd, hidden])
+        o = try w.tensor("\(p).o_proj.weight", shape: [hidden, a.numHeads * hd])
+        qNorm = try w.tensor("\(p).q_norm.weight", shape: [hd])
+        kNorm = try w.tensor("\(p).k_norm.weight", shape: [hd])
+        if let ix = a.indexer {
+            let qk = try w.tensor("\(p).indexer.index_qk_proj.weight", shape: [(ix.numHeads + 1) * ix.headDim, hidden])
+            indexQ = qk.rows(0..<(ix.numHeads * ix.headDim))
+            indexK = qk.rows((ix.numHeads * ix.headDim)..<((ix.numHeads + 1) * ix.headDim))
+            indexQNorm = try w.tensor("\(p).indexer.q_layernorm.weight", shape: [ix.headDim])
+            indexKNorm = try w.tensor("\(p).indexer.k_layernorm.weight", shape: [ix.headDim])
+        } else {
+            indexQ = nil; indexK = nil; indexQNorm = nil; indexKNorm = nil
+        }
+    }
+}
+
+/// Positional caches of one attention layer: keys (normed, roped), values,
+/// raw indexer keys and compressed indexer keys. Rows past the sequence are
+/// rewritten when those positions are fed again, so no slots are needed.
+final class IndexedAttentionCache: @unchecked Sendable {
+    let keys, values: MTLBuffer          // [maxPositions, kvHeads * headDim]
+    let rawIndexKeys, indexKeys: MTLBuffer?   // [maxPositions, d], [maxGroups, d]
+    let maxGroups: Int
+    init(context c: MetalContext, spec a: IndexedAttentionSpec, maxPositions: Int) throws {
+        keys = try c.floatBuffer(count: maxPositions * a.numKVHeads * a.headDim)
+        values = try c.floatBuffer(count: maxPositions * a.numKVHeads * a.headDim)
+        if let ix = a.indexer {
+            maxGroups = maxPositions / ix.compressRatio
+            rawIndexKeys = try c.floatBuffer(count: maxPositions * ix.headDim)
+            indexKeys = try c.floatBuffer(count: max(maxGroups, 1) * ix.headDim)
+        } else {
+            maxGroups = 0; rawIndexKeys = nil; indexKeys = nil
+        }
+    }
+}
+
+final class IndexedAttentionScratch: @unchecked Sendable {
+    let qg, q, out: MTLBuffer
+    let indexQRaw, indexQ, scores: MTLBuffer?
+    let selected: MTLBuffer?
+    let maxGroups: Int
+    init(context c: MetalContext, spec a: IndexedAttentionSpec, maxTokens t: Int, maxPositions: Int) throws {
+        qg = try c.floatBuffer(count: t * a.numHeads * a.headDim * 2)
+        q = try c.floatBuffer(count: t * a.numHeads * a.headDim)
+        out = try c.floatBuffer(count: t * a.numHeads * a.headDim)
+        if let ix = a.indexer {
+            maxGroups = max(maxPositions / ix.compressRatio, 1)
+            indexQRaw = try c.floatBuffer(count: t * ix.numHeads * ix.headDim)
+            indexQ = try c.floatBuffer(count: t * ix.numHeads * ix.headDim)
+            scores = try c.floatBuffer(count: t * maxGroups)
+            guard let sel = c.device.makeBuffer(length: t * maxGroups, options: .storageModeShared) else {
+                throw EngineError.bufferCreationFailed("indexer selection")
+            }
+            selected = sel
+        } else {
+            maxGroups = 0; indexQRaw = nil; indexQ = nil; scores = nil; selected = nil
+        }
+    }
+}
+
+extension Ops {
+    /// Indexed attention for `tokens` consecutive positions from `start`:
+    /// writes this chunk's keys/values (and indexer keys) into the cache.
+    func indexedAttention(_ enc: MTLComputeCommandEncoder, w: IndexedAttentionWeights, x: BufferSlice,
+                          out: BufferSlice, tokens n: Int, start: Int, positions: BufferSlice, invFreq: MTLBuffer,
+                          ropeDim: Int, cache c: IndexedAttentionCache, eps: Float,
+                          scratch s: IndexedAttentionScratch) throws {
+        let a = w.spec, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
+        let row = kvh * hd
+        try linear(enc, x: x, weight: w.q, out: BufferSlice(s.qg), rows: n)
+        try normRows(enc, x: BufferSlice(s.qg), weight: w.qNorm, out: BufferSlice(s.q), rows: n * heads, dim: hd,
+                     eps: eps, offset: 1, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
+        try ropeHalf(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
+                     headStride: hd, dim: ropeDim, rowStride: heads * hd)
+        let kSlot = BufferSlice(c.keys, offset: start * row * 4)
+        try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
+        try normRows(enc, x: BufferSlice(s.out), weight: w.kNorm, out: kSlot, rows: n * kvh, dim: hd, eps: eps, offset: 1)
+        try ropeHalf(enc, x: kSlot, positions: positions, invFreq: invFreq, rows: n, heads: kvh, headStride: hd,
+                     dim: ropeDim, rowStride: row)
+        try linear(enc, x: x, weight: w.v, out: BufferSlice(c.values, offset: start * row * 4), rows: n)
+
+        var hasIndexer = false, ratio = 1, groups = 0
+        if let ix = a.indexer, let iq = w.indexQ, let ik = w.indexK, let iqn = w.indexQNorm, let ikn = w.indexKNorm,
+           let raw = c.rawIndexKeys, let keys = c.indexKeys, let qRaw = s.indexQRaw, let qn = s.indexQ,
+           let scores = s.scores, let sel = s.selected {
+            hasIndexer = true
+            ratio = ix.compressRatio
+            let d = ix.headDim
+            groups = (start + n) / ratio
+            try linear(enc, x: x, weight: iq, out: BufferSlice(qRaw), rows: n)
+            try normRows(enc, x: BufferSlice(qRaw), weight: iqn, out: BufferSlice(qn), rows: n * ix.numHeads, dim: d,
+                         eps: eps, offset: 1)
+            try ropeHalf(enc, x: BufferSlice(qn), positions: positions, invFreq: invFreq, rows: n, heads: ix.numHeads,
+                         headStride: d, dim: ropeDim, rowStride: ix.numHeads * d)
+            try linear(enc, x: x, weight: ik, out: BufferSlice(raw, offset: start * d * 4), rows: n)
+            // Groups completed by this chunk.
+            let first = start / ratio
+            if groups > first {
+                let pc = try weightPipeline("qsa_compress", ikn, file: Self.hybridFile)
+                enc.setComputePipelineState(pc)
+                bind(enc, BufferSlice(raw), 0); enc.setBuffer(ikn.buffer, offset: ikn.offset, index: 1)
+                enc.setBuffer(invFreq, offset: 0, index: 2); bind(enc, BufferSlice(keys), 3)
+                set(enc, CompressParams(firstGroup: UInt32(first), groups: UInt32(groups - first), ratio: UInt32(ratio),
+                                        dim: UInt32(d), ropeDim: UInt32(ropeDim), eps: eps, offset: 1), index: 4)
+                enc.dispatchThreadgroups(MTLSize(width: groups - first, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+            if groups > 0 {
+                precondition(groups <= s.maxGroups, "indexer scratch too small")
+                let ps = try hybridPipeline("qsa_scores")
+                enc.setComputePipelineState(ps)
+                bind(enc, BufferSlice(qn), 0); bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(scores), 2)
+                set(enc, ScoreParams(tokens: UInt32(n), heads: UInt32(ix.numHeads), dim: UInt32(d), ratio: UInt32(ratio),
+                                     groups: UInt32(groups), startPos: UInt32(start),
+                                     scale: 1 / Float(d).squareRoot()), index: 3)
+                simdgroups(enc, groups, n)
+                let psel = try hybridPipeline("qsa_select")
+                enc.setComputePipelineState(psel)
+                bind(enc, BufferSlice(scores), 0); bind(enc, BufferSlice(sel), 1)
+                set(enc, SelectParams(tokens: UInt32(n), groups: UInt32(groups), budgetGroups: UInt32(ix.budget / ratio),
+                                      startPos: UInt32(start), ratio: UInt32(ratio)), index: 2)
+                grid(enc, psel, groups, n)
+            }
+        }
+        let pa = try hybridPipeline("qsa_attention")
+        enc.setComputePipelineState(pa)
+        bind(enc, BufferSlice(s.q), 0); bind(enc, BufferSlice(c.keys), 1); bind(enc, BufferSlice(c.values), 2)
+        bind(enc, BufferSlice(s.selected ?? s.q), 3); bind(enc, BufferSlice(s.out), 4)
+        set(enc, QSAParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
+                           startPos: UInt32(start), ratio: UInt32(ratio), hasIndexer: hasIndexer && groups > 0 ? 1 : 0,
+                           groups: UInt32(max(groups, 1)), scale: a.softmaxScale), index: 5)
+        simdgroups(enc, heads, n)
+        if a.outputGate {
+            try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg, offset: hd * 4), rows: n * heads, cols: hd,
+                           xStride: hd, gateStride: 2 * hd)
+        }
+        try linear(enc, x: BufferSlice(s.out), weight: w.o, out: out, rows: n)
+    }
+}
+
+// MARK: - N-gram embedding
+
+/// The hashed n-gram table, read on the CPU (it is far too large to make
+/// resident for the GPU): BF16 or F32 `shard_K` tensors concatenated in K
+/// order, or int8 rows with one scale each (`table_int8` shards written by
+/// the converter).
+public final class NGramTable: @unchecked Sendable {
+    public let spec: NGramSpec
+    let multipliers, sizes, offsets: [Int64]
+    struct Shard { let firstRow: Int; let rows: Int; let base: UnsafeRawPointer; let dtype: DType }
+    let shards: [Shard]
+    public let totalRows: Int
+
+    init(store: WeightStore, prefix p: String, spec g: NGramSpec) throws {
+        spec = g
+        func ints(_ name: String) throws -> [Int64] {
+            let info = try store.info(name)
+            guard info.dtype == .i64 else { throw EngineError.unsupportedDType(name, info.dtype) }
+            return try store.bytes(name).bindMemory(to: Int64.self).map { $0 }
+        }
+        let e = "\(p).ple_embedding"
+        multipliers = try ints("\(e).layer_multipliers")
+        sizes = try ints("\(e).ngram_heads_vocab_sizes")
+        offsets = try ints("\(e).ngram_heads_offsets")
+        guard multipliers.count == g.ngramSize, sizes.count == g.heads, offsets.count == g.heads else {
+            throw ConfigError.badField("n-gram hash parameters")
+        }
+        var shards: [Shard] = []
+        var row = 0
+        for k in 0..<g.tableShards {
+            let name = "\(e).ngram_embedding.shard_\(k).weight"
+            let info = try store.info(name)
+            guard info.shape.count == 2, info.shape[1] == g.headDim else {
+                throw EngineError.shapeMismatch(name, expected: [-1, g.headDim], actual: info.shape)
+            }
+            guard info.dtype == .bf16 || info.dtype == .f32 else { throw EngineError.unsupportedDType(name, info.dtype) }
+            shards.append(Shard(firstRow: row, rows: info.shape[0], base: try store.bytes(name).baseAddress!, dtype: info.dtype))
+            row += info.shape[0]
+        }
+        self.shards = shards
+        totalRows = row
+        guard let last = offsets.last, let size = sizes.last, Int(last + size) <= totalRows else {
+            throw ConfigError.badField("n-gram table smaller than its hash range")
+        }
+    }
+
+    /// Table rows for the token at `pos` of `history` (tokens by position).
+    func rows(history: UnsafePointer<Int32>, pos: Int) -> [Int] {
+        let reset = Int64(spec.resetTokenID)
+        func shifted(_ s: Int) -> Int64 {
+            if s == 0 { return Int64(history[pos]) }
+            if pos - s < 0 { return reset }
+            for q in (pos - s)..<pos where Int64(history[q]) == reset { return reset }
+            return Int64(history[pos - s])
+        }
+        var out: [Int] = []
+        out.reserveCapacity(spec.heads)
+        for n in 2...spec.ngramSize {
+            var mixed = shifted(0) &* multipliers[0]
+            for q in 1..<n { mixed ^= shifted(q) &* multipliers[q] }
+            for h in 0..<spec.headsPerNgram {
+                let head = (n - 2) * spec.headsPerNgram + h
+                var r = mixed % sizes[head]
+                if r < 0 { r += sizes[head] }
+                out.append(Int(r + offsets[head]))
+            }
+        }
+        return out
+    }
+
+    /// Writes the [embedDim] embedding of the token at `pos` to `out`.
+    func embed(history: UnsafePointer<Int32>, pos: Int, out: UnsafeMutablePointer<Float>) {
+        let hd = spec.headDim
+        for (h, r) in rows(history: history, pos: pos).enumerated() {
+            // Shards are few: a linear scan from the end is fine.
+            guard let sh = shards.last(where: { $0.firstRow <= r }) else { continue }
+            let local = r - sh.firstRow
+            let dst = out + h * hd
+            switch sh.dtype {
+            case .bf16:
+                let src = sh.base.assumingMemoryBound(to: UInt16.self) + local * hd
+                for i in 0..<hd { dst[i] = Float(bitPattern: UInt32(src[i]) << 16) }
+            default:
+                let src = sh.base.assumingMemoryBound(to: Float.self) + local * hd
+                for i in 0..<hd { dst[i] = src[i] }
+            }
+        }
+    }
+}
+
+public struct NGramWeights: Sendable {
+    public let keyProj, valueProj: GPUTensor
+    public let normKey, normQuery, normConv: GPUTensor
+    public let conv: GPUTensor   // [streams * hidden, 1, kernel]
+
+    init(weights w: ModelWeights, prefix p: String, spec g: NGramSpec, hidden: Int, streams: Int) throws {
+        let width = streams * hidden
+        keyProj = try w.tensor("\(p).key_proj.weight", shape: [width, g.embedDim])
+        valueProj = try w.tensor("\(p).value_proj.weight", shape: [hidden, g.embedDim])
+        normKey = try w.tensor("\(p).norm_key.weight", shape: [width])
+        normQuery = try w.tensor("\(p).norm_query.weight", shape: [width])
+        normConv = try w.tensor("\(p).norm_conv.weight", shape: [width])
+        conv = try w.tensor("\(p).conv1d.weight", shape: [width, 1, g.convKernel])
+    }
+}
+
+final class NGramScratch: @unchecked Sendable {
+    let embedding: MTLBuffer   // [maxTokens, embedDim], written by the CPU
+    let key, query, value, gated, gatedNormed, conv: MTLBuffer
+    init(context c: MetalContext, spec g: NGramSpec, maxTokens t: Int, hidden: Int, streams: Int) throws {
+        embedding = try c.floatBuffer(count: t * g.embedDim)
+        key = try c.floatBuffer(count: t * streams * hidden)
+        query = try c.floatBuffer(count: t * streams * hidden)
+        value = try c.floatBuffer(count: t * hidden)
+        gated = try c.floatBuffer(count: t * streams * hidden)
+        gatedNormed = try c.floatBuffer(count: t * streams * hidden)
+        conv = try c.floatBuffer(count: t * streams * hidden)
+    }
+}
+
+extension Ops {
+    /// streams += n-gram injection, from the CPU-written embedding rows.
+    func ngramInject(_ enc: MTLComputeCommandEncoder, w: NGramWeights, spec g: NGramSpec, streams x: BufferSlice,
+                     tokens n: Int, hidden: Int, count: Int, eps: Float, convIn: BufferSlice, convOut: BufferSlice,
+                     scratch s: NGramScratch) throws {
+        let width = count * hidden
+        try linear(enc, x: BufferSlice(s.embedding), weight: w.keyProj, out: BufferSlice(s.gated), rows: n)
+        try normRows(enc, x: BufferSlice(s.gated), weight: w.normKey, out: BufferSlice(s.key), rows: n * count,
+                     dim: hidden, eps: eps, offset: 1)
+        try linear(enc, x: BufferSlice(s.embedding), weight: w.valueProj, out: BufferSlice(s.value), rows: n)
+        try normRows(enc, x: x, weight: w.normQuery, out: BufferSlice(s.query), rows: n * count, dim: hidden,
+                     eps: eps, offset: 1)
+        let p = try hybridPipeline("ple_gate")
+        enc.setComputePipelineState(p)
+        bind(enc, BufferSlice(s.key), 0); bind(enc, BufferSlice(s.query), 1); bind(enc, BufferSlice(s.value), 2)
+        bind(enc, BufferSlice(s.gated), 3); set(enc, hyperParams(n, hidden, count), index: 4)
+        simdgroups(enc, count, n)
+        try normRows(enc, x: BufferSlice(s.gated), weight: w.normConv, out: BufferSlice(s.gatedNormed), rows: n * count,
+                     dim: hidden, eps: eps, offset: 1)
+        try causalConv(enc, x: BufferSlice(s.gatedNormed), weight: w.conv, out: BufferSlice(s.conv), stateIn: convIn,
+                       stateOut: convOut, tokens: n, channels: width, kernel: g.convKernel, dilation: g.convDilation)
+        try addSum(enc, x: x, BufferSlice(s.gated), BufferSlice(s.conv), count: n * width)
+    }
+}

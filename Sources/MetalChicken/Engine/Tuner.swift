@@ -29,6 +29,10 @@ public struct Tuner {
     }
 
     public func run() throws -> Result {
+        let arch = try ModelArchitecture.load(contentsOf: directory.appendingPathComponent("config.json"))
+        guard arch.isDeepseekShaped else {
+            throw ConfigError.unsupported("tuning \(arch.modelType): only MLA models are tuned so far")
+        }
         var t = start
         var report: [String] = []
         try tuneExpertTiles(&t, &report)
@@ -115,14 +119,14 @@ public struct Tuner {
     /// the summed time relative to the best shape at each context.
     func tuneAttentionShapes(_ t: inout KernelTuning, _ report: inout [String]) throws {
         let model = try load(t)
-        let ctx = model.context, m = model.mla, h = model.arch.hiddenSize
+        let ctx = model.context, m = model.mla!, h = model.arch.hiddenSize
         guard m.numHeads % 8 == 0 else {
             report.append("attention shape: heads \(m.numHeads) not a multiple of 8 (no head-batched kernel), kept")
             return
         }
         let maxThreads = ctx.info.maxThreadsPerThreadgroup / 32 * 32
         let threads = [256, 512, 1024].filter { $0 <= maxThreads }
-        let attn = model.attention, w = model.layers[min(1, model.layers.count - 1)].attention
+        let attn = model.attention!, w = model.layers[min(1, model.layers.count - 1)].attention!
         let contexts = contexts.filter { $0 + 1 <= model.arch.maxPositionEmbeddings }
         let x = try ctx.floatBuffer((0..<h).map { Float(($0 * 31) % 17) * 0.1 - 0.8 })
         let out = try ctx.floatBuffer(count: h)
@@ -193,7 +197,7 @@ public struct Tuner {
     /// Tokens per head-batched threadgroup in a 512-token prefill chunk.
     func tuneTokensPerGroup(_ t: inout KernelTuning, _ report: inout [String]) throws {
         let model = try load(t)
-        let ctx = model.context, m = model.mla, h = model.arch.hiddenSize
+        let ctx = model.context, m = model.mla!, h = model.arch.hiddenSize
         let maxPer = max(1, MLAAttention.headBatchedMaxRows / m.numHeads)
         guard m.numHeads % 8 == 0, maxPer > 1 else {
             report.append("attention tokens per group: one fits (heads \(m.numHeads)), kept")
@@ -205,7 +209,7 @@ public struct Tuner {
         let pos = try ctx.int32Buffer((0..<tokens).map(Int32.init))
         let x = try ctx.floatBuffer((0..<(tokens * h)).map { Float(($0 * 31) % 17) * 0.1 - 0.8 })
         let out = try ctx.floatBuffer(count: tokens * h)
-        let w = model.layers[min(1, model.layers.count - 1)].attention
+        let w = model.layers[min(1, model.layers.count - 1)].attention!
         var times: [(Int, Double)] = []
         for per in [1, 2, 4, 8, 16, 32, 64] where per <= maxPer {
             model.attention.attentionTokensPerGroup = per

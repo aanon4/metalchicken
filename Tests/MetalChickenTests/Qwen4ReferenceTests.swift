@@ -21,10 +21,10 @@ import Testing
         var t: Int { ref.inputIDs.count }
         var eps: Float { arch.rmsNormEps }
 
-        init() throws {
+        init(fixture: String = Qwen4ReferenceTests.name) throws {
             arch = try ModelArchitecture.load(contentsOf: Qwen4ReferenceTests.weights.appendingPathComponent("config.json"))
             w = try WeightStore(directory: Qwen4ReferenceTests.weights)
-            ref = try ReferenceFixture(Qwen4ReferenceTests.name)
+            ref = try ReferenceFixture(fixture)
         }
         func f(_ name: String) throws -> [Float] { try w.floats(name) }
         func act(_ name: String) throws -> [Float] { try ref.activation(name).values }
@@ -403,8 +403,10 @@ import Testing
         for size in sizes { repeat { prime += 1 } while !isPrime(prime); #expect(size == prime) }
     }
 
-    @Test func layerByLayer() throws {
-        let s = try Setup()
+    @Test func layerByLayer() throws { try layerByLayer(fixture: Self.name) }
+
+    func layerByLayer(fixture: String) throws {
+        let s = try Setup(fixture: fixture)
         let h = s.h, n = s.n, ids = s.ref.inputIDs
         let embed = try s.f("model.embed_tokens.weight")
         let e = ids.flatMap { embed[($0 * h)..<($0 * h + h)] }

@@ -46,6 +46,7 @@ struct RouterParams {
     uint hasBias;
     uint normalize;
     float scaling;
+    uint softmax;    // 1: softmax over all experts (Qwen), 0: sigmoid (DeepSeek)
 };
 
 static inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
@@ -64,6 +65,40 @@ kernel void router_select(device const float *logits              [[buffer(0)]],
     if (t >= p.tokens) return;
     device const float *lg = logits + t * p.experts;
     uint perGroup = p.experts / p.groups;
+
+    if (p.softmax) {
+        // Softmax probabilities; selection by logit (same order), lowest
+        // index on ties; weights renormalised over the chosen experts.
+        float m = -INFINITY;
+        for (uint e = 0; e < p.experts; ++e) m = max(m, lg[e]);
+        float total = 0.0f;
+        for (uint e = 0; e < p.experts; ++e) total += exp(lg[e] - m);
+        uint chosen[kMaxTopK];
+        for (uint k = 0; k < p.topK; ++k) {
+            int best = -1;
+            for (uint e = 0; e < p.experts; ++e) {
+                bool taken = false;
+                for (uint j = 0; j < k; ++j) taken |= (chosen[j] == e);
+                if (!taken && (best < 0 || lg[e] > lg[best])) best = int(e);
+            }
+            chosen[k] = uint(best);
+        }
+        for (uint i = 1; i < p.topK; ++i) {
+            uint v = chosen[i];
+            int j = int(i) - 1;
+            while (j >= 0 && chosen[j] > v) { chosen[j + 1] = chosen[j]; --j; }
+            chosen[j + 1] = v;
+        }
+        float w[kMaxTopK];
+        float sum = 0.0f;
+        for (uint k = 0; k < p.topK; ++k) { w[k] = exp(lg[chosen[k]] - m) / total; sum += w[k]; }
+        float denom = p.normalize ? sum : 1.0f;
+        for (uint k = 0; k < p.topK; ++k) {
+            outIndices[t * p.topK + k] = int(chosen[k]);
+            outWeights[t * p.topK + k] = (w[k] / denom) * p.scaling;
+        }
+        return;
+    }
 
     // Group mask: pick topKGroups groups by top-2 sum, lowest index on ties.
     ulong groupMask = 0;
@@ -201,20 +236,25 @@ INSTANTIATE_EXPERTS("f32", LoadF32, float)
 INSTANTIATE_EXPERTS("bf16", LoadBF16, ushort)
 INSTANTIATE_EXPERTS("int4", LoadInt4, uint)
 
-// out[t, o] = (sum over k, in expert-index order, of w[t, k] * y[t, k, o]) + shared[t, o].
-// `shared` may be null (hasShared = 0). Grid: (hidden, tokens).
-kernel void moe_combine(device const float *y        [[buffer(0)]],
-                        device const float *weights  [[buffer(1)]],
-                        device const float *shared   [[buffer(2)]],
-                        device float *out            [[buffer(3)]],
-                        constant ExpertParams &p     [[buffer(4)]],
-                        constant uint &hasShared     [[buffer(5)]],
+// out[t, o] = (sum over k, in expert-index order, of w[t, k] * y[t, k, o]) + shared[t, o],
+// the shared term scaled by sigmoid(sharedGate[t]) when gated.
+// shared.x: has shared experts; shared.y: gated. Grid: (hidden, tokens).
+kernel void moe_combine(device const float *y          [[buffer(0)]],
+                        device const float *weights    [[buffer(1)]],
+                        device const float *shared     [[buffer(2)]],
+                        device float *out              [[buffer(3)]],
+                        constant ExpertParams &p       [[buffer(4)]],
+                        constant uint2 &sharedMode     [[buffer(5)]],
+                        device const float *sharedGate [[buffer(6)]],
                         uint2 gid [[thread_position_in_grid]])
 {
     uint o = gid.x, t = gid.y;
     if (o >= p.hidden || t >= p.tokens) return;
     float acc = 0.0f;
     for (uint k = 0; k < p.topK; ++k) acc += weights[t * p.topK + k] * y[(t * p.topK + k) * p.hidden + o];
-    if (hasShared) acc += shared[t * p.hidden + o];
+    if (sharedMode.x) {
+        float s = shared[t * p.hidden + o];
+        acc += sharedMode.y ? sigmoid_f(sharedGate[t]) * s : s;
+    }
     out[t * p.hidden + o] = acc;
 }

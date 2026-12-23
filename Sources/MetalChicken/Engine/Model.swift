@@ -10,26 +10,57 @@ public final class Model: @unchecked Sendable {
         case dense(SwiGLUWeights)
         case moe(MoEWeights)
     }
+    /// The token-mixing block of a layer.
+    public enum Mixer: Sendable {
+        case mla(MLAWeights)
+        case indexedAttention(IndexedAttentionWeights)
+        case gatedDeltaNet(DeltaNetWeights)
+    }
+    /// Hyper-connection weights around the two blocks of a layer.
+    public struct HyperPair: Sendable {
+        public let attn: HyperWeights
+        public let ffn: HyperWeights
+    }
     public struct Layer: Sendable {
         public let index: Int
-        public let attnNorm: GPUTensor
-        public let attention: MLAWeights
-        public let ffnNorm: GPUTensor
+        public let mixer: Mixer
         public let ffn: FFN
+        /// Single-stream models: the norms before the two blocks.
+        public let attnNorm: GPUTensor!
+        public let ffnNorm: GPUTensor!
+        /// Hyper-connection models.
+        public let hyper: HyperPair?
+        /// MLA layers: the attention weights (as `mixer`).
+        public var attention: MLAWeights! { if case .mla(let w) = mixer { w } else { nil } }
+    }
+    /// The n-gram embedding of models that have one.
+    public struct NGram: Sendable {
+        public let spec: NGramSpec
+        public let weights: NGramWeights
+        public let table: NGramTable
     }
 
     public let arch: ModelArchitecture
     public let plan: PartitionPlan
-    public let mla: MLASpec
+    /// MLA models (DeepSeek-shaped): the shared MLA spec.
+    public let mla: MLASpec!
     public let context: MetalContext
     public let ops: Ops
     public let weights: ModelWeights
     public let embedding: GPUTensor
     public let layers: [Layer]
-    public let finalNorm: GPUTensor
+    /// Single-stream models: the norm before the head.
+    public let finalNorm: GPUTensor!
+    /// Hyper-connection models: the stream mix before the head.
+    public let finalMixer: HyperWeights?
+    public let ngram: NGram?
     public let head: GPUTensor
-    let attention: MLAAttention
+    let attention: MLAAttention!
     let moe: MoEFFN?
+    /// Rope inverse frequencies (hybrid models; MLA keeps its own).
+    let invFreq: MTLBuffer?
+    /// Whether this model runs the hyper-connection (Qwen4-style) step.
+    public var isHybrid: Bool { !arch.isDeepseekShaped }
 
     public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single) throws {
         let arch = try ModelArchitecture.load(contentsOf: directory.appendingPathComponent("config.json"))
@@ -38,18 +69,68 @@ public final class Model: @unchecked Sendable {
 
     public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext,
                 plan: PartitionPlan = .single) throws {
-        guard arch.isDeepseekShaped, let mla = arch.mla else {
-            throw ConfigError.unsupported("\(arch.modelType): only MLA layers with one residual stream run so far")
-        }
         if case .unsupported(let q) = arch.quantization { throw ConfigError.unsupported("quantization \(q)") }
         self.arch = arch
         self.plan = plan
-        self.mla = mla
         self.context = context
         self.ops = Ops(context: context)
         let w = ModelWeights(store: store, device: context.device)
         self.weights = w
         let h = arch.hiddenSize
+        guard arch.isDeepseekShaped, let mla = arch.mla else {
+            // Hyper-connection models (Qwen4): DeltaNet / indexed-attention
+            // layers, MoE FFNs, n-gram embedding. Single node only for now.
+            guard case .hyper(let streams, let rank) = arch.residual else {
+                throw ConfigError.unsupported("\(arch.modelType): non-MLA layers need hyper-connections so far")
+            }
+            guard plan.worldSize == 1 else {
+                throw ConfigError.unsupported("\(arch.modelType) on several nodes (partitioning not designed yet)")
+            }
+            let root = weightRoot(w)
+            mla = nil
+            attention = nil
+            finalNorm = nil
+            embedding = try w.tensor("\(root)embed_tokens.weight", shape: [arch.vocabSize, h])
+            layers = try arch.layers.map { l in
+                let p = "\(root)layers.\(l.index)"
+                let mixer: Mixer
+                switch l.mixer {
+                case .mla: throw ConfigError.unsupported("MLA layers in a hyper-connection model")
+                case .indexedAttention(let a):
+                    mixer = .indexedAttention(try IndexedAttentionWeights(weights: w, prefix: "\(p).self_attn", spec: a, hidden: h))
+                case .gatedDeltaNet(let d):
+                    mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).linear_attn", spec: d, hidden: h))
+                }
+                guard case .moe(let spec) = l.ffn else { throw ConfigError.unsupported("dense FFN in a hyper-connection model") }
+                let ffn = FFN.moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
+                                                 quantization: arch.quantization, prefix: "\(p).mlp"))
+                let pair = HyperPair(
+                    attn: try HyperWeights(weights: w, prefix: "\(p).attn_hyper_connection", hidden: h, streams: streams,
+                                           rank: rank, inject: true),
+                    ffn: try HyperWeights(weights: w, prefix: "\(p).mlp_hyper_connection", hidden: h, streams: streams,
+                                          rank: rank, inject: true))
+                return Layer(index: l.index, mixer: mixer, ffn: ffn, attnNorm: nil, ffnNorm: nil, hyper: pair)
+            }
+            finalMixer = try HyperWeights(weights: w, prefix: "\(root)hyper_connection_mixer", hidden: h, streams: streams,
+                                          rank: rank, inject: false)
+            if let g = arch.ngram {
+                let p = "\(root)layers.\(g.layer).ple"
+                ngram = NGram(spec: g, weights: try NGramWeights(weights: w, prefix: p, spec: g, hidden: h, streams: streams),
+                              table: try NGramTable(store: w.store, prefix: p, spec: g))
+            } else {
+                ngram = nil
+            }
+            head = arch.tieWordEmbeddings ? embedding : try w.tensor("lm_head.weight", shape: [arch.vocabSize, h])
+            moe = try arch.layers.lazy.compactMap { l -> MoESpec? in
+                if case .moe(let s) = l.ffn { return s } else { return nil }
+            }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
+            invFreq = try context.floatBuffer(arch.rope.inverseFrequencies().map(Float.init))
+                return
+        }
+        self.mla = mla
+        finalMixer = nil
+        ngram = nil
+        invFreq = nil
         embedding = try w.tensor("model.embed_tokens.weight", shape: [arch.vocabSize, h])
         layers = try arch.layers.map { l in
             let p = "model.layers.\(l.index)"
@@ -62,10 +143,11 @@ public final class Model: @unchecked Sendable {
                                                quantization: arch.quantization))
             }
             return Layer(index: l.index,
+                         mixer: .mla(try MLAWeights(weights: w, layer: l.index, spec: mla, hidden: h)),
+                         ffn: ffn,
                          attnNorm: try w.tensor("\(p).input_layernorm.weight", shape: [h]),
-                         attention: try MLAWeights(weights: w, layer: l.index, spec: mla, hidden: h),
                          ffnNorm: try w.tensor("\(p).post_attention_layernorm.weight", shape: [h]),
-                         ffn: ffn)
+                         hyper: nil)
         }
         finalNorm = try w.tensor("model.norm.weight", shape: [h])
         head = arch.tieWordEmbeddings ? embedding
@@ -119,8 +201,13 @@ public final class Session: @unchecked Sendable {
     var lastReady: UInt64? = nil
     let syncQueue: DispatchQueue
 
-    let cache: KVCache
-    let attnScratch: MLAScratch
+    let cache: KVCache!
+    let attnScratch: MLAScratch!
+    /// Hyper-connection models: streams, caches and slotted recurrent state.
+    let hybrid: HybridResources?
+    /// Recurrent-state transitions so far (one per encoded chunk): a chunk
+    /// reads slot stateIndex % slots and writes the next one.
+    private(set) var stateIndex = 0
     let mlpScratch: SwiGLUScratch?
     let moeScratch: MoEScratch?
     let x, normed, attnOut, ffnOut, logits: MTLBuffer
@@ -147,8 +234,16 @@ public final class Session: @unchecked Sendable {
         self.maxContext = maxContext
         self.maxChunk = maxChunk
         let ctx = model.context, a = model.arch, h = a.hiddenSize
-        cache = try KVCache(context: ctx, spec: model.mla, numLayers: a.numLayers, maxPositions: maxContext)
-        attnScratch = try MLAScratch(context: ctx, spec: model.mla, maxTokens: maxChunk, maxContext: maxContext)
+        if model.isHybrid {
+            cache = nil
+            attnScratch = nil
+            // Up to maxWindow steps are dropped past a stop: keep one more copy.
+            hybrid = try HybridResources(model: model, maxContext: maxContext, maxChunk: maxChunk, slots: maxWindow + 1)
+        } else {
+            cache = try KVCache(context: ctx, spec: model.mla, numLayers: a.numLayers, maxPositions: maxContext)
+            attnScratch = try MLAScratch(context: ctx, spec: model.mla, maxTokens: maxChunk, maxContext: maxContext)
+            hybrid = nil
+        }
         let denseInter = a.layers.compactMap { l -> Int? in
             if case .dense(let i) = l.ffn { return i } else { return nil }
         }.max()
@@ -167,7 +262,11 @@ public final class Session: @unchecked Sendable {
         generated = try ctx.floatBuffer(count: maxContext)
     }
 
-    public func reset() { position = 0 }
+    public func reset() {
+        position = 0
+        stateIndex = 0
+        hybrid?.clear(slot: 0)
+    }
 
     func idsSlot(_ s: Int) -> BufferSlice { BufferSlice(ids, offset: (s % slotCount) * maxChunk * 4) }
     func positionsSlot(_ s: Int) -> BufferSlice { BufferSlice(positions, offset: (s % slotCount) * maxChunk * 4) }
@@ -244,6 +343,9 @@ public final class Session: @unchecked Sendable {
         var label: String
         var work: [(MTLComputeCommandEncoder) throws -> Void] = []
         var allReduce: (slice: BufferSlice, count: Int)? = nil
+        /// CPU work run at the sync point after this segment, before the
+        /// next one starts (e.g. the n-gram lookup).
+        var host: (() throws -> Void)? = nil
     }
 
     /// Greedy sampling of the last logits row into the next step's slot.
@@ -258,6 +360,10 @@ public final class Session: @unchecked Sendable {
     /// routers, embedding, head and sampler are replicated on every node.
     func buildSegments(tokens n: Int, slot: Int, startPosition start: Int, headRows: Int,
                        sample: SampleTarget?) -> [Segment] {
+        if let r = hybrid {
+            return buildHybridSegments(tokens: n, slot: slot, startPosition: start, headRows: headRows, sample: sample,
+                                       from: stateIndex % r.slots, to: (stateIndex + 1) % r.slots)
+        }
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, plan = m.plan
         let heads = plan.heads(m.mla.numHeads)
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
@@ -348,7 +454,7 @@ public final class Session: @unchecked Sendable {
             }
             return (cmd, enc)
         }
-        if collective.worldSize == 1 {
+        if collective.worldSize == 1 && !segments.contains(where: { $0.host != nil }) {
             // Gates are trivially satisfied: the whole step is one command buffer.
             let (cmd, enc) = try newEncoder("step")
             do { for seg in segments { for w in seg.work { try w(enc) } } } catch { enc.endEncoding(); throw error }
@@ -371,7 +477,9 @@ public final class Session: @unchecked Sendable {
                 }
                 do { for w in seg.work { try w(enc) } } catch { enc.endEncoding(); throw error }
                 enc.endEncoding()
-                if let r = seg.allReduce {
+                if seg.allReduce != nil || seg.host != nil {
+                    let reduce = collective.worldSize > 1 ? seg.allReduce : nil
+                    let host = seg.host
                     eventValue += 1
                     let done = eventValue
                     eventValue += 1
@@ -382,8 +490,10 @@ public final class Session: @unchecked Sendable {
                     event.notify(Session.listener, atValue: done) { ev, _ in
                         syncQueue.async {
                             if state.error == nil {
-                                do { try collective.allReduceSum(r.slice, count: r.count) }
-                                catch { state.fail(error) }
+                                do {
+                                    try host?()
+                                    if let r = reduce { try collective.allReduceSum(r.slice, count: r.count) }
+                                } catch { state.fail(error) }
                             }
                             state.syncs += 1
                             // Always release the GPU, even after a failure, so
@@ -400,6 +510,7 @@ public final class Session: @unchecked Sendable {
         // Pre-queue the whole chain; callers wait only for its end.
         for cmd in buffers { cmd.commit() }
         position += n
+        stateIndex += 1
         return InFlight(buffers: buffers, state: state,
                         stats: ExecutionStats(segments: segments.count, commandBuffers: buffers.count, syncs: 0))
     }
@@ -407,7 +518,7 @@ public final class Session: @unchecked Sendable {
     /// Waits for a committed step and surfaces GPU or collective errors.
     func finish(_ step: InFlight) throws {
         step.buffers.last?.waitUntilCompleted()
-        if collective.worldSize > 1 { syncQueue.sync {} }   // syncs of this step are done
+        if step.buffers.count > 1 { syncQueue.sync {} }   // syncs / host actions of this step are done
         for cmd in step.buffers where cmd.error != nil {
             throw MetalChickenError.commandBufferFailed(cmd.error!.localizedDescription)
         }
@@ -481,6 +592,7 @@ extension Session {
                 start += n
             }
             let fedBase = position   // position of the first generated token when fed back
+            let stateBase = stateIndex
             // Decode step k feeds token k-1 (from slot k) and samples token k.
             var k = 1
             while k < maxNewTokens && !stopped {
@@ -495,6 +607,7 @@ extension Session {
             while !inFlight.isEmpty { try retireOldest() }
             // Tokens fed back: all generated tokens but the last one delivered.
             position = fedBase + out.count - 1
+            stateIndex = stateBase + out.count - 1
             stepCount += 1
             return out
         } catch {

@@ -139,6 +139,8 @@ public final class MoEWeights: @unchecked Sendable {
     public let bias: GPUTensor?            // [experts] e_score_correction_bias
     public let expertFormat: ExpertFormat
     public let shared: SwiGLUWeights?
+    /// [1, hidden]: the shared expert output is scaled by sigmoid(gate . x).
+    public let sharedGate: GPUTensor?
     /// experts x 6 UInt64 addresses: (values, scales) for gate, up, down;
     /// 0 = not owned / no scales.
     let expertTable: MTLBuffer
@@ -151,17 +153,23 @@ public final class MoEWeights: @unchecked Sendable {
     public let plan: PartitionPlan
 
     public init(weights: ModelWeights, layer: Int, spec: MoESpec, hidden: Int,
-                plan: PartitionPlan = .single, quantization: WeightQuantization? = nil) throws {
+                plan: PartitionPlan = .single, quantization: WeightQuantization? = nil,
+                prefix: String? = nil) throws {
         self.spec = spec
         self.plan = plan
-        let p = "model.layers.\(layer).mlp"
+        let p = prefix ?? "model.layers.\(layer).mlp"
         let e = spec.numRoutedExperts, inter = spec.expertIntermediateSize
         router = try weights.tensor("\(p).gate.weight", shape: [e, hidden])
         bias = spec.router.usesCorrectionBias
             ? try weights.tensor("\(p).gate.e_score_correction_bias", shape: [e]) : nil
+        // DeepSeek: "shared_experts"; Qwen: "shared_expert" with a sigmoid gate.
+        let sharedPrefix = weights.contains("\(p).shared_expert.gate_proj.weight") ? "\(p).shared_expert"
+            : "\(p).shared_experts"
         shared = spec.numSharedExperts > 0
-            ? try SwiGLUWeights(weights: weights, prefix: "\(p).shared_experts", hidden: hidden,
+            ? try SwiGLUWeights(weights: weights, prefix: sharedPrefix, hidden: hidden,
                                 intermediate: spec.sharedIntermediateSize) : nil
+        sharedGate = spec.sharedExpertGate
+            ? try weights.tensor("\(p).shared_expert_gate.weight", shape: [1, hidden]) : nil
 
         var addresses: [UInt64] = []
         addresses.reserveCapacity(e * 6)
@@ -205,7 +213,7 @@ public final class MoEWeights: @unchecked Sendable {
 /// Scratch for one MoE call of up to `maxTokens` tokens.
 public final class MoEScratch: @unchecked Sendable {
     public let maxTokens: Int
-    let logits, indices, weights, h, y, sharedOut: MTLBuffer
+    let logits, indices, weights, h, y, sharedOut, sharedGate: MTLBuffer
     /// Batched (prefill) path: slots by expert, tiles, indirect dispatch sizes.
     let slotList, tiles, dispatchArgs: MTLBuffer
     let shared: SwiGLUScratch?
@@ -219,6 +227,7 @@ public final class MoEScratch: @unchecked Sendable {
         h = try context.floatBuffer(count: t * k * spec.expertIntermediateSize)
         y = try context.floatBuffer(count: t * k * hidden)
         sharedOut = try context.floatBuffer(count: t * hidden)
+        sharedGate = try context.floatBuffer(count: t)
         slotList = try context.floatBuffer(count: t * k)
         let rows = MoEFFN.batchRows(context)
         tiles = try context.floatBuffer(count: 4 * ((t * k + rows - 1) / rows + spec.numRoutedExperts))
@@ -243,6 +252,7 @@ public final class MoEFFN: @unchecked Sendable {
     struct RouterParams {
         var tokens, experts, topK, groups, topKGroups, hasBias, normalize: UInt32
         var scaling: Float
+        var softmax: UInt32 = 0
     }
     struct ExpertParams { var tokens, topK, hidden, inter, group: UInt32 }
 
@@ -278,8 +288,8 @@ public final class MoEFFN: @unchecked Sendable {
     }
 
     public init(spec: MoESpec, hidden: Int, tuning: KernelTuning = .defaults) throws {
-        guard spec.router.scoring == .sigmoid else {
-            throw ConfigError.unsupported("router scoring \(spec.router.scoring.rawValue) (sigmoid only)")
+        if spec.router.scoring == .softmax, spec.router.usesCorrectionBias || spec.router.numGroups > 1 {
+            throw ConfigError.unsupported("softmax router with correction bias or expert groups")
         }
         guard spec.topK <= Self.maxTopK, spec.router.numGroups <= Self.maxGroups else {
             throw ConfigError.unsupported("top-k \(spec.topK) / groups \(spec.router.numGroups) above kernel limits")
@@ -385,6 +395,9 @@ public final class MoEFFN: @unchecked Sendable {
             try ops.swiGLUMLP(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss,
                               intermediate: w.sharedIntermediate)
         }
+        if let g = w.sharedGate {
+            try ops.linear(enc, x: x, weight: g, out: BufferSlice(s.sharedGate), rows: tokens)
+        }
 
         let pc = try ops.pipeline("moe_combine", file: Self.file)
         enc.setComputePipelineState(pc)
@@ -393,7 +406,8 @@ public final class MoEFFN: @unchecked Sendable {
         ops.bind(enc, BufferSlice(s.sharedOut), 2)
         ops.bind(enc, out, 3)
         ops.set(enc, ep, index: 4)
-        ops.set(enc, UInt32(w.shared != nil ? 1 : 0), index: 5)
+        ops.set(enc, SIMD2<UInt32>(w.shared != nil ? 1 : 0, w.sharedGate != nil ? 1 : 0), index: 5)
+        ops.bind(enc, BufferSlice(s.sharedGate), 6)
         dispatch3D(enc, pc, hidden, tokens, 1)
     }
 
@@ -405,7 +419,8 @@ public final class MoEFFN: @unchecked Sendable {
         let fast: Bool
         switch routerKernels {
         case .reference: fast = false
-        case .fast: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts
+        // The fast router is sigmoid-only so far: softmax uses the reference.
+        case .fast: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts && r.scoring == .sigmoid
         }
         let (name, file) = fast ? ("router_select_fast_", Self.fastFile) : ("router_select_", Self.file)
         let p: MTLComputePipelineState
@@ -427,7 +442,8 @@ public final class MoEFFN: @unchecked Sendable {
         ops.set(enc, RouterParams(tokens: UInt32(tokens), experts: UInt32(spec.numRoutedExperts),
                                   topK: UInt32(spec.topK), groups: UInt32(r.numGroups),
                                   topKGroups: UInt32(r.topKGroups), hasBias: bias != nil ? 1 : 0,
-                                  normalize: r.normalizeTopK ? 1 : 0, scaling: r.routedScalingFactor), index: 4)
+                                  normalize: r.normalizeTopK ? 1 : 0, scaling: r.routedScalingFactor,
+                                  softmax: r.scoring == .softmax ? 1 : 0), index: 4)
         if fast {
             enc.dispatchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))

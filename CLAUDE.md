@@ -222,8 +222,25 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   handshake yet: it belongs with the RDMA transport).
 - Architecture description: layers are (mixer, FFN) with `MixerSpec`
   .mla / .indexedAttention / .gatedDeltaNet, plus `residual` (.single or
-  .hyper), `normWeightOffset`, `ngram`, `mtp`. `Model` runs only
-  DeepSeek-shaped models so far (`isDeepseekShaped`), rejecting others.
+  .hyper), `normWeightOffset`, `ngram`, `mtp`. DeepSeek-shaped models run
+  the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
+  `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference
+  kernels in `qwen4_ref.metal` (linear layers and routed experts use the
+  usual fast kernels; router is the reference softmax path; MLA-only fast
+  attention does not apply). Matches transformers (logits ~4e-6, greedy
+  text, windows 1-3). Single node only; Tuner/Profiler refuse hybrids.
+- Hybrid state: DeltaNet recurrent + conv state and the n-gram conv state
+  live in `maxWindow + 1` slots; chunk k reads slot k and writes k + 1
+  (`Session.stateIndex`), so decode steps queued past a stop are dropped
+  safely. Attention K/V, raw and compressed indexer keys are positional.
+- N-gram embedding: looked up on the CPU (`NGramTable`, tokens kept by
+  position for the EOS-reset hashes) in a segment host action: the step is
+  split into command buffers at the layer before it and the GPU waits on a
+  shared event while the CPU reads the (possibly GPU-sampled) ids.
+- Decision 2026-12-23: indexer group ties go to the lowest index.
+  Scores are sums of ReLUs, so exact ties (0) are common; transformers'
+  default torch.topk order among ties is unspecified, so fixtures are made
+  with its deterministic mode (stable sort, same rule).
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 

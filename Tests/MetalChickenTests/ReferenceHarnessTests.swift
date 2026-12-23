@@ -21,6 +21,12 @@ import Testing
               available: true),
     ]
 
+    /// Models run end to end (whole-model tests): the MLA models plus the
+    /// hyper-connection Qwen4 fixture.
+    static let endToEndModels = models + [
+        Model(name: Qwen4ReferenceTests.name, weights: Qwen4ReferenceTests.weights, available: true),
+    ]
+
     @Test(arguments: models)
     func embeddingNormsAndHead(_ model: Model) throws {
         try #require(model.available, "model weights not downloaded")

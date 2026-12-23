@@ -9,7 +9,7 @@ import Testing
     /// Every window size reproduces the transformers greedy text, keeps the
     /// requested number of steps in flight, and leaves the session where a
     /// step-by-step loop would.
-    @Test(arguments: models, [1, 2, 3])
+    @Test(arguments: ReferenceHarnessTests.endToEndModels, [1, 2, 3])
     func windowMatchesReference(_ m: ReferenceHarnessTests.Model, window: Int) throws {
         try #require(m.available, "model weights not downloaded")
         let g = try GreedyReference.load(m.name)
@@ -45,6 +45,33 @@ import Testing
         let first = g.generated.firstIndex(of: g.generated[stopAt])!
         #expect(out == Array(g.generated[...first]))
         #expect(s.position == g.prompt_ids.count + out.count - 1)
+    }
+
+    /// Recurrent state (Qwen4): steps queued past a stop have already run,
+    /// but they wrote other state slots, so continuing after the stop gives
+    /// exactly what a fresh step-by-step session gives.
+    @Test(arguments: [1, 2, 3])
+    func stopKeepsRecurrentStateConsistent(window: Int) throws {
+        let m = ReferenceHarnessTests.endToEndModels.last!
+        let g = try GreedyReference.load(m.name)
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        #expect(model.isHybrid)
+        let stopAt = 4
+        let s = try model.makeSession(maxContext: 64)
+        let out = try s.generateGreedy(prompt: g.prompt_ids, maxNewTokens: 20, stopAtEOS: false,
+                                       stopTokens: [g.generated[stopAt]], window: window)
+        let first = g.generated.firstIndex(of: g.generated[stopAt])!
+        #expect(out == Array(g.generated[...first]))
+        let cont = try s.generateGreedy(prompt: [out.last!], maxNewTokens: 6, stopAtEOS: false, window: window)
+        let ref = try model.makeSession(maxContext: 64)
+        _ = try ref.forward(g.prompt_ids)
+        var tokens = Array(out.dropLast())
+        for t in tokens { _ = try ref.forward([t]) }
+        var next = out.last!
+        var refCont: [Int] = []
+        for _ in 0..<6 { let l = try ref.forward([next]); next = argmax(l); refCont.append(next); tokens.append(next) }
+        #expect(cont == refCont)
+        #expect(Array(cont.prefix(g.generated.count - first - 1)) == Array(g.generated[(first + 1)...].prefix(6)))
     }
 
     @Test func singleTokenAndLongPrompt() throws {
