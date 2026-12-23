@@ -1,0 +1,98 @@
+import Foundation
+import Metal
+
+/// A region of an MTLBuffer.
+public struct BufferSlice: @unchecked Sendable {
+    public let buffer: MTLBuffer
+    public let offset: Int
+
+    public init(_ buffer: MTLBuffer, offset: Int = 0) {
+        self.buffer = buffer
+        self.offset = offset
+    }
+
+    public func advanced(byBytes n: Int) -> BufferSlice { BufferSlice(buffer, offset: offset + n) }
+}
+
+/// A weight tensor resident on the GPU, usually aliasing the memory-mapped file.
+public struct GPUTensor: @unchecked Sendable {
+    public let name: String
+    public let dtype: DType
+    public let shape: [Int]
+    public let slice: BufferSlice
+
+    public var elementCount: Int { shape.reduce(1, *) }
+    public var buffer: MTLBuffer { slice.buffer }
+    public var offset: Int { slice.offset }
+}
+
+public enum EngineError: Error, CustomStringConvertible {
+    case unsupportedDType(String, DType)
+    case shapeMismatch(String, expected: [Int], actual: [Int])
+    case bufferCreationFailed(String)
+
+    public var description: String {
+        switch self {
+        case .unsupportedDType(let n, let d): "tensor '\(n)': dtype \(d.rawValue) not supported by this op"
+        case .shapeMismatch(let n, let e, let a): "tensor '\(n)': expected shape \(e), found \(a)"
+        case .bufferCreationFailed(let what): "could not create Metal buffer for \(what)"
+        }
+    }
+}
+
+/// Model weights exposed as GPU tensors. Each safetensors file is wrapped in
+/// one no-copy MTLBuffer and tensors are views into it. Metal requires a
+/// device-buffer offset to be aligned to the type the shader reads (4 bytes
+/// minimum); a tensor that is not aligned as requested is copied into its own
+/// buffer instead. Vectorised kernels can ask for a larger alignment.
+public final class ModelWeights: @unchecked Sendable {
+    public let store: WeightStore
+    public let device: MTLDevice
+    private var fileBuffers: [ObjectIdentifier: MTLBuffer] = [:]
+    private var copies: [String: MTLBuffer] = [:]
+    private let lock = NSLock()
+
+    /// Default required offset alignment: Metal's minimum for device buffers.
+    public static let defaultAlignment = 4
+
+    /// Number of tensors that had to be copied (for diagnostics/tests).
+    public var copiedTensorCount: Int { lock.lock(); defer { lock.unlock() }; return copies.count }
+
+    public init(store: WeightStore, device: MTLDevice) {
+        self.store = store
+        self.device = device
+    }
+
+    public func contains(_ name: String) -> Bool { store.contains(name) }
+
+    /// Looks up a tensor, optionally checking its shape.
+    public func tensor(_ name: String, shape: [Int]? = nil,
+                       alignment: Int = ModelWeights.defaultAlignment) throws -> GPUTensor {
+        let file = try store.file(for: name)
+        let info = try file.info(name)
+        if let shape, shape != info.shape {
+            throw EngineError.shapeMismatch(name, expected: shape, actual: info.shape)
+        }
+        lock.lock(); defer { lock.unlock() }
+        if info.fileOffset % alignment == 0 {
+            let key = ObjectIdentifier(file)
+            if fileBuffers[key] == nil {
+                guard let b = file.makeBuffer(device: device) else {
+                    throw EngineError.bufferCreationFailed(file.url.lastPathComponent)
+                }
+                fileBuffers[key] = b
+            }
+            return GPUTensor(name: name, dtype: info.dtype, shape: info.shape,
+                             slice: BufferSlice(fileBuffers[key]!, offset: info.fileOffset))
+        }
+        // Copies are page-aligned, so they satisfy any alignment.
+        if copies[name] == nil {
+            let bytes = try file.bytes(name)
+            guard let b = device.makeBuffer(bytes: bytes.baseAddress!, length: max(bytes.count, 4),
+                                            options: .storageModeShared)
+            else { throw EngineError.bufferCreationFailed(name) }
+            copies[name] = b
+        }
+        return GPUTensor(name: name, dtype: info.dtype, shape: info.shape, slice: BufferSlice(copies[name]!))
+    }
+}

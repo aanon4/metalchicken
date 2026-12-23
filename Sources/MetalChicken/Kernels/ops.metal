@@ -1,0 +1,149 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Straightforward reference kernels: activations are float32, weights are
+// float32 or bfloat16 (read as raw bits), accumulation is float32. They are
+// the correctness baseline that optimised TensorOps kernels are checked
+// against, so clarity beats speed here.
+
+// ---- weight element loaders -------------------------------------------------
+
+struct LoadF32 {
+    typedef float storage;
+    static float load(device const float *p, uint i) { return p[i]; }
+};
+
+struct LoadBF16 {
+    typedef ushort storage;
+    // bfloat16 is the top half of a float32: exact conversion by shifting.
+    static float load(device const ushort *p, uint i) { return as_type<float>(uint(p[i]) << 16); }
+};
+
+// ---- embedding --------------------------------------------------------------
+
+struct EmbeddingParams {
+    uint tokens;
+    uint hidden;
+    uint vocab;
+};
+
+// out[t, :] = table[ids[t], :]. Grid: (hidden, tokens).
+template <typename L>
+kernel void embedding(device const typename L::storage *table [[buffer(0)]],
+                      device const int *ids                   [[buffer(1)]],
+                      device float *out                       [[buffer(2)]],
+                      constant EmbeddingParams &p             [[buffer(3)]],
+                      uint2 gid [[thread_position_in_grid]])
+{
+    uint h = gid.x, t = gid.y;
+    if (h >= p.hidden || t >= p.tokens) return;
+    int id = ids[t];
+    out[t * p.hidden + h] = (id >= 0 && uint(id) < p.vocab) ? L::load(table, uint(id) * p.hidden + h) : 0.0f;
+}
+
+template [[host_name("embedding_f32")]] kernel void embedding<LoadF32>(
+    device const float *, device const int *, device float *, constant EmbeddingParams &, uint2);
+template [[host_name("embedding_bf16")]] kernel void embedding<LoadBF16>(
+    device const ushort *, device const int *, device float *, constant EmbeddingParams &, uint2);
+
+// ---- RMSNorm ----------------------------------------------------------------
+
+struct RMSNormParams {
+    uint rows;
+    uint dim;
+    uint inStride;   // elements between rows of x
+    uint outStride;  // elements between rows of out
+    float eps;
+};
+
+constant uint kNormThreads = 256;
+
+// out = w * x / sqrt(mean(x^2) + eps), per row. One threadgroup of
+// kNormThreads per row; reduction order is fixed (deterministic).
+template <typename L>
+kernel void rms_norm(device const float *x                   [[buffer(0)]],
+                     device const typename L::storage *w     [[buffer(1)]],
+                     device float *out                       [[buffer(2)]],
+                     constant RMSNormParams &p               [[buffer(3)]],
+                     uint row  [[threadgroup_position_in_grid]],
+                     uint tid  [[thread_position_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg   [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.rows) return;
+    device const float *xr = x + row * p.inStride;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.dim; i += kNormThreads) ss += xr[i] * xr[i];
+    ss = simd_sum(ss);
+    threadgroup float partial[kNormThreads / 32];
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint s = 0; s < kNormThreads / 32; ++s) total += partial[s];
+    float inv = rsqrt(total / float(p.dim) + p.eps);
+    device float *outr = out + row * p.outStride;
+    for (uint i = tid; i < p.dim; i += kNormThreads) outr[i] = L::load(w, i) * (xr[i] * inv);
+}
+
+template [[host_name("rms_norm_f32")]] kernel void rms_norm<LoadF32>(
+    device const float *, device const float *, device float *, constant RMSNormParams &, uint, uint, uint, uint);
+template [[host_name("rms_norm_bf16")]] kernel void rms_norm<LoadBF16>(
+    device const float *, device const ushort *, device float *, constant RMSNormParams &, uint, uint, uint, uint);
+
+// ---- linear -----------------------------------------------------------------
+
+struct LinearParams {
+    uint rows;
+    uint inDim;
+    uint outDim;
+    uint inStride;   // elements between rows of x
+    uint outStride;  // elements between rows of y
+};
+
+// y[r, o] = sum_i x[r, i] * w[o, i]  (PyTorch Linear layout, w is [out, in]).
+// Grid: (outDim, rows). One thread per output element.
+template <typename L>
+kernel void linear(device const float *x                   [[buffer(0)]],
+                   device const typename L::storage *w     [[buffer(1)]],
+                   device float *y                         [[buffer(2)]],
+                   constant LinearParams &p                [[buffer(3)]],
+                   uint2 gid [[thread_position_in_grid]])
+{
+    uint o = gid.x, r = gid.y;
+    if (o >= p.outDim || r >= p.rows) return;
+    device const float *xr = x + r * p.inStride;
+    uint base = o * p.inDim;
+    float acc = 0.0f;
+    for (uint i = 0; i < p.inDim; ++i) acc = fma(xr[i], L::load(w, base + i), acc);
+    y[r * p.outStride + o] = acc;
+}
+
+template [[host_name("linear_f32")]] kernel void linear<LoadF32>(
+    device const float *, device const float *, device float *, constant LinearParams &, uint2);
+template [[host_name("linear_bf16")]] kernel void linear<LoadBF16>(
+    device const float *, device const ushort *, device float *, constant LinearParams &, uint2);
+
+// ---- element-wise -----------------------------------------------------------
+
+// out[i] = silu(gate[i]) * up[i]
+kernel void swiglu(device const float *gate [[buffer(0)]],
+                   device const float *up   [[buffer(1)]],
+                   device float *out        [[buffer(2)]],
+                   constant uint &count     [[buffer(3)]],
+                   uint i [[thread_position_in_grid]])
+{
+    if (i >= count) return;
+    float g = gate[i];
+    out[i] = (g / (1.0f + exp(-g))) * up[i];
+}
+
+// out[i] = a[i] + b[i]
+kernel void add(device const float *a [[buffer(0)]],
+                device const float *b [[buffer(1)]],
+                device float *out     [[buffer(2)]],
+                constant uint &count  [[buffer(3)]],
+                uint i [[thread_position_in_grid]])
+{
+    if (i >= count) return;
+    out[i] = a[i] + b[i];
+}

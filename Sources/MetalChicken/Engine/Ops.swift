@@ -1,0 +1,162 @@
+import Foundation
+import Metal
+
+/// Encodes the reference kernels in `Kernels/ops.metal`. All activations are
+/// float32 row-major [rows, features]; strides are in elements.
+public final class Ops: @unchecked Sendable {
+    public let context: MetalContext
+    private var pipelines: [String: MTLComputePipelineState] = [:]
+    private let lock = NSLock()
+
+    public init(context: MetalContext) { self.context = context }
+
+    func pipeline(_ function: String) throws -> MTLComputePipelineState {
+        lock.lock(); defer { lock.unlock() }
+        if let p = pipelines[function] { return p }
+        let p = try context.pipeline(file: "ops", function: function)
+        pipelines[function] = p
+        return p
+    }
+
+    func weightPipeline(_ base: String, _ w: GPUTensor) throws -> MTLComputePipelineState {
+        switch w.dtype {
+        case .f32: try pipeline(base + "_f32")
+        case .bf16: try pipeline(base + "_bf16")
+        default: throw EngineError.unsupportedDType(w.name, w.dtype)
+        }
+    }
+
+    // Parameter structs mirror ops.metal exactly.
+    struct EmbeddingParams { var tokens, hidden, vocab: UInt32 }
+    struct RMSNormParams { var rows, dim, inStride, outStride: UInt32; var eps: Float }
+    struct LinearParams { var rows, inDim, outDim, inStride, outStride: UInt32 }
+
+    static let normThreads = 256
+
+    private func set<T>(_ enc: MTLComputeCommandEncoder, _ value: T, index: Int) {
+        var v = value
+        enc.setBytes(&v, length: MemoryLayout<T>.stride, index: index)
+    }
+
+    private func bind(_ enc: MTLComputeCommandEncoder, _ s: BufferSlice, _ index: Int) {
+        enc.setBuffer(s.buffer, offset: s.offset, index: index)
+    }
+
+    private func dispatch2D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, width: Int, height: Int) {
+        let w = min(p.threadExecutionWidth, max(width, 1))
+        let h = max(1, min(p.maxTotalThreadsPerThreadgroup / w, height))
+        enc.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+    }
+
+    private func dispatch1D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, count: Int) {
+        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: min(256, p.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+    }
+
+    /// out[t, :] = table[ids[t], :]; ids are Int32. Out-of-range ids give zeros.
+    public func embedding(_ enc: MTLComputeCommandEncoder, table: GPUTensor, ids: BufferSlice,
+                          out: BufferSlice, tokens: Int) throws {
+        let p = try weightPipeline("embedding", table)
+        enc.setComputePipelineState(p)
+        enc.setBuffer(table.buffer, offset: table.offset, index: 0)
+        bind(enc, ids, 1); bind(enc, out, 2)
+        set(enc, EmbeddingParams(tokens: UInt32(tokens), hidden: UInt32(table.shape[1]),
+                                 vocab: UInt32(table.shape[0])), index: 3)
+        dispatch2D(enc, p, width: table.shape[1], height: tokens)
+    }
+
+    /// Row-wise RMSNorm with weight `w` of length `dim`.
+    public func rmsNorm(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
+                        rows: Int, eps: Float, inStride: Int? = nil, outStride: Int? = nil) throws {
+        let dim = w.elementCount
+        let p = try weightPipeline("rms_norm", w)
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0)
+        enc.setBuffer(w.buffer, offset: w.offset, index: 1)
+        bind(enc, out, 2)
+        set(enc, RMSNormParams(rows: UInt32(rows), dim: UInt32(dim), inStride: UInt32(inStride ?? dim),
+                               outStride: UInt32(outStride ?? dim), eps: eps), index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+    }
+
+    /// y = x @ w^T with w of shape [outDim, inDim].
+    public func linear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
+                       rows: Int, inStride: Int? = nil, outStride: Int? = nil) throws {
+        let outDim = w.shape[0], inDim = w.shape[1]
+        let p = try weightPipeline("linear", w)
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0)
+        enc.setBuffer(w.buffer, offset: w.offset, index: 1)
+        bind(enc, out, 2)
+        set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim),
+                              inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim)), index: 3)
+        dispatch2D(enc, p, width: outDim, height: rows)
+    }
+
+    /// out = silu(gate) * up, element-wise over `count` floats.
+    public func swiglu(_ enc: MTLComputeCommandEncoder, gate: BufferSlice, up: BufferSlice,
+                       out: BufferSlice, count: Int) throws {
+        let p = try pipeline("swiglu")
+        enc.setComputePipelineState(p)
+        bind(enc, gate, 0); bind(enc, up, 1); bind(enc, out, 2)
+        set(enc, UInt32(count), index: 3)
+        dispatch1D(enc, p, count: count)
+    }
+
+    /// out = a + b, element-wise over `count` floats.
+    public func add(_ enc: MTLComputeCommandEncoder, _ a: BufferSlice, _ b: BufferSlice,
+                    out: BufferSlice, count: Int) throws {
+        let p = try pipeline("add")
+        enc.setComputePipelineState(p)
+        bind(enc, a, 0); bind(enc, b, 1); bind(enc, out, 2)
+        set(enc, UInt32(count), index: 3)
+        dispatch1D(enc, p, count: count)
+    }
+}
+
+extension MetalContext {
+    /// A shared buffer of `count` floats (zeroed), or filled from `values`.
+    public func floatBuffer(count: Int) throws -> MTLBuffer {
+        guard let b = device.makeBuffer(length: max(count, 1) * 4, options: .storageModeShared) else {
+            throw EngineError.bufferCreationFailed("\(count) floats")
+        }
+        memset(b.contents(), 0, b.length)
+        return b
+    }
+
+    public func floatBuffer(_ values: [Float]) throws -> MTLBuffer {
+        let b = try floatBuffer(count: values.count)
+        values.withUnsafeBytes { b.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        return b
+    }
+
+    public func int32Buffer(_ values: [Int32]) throws -> MTLBuffer {
+        guard let b = device.makeBuffer(length: max(values.count, 1) * 4, options: .storageModeShared) else {
+            throw EngineError.bufferCreationFailed("\(values.count) ints")
+        }
+        values.withUnsafeBytes { b.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        return b
+    }
+
+    /// Runs `body` in one compute encoder, commits, and waits. Throws on GPU error.
+    public func run(_ body: (MTLComputeCommandEncoder) throws -> Void) throws {
+        guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
+            throw MetalChickenError.commandBufferFailed("could not create command buffer/encoder")
+        }
+        do { try body(enc) } catch { enc.endEncoding(); throw error }
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        if let e = cmd.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
+    }
+}
+
+extension MTLBuffer {
+    /// Copies `count` floats starting at byte `offset`.
+    public func floats(count: Int, offset: Int = 0) -> [Float] {
+        let p = (contents() + offset).bindMemory(to: Float.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: p, count: count))
+    }
+}
