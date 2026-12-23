@@ -11,9 +11,11 @@ struct TokenizerCase: Decodable, Sendable, CustomTestStringConvertible {
 }
 
 struct TokenizerCases: Decodable {
+    struct LongCase: Decodable { let text: String; let ids: [Int] }
     let bos_token_id: Int
     let eos_token_id: Int
     let cases: [TokenizerCase]
+    let long_cases: [LongCase]
 }
 
 let tinyTokenizerCases: TokenizerCases = {
@@ -38,6 +40,18 @@ struct TokenizerTests {
         #expect(ids == c.ids)
         #expect(Self.tokenizer.decode(c.ids) == c.decoded)
         #expect(Self.tokenizer.decode(c.ids, skipSpecialTokens: true) == c.decoded_skip_special)
+    }
+
+    /// Single words thousands of characters long, checked for correctness and
+    /// as a guard against a merge loop whose cost grows with word length.
+    @Test func longWordsMatchHuggingFace() throws {
+        let clock = ContinuousClock()
+        for c in tinyTokenizerCases.long_cases {
+            var ids: [Int] = []
+            let elapsed = try clock.measure { ids = try Self.tokenizer.encode(c.text) }
+            #expect(ids == c.ids, "length \(c.text.count)")
+            #expect(elapsed < .seconds(2), "length \(c.text.count) took \(elapsed)")
+        }
     }
 
     @Test func addBOS() throws {

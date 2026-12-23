@@ -71,6 +71,13 @@ TOKENIZER_CASES = [
     "\U0001F468\u200d\U0001F469\u200d\U0001F467 zero\u200bwidth",
 ]
 
+BPE_LONG_CASES = [
+    "a" * 8000,
+    " " + "thequickbrownfox" * 500,
+    "\u00e9" * 3000 + "x" * 3000,
+    "!?" * 4000,
+]
+
 # Special tokens written in text for tiktoken tokenizers.
 TIKTOKEN_EXTRA_CASES = [
     "[BOS]hello[EOS]",
@@ -194,10 +201,14 @@ def tiny_model():
             "decoded": tok.decode(ids, skip_special_tokens=False),
             "decoded_skip_special": tok.decode(ids, skip_special_tokens=True),
         })
+    # Single pre-tokenizer words thousands of characters long (no splitting
+    # in this tokenizer): guards against quadratic merging.
+    long_cases = [{"text": t, "ids": tok.encode(t, add_special_tokens=False)} for t in BPE_LONG_CASES]
     out_dir = FIXTURES / "reference" / "tinydeepseekv3-3m"
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "tokenizer_cases.json").write_text(
-        json.dumps({"bos_token_id": tok.bos_token_id, "eos_token_id": tok.eos_token_id, "cases": cases},
+        json.dumps({"bos_token_id": tok.bos_token_id, "eos_token_id": tok.eos_token_id, "cases": cases,
+                    "long_cases": long_cases},
                    indent=1, ensure_ascii=False) + "\n")
 
     model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32)

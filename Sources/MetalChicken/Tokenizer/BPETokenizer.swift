@@ -30,14 +30,16 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     public let bosTokenID: Int?
     public let eosTokenID: Int?
 
-    private let mergeRanks: [Pair: Int]
+    /// (left id << 32 | right id) -> merge rank and the merged token's id.
+    private let merges: [Int: (rank: Int, id: Int)]
+    /// Vocab id of each single byte-level symbol, nil if absent.
+    private let byteIDs: [Int?]
     private let preTokenizer: NSRegularExpression
     private let ignoreMerges: Bool
     private let addedSplitter: SpecialTokenSplitter
     private let addedIDs: [Int: AddedToken]
     private let cache = EncodeCache()
 
-    struct Pair: Hashable { let a: String, b: String }
 
     /// GPT-2 pre-tokenizer pattern (used by ByteLevel with use_regex = true).
     public static let gpt2Pattern =
@@ -80,17 +82,22 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         }
 
         // Merges come as [["a","b"], ...] (new format) or ["a b", ...] (old).
-        var ranks: [Pair: Int] = [:]
+        // Like the reference, every merge's parts and result must be in vocab.
+        var merges: [Int: (rank: Int, id: Int)] = [:]
         for (i, m) in ((model["merges"] as? [Any]) ?? []).enumerated() {
-            let pair: Pair
+            let a: String, b: String
             if let arr = m as? [String], arr.count == 2 {
-                pair = Pair(a: arr[0], b: arr[1])
+                (a, b) = (arr[0], arr[1])
             } else if let s = m as? String, let sp = s.firstIndex(of: " ") {
-                pair = Pair(a: String(s[..<sp]), b: String(s[s.index(after: sp)...]))
+                (a, b) = (String(s[..<sp]), String(s[s.index(after: sp)...]))
             } else {
                 throw TokenizerError.badFormat("merge #\(i)")
             }
-            if ranks[pair] == nil { ranks[pair] = i }
+            guard let ia = vocab[a], let ib = vocab[b], let merged = vocab[a + b] else {
+                throw TokenizerError.badFormat("merge #\(i) (\(a) \(b)) refers to a token not in vocab")
+            }
+            let key = Self.pairKey(ia, ib)
+            if merges[key] == nil { merges[key] = (i, merged) }
         }
 
         self.preTokenizer = try Self.preTokenizerRegex(root["pre_tokenizer"])
@@ -108,7 +115,8 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
 
         self.vocab = vocab
         self.idToToken = idToToken
-        self.mergeRanks = ranks
+        self.merges = merges
+        self.byteIDs = ByteLevel.byteToChar.map { vocab[String($0)] }
         self.ignoreMerges = (model["ignore_merges"] as? Bool) ?? false
         self.addedTokens = added
         let byContent = Dictionary(added.map { ($0.content, $0) }, uniquingKeysWith: { a, _ in a })
@@ -183,46 +191,62 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
 
     private func encodeWord(_ word: String, into out: inout [Int]) throws {
         if let hit = cache.get(word) { out.append(contentsOf: hit); return }
-        let mapped = word.utf8.map { ByteLevel.byteToChar[Int($0)] }
-        var ids: [Int] = []
-        if ignoreMerges, let id = vocab[String(mapped)] {
+        let bytes = Array(word.utf8)
+        let ids: [Int]
+        if ignoreMerges, let id = vocab[String(bytes.map { ByteLevel.byteToChar[Int($0)] })] {
             ids = [id]
         } else {
-            for sym in bpe(mapped.map { String($0) }) {
-                guard let id = vocab[sym] else { throw TokenizerError.unknownSymbol(sym) }
-                ids.append(id)
-            }
+            ids = try bpe(bytes.map { b in
+                guard let id = byteIDs[Int(b)] else {
+                    throw TokenizerError.unknownSymbol(String(ByteLevel.byteToChar[Int(b)]))
+                }
+                return id
+            })
         }
         cache.put(word, ids)
         out.append(contentsOf: ids)
     }
 
-    /// Repeatedly merges the adjacent pair with the lowest rank.
-    func bpe(_ initial: [String]) -> [String] {
-        var parts = initial
-        while parts.count > 1 {
-            var best: (rank: Int, index: Int)? = nil
-            for i in 0..<(parts.count - 1) {
-                if let r = mergeRanks[Pair(a: parts[i], b: parts[i + 1])], r < (best?.rank ?? .max) {
-                    best = (r, i)
-                }
-            }
-            guard let (_, i) = best else { break }
-            let a = parts[i], b = parts[i + 1]
-            // Merge every non-overlapping occurrence of this pair, left to right.
-            var merged: [String] = []
-            merged.reserveCapacity(parts.count)
-            var j = 0
-            while j < parts.count {
-                if j < parts.count - 1, parts[j] == a, parts[j + 1] == b {
-                    merged.append(a + b); j += 2
-                } else {
-                    merged.append(parts[j]); j += 1
-                }
-            }
-            parts = merged
+    static func pairKey(_ a: Int, _ b: Int) -> Int { (a << 32) | b }
+
+    /// Applies merges to a sequence of symbol ids: repeatedly merge the
+    /// adjacent pair with the lowest merge rank, leftmost on ties (the order
+    /// Hugging Face tokenizers uses). Min-heap with lazy invalidation:
+    /// O(n log n) in the word length.
+    func bpe(_ initial: [Int]) -> [Int] {
+        let n = initial.count
+        if n <= 1 { return initial }
+        // Parts form a linked list keyed by start position.
+        var sym = initial
+        var next = Array(1...n)
+        var prev = Array(-1..<(n - 1))
+        var alive = [Bool](repeating: true, count: n)
+        var heap = MergeHeap()
+
+        func pushPair(_ p: Int) {
+            let m = next[p]
+            guard m < n, let merge = merges[Self.pairKey(sym[p], sym[m])] else { return }
+            heap.push(.init(rank: merge.rank, start: p, end: next[m]))
         }
-        return parts
+        for p in 0..<(n - 1) { pushPair(p) }
+
+        while let e = heap.pop() {
+            let p = e.start
+            // Stale if the left part was absorbed or either part has changed
+            // since this entry was pushed (parts only grow, so the span pins it).
+            guard alive[p], next[p] < n, next[next[p]] == e.end else { continue }
+            let m = next[p]
+            sym[p] = merges[Self.pairKey(sym[p], sym[m])]!.id
+            alive[m] = false
+            next[p] = next[m]
+            if next[p] < n { prev[next[p]] = p }
+            pushPair(p)
+            if prev[p] >= 0 { pushPair(prev[p]) }
+        }
+        var out: [Int] = []
+        var p = 0
+        while p < n { out.append(sym[p]); p = next[p] }
+        return out
     }
 
     // MARK: Decoding
