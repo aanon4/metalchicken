@@ -98,8 +98,11 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   run as pre-queued command buffers chained by a `MTLSharedEvent`: segment k
   signals done, the session's sync queue all-reduces and signals ready, and
   segment k+1 waits on it. Single node: one command buffer.
-- Not yet: GPU-side sampling with a multi-step pre-queue window, batching
-  across requests, quantised weights.
+- Decoding (`generateGreedy`) samples on the GPU (`argmax_sample`, lowest
+  index wins ties) straight into the next step's input slot, keeping up to
+  `window` (default 2, max `maxWindow`) steps queued; the CPU reads tokens
+  back for streaming and discards steps queued past a stop token.
+- Not yet: non-greedy sampling, batching across requests, quantised weights.
 
 ## Cluster-readiness rules (apply from day one)
 

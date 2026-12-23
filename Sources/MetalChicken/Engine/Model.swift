@@ -73,38 +73,46 @@ public final class Model: @unchecked Sendable {
         }.first.map { try MoEFFN(spec: $0, hidden: h) }
     }
 
-    public func makeSession(maxContext: Int, maxChunk: Int = 512, requestID: Int = 0,
+    public func makeSession(maxContext: Int, maxChunk: Int = 512, requestID: Int = 0, maxWindow: Int = 3,
                             collective: Collective = LocalCollective()) throws -> Session {
         try Session(model: self, maxContext: maxContext, maxChunk: maxChunk, requestID: requestID,
-                    collective: collective)
+                    collective: collective, maxWindow: maxWindow)
     }
 }
 
 /// One sequence being processed: its KV cache, position, and scratch.
 /// Work arrives as `StepManifest`s (`run`); `forward` is a convenience that
-/// makes the manifest itself.
+/// makes the manifest itself. `generateGreedy` pre-queues decode steps with
+/// GPU-side sampling.
 public final class Session: @unchecked Sendable {
     public let model: Model
     public let maxContext: Int
     public let maxChunk: Int
     public let collective: Collective
     public let requestID: Int
+    /// Most decode steps `generateGreedy` may keep in flight.
+    public let maxWindow: Int
     /// Number of tokens already in the cache.
     public private(set) var position = 0
     /// Steps run so far (manifest step numbers are informational for now).
     public private(set) var stepCount = 0
 
-    /// How the last chunk was executed (diagnostics and tests).
+    /// How the last step was executed (diagnostics and tests).
     public struct ExecutionStats: Sendable, Equatable {
         public var segments = 0
         public var commandBuffers = 0
         public var syncs = 0
     }
     public private(set) var lastStats = ExecutionStats()
+    /// Largest number of steps that were in flight at once during the last
+    /// `generateGreedy` (diagnostics and tests).
+    public private(set) var lastMaxInFlight = 0
 
     // Event-gated segment chain (multi-node). Values only ever increase.
     let event: MTLSharedEvent
     var eventValue: UInt64 = 0
+    /// `ready` value of the previous step's last sync; the next step waits on it.
+    var lastReady: UInt64? = nil
     let syncQueue: DispatchQueue
 
     let cache: KVCache
@@ -112,14 +120,21 @@ public final class Session: @unchecked Sendable {
     let mlpScratch: SwiGLUScratch?
     let moeScratch: MoEScratch?
     let x, normed, attnOut, ffnOut, logits: MTLBuffer
+    /// Per-step input slots: `slotCount` x maxChunk Int32 ids and positions.
     let ids, positions: MTLBuffer
+    let slotCount: Int
+    /// Tokens sampled on the GPU by `generateGreedy`, Int32 [maxContext].
+    let generated: MTLBuffer
 
-    init(model: Model, maxContext: Int, maxChunk: Int, requestID: Int, collective: Collective) throws {
+    init(model: Model, maxContext: Int, maxChunk: Int, requestID: Int, collective: Collective,
+         maxWindow: Int = 3) throws {
         precondition(collective.rank == model.plan.rank && collective.worldSize == model.plan.worldSize,
                      "collective \(collective.rank)/\(collective.worldSize) does not match plan \(model.plan)")
+        precondition(maxWindow >= 1, "window must be at least 1")
         self.model = model
         self.collective = collective
         self.requestID = requestID
+        self.maxWindow = maxWindow
         guard let ev = model.context.device.makeSharedEvent() else {
             throw EngineError.bufferCreationFailed("shared event")
         }
@@ -140,11 +155,18 @@ public final class Session: @unchecked Sendable {
         attnOut = try ctx.floatBuffer(count: maxChunk * h)
         ffnOut = try ctx.floatBuffer(count: maxChunk * h)
         logits = try ctx.floatBuffer(count: maxChunk * a.vocabSize)
-        ids = try ctx.floatBuffer(count: maxChunk)
-        positions = try ctx.floatBuffer(count: maxChunk)
+        // A step in flight reads slot k and its sampler writes slot k+1; with up
+        // to maxWindow in flight the CPU must be able to fill one more.
+        slotCount = maxWindow + 2
+        ids = try ctx.floatBuffer(count: slotCount * maxChunk)
+        positions = try ctx.floatBuffer(count: slotCount * maxChunk)
+        generated = try ctx.floatBuffer(count: maxContext)
     }
 
     public func reset() { position = 0 }
+
+    func idsSlot(_ s: Int) -> BufferSlice { BufferSlice(ids, offset: (s % slotCount) * maxChunk * 4) }
+    func positionsSlot(_ s: Int) -> BufferSlice { BufferSlice(positions, offset: (s % slotCount) * maxChunk * 4) }
 
     public enum LogitsMode { case last, all }
 
@@ -157,11 +179,8 @@ public final class Session: @unchecked Sendable {
         ]))
     }
 
-    /// Runs one step. The manifest must describe this session's request at its
-    /// current position (a node whose state disagrees with the manifest fails
-    /// loudly instead of computing something different from its peers).
-    /// Returns the requested logits. Long inputs run in chunks of `maxChunk`.
-    public func run(_ manifest: StepManifest) throws -> [Float] {
+    /// Checks a manifest against this session's state; returns its entry.
+    func validate(_ manifest: StepManifest) throws -> StepManifest.Entry {
         guard manifest.entries.count == 1, let e = manifest.entries.first else {
             throw manifest.entries.isEmpty ? ManifestError.empty
                 : ManifestError.unsupported("\(manifest.entries.count) requests in one step")
@@ -174,6 +193,15 @@ public final class Session: @unchecked Sendable {
         guard position + e.tokens.count <= maxContext else {
             throw EngineError.contextFull(position + e.tokens.count, maxContext)
         }
+        return e
+    }
+
+    /// Runs one step. The manifest must describe this session's request at its
+    /// current position (a node whose state disagrees with the manifest fails
+    /// loudly instead of computing something different from its peers).
+    /// Returns the requested logits. Long inputs run in chunks of `maxChunk`.
+    public func run(_ manifest: StepManifest) throws -> [Float] {
+        let e = try validate(manifest)
         var all: [Float] = []
         var start = 0
         while start < e.tokens.count {
@@ -185,11 +213,25 @@ public final class Session: @unchecked Sendable {
             case .last: rows = isLast ? 1 : 0
             case .all: rows = n
             }
-            all += try forwardChunk(Array(e.tokens[start..<(start + n)]), headRows: rows)
+            writeInputs(slot: 0, tokens: Array(e.tokens[start..<(start + n)]), startPosition: position)
+            let step = try encodeStep(tokens: n, slot: 0, headRows: rows, sample: nil)
+            try finish(step)
+            all += rows > 0 ? logits.floats(count: rows * model.arch.vocabSize) : []
             start += n
         }
         stepCount += 1
         return all
+    }
+
+    /// CPU-written step inputs. Token ids may instead come from the GPU sampler.
+    func writeInputs(slot: Int, tokens: [Int]?, startPosition: Int, count: Int? = nil) {
+        let n = tokens?.count ?? count!
+        let pp = (positions.contents() + positionsSlot(slot).offset).bindMemory(to: Int32.self, capacity: n)
+        for i in 0..<n { pp[i] = Int32(startPosition + i) }
+        if let tokens {
+            let idp = (ids.contents() + idsSlot(slot).offset).bindMemory(to: Int32.self, capacity: n)
+            for i in 0..<n { idp[i] = Int32(tokens[i]) }
+        }
     }
 
     /// GPU work between two sync points, and the partial result to all-reduce
@@ -200,17 +242,25 @@ public final class Session: @unchecked Sendable {
         var allReduce: (slice: BufferSlice, count: Int)? = nil
     }
 
+    /// Greedy sampling of the last logits row into the next step's slot.
+    struct SampleTarget {
+        let nextSlot: Int
+        let outIndex: Int
+    }
+
     /// Builds one chunk's work as segments separated by sync points: per layer,
     /// [norm, attention partial] -> all-reduce -> [residual, norm, FFN partial]
     /// -> all-reduce (Layout A: 2 syncs per layer). Residual adds, norms,
-    /// routers, embedding and head are replicated on every node.
-    func buildSegments(tokens n: Int, startPosition start: Int, headRows: Int) -> [Segment] {
+    /// routers, embedding, head and sampler are replicated on every node.
+    func buildSegments(tokens n: Int, slot: Int, startPosition start: Int, headRows: Int,
+                       sample: SampleTarget?) -> [Segment] {
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, plan = m.plan
         let heads = plan.heads(m.mla.numHeads)
+        let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
         var segs: [Segment] = []
         var cur = Segment(label: "embed")
         cur.work.append { enc in
-            try ops.embedding(enc, table: m.embedding, ids: BufferSlice(self.ids), out: BufferSlice(self.x), tokens: n)
+            try ops.embedding(enc, table: m.embedding, ids: idsIn, out: BufferSlice(self.x), tokens: n)
         }
         for layer in m.layers {
             cur.work.append { enc in
@@ -218,7 +268,7 @@ public final class Session: @unchecked Sendable {
                                 rows: n, eps: a.rmsNormEps)
                 try m.attention.encode(enc, ops: ops, weights: layer.attention, x: BufferSlice(self.normed),
                                        out: BufferSlice(self.attnOut), tokens: n, startPosition: start,
-                                       positions: BufferSlice(self.positions), cache: self.cache.layers[layer.index],
+                                       positions: posIn, cache: self.cache.layers[layer.index],
                                        scratch: self.attnScratch, heads: heads)
             }
             cur.allReduce = (BufferSlice(attnOut), n * h)
@@ -246,104 +296,124 @@ public final class Session: @unchecked Sendable {
         }
         if headRows > 0 {
             let first = n - headRows
+            let v = a.vocabSize
             cur.work.append { enc in
                 try ops.rmsNorm(enc, x: BufferSlice(self.x, offset: first * h * 4), weight: m.finalNorm,
                                 out: BufferSlice(self.normed), rows: headRows, eps: a.rmsNormEps)
                 try ops.linear(enc, x: BufferSlice(self.normed), weight: m.head, out: BufferSlice(self.logits),
                                rows: headRows)
+                if let sample {
+                    try ops.argmaxSample(enc, logits: BufferSlice(self.logits, offset: (headRows - 1) * v * 4),
+                                         vocab: v, nextID: self.idsSlot(sample.nextSlot),
+                                         generated: BufferSlice(self.generated), outIndex: sample.outIndex)
+                }
             }
         }
         segs.append(cur)
         return segs
     }
 
-    /// Runs one chunk; computes logits for the last `headRows` tokens.
-    func forwardChunk(_ tokens: [Int], headRows: Int) throws -> [Float] {
-        let m = model, n = tokens.count
-        let start = position
-        let idp = ids.contents().bindMemory(to: Int32.self, capacity: n)
-        let pp = positions.contents().bindMemory(to: Int32.self, capacity: n)
-        for i in 0..<n {
-            idp[i] = Int32(tokens[i])
-            pp[i] = Int32(start + i)
-        }
-        let segments = buildSegments(tokens: n, startPosition: start, headRows: headRows)
-        if collective.worldSize == 1 {
-            // Gates are trivially satisfied: run everything in one command buffer.
-            try m.context.run { enc in
-                for seg in segments { for w in seg.work { try w(enc) } }
+    /// A committed step whose GPU work may still be running.
+    struct InFlight {
+        let buffers: [MTLCommandBuffer]
+        let state: GatedRunState
+        let stats: ExecutionStats
+    }
+
+    /// Encodes and commits one chunk of `tokens` positions starting at the
+    /// session position, reading ids/positions from `slot`. Advances
+    /// `position` immediately; does not wait for the GPU.
+    func encodeStep(tokens n: Int, slot: Int, headRows: Int, sample: SampleTarget?) throws -> InFlight {
+        precondition(sample == nil || headRows > 0, "sampling needs logits")
+        let segments = buildSegments(tokens: n, slot: slot, startPosition: position, headRows: headRows,
+                                     sample: sample)
+        let ctx = model.context
+        let state = GatedRunState()
+        var buffers: [MTLCommandBuffer] = []
+        func newEncoder(_ label: String) throws -> (MTLCommandBuffer, MTLComputeCommandEncoder) {
+            guard let cmd = ctx.queue.makeCommandBuffer() else {
+                throw MetalChickenError.commandBufferFailed("could not create command buffer")
             }
-            lastStats = ExecutionStats(segments: segments.count, commandBuffers: 1, syncs: 0)
-        } else {
-            try runGated(segments)
+            cmd.label = label
+            guard let enc = cmd.makeComputeCommandEncoder() else {
+                throw MetalChickenError.commandBufferFailed("could not create encoder")
+            }
+            return (cmd, enc)
         }
+        if collective.worldSize == 1 {
+            // Gates are trivially satisfied: the whole step is one command buffer.
+            let (cmd, enc) = try newEncoder("step")
+            do { for seg in segments { for w in seg.work { try w(enc) } } } catch { enc.endEncoding(); throw error }
+            enc.endEncoding()
+            buffers.append(cmd)
+        } else {
+            // One command buffer per segment, chained through the shared event:
+            // segment k signals `done`, the sync queue all-reduces and signals
+            // `ready`, segment k+1 waits on it. The first segment waits on the
+            // previous step's last `ready`.
+            var waitFor = lastReady
+            for seg in segments {
+                guard let cmd = ctx.queue.makeCommandBuffer() else {
+                    throw MetalChickenError.commandBufferFailed("could not create command buffer")
+                }
+                cmd.label = seg.label
+                if let w = waitFor { cmd.encodeWaitForEvent(event, value: w) }
+                guard let enc = cmd.makeComputeCommandEncoder() else {
+                    throw MetalChickenError.commandBufferFailed("could not create encoder")
+                }
+                do { for w in seg.work { try w(enc) } } catch { enc.endEncoding(); throw error }
+                enc.endEncoding()
+                if let r = seg.allReduce {
+                    eventValue += 1
+                    let done = eventValue
+                    eventValue += 1
+                    let ready = eventValue
+                    cmd.encodeSignalEvent(event, value: done)
+                    let collective = self.collective
+                    let syncQueue = self.syncQueue
+                    event.notify(Session.listener, atValue: done) { ev, _ in
+                        syncQueue.async {
+                            if state.error == nil {
+                                do { try collective.allReduceSum(r.slice, count: r.count) }
+                                catch { state.fail(error) }
+                            }
+                            state.syncs += 1
+                            // Always release the GPU, even after a failure, so
+                            // no command buffer is left waiting forever.
+                            ev.signaledValue = ready
+                        }
+                    }
+                    waitFor = ready
+                }
+                buffers.append(cmd)
+            }
+            lastReady = waitFor
+        }
+        // Pre-queue the whole chain; callers wait only for its end.
+        for cmd in buffers { cmd.commit() }
         position += n
-        return headRows > 0 ? logits.floats(count: headRows * m.arch.vocabSize) : []
+        return InFlight(buffers: buffers, state: state,
+                        stats: ExecutionStats(segments: segments.count, commandBuffers: buffers.count, syncs: 0))
+    }
+
+    /// Waits for a committed step and surfaces GPU or collective errors.
+    func finish(_ step: InFlight) throws {
+        step.buffers.last?.waitUntilCompleted()
+        if collective.worldSize > 1 { syncQueue.sync {} }   // syncs of this step are done
+        for cmd in step.buffers where cmd.error != nil {
+            throw MetalChickenError.commandBufferFailed(cmd.error!.localizedDescription)
+        }
+        if let e = step.state.error { throw e }
+        var stats = step.stats
+        stats.syncs = step.state.syncs
+        lastStats = stats
     }
 }
 
 extension Session {
-    /// Multi-node execution: one command buffer per segment, all committed up
-    /// front. Segment k signals `done_k` on the shared event when it finishes;
-    /// the sync queue then all-reduces its partial and signals `ready_k`,
-    /// which segment k+1 waits for. The GPU never waits inside a kernel and
-    /// the CPU only handles data at sync points.
-    func runGated(_ segments: [Segment]) throws {
-        let ctx = model.context
-        let state = GatedRunState()
-        var buffers: [MTLCommandBuffer] = []
-        var waitFor: UInt64? = nil
-        for seg in segments {
-            guard let cmd = ctx.queue.makeCommandBuffer() else {
-                throw MetalChickenError.commandBufferFailed("could not create command buffer")
-            }
-            cmd.label = seg.label
-            if let w = waitFor { cmd.encodeWaitForEvent(event, value: w) }
-            guard let enc = cmd.makeComputeCommandEncoder() else {
-                throw MetalChickenError.commandBufferFailed("could not create encoder")
-            }
-            do { for w in seg.work { try w(enc) } } catch { enc.endEncoding(); throw error }
-            enc.endEncoding()
-            if let r = seg.allReduce {
-                eventValue += 1
-                let done = eventValue
-                eventValue += 1
-                let ready = eventValue
-                cmd.encodeSignalEvent(event, value: done)
-                let collective = self.collective
-                let event = self.event
-                // Runs on the sync queue once the GPU reaches `done`.
-                event.notify(Session.listener, atValue: done) { ev, _ in
-                    self.syncQueue.async {
-                        if state.error == nil {
-                            do { try collective.allReduceSum(r.slice, count: r.count) }
-                            catch { state.fail(error) }
-                        }
-                        state.syncs += 1
-                        // Always release the GPU, even after a failure, so no
-                        // command buffer is left waiting forever.
-                        ev.signaledValue = ready
-                    }
-                }
-                waitFor = ready
-            }
-            buffers.append(cmd)
-        }
-        // Pre-queue the whole chain, then wait only for its end.
-        for cmd in buffers { cmd.commit() }
-        buffers.last?.waitUntilCompleted()
-        // Drain the sync queue so stats and errors are final.
-        syncQueue.sync {}
-        for cmd in buffers where cmd.error != nil {
-            throw MetalChickenError.commandBufferFailed(cmd.error!.localizedDescription)
-        }
-        if let e = state.error { throw e }
-        lastStats = ExecutionStats(segments: segments.count, commandBuffers: buffers.count, syncs: state.syncs)
-    }
-
     static let listener = MTLSharedEventListener(dispatchQueue: DispatchQueue(label: "metalchicken.events"))
 
-    /// Bookkeeping for one gated run, touched from the caller and sync queue.
+    /// Bookkeeping for one step's syncs, touched from the caller and sync queue.
     final class GatedRunState: @unchecked Sendable {
         private let lock = NSLock()
         private var _syncs = 0
@@ -356,21 +426,75 @@ extension Session {
         func fail(_ e: Error) { lock.lock(); if _error == nil { _error = e }; lock.unlock() }
     }
 
-    /// Greedy decoding: argmax with lowest-index tie-breaking. Stops after
-    /// `maxNewTokens` or at an EOS token (which is included in the result).
+    /// Greedy decoding with GPU-side sampling: each step's argmax is written
+    /// straight into the next step's input slot, so up to `window` decode steps
+    /// are queued ahead without waiting for the CPU. Tokens are delivered to
+    /// `onToken` in order as their steps complete. Stops after `maxNewTokens`
+    /// or at a stop token (EOS by default; included in the result). Steps
+    /// queued past a stop are discarded: afterwards `position` counts exactly
+    /// the prompt plus the generated tokens that were fed back.
+    /// Every node of a group must call this with the same arguments; they make
+    /// identical stop decisions because they sample identical logits.
     public func generateGreedy(prompt: [Int], maxNewTokens: Int, stopAtEOS: Bool = true,
+                               stopTokens: Set<Int> = [], window: Int = 2,
                                onToken: ((Int) -> Void)? = nil) throws -> [Int] {
-        var logits = try forward(prompt)
-        var out: [Int] = []
-        let eos = Set(model.arch.eosTokenIDs)
-        for i in 0..<maxNewTokens {
-            let next = argmax(logits)
-            out.append(next)
-            onToken?(next)
-            if stopAtEOS && eos.contains(next) { break }
-            if i + 1 < maxNewTokens { logits = try forward([next]) }
+        precondition(window >= 1 && window <= maxWindow, "window must be in 1...\(maxWindow)")
+        guard maxNewTokens > 0 else { return [] }
+        precondition(!prompt.isEmpty, "empty prompt")
+        guard position + prompt.count + maxNewTokens - 1 <= maxContext else {
+            throw EngineError.contextFull(position + prompt.count + maxNewTokens - 1, maxContext)
         }
-        return out
+        let stops = stopTokens.union(stopAtEOS ? Set(model.arch.eosTokenIDs) : [])
+        var inFlight: [(step: InFlight, token: Int)] = []
+        var out: [Int] = []
+        var stopped = false
+        lastMaxInFlight = 0
+
+        // Waits for the oldest step and delivers its token.
+        func retireOldest() throws {
+            let (step, k) = inFlight.removeFirst()
+            try finish(step)
+            guard !stopped else { return }
+            let tok = Int(generated.contents().load(fromByteOffset: k * 4, as: Int32.self))
+            out.append(tok)
+            onToken?(tok)
+            if stops.contains(tok) { stopped = true }
+        }
+        do {
+            // Prefill; its last chunk samples token 0 into slot 1.
+            var start = 0
+            while start < prompt.count {
+                let n = min(maxChunk, prompt.count - start)
+                let isLast = start + n == prompt.count
+                writeInputs(slot: 0, tokens: Array(prompt[start..<(start + n)]), startPosition: position)
+                let step = try encodeStep(tokens: n, slot: 0, headRows: isLast ? 1 : 0,
+                                          sample: isLast ? SampleTarget(nextSlot: 1, outIndex: 0) : nil)
+                if isLast { inFlight.append((step, 0)) } else { try finish(step) }
+                start += n
+            }
+            let fedBase = position   // position of the first generated token when fed back
+            // Decode step k feeds token k-1 (from slot k) and samples token k.
+            var k = 1
+            while k < maxNewTokens && !stopped {
+                if inFlight.count >= window { try retireOldest(); if stopped { break } }
+                writeInputs(slot: k, tokens: nil, startPosition: position, count: 1)
+                let step = try encodeStep(tokens: 1, slot: k, headRows: 1,
+                                          sample: SampleTarget(nextSlot: k + 1, outIndex: k))
+                inFlight.append((step, k))
+                lastMaxInFlight = max(lastMaxInFlight, inFlight.count)
+                k += 1
+            }
+            while !inFlight.isEmpty { try retireOldest() }
+            // Tokens fed back: all generated tokens but the last one delivered.
+            position = fedBase + out.count - 1
+            stepCount += 1
+            return out
+        } catch {
+            // Never leave GPU work running against buffers we hand back.
+            for (step, _) in inFlight { step.buffers.last?.waitUntilCompleted() }
+            if collective.worldSize > 1 { syncQueue.sync {} }
+            throw error
+        }
     }
 }
 
