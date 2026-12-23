@@ -1,0 +1,80 @@
+import Foundation
+import Metal
+import Testing
+@testable import MetalChicken
+
+/// attention_fast.metal against attention_ref.metal on identical inputs.
+@Suite struct FastAttentionTests {
+    /// Runs one MLA layer for `tokens` new positions after `start` cached ones
+    /// (cache pre-filled with random rows), with fast or reference kernels.
+    static func run(_ m: ReferenceHarnessTests.Model, start: Int, tokens: Int, fast: Bool,
+                    heads: Range<Int>? = nil, cacheScale: Float = 1) throws -> [Float] {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
+        guard case .mla(let spec) = arch.attention else { throw ConfigError.unsupported("mla") }
+        let weights = ModelWeights(store: try WeightStore(directory: m.weights), device: ctx.device)
+        let w = try MLAWeights(weights: weights, layer: arch.numLayers - 1, spec: spec, hidden: arch.hiddenSize)
+        let attn = try MLAAttention(context: ctx, spec: spec, rope: arch.rope, eps: arch.rmsNormEps)
+        attn.fastKernels = fast
+        let maxCtx = start + tokens
+        let cache = try KVCache(context: ctx, spec: spec, numLayers: 1, maxPositions: maxCtx)
+        var rng = SplitMix(seed: 3)
+        let cp = cache.layers[0].contents().bindMemory(to: Float.self, capacity: start * spec.kvCacheEntryWidth)
+        for i in 0..<(start * spec.kvCacheEntryWidth) { cp[i] = cacheScale * Float(rng.normal()) }
+        let scratch = try MLAScratch(context: ctx, spec: spec, maxTokens: tokens, maxContext: maxCtx)
+        let h = arch.hiddenSize
+        let x = try ctx.floatBuffer((0..<(tokens * h)).map { _ in Float(rng.normal()) })
+        let pos = try ctx.int32Buffer((0..<tokens).map { Int32(start + $0) })
+        let out = try ctx.floatBuffer(count: tokens * h)
+        try ctx.run { enc in
+            try attn.encode(enc, ops: ops, weights: w, x: BufferSlice(x), out: BufferSlice(out), tokens: tokens,
+                            startPosition: start, positions: BufferSlice(pos), cache: cache.layers[0],
+                            scratch: scratch, heads: heads)
+        }
+        return out.floats(count: tokens * h)
+    }
+
+    struct Case: Sendable, CustomTestStringConvertible {
+        let model: ReferenceHarnessTests.Model, start: Int, tokens: Int
+        var heads: Range<Int>? = nil
+        var testDescription: String { "\(model.name) start \(start) tokens \(tokens)" + (heads.map { " heads \($0)" } ?? "") }
+    }
+    static var cases: [Case] {
+        ReferenceHarnessTests.models.flatMap { m in
+            [Case(model: m, start: 0, tokens: 1), Case(model: m, start: 5, tokens: 1),
+             Case(model: m, start: 700, tokens: 1), Case(model: m, start: 300, tokens: 6),
+             Case(model: m, start: 10, tokens: 3, heads: 1..<3)]
+        }
+    }
+
+    @Test(arguments: cases)
+    func fastMatchesReference(_ c: Case) throws {
+        try #require(c.model.available, "model weights not downloaded")
+        let ref = try Self.run(c.model, start: c.start, tokens: c.tokens, fast: false, heads: c.heads)
+        let fast = try Self.run(c.model, start: c.start, tokens: c.tokens, fast: true, heads: c.heads)
+        let cmp = Comparison(fast, ref, atol: 1e-5, rtol: 1e-4)
+        #expect(cmp.passed, "\(c.testDescription): \(cmp)")
+    }
+
+    /// Scores large enough that exp overflows unless the true maximum over all
+    /// keys is subtracted (keys spread over every simdgroup).
+    @Test func largeScoresStayFinite() throws {
+        let m = ReferenceHarnessTests.models[0]
+        let ref = try Self.run(m, start: 40, tokens: 1, fast: false, cacheScale: 300)
+        let fast = try Self.run(m, start: 40, tokens: 1, fast: true, cacheScale: 300)
+        #expect(ref.allSatisfy(\.isFinite) && fast.allSatisfy(\.isFinite))
+        let cmp = Comparison(fast, ref, atol: 1e-3, rtol: 1e-4)
+        #expect(cmp.passed, "\(cmp)")
+    }
+
+    @Test func moonlightShapes() throws {
+        try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded")
+        let m = ReferenceHarnessTests.Model(name: "moonlight", weights: TestPaths.moonlightInt4, available: true)
+        for (start, tokens) in [(31, 1), (1000, 1), (40, 4)] {
+            let ref = try Self.run(m, start: start, tokens: tokens, fast: false)
+            let fast = try Self.run(m, start: start, tokens: tokens, fast: true)
+            let cmp = Comparison(fast, ref, atol: 1e-4, rtol: 1e-4)
+            #expect(cmp.passed, "Moonlight start \(start) tokens \(tokens): \(cmp)")
+        }
+    }
+}

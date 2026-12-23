@@ -239,6 +239,10 @@ public final class MoEFFN: @unchecked Sendable {
     /// reference kernels (moe_ref.metal) remain the oracle in tests.
     public enum ExpertKernels: Sendable { case reference, fast }
     public var expertKernels: ExpertKernels = .fast
+    /// Router selection kernel: `.fast` (one simdgroup per token,
+    /// bit-identical to the reference) or `.reference`.
+    public var routerKernels: ExpertKernels = .fast
+    static let fastRouterMaxExperts = 1024   // kRouterMaxExperts in moe_fast.metal
 
     /// Whether the fast kernels can run these shapes: row lengths in whole
     /// 8-element words, and int4 scale groups that never split a word.
@@ -336,15 +340,17 @@ public final class MoEFFN: @unchecked Sendable {
     public func encodeSelect(_ enc: MTLComputeCommandEncoder, ops: Ops, logits: BufferSlice, bias: GPUTensor?,
                              indices: BufferSlice, weights: BufferSlice, tokens: Int) throws {
         let r = spec.router
+        let fast = routerKernels == .fast && spec.numRoutedExperts <= Self.fastRouterMaxExperts
+        let (name, file) = fast ? ("router_select_fast_", Self.fastFile) : ("router_select_", Self.file)
         let p: MTLComputePipelineState
         if let bias {
             switch bias.dtype {
-            case .f32: p = try ops.pipeline("router_select_f32", file: Self.file)
-            case .bf16: p = try ops.pipeline("router_select_bf16", file: Self.file)
+            case .f32: p = try ops.pipeline(name + "f32", file: file)
+            case .bf16: p = try ops.pipeline(name + "bf16", file: file)
             default: throw EngineError.unsupportedDType(bias.name, bias.dtype)
             }
         } else {
-            p = try ops.pipeline("router_select_f32", file: Self.file)
+            p = try ops.pipeline(name + "f32", file: file)
         }
         enc.setComputePipelineState(p)
         ops.bind(enc, logits, 0)
@@ -356,7 +362,12 @@ public final class MoEFFN: @unchecked Sendable {
                                   topK: UInt32(spec.topK), groups: UInt32(r.numGroups),
                                   topKGroups: UInt32(r.topKGroups), hasBias: bias != nil ? 1 : 0,
                                   normalize: r.normalizeTopK ? 1 : 0, scaling: r.routedScalingFactor), index: 4)
-        dispatch3D(enc, p, tokens, 1, 1)
+        if fast {
+            enc.dispatchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        } else {
+            dispatch3D(enc, p, tokens, 1, 1)
+        }
     }
 
     func dispatch3D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ x: Int, _ y: Int, _ z: Int) {

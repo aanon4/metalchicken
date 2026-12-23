@@ -75,6 +75,10 @@ public final class MLAAttention: @unchecked Sendable {
     public let rope: RopeSpec
     public let eps: Float
     let invFreq: MTLBuffer
+    /// Use attention_fast.metal kernels where possible (default); `false`
+    /// runs the reference kernels only (tests compare the two).
+    public var fastKernels = true
+    static let fastFile = "attention_fast"
 
     public init(context: MetalContext, spec: MLASpec, rope: RopeSpec, eps: Float) throws {
         precondition(rope.dim == spec.qkRopeHeadDim, "rope dim must equal qk_rope_head_dim")
@@ -165,7 +169,8 @@ public final class MLAAttention: @unchecked Sendable {
         dispatch3D(enc, pq, m.kvLoraRank, h, t)
 
         // Attention over the latent cache.
-        let pa = try ops.pipeline("mla_attention", file: Self.file)
+        let pa = fastKernels ? try ops.pipeline("mla_attention_fast", file: Self.fastFile)
+                             : try ops.pipeline("mla_attention", file: Self.file)
         enc.setComputePipelineState(pa)
         ops.bind(enc, BufferSlice(scratch.qAbs), 0)
         ops.bind(enc, q, 1)
@@ -181,13 +186,22 @@ public final class MLAAttention: @unchecked Sendable {
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
         // Expand latent output to per-head values, then project (partial over owned heads).
-        let pv = try ops.weightPipeline("mla_expand_v", kvB, file: Self.file)
+        let fastExpand = fastKernels && m.kvLoraRank % 8 == 0
+            && (kvB.dtype == .f32 || (kvB.dtype == .bf16 && kvB.offset % 4 == 0))
+        let pv = fastExpand ? try ops.weightPipeline("mla_expand_v_fast", kvB, file: Self.fastFile)
+                            : try ops.weightPipeline("mla_expand_v", kvB, file: Self.file)
         enc.setComputePipelineState(pv)
         ops.bind(enc, BufferSlice(scratch.outLatent), 0)
         enc.setBuffer(kvB.buffer, offset: kvB.offset, index: 1)
         ops.bind(enc, BufferSlice(scratch.attnV), 2)
         ops.set(enc, absorb, index: 3)
-        dispatch3D(enc, pv, m.vHeadDim, h, t)
+        if fastExpand {
+            let rows = 4   // kExpandRows
+            enc.dispatchThreadgroups(MTLSize(width: (m.vHeadDim + rows - 1) / rows, height: h, depth: t),
+                                     threadsPerThreadgroup: MTLSize(width: 32 * rows, height: 1, depth: 1))
+        } else {
+            dispatch3D(enc, pv, m.vHeadDim, h, t)
+        }
 
         try ops.linear(enc, x: BufferSlice(scratch.attnV), weight: o, out: out, rows: t)
     }

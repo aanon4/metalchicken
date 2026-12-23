@@ -158,3 +158,56 @@ import Testing
         #expect(c.passed, "Moonlight layer 3: \(c)")
     }
 }
+
+/// Fast router selection is bit-identical to the reference kernel.
+@Suite struct FastRouterTests {
+    struct Config: Sendable, CustomTestStringConvertible {
+        let experts, topK, groups, topKGroups: Int
+        let bias: Bool, ties: Bool
+        var testDescription: String { "E\(experts) top\(topK) G\(groups)/\(topKGroups)" + (bias ? " bias" : "") + (ties ? " ties" : "") }
+    }
+    static let configs: [Config] = [
+        .init(experts: 4, topK: 1, groups: 1, topKGroups: 1, bias: true, ties: false),
+        .init(experts: 8, topK: 2, groups: 2, topKGroups: 1, bias: true, ties: false),
+        .init(experts: 64, topK: 6, groups: 1, topKGroups: 1, bias: true, ties: false),
+        .init(experts: 64, topK: 6, groups: 1, topKGroups: 1, bias: false, ties: true),
+        .init(experts: 384, topK: 8, groups: 1, topKGroups: 1, bias: true, ties: false),
+        .init(experts: 384, topK: 8, groups: 1, topKGroups: 1, bias: true, ties: true),
+        .init(experts: 256, topK: 8, groups: 8, topKGroups: 4, bias: true, ties: false),
+        .init(experts: 160, topK: 6, groups: 8, topKGroups: 3, bias: true, ties: true),
+        .init(experts: 1024, topK: 16, groups: 64, topKGroups: 8, bias: false, ties: true),
+        .init(experts: 33, topK: 5, groups: 1, topKGroups: 1, bias: false, ties: false),
+    ]
+
+    @Test(arguments: configs)
+    func fastMatchesReferenceExactly(_ c: Config) throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let spec = MoESpec(numRoutedExperts: c.experts, numSharedExperts: 0, topK: c.topK, expertIntermediateSize: 1,
+                           router: RouterSpec(scoring: .sigmoid, usesCorrectionBias: c.bias, normalizeTopK: true,
+                                              routedScalingFactor: 2.5, numGroups: c.groups, topKGroups: c.topKGroups))
+        let moe = try MoEFFN(spec: spec, hidden: 1)
+        var rng = SplitMix(seed: UInt64(c.experts * 31 + c.topK))
+        let t = 9
+        let logits = (0..<(t * c.experts)).map { _ -> Float in
+            let v = Float(rng.normal()) * 2
+            return c.ties ? (v * 2).rounded() / 2 : v
+        }
+        let biasValues = (0..<c.experts).map { _ in UInt16((Float(rng.normal()) * 0.05).bitPattern >> 16) }
+        let biasBuf = ctx.device.makeBuffer(bytes: biasValues, length: biasValues.count * 2, options: .storageModeShared)!
+        let bias = c.bias ? GPUTensor(name: "bias", dtype: .bf16, shape: [c.experts], slice: BufferSlice(biasBuf)) : nil
+        let lb = try ctx.floatBuffer(logits)
+        func run(_ k: MoEFFN.ExpertKernels) throws -> ([Int32], [Float]) {
+            moe.routerKernels = k
+            let ib = try ctx.floatBuffer(count: t * c.topK), wb = try ctx.floatBuffer(count: t * c.topK)
+            try ctx.run { enc in
+                try moe.encodeSelect(enc, ops: ops, logits: BufferSlice(lb), bias: bias,
+                                     indices: BufferSlice(ib), weights: BufferSlice(wb), tokens: t)
+            }
+            let ip = ib.contents().bindMemory(to: Int32.self, capacity: t * c.topK)
+            return (Array(UnsafeBufferPointer(start: ip, count: t * c.topK)), wb.floats(count: t * c.topK))
+        }
+        let ref = try run(.reference), fast = try run(.fast)
+        #expect(fast.0 == ref.0, "\(c.testDescription) indices")
+        #expect(fast.1 == ref.1, "\(c.testDescription) weights")
+    }
+}

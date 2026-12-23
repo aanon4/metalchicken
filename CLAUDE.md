@@ -125,6 +125,13 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - Fixture `synthetic-int4` (committed): synthetic-mla with int4 experts; its
   reference is transformers on the exactly dequantised weights. It is in the
   shared test model list, so every model-level test covers int4.
+- Fast kernels (`moe_fast`, `attention_fast`, `linear_fast` in ops.metal):
+  decode-oriented, one simdgroup per output row, fixed reduction order;
+  default wherever shapes allow, each with a switch back to the reference
+  (`Ops.fastLinear`, `MoEFFN.expertKernels/routerKernels`,
+  `MLAAttention.fastKernels`) and tests against the reference kernels. The
+  fast router is bit-identical to the reference; the others are close.
+  `chicken profile <dir> [context]` gives the per-block GPU breakdown.
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 
