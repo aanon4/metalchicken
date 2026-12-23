@@ -34,7 +34,7 @@ public final class Ops: @unchecked Sendable {
 
     static let normThreads = 256
 
-    func set<T>(_ enc: MTLComputeCommandEncoder, _ value: T, index: Int) {
+    func set<T: BitwiseCopyable>(_ enc: MTLComputeCommandEncoder, _ value: T, index: Int) {
         var v = value
         enc.setBytes(&v, length: MemoryLayout<T>.stride, index: index)
     }

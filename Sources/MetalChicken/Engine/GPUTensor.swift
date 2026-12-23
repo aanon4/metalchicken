@@ -30,12 +30,14 @@ public enum EngineError: Error, CustomStringConvertible {
     case unsupportedDType(String, DType)
     case shapeMismatch(String, expected: [Int], actual: [Int])
     case bufferCreationFailed(String)
+    case contextFull(Int, Int)
 
     public var description: String {
         switch self {
         case .unsupportedDType(let n, let d): "tensor '\(n)': dtype \(d.rawValue) not supported by this op"
         case .shapeMismatch(let n, let e, let a): "tensor '\(n)': expected shape \(e), found \(a)"
         case .bufferCreationFailed(let what): "could not create Metal buffer for \(what)"
+        case .contextFull(let need, let max): "context of \(need) tokens exceeds session maximum \(max)"
         }
     }
 }

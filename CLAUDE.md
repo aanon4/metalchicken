@@ -75,6 +75,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - Rope/router semantics follow transformers 5.x DeepseekV3 (router always
   sigmoid + correction bias; group score = sum of top-2 per group).
 
+## Engine status (reference path)
+
+- `Engine/` + `Kernels/{ops,attention_ref,moe_ref}.metal` form a complete,
+  unoptimised forward pass that matches transformers (logits within ~2e-5,
+  greedy text token-identical on tiny + synthetic). These "reference
+  kernels" are the oracle for optimised TensorOps kernels: keep them.
+- Weights stay in the mmap'd files (`ModelWeights`, no-copy views); routed
+  experts are reached via a per-layer GPU-address table.
+- Absorbed MLA with latent cache rows `[kv_lora | rope]` (fp32 for now);
+  chunks must be consecutive positions of one sequence.
+- Router: selections sorted by expert index, summed in that order, then
+  shared experts. Results are bit-identical regardless of chunking.
+- Not yet: Collective / partition plan / manifest / segment gates (wire in
+  before optimising), batching across requests, quantised weights.
+
 ## Cluster-readiness rules (apply from day one)
 
 - **`Collective` protocol** for every cross-node op (all-reduce, all-gather,

@@ -13,6 +13,8 @@ func usage() -> Never {
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir>        parse config.json and summarise the weights
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
+      generate <model-dir> TEXT [-n N]
+                                 greedy continuation of TEXT (default 64 tokens)
     """)
     exit(2)
 }
@@ -63,6 +65,39 @@ do {
         let ids = try tok.encode(args[2...].joined(separator: " "), addBOS: true)
         print(ids.map(String.init).joined(separator: " "))
         print(ids.map { tok.decode([$0]).debugDescription }.joined(separator: " "))
+    case "generate":
+        let dir = modelDir(1)
+        var rest = Array(args.dropFirst(2))
+        var maxTokens = 64
+        if let i = rest.firstIndex(of: "-n"), i + 1 < rest.count, let n = Int(rest[i + 1]) {
+            maxTokens = n
+            rest.removeSubrange(i...(i + 1))
+        }
+        guard !rest.isEmpty else { usage() }
+        let text = rest.joined(separator: " ")
+        let ctx = try MetalContext()
+        let model = try Model(directory: dir, context: ctx)
+        let tok = try loadTokenizer(directory: dir)
+        let prompt = try tok.encode(text, addBOS: true)
+        let session = try model.makeSession(maxContext: prompt.count + maxTokens)
+        // Stream: re-decode the generated ids and print only the new suffix,
+        // so multi-byte characters split across tokens print correctly.
+        var generated: [Int] = []
+        var printed = ""
+        print(text, terminator: "")
+        let start = Date()
+        _ = try session.generateGreedy(prompt: prompt, maxNewTokens: maxTokens) { id in
+            generated.append(id)
+            let s = tok.decode(generated, skipSpecialTokens: true)
+            if s.hasPrefix(printed), !s.hasSuffix("\u{FFFD}") {
+                print(s.dropFirst(printed.count), terminator: "")
+                fflush(stdout)
+                printed = s
+            }
+        }
+        let secs = Date().timeIntervalSince(start)
+        print("\n[\(prompt.count) prompt + \(generated.count) generated tokens in "
+              + String(format: "%.2f s, %.1f tok/s", secs, Double(generated.count) / secs) + "]")
     default:
         usage()
     }

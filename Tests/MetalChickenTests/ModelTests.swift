@@ -1,0 +1,92 @@
+import Foundation
+import Testing
+@testable import MetalChicken
+
+struct GreedyReference: Decodable {
+    let prompt_ids: [Int]
+    let generated: [Int]
+    let margins: [Float]
+
+    static func load(_ name: String) throws -> GreedyReference {
+        try JSONDecoder().decode(GreedyReference.self,
+                                 from: Data(contentsOf: TestPaths.reference(name).appendingPathComponent("greedy.json")))
+    }
+}
+
+/// The whole model, end to end, against transformers.
+@Suite struct ModelTests {
+    typealias Model = ReferenceHarnessTests.Model
+
+    static func load(_ m: Model) throws -> MetalChicken.Model {
+        try MetalChicken.Model(directory: m.weights, context: MetalContext())
+    }
+
+    @Test(arguments: GPUOpsTests.models)
+    func forwardMatchesReferenceLogits(_ m: Model) throws {
+        try #require(m.available, "model weights not downloaded")
+        let model = try Self.load(m)
+        let ref = try ReferenceFixture(m.name)
+        let session = try model.makeSession(maxContext: 64)
+        let logits = try session.forward(ref.inputIDs, logits: .all)
+        let expected = try ref.activation("logits").values
+        let c = Comparison(logits, expected, atol: 1e-4, rtol: 1e-3)
+        #expect(c.passed, "\(m.name) logits: \(c)")
+        // Same next-token choice at every position.
+        let v = model.arch.vocabSize
+        for t in 0..<ref.inputIDs.count {
+            #expect(argmax(Array(logits[(t * v)..<((t + 1) * v)])) == argmax(Array(expected[(t * v)..<((t + 1) * v)])),
+                    "\(m.name) argmax at token \(t)")
+        }
+    }
+
+    /// How the prompt is chunked must not change a single bit of the output.
+    @Test(arguments: GPUOpsTests.models)
+    func chunkingIsBitExact(_ m: Model) throws {
+        try #require(m.available, "model weights not downloaded")
+        let model = try Self.load(m)
+        let ids = try ReferenceFixture(m.name).inputIDs
+        let whole = try model.makeSession(maxContext: 64).forward(ids, logits: .all)
+        let chunked = try model.makeSession(maxContext: 64, maxChunk: 3).forward(ids, logits: .all)
+        let s = try model.makeSession(maxContext: 64)
+        var stepwise: [Float] = []
+        for id in ids { stepwise += try s.forward([id], logits: .all) }
+        #expect(whole == chunked)
+        #expect(whole == stepwise)
+    }
+
+    @Test(arguments: GPUOpsTests.models)
+    func greedyMatchesReference(_ m: Model) throws {
+        try #require(m.available, "model weights not downloaded")
+        let model = try Self.load(m)
+        let g = try GreedyReference.load(m.name)
+        let session = try model.makeSession(maxContext: g.prompt_ids.count + g.generated.count)
+        let out = try session.generateGreedy(prompt: g.prompt_ids, maxNewTokens: g.generated.count, stopAtEOS: false)
+        #expect(out == g.generated)
+        if let i = zip(out, g.generated).enumerated().first(where: { $0.element.0 != $0.element.1 })?.offset {
+            Issue.record("\(m.name): first divergence at step \(i), reference margin \(g.margins[i])")
+        }
+    }
+
+    @Test func tinyModelTellsTheReferenceStory() throws {
+        let m = GPUOpsTests.models[1]
+        try #require(m.available, "model weights not downloaded")
+        let model = try Self.load(m)
+        let tok = try loadTokenizer(directory: m.weights)
+        let prompt = try tok.encode("Once upon a time", addBOS: true)
+        let g = try GreedyReference.load(m.name)
+        #expect(prompt == g.prompt_ids)
+        let out = try model.makeSession(maxContext: 128).generateGreedy(prompt: prompt, maxNewTokens: 20)
+        #expect(tok.decode(out).hasPrefix(", there was a little girl named Lily."))
+    }
+
+    @Test func sessionRejectsOverflowAndResets() throws {
+        let model = try Self.load(GPUOpsTests.models[0])
+        let s = try model.makeSession(maxContext: 4)
+        _ = try s.forward([2, 3, 4])
+        #expect(throws: EngineError.self) { try s.forward([5, 6]) }
+        #expect(s.position == 3)
+        s.reset()
+        _ = try s.forward([2, 3, 4, 5])
+        #expect(s.position == 4)
+    }
+}

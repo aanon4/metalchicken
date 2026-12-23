@@ -187,6 +187,25 @@ def write_reference(name, model, input_ids, extra_manifest):
     print(f"wrote {out_dir} ({len(tensors)} tensors)")
 
 
+def write_greedy(name, model, prompt_ids, steps):
+    """Greedy continuation by full recomputation each step (no cache, no EOS
+    stop). Records the top-1/top-2 logit margin so near-ties are visible."""
+    ids = list(prompt_ids)
+    out, margins = [], []
+    with torch.inference_mode():
+        for _ in range(steps):
+            logits = model(input_ids=torch.tensor([ids]), use_cache=False).logits[0, -1].to(torch.float32)
+            top = torch.topk(logits, 2)
+            nxt = int(top.indices[0])
+            out.append(nxt)
+            margins.append(float(top.values[0] - top.values[1]))
+            ids.append(nxt)
+    path = FIXTURES / "reference" / name / "greedy.json"
+    path.write_text(json.dumps({"prompt_ids": list(prompt_ids), "generated": out, "margins": margins},
+                               indent=1) + "\n")
+    print(f"wrote {path} (min margin {min(margins):.4g})")
+
+
 def tiny_model():
     path = MODELS / "tinydeepseekv3-3m" / "hf"
     if not path.exists():
@@ -217,6 +236,8 @@ def tiny_model():
     ids = [tok.bos_token_id] + tok.encode(prompt, add_special_tokens=False)
     write_reference("tinydeepseekv3-3m", model, torch.tensor([ids]),
                     {"prompt": prompt, "prompt_prefixed_with_bos": True})
+    greedy_prompt = [tok.bos_token_id] + tok.encode("Once upon a time", add_special_tokens=False)
+    write_greedy("tinydeepseekv3-3m", model, greedy_prompt, 64)
 
 
 def synthetic_model():
@@ -283,6 +304,7 @@ def synthetic_model():
     g = torch.Generator().manual_seed(99)
     ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
     write_reference("synthetic-mla", model, ids, {"prompt": None, "prompt_prefixed_with_bos": False})
+    write_greedy("synthetic-mla", model, ids[0, :6].tolist(), 32)
 
 
 def split_whitespaces_or_nonwhitespaces(s, max_len):
