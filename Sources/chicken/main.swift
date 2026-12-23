@@ -15,6 +15,9 @@ func usage() -> Never {
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
       generate <model-dir> TEXT [-n N]
       profile <model-dir> [context]   GPU time per block of one decode step
+      tune <model-dir> [--dry-run] [--output FILE]
+                                 measure performance settings on this Mac and
+                                 write them to its tuning file (see info)
                                  greedy continuation of TEXT (default 64 tokens)
     """)
     exit(2)
@@ -31,6 +34,7 @@ do {
         let ctx = try MetalContext()
         print(ctx.deviceSummary)
         print("kernel tuning: \(ctx.tuningSource)")
+        print("numerics fingerprint: \(try ctx.numericsFingerprint)")
         if let file = KernelTuning.defaultFile(for: ctx.info) { print("tuning file:   \(file.path)") }
         print(ctx.tuning.json)
     case "selftest":
@@ -69,6 +73,29 @@ do {
         let ids = try tok.encode(args[2...].joined(separator: " "), addBOS: true)
         print(ids.map(String.init).joined(separator: " "))
         print(ids.map { tok.decode([$0]).debugDescription }.joined(separator: " "))
+    case "tune":
+        let dir = modelDir(1)
+        let rest = Array(args.dropFirst(2))
+        let dryRun = rest.contains("--dry-run")
+        let ctx = try MetalContext()
+        var output = KernelTuning.defaultFile(for: ctx.info)
+        if let i = rest.firstIndex(of: "--output") {
+            guard i + 1 < rest.count else { usage() }
+            output = URL(fileURLWithPath: rest[i + 1])
+        }
+        print("tuning on \(ctx.deviceSummary)")
+        print("starting from: \(ctx.tuningSource)")
+        let result = try Tuner(directory: dir, start: ctx.tuning).run()
+        print("")
+        result.report.forEach { print($0) }
+        let json = result.tuning.performanceJSON
+        if dryRun || output == nil {
+            print("\n(dry run, not written)\n\(json)")
+        } else if let output {
+            try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data((json + "\n").utf8).write(to: output)
+            print("\nwrote \(output.path)")
+        }
     case "profile":
         let model = try Model(directory: modelDir(1), context: MetalContext())
         let n = args.count > 2 ? Int(args[2]) ?? 32 : 32

@@ -161,3 +161,49 @@ import Testing
         }
     }
 }
+
+@Suite struct TunerTests {
+    /// A short tuning run on a real model: only performance settings move,
+    /// the result validates, and every sweep reports.
+    @Test func tunesOnlyPerformance() throws {
+        let m = ReferenceHarnessTests.models.first { $0.available && $0.name.hasPrefix("tiny") }
+            ?? ReferenceHarnessTests.models[0]
+        let start = try MetalContext(tuning: .defaults)
+        var tuner = Tuner(directory: m.weights, start: start.tuning)
+        tuner.contexts = [16, 200]
+        tuner.log = { _ in }
+        let r = try tuner.run()
+        #expect(r.tuning.numerics == start.tuning.numerics)
+        try r.tuning.validate(for: start.info)
+        #expect(r.report.count == 4, "\(r.report)")
+        let file = try KernelTuning.defaults.overlaid(with: Data(r.tuning.performanceJSON.utf8))
+        #expect(file.performance == r.tuning.performance && file.numerics == KernelTuning.defaults.numerics,
+                "the written file holds only the performance section")
+    }
+
+    @Test func keepsCurrentUnlessClearlyFaster() {
+        let t = Tuner(directory: URL(fileURLWithPath: "/"), start: .defaults)   // margin 2%
+        #expect(t.pick([(1, 0.99), (2, 1.0)], current: 2) == 2)    // 1% faster: noise
+        #expect(t.pick([(1, 0.97), (2, 1.0)], current: 2) == 1)    // 3% faster
+        #expect(t.pick([(1, 1.2), (2, 1.0)], current: 2) == 2)
+        #expect(t.pick([(1, 1.0), (3, 2.0)], current: 2) == 1)     // current not measured: fastest
+    }
+}
+
+@Suite struct FingerprintTests {
+    @Test func coversNumericsOnly() throws {
+        let a = try MetalContext(tuning: .defaults).numericsFingerprint
+        #expect(a.count == 64)
+        #expect(try MetalContext(tuning: .defaults).numericsFingerprint == a, "stable")
+        var perf = KernelTuning.defaults
+        perf.performance.expertTileK = 8
+        perf.performance.fusedDecode = false
+        #expect(try MetalContext(tuning: perf).numericsFingerprint == a, "performance settings are left out")
+        var num = KernelTuning.defaults
+        num.numerics.matmulMinRows = 32
+        #expect(try MetalContext(tuning: num).numericsFingerprint != a, "numerics are in it")
+        var fam = KernelTuning.defaults
+        fam.numerics.attentionKernels = .reference
+        #expect(try MetalContext(tuning: fam).numericsFingerprint != a)
+    }
+}

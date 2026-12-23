@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Metal
 
@@ -80,6 +81,32 @@ public final class MetalContext: @unchecked Sendable {
             throw MetalChickenError.functionNotFound(function)
         }
         return try device.makeComputePipelineState(function: fn)
+    }
+
+    /// Kernel files the engine compiles (the drafted TensorOps files are not among them yet).
+    public static let engineKernelFiles = ["ops", "attention_ref", "attention_fast", "moe_ref", "moe_fast"]
+
+    /// SHA-256 (hex) of everything that decides this context's arithmetic:
+    /// the `numerics` settings, the engine's kernel sources, the GPU
+    /// architecture and the OS version. Cluster nodes compare it before
+    /// sharing a replicated router; `performance` settings are left out
+    /// (they never change results). Architecture and OS are in it because
+    /// bit-equality across GPUs and Metal compilers has not been checked.
+    public var numericsFingerprint: String {
+        get throws {
+            var h = SHA256()
+            func add(_ label: String, _ data: Data) {
+                h.update(data: Data("\(label):\(data.count):".utf8))
+                h.update(data: data)
+            }
+            let e = JSONEncoder()
+            e.outputFormatting = .sortedKeys
+            add("numerics", try e.encode(tuning.numerics))
+            for file in Self.engineKernelFiles { add(file, Data(try Self.kernelSource(file).utf8)) }
+            add("architecture", Data(info.architecture.utf8))
+            add("os", Data(ProcessInfo.processInfo.operatingSystemVersionString.utf8))
+            return h.finalize().map { String(format: "%02x", $0) }.joined()
+        }
     }
 
     /// Short human-readable description of the device.

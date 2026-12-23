@@ -7,7 +7,7 @@ import Testing
 /// (16384 + 32) * 2 bytes for a kernel declaring 16416), so a kernel above half
 /// the limit runs normally but can no longer be checked under validation.
 @Suite struct KernelLimitsTests {
-    @Test(arguments: ["ops", "attention_ref", "attention_fast", "moe_ref", "moe_fast"])
+    @Test(arguments: MetalContext.engineKernelFiles)
     func threadgroupMemoryFits(file: String) throws {
         let ctx = try MetalContext()
         let lib = try ctx.library(file)

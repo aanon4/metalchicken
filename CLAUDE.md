@@ -183,7 +183,18 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   EMM_K), and Swift reads the same values. A new kernel variant (e.g.
   TensorOps on M5) is a new `KernelFamily` case: every selection point is a
   switch, so each must decide; `validate(for:)` gates it by device.
-  `chicken info` prints the device and its resolved tuning.
+  `chicken info` prints the device, its resolved tuning and the numerics
+  fingerprint. `chicken tune <model-dir> [--dry-run] [--output FILE]`
+  (`Tuner`) sweeps the performance settings with the model's shapes (expert
+  tiles, attention shapes over contexts 32-8000, tokens per group, fused
+  decode; ~25 s on Moonlight) and writes only the `performance` section to
+  the machine's file; a value changes only if > 2% faster. On M1 Pro it
+  keeps the built-ins except tokens per group (1 is ~3% faster for
+  Moonlight prefill attention; not applied). Tuning on other Macs: later,
+  on that hardware. `MetalContext.numericsFingerprint` = SHA-256 of the
+  numerics settings, engine kernel sources, GPU architecture and OS
+  version: nodes must match before sharing a replicated router (no
+  handshake yet: it belongs with the RDMA transport).
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 
