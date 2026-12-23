@@ -8,7 +8,22 @@ public final class Ops: @unchecked Sendable {
     private var pipelines: [String: MTLComputePipelineState] = [:]
     private let lock = NSLock()
 
+    /// Use `linear_fast` where the shapes allow (default); `false` forces the
+    /// reference `linear` kernel (tests compare the two).
+    public var fastLinear = true
+
     public init(context: MetalContext) { self.context = context }
+
+    /// Whether `linear_fast` can read this weight: whole 8-element words per
+    /// row and, for BF16, 4-byte aligned rows.
+    func fastLinearSupported(_ w: GPUTensor) -> Bool {
+        guard w.shape[1] % 8 == 0 else { return false }
+        switch w.dtype {
+        case .f32: return true
+        case .bf16: return w.rowStride % 2 == 0 && w.offset % 4 == 0
+        default: return false
+        }
+    }
 
     func pipeline(_ function: String, file: String = "ops") throws -> MTLComputePipelineState {
         lock.lock(); defer { lock.unlock() }
@@ -86,7 +101,8 @@ public final class Ops: @unchecked Sendable {
     public func linear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
                        rows: Int, inStride: Int? = nil, outStride: Int? = nil) throws {
         let outDim = w.shape[0], inDim = w.shape[1]
-        let p = try weightPipeline("linear", w)
+        let fast = fastLinear && fastLinearSupported(w)
+        let p = try weightPipeline(fast ? "linear_fast" : "linear", w)
         enc.setComputePipelineState(p)
         bind(enc, x, 0)
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
@@ -94,7 +110,13 @@ public final class Ops: @unchecked Sendable {
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim),
                               inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
                               wStride: UInt32(w.rowStride)), index: 3)
-        dispatch2D(enc, p, width: outDim, height: rows)
+        if fast {
+            let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in ops.metal
+            enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32 * outs, height: 1, depth: 1))
+        } else {
+            dispatch2D(enc, p, width: outDim, height: rows)
+        }
     }
 
     /// out = silu(gate) * up, element-wise over `count` floats.

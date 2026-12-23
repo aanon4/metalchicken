@@ -40,6 +40,8 @@ public struct DecodeProfile: CustomStringConvertible, Sendable {
                                        e.seconds * 1e3, e.count, e.total * 1e3,
                                        100 * e.total / stepSeconds, mb, gbs))
         }
+        lines.append("(blocks are timed repeated back to back, so weights small enough for the system-level")
+        lines.append(" cache can show more GB/s than DRAM delivers; the whole-step time is the real figure)")
         return lines.joined(separator: "\n")
     }
 }
