@@ -189,6 +189,89 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
     }
 }
 
+// ---- tiled linear (prefill) -----------------------------------------------------
+//
+// Y[rows, out] = X[rows, in] W[out, in]^T on the simdgroup matrix units.
+// Threadgroup tile: kMMRows rows x kMMOuts outputs; 4 simdgroups in 2 x 2,
+// each owning 16 x 16 (2 x 2 tiles of 8 x 8). K is consumed in chunks of
+// kMMK staged in threadgroup memory (weights converted to float), always in
+// the same order, and each output element depends only on its own row of X,
+// so a row's result does not depend on which rows share its tile.
+
+constant uint kMMRows = 32, kMMOuts = 32, kMMK = 32;
+
+// load8(p, i, out): 8 consecutive weights from element i (i % 8 == 0) as floats.
+struct MMLoadF32 {
+    typedef float storage;
+    static void load8(device const float *p, uint i, thread float *o) { for (uint j = 0; j < 8; ++j) o[j] = p[i + j]; }
+};
+struct MMLoadBF16 {
+    typedef ushort storage;
+    static void load8(device const ushort *p, uint i, thread float *o) {
+        device const uint *u = (device const uint *)(p + i);   // 4-byte aligned (checked on the host)
+        for (uint j = 0; j < 4; ++j) {
+            uint v = u[j];
+            o[2 * j] = as_type<float>(v << 16);
+            o[2 * j + 1] = as_type<float>(v & 0xffff0000u);
+        }
+    }
+};
+
+// Requires inDim % 8 == 0 and, for BF16, 4-byte aligned rows (as linear_fast).
+// Threadgroups: (ceil(out / kMMOuts), ceil(rows / kMMRows)) x 128.
+template <typename L>
+kernel void linear_mm(device const float *x                   [[buffer(0)]],
+                      device const typename L::storage *w     [[buffer(1)]],
+                      device float *y                         [[buffer(2)]],
+                      constant LinearParams &p                [[buffer(3)]],
+                      uint2 tg   [[threadgroup_position_in_grid]],
+                      uint tid   [[thread_index_in_threadgroup]],
+                      uint sg    [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float As[kMMRows * kMMK];
+    threadgroup float Bs[kMMOuts * kMMK];      // [out][k]
+    threadgroup float Cs[kMMRows * kMMOuts];
+    uint o0 = tg.x * kMMOuts, r0 = tg.y * kMMRows;
+    uint sr = (sg / 2) * 16, so = (sg % 2) * 16;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+    // Each thread stages one 8-element word of X (row r) and of W (output r).
+    uint r = tid / 4, kw = 8 * (tid % 4);
+    bool rowOk = r0 + r < p.rows, outOk = o0 + r < p.outDim;
+    device const float *xr = x + (rowOk ? r0 + r : 0) * p.inStride;
+    uint wrow = (outOk ? o0 + r : 0) * p.wStride;
+    for (uint k0 = 0; k0 < p.inDim; k0 += kMMK) {
+        uint k = k0 + kw;
+        bool kOk = k < p.inDim;
+        float v[8];
+        for (uint j = 0; j < 8; ++j) As[r * kMMK + kw + j] = rowOk && kOk ? xr[k + j] : 0.0f;
+        if (outOk && kOk) L::load8(w, wrow + k, v);
+        for (uint j = 0; j < 8; ++j) Bs[r * kMMK + kw + j] = outOk && kOk ? v[j] : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < kMMK; kk += 8) {
+            simdgroup_float8x8 a[2], b[2];
+            for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], As, kMMK, ulong2(kk, sr + 8 * i));
+            for (uint j = 0; j < 2; ++j) simdgroup_load(b[j], Bs, kMMK, ulong2(kk, so + 8 * j), true);
+            for (uint i = 0; i < 2; ++i)
+                for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Cs, kMMOuts, ulong2(so + 8 * j, sr + 8 * i));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < kMMRows * kMMOuts; e += 128) {
+        uint r = e / kMMOuts, o = e % kMMOuts;
+        if (r0 + r < p.rows && o0 + o < p.outDim) y[(r0 + r) * p.outStride + o0 + o] = Cs[e];
+    }
+}
+
+template [[host_name("linear_mm_f32")]] kernel void linear_mm<MMLoadF32>(
+    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
+template [[host_name("linear_mm_bf16")]] kernel void linear_mm<MMLoadBF16>(
+    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
+
 template [[host_name("linear_fast_f32")]] kernel void linear_fast<Dot8F32>(
     device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
 template [[host_name("linear_fast_bf16")]] kernel void linear_fast<Dot8BF16>(

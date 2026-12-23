@@ -39,7 +39,29 @@ struct GreedyReference: Decodable {
         }
     }
 
-    /// How the prompt is chunked must not change a single bit of the output.
+    /// Chunkings above the matrix-kernel threshold round differently but agree
+    /// within tolerance (decision 2026-12-23), and the same chunking repeats
+    /// bit for bit.
+    @Test(arguments: GPUOpsTests.models)
+    func longPromptChunkingsAgree(_ m: Model) throws {
+        try #require(m.available, "model weights not downloaded")
+        let model = try Self.load(m)
+        let v = model.arch.vocabSize
+        let ids = (0..<40).map { 2 + ($0 * 37) % (v - 2) }
+        let whole = try model.makeSession(maxContext: 64).forward(ids, logits: .all)
+        let again = try model.makeSession(maxContext: 64).forward(ids, logits: .all)
+        let chunked = try model.makeSession(maxContext: 64, maxChunk: 7).forward(ids, logits: .all)
+        let s = try model.makeSession(maxContext: 64)
+        var stepwise: [Float] = []
+        for id in ids { stepwise += try s.forward([id], logits: .all) }
+        #expect(whole == again)
+        for (name, other) in [("chunked", chunked), ("stepwise", stepwise)] {
+            let c = Comparison(other, whole, atol: 1e-4, rtol: 1e-3)
+            #expect(c.passed, "\(m.name) \(name): \(c)")
+        }
+    }
+
+    /// Below the matrix-kernel threshold, chunking does not change a bit.
     @Test(arguments: GPUOpsTests.models)
     func chunkingIsBitExact(_ m: Model) throws {
         try #require(m.available, "model weights not downloaded")

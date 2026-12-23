@@ -100,7 +100,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - Absorbed MLA with latent cache rows `[kv_lora | rope]` (fp32 for now);
   chunks must be consecutive positions of one sequence.
 - Router: selections sorted by expert index, summed in that order, then
-  shared experts. Results are bit-identical regardless of chunking.
+  shared experts. Results are bit-identical for the same manifest
+  and chunking on every run and node. Decision 2026-12-23: different
+  chunkings may round differently (prefill chunks use matrix kernels, decode
+  uses per-row kernels; `Ops.matmulMinRows`) and are tested within tolerance.
 - Partitioning (`Cluster/`): `PartitionPlan(rank, worldSize)` splits heads
   and dense/shared-FFN intermediate units N ways; routed experts stay whole,
   divided into contiguous ranges. The forward pass is segmented at 2 sync
@@ -131,7 +134,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (`Ops.fastLinear`, `MoEFFN.expertKernels/routerKernels`,
   `MLAAttention.fastKernels`) and tests against the reference kernels. The
   fast router is bit-identical to the reference; the others are close.
-  `chicken profile <dir> [context]` gives the per-block GPU breakdown.
+  Attention is split-key (64-key blocks at absolute positions, fixed-order
+  merge, partials capped at 64 MB); with heads % 8 == 0 one threadgroup
+  per block computes all heads on simdgroup matrices (KV cache padded to
+  whole blocks). Prefill chunks (>= 16 rows: `Ops.matmulMinRows`,
+  `MoEFFN.batchMinTokens`) use tiled simdgroup-matrix kernels: `linear_mm`,
+  and routed experts batched by expert (`moe_worklist` + `moe_*_mm`).
+  `chicken profile <dir> [context]` gives the per-block GPU breakdown for a
+  decode step and a 512-token prefill chunk.
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 

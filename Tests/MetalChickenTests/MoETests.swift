@@ -110,9 +110,15 @@ import Testing
 /// inputs (summation order differs, so close rather than bit-identical).
 @Suite struct FastExpertKernelTests {
     static func run(_ moe: MoEFFN, _ w: MoEWeights, ctx: MetalContext, ops: Ops, x: [Float], tokens t: Int,
-                    kernels: MoEFFN.ExpertKernels) throws -> [Float] {
+                    kernels: MoEFFN.ExpertKernels, poisonScratch: Bool = false) throws -> [Float] {
         moe.expertKernels = kernels
         let s = try MoEScratch(context: ctx, spec: w.spec, hidden: moe.hidden, maxTokens: t)
+        if poisonScratch {   // stale values from earlier calls must never leak into the result
+            for b in [s.h, s.y] {
+                let p = b.contents().bindMemory(to: Float.self, capacity: b.length / 4)
+                for i in 0..<(b.length / 4) { p[i] = .nan }
+            }
+        }
         let xb = try ctx.floatBuffer(x), out = try ctx.floatBuffer(count: t * moe.hidden)
         try ctx.run { enc in
             try moe.encode(enc, ops: ops, weights: w, x: BufferSlice(xb), out: BufferSlice(out), tokens: t, scratch: s)
@@ -209,5 +215,100 @@ import Testing
         let ref = try run(.reference), fast = try run(.fast)
         #expect(fast.0 == ref.0, "\(c.testDescription) indices")
         #expect(fast.1 == ref.1, "\(c.testDescription) weights")
+    }
+}
+
+/// Routed experts batched by expert (prefill path: moe_worklist + moe_*_mm).
+@Suite struct BatchedExpertTests {
+    static func run(_ moe: MoEFFN, _ w: MoEWeights, ctx: MetalContext, ops: Ops, x: [Float], tokens t: Int,
+                    kernels: MoEFFN.ExpertKernels, batchMin: Int) throws -> [Float] {
+        moe.batchMinTokens = batchMin
+        defer { moe.batchMinTokens = 16 }
+        return try FastExpertKernelTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: kernels,
+                                             poisonScratch: true)
+    }
+
+    static func input(_ tokens: Int, _ hidden: Int, seed: UInt64) -> [Float] {
+        var rng = SplitMix(seed: seed)
+        return (0..<(tokens * hidden)).map { _ in Float(rng.normal()) }
+    }
+
+    /// Many tokens, so experts get several rows and some get more than one tile.
+    @Test(arguments: GPUOpsTests.models)
+    func batchedMatchesReference(_ model: ReferenceHarnessTests.Model) throws {
+        try #require(model.available, "model weights not downloaded")
+        let s = try GPUOpsTests.Setup(model)
+        let t = 70
+        for layer in s.arch.layers {
+            guard case .moe(let spec) = layer.ffn else { continue }
+            let moe = try MoEFFN(spec: spec, hidden: s.hidden)
+            let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
+                                   quantization: s.arch.quantization)
+            let x = Self.input(t, s.hidden, seed: UInt64(layer.index))
+            let ref = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .reference, batchMin: 16)
+            let batched = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .fast, batchMin: 16)
+            let c = Comparison(batched, ref, atol: 1e-5, rtol: 1e-4)
+            #expect(c.passed, "\(model.name) layer \(layer.index): \(c)")
+        }
+    }
+
+    /// A token's result does not depend on which other tokens share its tiles.
+    @Test(arguments: GPUOpsTests.models)
+    func rowsAreIndependent(_ model: ReferenceHarnessTests.Model) throws {
+        try #require(model.available, "model weights not downloaded")
+        let s = try GPUOpsTests.Setup(model)
+        s.ops.matmulMinRows = Int.max   // same router and shared-expert kernels for every row count
+        guard let layer = s.arch.layers.first(where: { if case .moe = $0.ffn { true } else { false } }),
+              case .moe(let spec) = layer.ffn else { return }
+        let moe = try MoEFFN(spec: spec, hidden: s.hidden)
+        let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
+                               quantization: s.arch.quantization)
+        let t = 70, h = s.hidden
+        let x = Self.input(t, h, seed: 3)
+        let all = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .fast, batchMin: 1)
+        for (start, n) in [(0, 1), (10, 5), (33, 37)] {
+            let part = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: Array(x[(start * h)..<((start + n) * h)]),
+                                    tokens: n, kernels: .fast, batchMin: 1)
+            #expect(part == Array(all[(start * h)..<((start + n) * h)]), "\(model.name) rows \(start)..<\(start + n)")
+        }
+    }
+
+    /// Under a partition, slots routed to experts this rank does not own add zero.
+    @Test(arguments: GPUOpsTests.models)
+    func partitionedRanksMatch(_ model: ReferenceHarnessTests.Model) throws {
+        try #require(model.available, "model weights not downloaded")
+        let s = try GPUOpsTests.Setup(model)
+        guard let layer = s.arch.layers.first(where: { if case .moe = $0.ffn { true } else { false } }),
+              case .moe(let spec) = layer.ffn else { return }
+        let moe = try MoEFFN(spec: spec, hidden: s.hidden)
+        let t = 40
+        let x = Self.input(t, s.hidden, seed: 5)
+        for rank in 0..<2 {
+            let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
+                                   plan: PartitionPlan(rank: rank, worldSize: 2), quantization: s.arch.quantization)
+            let ref = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .reference, batchMin: 16)
+            let batched = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .fast, batchMin: 16)
+            let c = Comparison(batched, ref, atol: 1e-5, rtol: 1e-4)
+            #expect(c.passed, "\(model.name) rank \(rank): \(c)")
+        }
+    }
+
+    /// Real Moonlight int4 shapes, 80 tokens.
+    @Test func batchedMatchesReferenceOnMoonlight() throws {
+        try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded")
+        let dir = TestPaths.moonlightInt4
+        let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let weights = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
+        guard case .moe(let spec) = arch.layers[3].ffn else { return }
+        let moe = try MoEFFN(spec: spec, hidden: arch.hiddenSize)
+        let w = try MoEWeights(weights: weights, layer: 3, spec: spec, hidden: arch.hiddenSize,
+                               quantization: arch.quantization)
+        let t = 80
+        let x = Self.input(t, arch.hiddenSize, seed: 12)
+        let ref = try Self.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .reference, batchMin: 16)
+        let batched = try Self.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .fast, batchMin: 16)
+        let c = Comparison(batched, ref, atol: 1e-4, rtol: 1e-4)
+        #expect(c.passed, "Moonlight layer 3: \(c)")
     }
 }

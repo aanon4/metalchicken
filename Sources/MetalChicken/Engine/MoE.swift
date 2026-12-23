@@ -196,6 +196,8 @@ public final class MoEWeights: @unchecked Sendable {
 public final class MoEScratch: @unchecked Sendable {
     public let maxTokens: Int
     let logits, indices, weights, h, y, sharedOut: MTLBuffer
+    /// Batched (prefill) path: slots by expert, tiles, indirect dispatch sizes.
+    let slotList, tiles, dispatchArgs: MTLBuffer
     let shared: SwiGLUScratch?
 
     public init(context: MetalContext, spec: MoESpec, hidden: Int, maxTokens: Int) throws {
@@ -207,6 +209,9 @@ public final class MoEScratch: @unchecked Sendable {
         h = try context.floatBuffer(count: t * k * spec.expertIntermediateSize)
         y = try context.floatBuffer(count: t * k * hidden)
         sharedOut = try context.floatBuffer(count: t * hidden)
+        slotList = try context.floatBuffer(count: t * k)
+        tiles = try context.floatBuffer(count: 4 * ((t * k + MoEFFN.batchRows - 1) / MoEFFN.batchRows + spec.numRoutedExperts))
+        dispatchArgs = try context.floatBuffer(count: 6)
         shared = spec.numSharedExperts > 0
             ? try SwiGLUScratch(context: context, maxTokens: t, intermediate: spec.sharedIntermediateSize) : nil
     }
@@ -243,6 +248,12 @@ public final class MoEFFN: @unchecked Sendable {
     /// bit-identical to the reference) or `.reference`.
     public var routerKernels: ExpertKernels = .fast
     static let fastRouterMaxExperts = 1024   // kRouterMaxExperts in moe_fast.metal
+    /// From this many tokens, `.fast` runs the routed experts batched by
+    /// expert (moe_worklist + moe_*_mm): each expert's weights are read once
+    /// per tile of `batchRows` of its tokens. `Int.max` disables it.
+    public var batchMinTokens = 16
+    static let batchRows = 32                // kEMMRows = kEMMOuts in moe_fast.metal
+    static let worklistMaxExperts = 1024     // kWorklistMaxExperts
 
     /// Whether the fast kernels can run these shapes: row lengths in whole
     /// 8-element words, and int4 scale groups that never split a word.
@@ -278,7 +289,37 @@ public final class MoEFFN: @unchecked Sendable {
         enc.useResources(w.expertBuffers, usage: .read)
         let fast = expertKernels == .fast && fastSupported(w.expertFormat, inter: w.localExpertIntermediate)
 
-        if fast {
+        let batched = fast && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
+        if batched {
+            struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX: UInt32 }
+            let b = Self.batchRows
+            let pw = try ops.pipeline("moe_worklist", file: Self.fastFile)
+            enc.setComputePipelineState(pw)
+            ops.bind(enc, BufferSlice(s.indices), 0)
+            ops.bind(enc, BufferSlice(s.slotList), 1)
+            ops.bind(enc, BufferSlice(s.tiles), 2)
+            ops.bind(enc, BufferSlice(s.dispatchArgs), 3)
+            ops.set(enc, WorklistParams(slots: UInt32(tokens * spec.topK), experts: UInt32(spec.numRoutedExperts),
+                                        gateUpTilesX: UInt32((w.localExpertIntermediate + b - 1) / b),
+                                        downTilesX: UInt32((hidden + b - 1) / b)), index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
+                                                                    height: 1, depth: 1))
+            let tg = MTLSize(width: 128, height: 1, depth: 1)
+            for (name, input, output, argOffset) in [("moe_gate_up_mm_", x, BufferSlice(s.h), 0),
+                                                      ("moe_down_mm_", BufferSlice(s.h), BufferSlice(s.y), 12)] {
+                let pm = try ops.pipeline(name + suffix, file: Self.fastFile)
+                enc.setComputePipelineState(pm)
+                ops.bind(enc, input, 0)
+                enc.setBuffer(w.expertTable, offset: 0, index: 1)
+                ops.bind(enc, BufferSlice(s.slotList), 2)
+                ops.bind(enc, BufferSlice(s.tiles), 3)
+                ops.bind(enc, output, 4)
+                ops.set(enc, groupParams, index: 5)
+                enc.dispatchThreadgroups(indirectBuffer: s.dispatchArgs, indirectBufferOffset: argOffset,
+                                         threadsPerThreadgroup: tg)
+            }
+        } else if fast {
             let rows = 4   // kRowsPerGroup in moe_fast.metal
             let tg = MTLSize(width: 32 * rows, height: 1, depth: 1)
             let pg = try ops.pipeline("moe_gate_up_fast_" + suffix, file: Self.fastFile)

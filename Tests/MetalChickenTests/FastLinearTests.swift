@@ -57,10 +57,16 @@ import Testing
     /// Strided input and output rows (x rows padded, y rows interleaved).
     @Test(arguments: [false, true])
     func stridedRows(fast: Bool) throws {
+        for rows in [10, 40] {   // 40: tiled matrix kernel when fast
+            try stridedRows(fast: fast, rows: rows)
+        }
+    }
+
+    func stridedRows(fast: Bool, rows: Int) throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         ops.fastLinear = fast
         var rng = SplitMix(seed: 9)
-        let out = 12, inDim = 64, rows = 10, inStride = 80, outStride = 20
+        let out = 12, inDim = 64, inStride = 80, outStride = 20
         let wv = (0..<(out * inDim)).map { _ in Float(rng.normal()) }
         let xs = (0..<(rows * inStride)).map { _ in Float(rng.normal()) }
         let w = GPUTensor(name: "w", dtype: .f32, shape: [out, inDim], slice: BufferSlice(try ctx.floatBuffer(wv)))
@@ -78,9 +84,11 @@ import Testing
         }
     }
 
-    /// Per-row results do not depend on how many rows share a block.
+    /// Per-row results of `linear_fast` do not depend on how many rows share a
+    /// block (all row counts here stay below the matrix-kernel threshold).
     @Test func rowBlockingIsBitExact() throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
+        ops.matmulMinRows = Int.max
         var rng = SplitMix(seed: 5)
         let out = 40, inDim = 256, rows = 19
         let raw = (0..<(out * inDim)).map { _ in UInt16(Float(rng.normal()).bitPattern >> 16) }
@@ -96,6 +104,74 @@ import Testing
                 try ops.linear(enc, x: BufferSlice(x, offset: r * inDim * 4), weight: w, out: BufferSlice(one), rows: 1)
             }
             #expect(one.floats(count: out) == all.floats(count: out, offset: r * out * 4), "row \(r)")
+        }
+    }
+}
+
+/// `linear_mm` (tiled matrix kernel for prefill chunks).
+@Suite struct MatmulLinearTests {
+    static func weights(_ ctx: MetalContext, out: Int, inDim: Int, dtype: DType, seed: UInt64) throws -> GPUTensor {
+        var rng = SplitMix(seed: seed)
+        let v = (0..<(out * inDim)).map { _ in Float(rng.normal()) / Float(inDim).squareRoot() }
+        let b: MTLBuffer
+        if dtype == .bf16 {
+            let raw = v.map { UInt16($0.bitPattern >> 16) }
+            b = ctx.device.makeBuffer(bytes: raw, length: raw.count * 2, options: .storageModeShared)!
+        } else {
+            b = try ctx.floatBuffer(v)
+        }
+        return GPUTensor(name: "w", dtype: dtype, shape: [out, inDim], slice: BufferSlice(b))
+    }
+
+    struct Shape: Sendable, CustomTestStringConvertible {
+        let dtype: DType, out: Int, inDim: Int, rows: Int
+        var columns: Range<Int>? = nil
+        var testDescription: String { "\(dtype.rawValue) \(out)x\(inDim) rows \(rows)" + (columns.map { " cols \($0)" } ?? "") }
+    }
+    static let shapes: [Shape] = [
+        .init(dtype: .bf16, out: 64, inDim: 64, rows: 32),
+        .init(dtype: .bf16, out: 70, inDim: 216, rows: 45),     // ragged everything
+        .init(dtype: .f32, out: 33, inDim: 40, rows: 17),
+        .init(dtype: .bf16, out: 300, inDim: 2048, rows: 100),
+        .init(dtype: .bf16, out: 40, inDim: 128, rows: 20, columns: 6..<70),   // 4-byte aligned column view
+    ]
+
+    @Test(arguments: shapes)
+    func matchesReference(_ s: Shape) throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        var w = try Self.weights(ctx, out: s.out, inDim: s.inDim, dtype: s.dtype, seed: UInt64(s.out + s.rows))
+        if let c = s.columns { w = w.columns(c) }
+        #expect(ops.fastLinearSupported(w), "\(s.testDescription): tiled kernel not eligible")
+        var rng = SplitMix(seed: 1)
+        let x = try ctx.floatBuffer((0..<(s.rows * w.shape[1])).map { _ in Float(rng.normal()) })
+        func run(_ mm: Bool) throws -> [Float] {
+            ops.fastLinear = mm
+            ops.matmulMinRows = mm ? 1 : Int.max
+            let y = try ctx.floatBuffer(count: s.rows * s.out)
+            try ctx.run { enc in try ops.linear(enc, x: BufferSlice(x), weight: w, out: BufferSlice(y), rows: s.rows) }
+            return y.floats(count: s.rows * s.out)
+        }
+        let ref = try run(false), mm = try run(true)
+        let c = Comparison(mm, ref, atol: 1e-5, rtol: 1e-4)
+        #expect(c.passed, "\(s.testDescription): \(c)")
+    }
+
+    /// A row's result does not depend on which rows share its tile.
+    @Test func rowTilingIsBitExact() throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        ops.matmulMinRows = 1
+        let w = try Self.weights(ctx, out: 50, inDim: 96, dtype: .bf16, seed: 4)
+        var rng = SplitMix(seed: 2)
+        let rows = 70
+        let x = try ctx.floatBuffer((0..<(rows * 96)).map { _ in Float(rng.normal()) })
+        let all = try ctx.floatBuffer(count: rows * 50)
+        try ctx.run { enc in try ops.linear(enc, x: BufferSlice(x), weight: w, out: BufferSlice(all), rows: rows) }
+        for (start, n) in [(0, 1), (3, 17), (31, 2), (40, 30)] {
+            let part = try ctx.floatBuffer(count: n * 50)
+            try ctx.run { enc in
+                try ops.linear(enc, x: BufferSlice(x, offset: start * 96 * 4), weight: w, out: BufferSlice(part), rows: n)
+            }
+            #expect(part.floats(count: n * 50) == all.floats(count: n * 50, offset: start * 50 * 4), "rows \(start)..<\(start + n)")
         }
     }
 }
