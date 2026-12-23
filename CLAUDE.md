@@ -141,7 +141,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   per group). Prefill chunks (>= 16 rows: `Ops.matmulMinRows`,
   `MoEFFN.batchMinTokens`) use tiled simdgroup-matrix kernels: `linear_mm`,
   `linear_mm_batched` (MLA q absorb / v expand, one batch per head), and
-  routed experts batched by expert (`moe_worklist` + `moe_*_mm`).
+  routed experts batched by expert (`moe_worklist` + `moe_*_mm`); these
+  stage 16-wide k slices with the next slice prefetched into registers
+  (tile shapes swept on M1 Pro: register pressure, not reuse, limits them).
   Metal shader validation doubles threadgroup memory, so kernels keep it
   at or below half the device limit (`KernelLimitsTests`).
   Tried 2026-12-23 and dropped: half staging in the prefill matrix kernels

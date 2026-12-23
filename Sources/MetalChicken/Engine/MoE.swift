@@ -252,7 +252,8 @@ public final class MoEFFN: @unchecked Sendable {
     /// expert (moe_worklist + moe_*_mm): each expert's weights are read once
     /// per tile of `batchRows` of its tokens. `Int.max` disables it.
     public var batchMinTokens = 16
-    static let batchRows = 32                // kEMMRows = kEMMOuts in moe_fast.metal
+    static let batchRows = 32                // kEMMRows (EMM_ROWS) in moe_fast.metal
+    static let batchOuts = 32                // kEMMOuts
     static let worklistMaxExperts = 1024     // kWorklistMaxExperts
 
     /// Whether the fast kernels can run these shapes: row lengths in whole
@@ -292,7 +293,7 @@ public final class MoEFFN: @unchecked Sendable {
         let batched = fast && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
         if batched {
             struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX: UInt32 }
-            let b = Self.batchRows
+            let b = Self.batchOuts
             let pw = try ops.pipeline("moe_worklist", file: Self.fastFile)
             enc.setComputePipelineState(pw)
             ops.bind(enc, BufferSlice(s.indices), 0)
@@ -305,7 +306,7 @@ public final class MoEFFN: @unchecked Sendable {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
                                                                     height: 1, depth: 1))
-            let tg = MTLSize(width: 128, height: 1, depth: 1)
+            let tg = MTLSize(width: 4 * Self.batchRows, height: 1, depth: 1)   // kEMMThreads
             for (name, input, output, argOffset) in [("moe_gate_up_mm_", x, BufferSlice(s.h), 0),
                                                       ("moe_down_mm_", BufferSlice(s.h), BufferSlice(s.y), 12)] {
                 let pm = try ops.pipeline(name + suffix, file: Self.fastFile)

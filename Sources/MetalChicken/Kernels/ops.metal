@@ -199,6 +199,7 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
 // so a row's result does not depend on which rows share its tile.
 
 constant uint kMMRows = 32, kMMOuts = 32, kMMK = 32;
+constant uint kLMK = 16;   // linear_mm's k slice (one staged word per thread)
 
 // load8(p, i, out): 8 consecutive weights from element i (i % 8 == 0) as floats.
 struct MMLoadF32 {
@@ -228,31 +229,41 @@ kernel void linear_mm(device const float *x                   [[buffer(0)]],
                       uint tid   [[thread_index_in_threadgroup]],
                       uint sg    [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float As[kMMRows * kMMK];
-    threadgroup float Bs[kMMOuts * kMMK];      // [out][k]
+    threadgroup float As[kMMRows * kLMK];
+    threadgroup float Bs[kMMOuts * kLMK];      // [out][k]
     threadgroup float Cs[kMMRows * kMMOuts];
     uint o0 = tg.x * kMMOuts, r0 = tg.y * kMMRows;
     uint sr = (sg / 2) * 16, so = (sg % 2) * 16;
     simdgroup_float8x8 acc[2][2];
     for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
 
-    // Each thread stages one 8-element word of X (row r) and of W (output r).
-    uint r = tid / 4, kw = 8 * (tid % 4);
-    bool rowOk = r0 + r < p.rows, outOk = o0 + r < p.outDim;
-    device const float *xr = x + (rowOk ? r0 + r : 0) * p.inStride;
-    uint wrow = (outOk ? o0 + r : 0) * p.wStride;
-    for (uint k0 = 0; k0 < p.inDim; k0 += kMMK) {
+    // Each thread stages one 8-element word per slice: threads 0..63 of X
+    // (row line), 64..127 of W (output line); the next slice is prefetched
+    // into registers during the products.
+    constexpr uint lineWords = kLMK / 8;
+    bool isX = tid < kMMRows * lineWords;
+    uint u = isX ? tid : tid - kMMRows * lineWords;
+    uint line = u / lineWords, kw = 8 * (u % lineWords);
+    bool lineOk = isX ? r0 + line < p.rows : o0 + line < p.outDim;
+    device const float *xr = x + (isX && lineOk ? r0 + line : 0) * p.inStride;
+    uint wrow = (!isX && lineOk ? o0 + line : 0) * p.wStride;
+    threadgroup float *dst = (isX ? As : Bs) + line * kLMK + kw;
+    float v[8];
+    auto fetch = [&](uint k0) {
         uint k = k0 + kw;
-        bool kOk = k < p.inDim;
-        float v[8];
-        for (uint j = 0; j < 8; ++j) As[r * kMMK + kw + j] = rowOk && kOk ? xr[k + j] : 0.0f;
-        if (outOk && kOk) L::load8(w, wrow + k, v);
-        for (uint j = 0; j < 8; ++j) Bs[r * kMMK + kw + j] = outOk && kOk ? v[j] : 0.0f;
+        if (!lineOk || k >= p.inDim) { for (uint j = 0; j < 8; ++j) v[j] = 0.0f; }
+        else if (isX) { for (uint j = 0; j < 8; ++j) v[j] = xr[k + j]; }
+        else L::load8(w, wrow + k, v);
+    };
+    fetch(0);
+    for (uint k0 = 0; k0 < p.inDim; k0 += kLMK) {
+        for (uint j = 0; j < 8; ++j) dst[j] = v[j];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint kk = 0; kk < kMMK; kk += 8) {
+        if (k0 + kLMK < p.inDim) fetch(k0 + kLMK);
+        for (uint kk = 0; kk < kLMK; kk += 8) {
             simdgroup_float8x8 a[2], b[2];
-            for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], As, kMMK, ulong2(kk, sr + 8 * i));
-            for (uint j = 0; j < 2; ++j) simdgroup_load(b[j], Bs, kMMK, ulong2(kk, so + 8 * j), true);
+            for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], As, kLMK, ulong2(kk, sr + 8 * i));
+            for (uint j = 0; j < 2; ++j) simdgroup_load(b[j], Bs, kLMK, ulong2(kk, so + 8 * j), true);
             for (uint i = 0; i < 2; ++i)
                 for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
         }

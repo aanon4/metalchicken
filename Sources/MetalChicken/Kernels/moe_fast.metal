@@ -293,7 +293,19 @@ template [[host_name("router_select_fast_bf16")]] kernel void router_select_fast
 // own row and a fixed k order, so results do not depend on how slots are
 // tiled. Requirements as for the fast kernels (hidden, inter, group % 8 == 0).
 
-constant uint kEMMRows = 32, kEMMOuts = 32, kEMMK = 32;
+#ifndef EMM_ROWS
+#define EMM_ROWS 32u
+#endif
+#ifndef EMM_K
+#define EMM_K 16u
+#endif
+#define kEMMRows EMM_ROWS
+#define kEMMOuts 32u
+#define kEMMK EMM_K
+#define kEMMThreads (kEMMRows * 4)                             // (rows / 16) x 2 simdgroups
+#define kEMMLineWords (kEMMK / 8)
+#define kEMMActWords (kEMMRows * kEMMLineWords)
+#define kEMMWeightWords (kEMMOuts * kEMMLineWords)
 constant uint kWorklistMaxExperts = 1024;
 
 struct WorklistParams {
@@ -369,7 +381,16 @@ struct W8Int4 {
     }
 };
 
-// Accumulates one kEMMK slice: 4 simdgroups in 2 x 2, each 16 x 16 outputs.
+// Tile: kEMMRows slots x kEMMOuts outputs, k in slices of kEMMK, staged in
+// threadgroup memory as 8-element words (each thread stages up to
+// EMM_PER_THREAD words per slice, the next slice prefetched into registers
+// during the products); simdgroup sg owns rows 16 * (sg / 2), outputs
+// 16 * (sg % 2). Measured on M1 Pro, Moonlight 512-token chunk (2026-12-23):
+// rows x k = 32 x 16 best (31.6 ms/layer); 32 x 32 34.2, 64 x 16 35.1,
+// 64 x 32 40.8, 16 x 16 37.2; 5+ words per thread spill (~92). Splitting
+// gate and up over 8 simdgroups: no gain. EMM_ROWS must match
+// MoEFFN.batchRows.
+
 static inline void emm_step(threadgroup const float *As, threadgroup const float *Bs, uint sg,
                             thread simdgroup_float8x8 (&acc)[2][2]) {
     uint sr = (sg / 2) * 16, so = (sg % 2) * 16;
@@ -387,8 +408,60 @@ static inline void emm_store(threadgroup float *Cs, uint sg, thread simdgroup_fl
         for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Cs, kEMMOuts, ulong2(so + 8 * j, sr + 8 * i));
 }
 
+// A tile's staging words: activations (kEMMActWords), then each weight matrix
+// (kEMMWeightWords each). Word w of a slice belongs to thread w % kEMMThreads.
+#define EMM_TOTAL(M) (kEMMActWords + (M) * kEMMWeightWords)
+#define EMM_PER_THREAD(M) ((EMM_TOTAL(M) + kEMMThreads - 1) / kEMMThreads)
+template <typename W, uint Matrices>
+struct EmmStager {
+    enum : uint { total = EMM_TOTAL(Matrices), perThread = EMM_PER_THREAD(Matrices) };
+    // Per word: kind (0 act, 1.. weight matrix, 255 none), source row base, valid, destination.
+    uchar kind[perThread];
+    bool ok[perThread];
+    uint base[perThread], kw[perThread];
+    uint dst[perThread];                       // float offset in the staging memory
+    float v[perThread][8];
+
+    void init(uint tid, uint n, uint o0, uint outDim, uint inDim, uint topK, bool rowsAreTokens,
+              device const int *slots) {
+        for (uint i = 0; i < perThread; ++i) {
+            uint w = tid + i * kEMMThreads;
+            if (w >= total) { kind[i] = 255; ok[i] = false; continue; }
+            if (w < kEMMActWords) {
+                uint line = w / kEMMLineWords;
+                kind[i] = 0; kw[i] = 8 * (w % kEMMLineWords);
+                ok[i] = line < n;
+                uint slot = ok[i] ? uint(slots[line]) : 0;
+                base[i] = (rowsAreTokens ? slot / topK : slot) * inDim;
+                dst[i] = line * kEMMK + kw[i];
+            } else {
+                uint u = w - kEMMActWords, m = u / kEMMWeightWords, r = u % kEMMWeightWords, line = r / kEMMLineWords;
+                kind[i] = uchar(1 + m); kw[i] = 8 * (r % kEMMLineWords);
+                ok[i] = o0 + line < outDim;
+                base[i] = (o0 + line) * inDim;
+                dst[i] = kEMMRows * kEMMK + m * kEMMOuts * kEMMK + line * kEMMK + kw[i];
+            }
+        }
+    }
+    void fetch(uint k0, uint inDim, device const float *act, thread const ExpertPtrs<typename W::storage> &e,
+               uint group, bool down) {
+        for (uint i = 0; i < perThread; ++i) {
+            uint k = k0 + kw[i];
+            if (!ok[i] || k >= inDim) { for (uint j = 0; j < 8; ++j) v[i][j] = 0.0f; continue; }
+            if (kind[i] == 0) { for (uint j = 0; j < 8; ++j) v[i][j] = act[base[i] + k + j]; }
+            else if (down) W::load8(e.down, e.downScale, base[i] + k, group, v[i]);
+            else if (kind[i] == 1) W::load8(e.gate, e.gateScale, base[i] + k, group, v[i]);
+            else W::load8(e.up, e.upScale, base[i] + k, group, v[i]);
+        }
+    }
+    void store(threadgroup float *staging) {
+        for (uint i = 0; i < perThread; ++i)
+            if (kind[i] != 255) for (uint j = 0; j < 8; ++j) staging[dst[i] + j] = v[i][j];
+    }
+};
+
 // h[slot, i] = silu(x[t] . gate_e[i]) * (x[t] . up_e[i]) for the tile's slots.
-// Threadgroups (indirect): (ceil(inter / kEMMOuts), tiles) x 128.
+// Threadgroups (indirect): (ceil(inter / kEMMOuts), tiles) x kEMMThreads.
 template <typename W>
 kernel void moe_gate_up_mm(device const float *x                                  [[buffer(0)]],
                            device const ExpertPtrs<typename W::storage> *experts  [[buffer(1)]],
@@ -404,43 +477,41 @@ kernel void moe_gate_up_mm(device const float *x                                
     ExpertPtrs<typename W::storage> e = experts[tile.x];
     if (e.gate == nullptr) return;              // not owned: h unused (down writes zeros)
     uint n = tile.z, o0 = tg.x * kEMMOuts;
-    threadgroup float As[kEMMRows * kEMMK], Gs[kEMMOuts * kEMMK], Us[kEMMOuts * kEMMK];
+    // Staging (A, G, U) and results (Gc, Uc) share memory: staging is dead
+    // once the k loop ends.
+    constexpr uint staging = kEMMRows * kEMMK + 2 * kEMMOuts * kEMMK, results = 2 * kEMMRows * kEMMOuts;
+    threadgroup float shared[staging > results ? staging : results];
+    threadgroup float *As = shared, *Bs = As + kEMMRows * kEMMK;
+    threadgroup float *Gs = Bs, *Us = Bs + kEMMOuts * kEMMK;
+    threadgroup float *Gc = shared, *Uc = shared + kEMMRows * kEMMOuts;
     simdgroup_float8x8 g[2][2], u[2][2];
     for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) { g[i][j] = simdgroup_float8x8(0.0f); u[i][j] = g[i][j]; }
 
-    uint r = tid / 4, kw = 8 * (tid % 4);        // this thread's row / output and word in the slice
-    uint t = r < n ? uint(slotList[tile.y + r]) / p.topK : 0;
-    device const float *xr = x + t * p.hidden;
-    uint o = o0 + r;
+    EmmStager<W, 2> st;
+    st.init(tid, n, o0, p.inter, p.hidden, p.topK, true, slotList + tile.y);
+    st.fetch(0, p.hidden, x, e, p.group, false);
     for (uint k0 = 0; k0 < p.hidden; k0 += kEMMK) {
-        uint k = k0 + kw;
-        float v[8];
-        bool okA = r < n && k < p.hidden;
-        for (uint j = 0; j < 8; ++j) As[r * kEMMK + kw + j] = okA ? xr[k + j] : 0.0f;
-        bool okW = o < p.inter && k < p.hidden;
-        if (okW) W::load8(e.gate, e.gateScale, o * p.hidden + k, p.group, v);
-        for (uint j = 0; j < 8; ++j) Gs[r * kEMMK + kw + j] = okW ? v[j] : 0.0f;
-        if (okW) W::load8(e.up, e.upScale, o * p.hidden + k, p.group, v);
-        for (uint j = 0; j < 8; ++j) Us[r * kEMMK + kw + j] = okW ? v[j] : 0.0f;
+        st.store(shared);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + kEMMK < p.hidden) st.fetch(k0 + kEMMK, p.hidden, x, e, p.group, false);   // in flight
         emm_step(As, Gs, sg, g);
         emm_step(As, Us, sg, u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    emm_store(Gs, sg, g);
-    emm_store(Us, sg, u);
+    emm_store(Gc, sg, g);
+    emm_store(Uc, sg, u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint c = tid; c < kEMMRows * kEMMOuts; c += 128) {
+    for (uint c = tid; c < kEMMRows * kEMMOuts; c += kEMMThreads) {
         uint rr = c / kEMMOuts, oo = c % kEMMOuts;
         if (rr < n && o0 + oo < p.inter) {
-            float gv = Gs[c], uv = Us[c];
+            float gv = Gc[c], uv = Uc[c];
             h[uint(slotList[tile.y + rr]) * p.inter + o0 + oo] = (gv / (1.0f + exp(-gv))) * uv;
         }
     }
 }
 
 // y[slot, o] = h[slot, :] . down_e[o, :] for the tile's slots (zeros if not owned).
-// Threadgroups (indirect): (ceil(hidden / kEMMOuts), tiles) x 128.
+// Threadgroups (indirect): (ceil(hidden / kEMMOuts), tiles) x kEMMThreads.
 template <typename W>
 kernel void moe_down_mm(device const float *h                                    [[buffer(0)]],
                         device const ExpertPtrs<typename W::storage> *experts    [[buffer(1)]],
@@ -456,36 +527,33 @@ kernel void moe_down_mm(device const float *h                                   
     ExpertPtrs<typename W::storage> e = experts[tile.x];
     uint n = tile.z, o0 = tg.x * kEMMOuts;
     if (e.down == nullptr) {
-        for (uint c = tid; c < kEMMRows * kEMMOuts; c += 128) {
+        for (uint c = tid; c < kEMMRows * kEMMOuts; c += kEMMThreads) {
             uint rr = c / kEMMOuts, oo = c % kEMMOuts;
             if (rr < n && o0 + oo < p.hidden) y[uint(slotList[tile.y + rr]) * p.hidden + o0 + oo] = 0.0f;
         }
         return;
     }
-    threadgroup float As[kEMMRows * kEMMK], Bs[kEMMOuts * kEMMK];
+    constexpr uint staging = kEMMRows * kEMMK + kEMMOuts * kEMMK, results = kEMMRows * kEMMOuts;
+    threadgroup float shared[staging > results ? staging : results];   // staging, then results
+    threadgroup float *As = shared, *Bs = As + kEMMRows * kEMMK, *Cs = shared;
     simdgroup_float8x8 acc[2][2];
     for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
 
-    uint r = tid / 4, kw = 8 * (tid % 4);
-    device const float *hr = h + (r < n ? uint(slotList[tile.y + r]) : 0) * p.inter;
-    uint o = o0 + r;
+    EmmStager<W, 1> st;
+    st.init(tid, n, o0, p.hidden, p.inter, p.topK, false, slotList + tile.y);
+    st.fetch(0, p.inter, h, e, p.group, true);
     for (uint k0 = 0; k0 < p.inter; k0 += kEMMK) {
-        uint k = k0 + kw;
-        float v[8];
-        bool okA = r < n && k < p.inter;
-        for (uint j = 0; j < 8; ++j) As[r * kEMMK + kw + j] = okA ? hr[k + j] : 0.0f;
-        bool okW = o < p.hidden && k < p.inter;
-        if (okW) W::load8(e.down, e.downScale, o * p.inter + k, p.group, v);
-        for (uint j = 0; j < 8; ++j) Bs[r * kEMMK + kw + j] = okW ? v[j] : 0.0f;
+        st.store(shared);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + kEMMK < p.inter) st.fetch(k0 + kEMMK, p.inter, h, e, p.group, true);
         emm_step(As, Bs, sg, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    emm_store(As, sg, acc);    // As is kEMMRows x kEMMK = kEMMRows x kEMMOuts floats
+    emm_store(Cs, sg, acc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint c = tid; c < kEMMRows * kEMMOuts; c += 128) {
+    for (uint c = tid; c < kEMMRows * kEMMOuts; c += kEMMThreads) {
         uint rr = c / kEMMOuts, oo = c % kEMMOuts;
-        if (rr < n && o0 + oo < p.hidden) y[uint(slotList[tile.y + rr]) * p.hidden + o0 + oo] = As[c];
+        if (rr < n && o0 + oo < p.hidden) y[uint(slotList[tile.y + rr]) * p.hidden + o0 + oo] = Cs[c];
     }
 }
 
