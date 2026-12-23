@@ -115,6 +115,31 @@ KIMI_PATTERN = "|".join([
 ])
 
 
+# Qwen4Tokenizer.pat_str in Qwen's tokenization_qwen4.py (revision c93e56b8),
+# copied by reading the file; its tokenizer_config.json carries the same
+# string as "pretokenize_regex", which is what the engine reads.
+QWEN4_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+QWEN4_EXTRA_CASES = [
+    "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHello!<|im_end|>",
+    "<|reserved_token_248300|> and <|reserved_token_9|> <|endoftext|>",
+    "<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+    "Numbers 1234567 and 3.14159, CAPS LOCK, it's they'll WE'RE",
+    # Vocabulary tokens that span a split of Kimi's pattern (case change,
+    # full-width digit runs): these encode differently under the two patterns.
+    "document.getElementById(id).className = x; list.forEach(onClick); ToString()",
+    "第１０章と第２０章 MenuItem DateTime.Now",
+]
+
+
 def capture_forward(model, input_ids):
     """Runs a forward pass, returning {name: float32 tensor} of activations."""
     caps = {}
@@ -608,6 +633,54 @@ def tiktoken_tokenizer(name, num_reserved=256):
     print(f"wrote {out_dir} ({len(cases)} + {len(long_cases)} cases)")
 
 
+def qwen4_tokenizer(name="qwen4-35b-a3b"):
+    """As Qwen4Tokenizer builds it: tiktoken.Encoding over the rank file with
+    its pattern; IDs from the base size up to the config vocab size are
+    special, named from added_tokens_decoder or <|reserved_token_N|>; encode
+    is a plain encode(allowed_special="all") (no run chunking)."""
+    import tiktoken
+    from tiktoken.load import load_tiktoken_bpe
+
+    path = MODELS / f"{name}-tokenizer"
+    if not (path / "tiktoken.model").exists():
+        sys.exit(f"missing {path}: run tools/fetch_models.sh tokenizers")
+    cfg = json.loads((path / "tokenizer_config.json").read_text())
+    if cfg["pretokenize_regex"] != QWEN4_PATTERN:
+        sys.exit("tokenizer_config.json pretokenize_regex differs from tokenization_qwen4.py")
+    vocab = json.loads((path / "config.json").read_text())["text_config"]["vocab_size"]
+    names = {int(k): v["content"] for k, v in cfg["added_tokens_decoder"].items()}
+    ranks = load_tiktoken_bpe(str(path / "tiktoken.model"))
+    n = len(ranks)
+    special = {names.get(i, f"<|reserved_token_{i}|>"): i for i in range(n, vocab)}
+    enc = tiktoken.Encoding(name=name, pat_str=QWEN4_PATTERN, mergeable_ranks=ranks, special_tokens=special)
+    assert enc.n_vocab == vocab == 248320
+
+    def encode(text):
+        return enc.encode(text, allowed_special="all")
+    cases = []
+    for text in TOKENIZER_CASES + QWEN4_EXTRA_CASES:
+        ids = encode(text)
+        cases.append({
+            "text": text,
+            "ids": ids,
+            "decoded": enc.decode(ids),
+            "decoded_skip_special": enc.decode([i for i in ids if i < n]),
+        })
+    long_cases = [{"text": t, "ids": encode(t)} for t in TIKTOKEN_LONG_CASES]
+    out_dir = FIXTURES / "reference" / f"{name}-tokenizer"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "tokenizer_cases.json").write_text(json.dumps({
+        "bos_token_id": None,
+        "eos_token_id": special[cfg["eos_token"]],
+        "num_base_tokens": n,
+        "vocab_size": vocab,
+        "tiktoken_version": tiktoken.__version__,
+        "cases": cases,
+        "long_cases": long_cases,
+    }, indent=1, ensure_ascii=False) + "\n")
+    print(f"wrote {out_dir} ({len(cases)} + {len(long_cases)} cases)")
+
+
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
     parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "tokenizers"]
@@ -622,3 +695,4 @@ if __name__ == "__main__":
     if "tokenizers" in parts:
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")
+        qwen4_tokenizer()

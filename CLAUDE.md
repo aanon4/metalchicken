@@ -77,7 +77,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (tiktoken.model + Kimi regex; K2.6 and Moonlight share the rank file but
   not special-token names). `loadTokenizer(directory:)` picks one. Kimi
   reference IDs come from `tiktoken.Encoding` built like Moonshot's
-  tokenization_kimi.py; their remote code is never executed.
+  tokenization_kimi.py; their remote code is never executed. Other
+  tiktoken tokenizers (Qwen4) give the regex as `pretokenize_regex` in
+  tokenizer_config.json; IDs from the base vocabulary up to config.json's
+  vocab_size are special; plain encoding (no Moonshot run splitting).
+  `fetch_models.sh tokenizers` also fetches Qwen4's (pinned revision);
+  its reference is built as tokenization_qwen4.py does (read, not run).
+- Stop tokens: config.json's eos_token_id plus generation_config.json's
+  (`ModelArchitecture.load(directory:)`; Qwen4 ends turns with <|im_end|>,
+  listed only there).
 - `tools/fetch_models.sh moonlight` downloads Moonlight-16B-A3B BF16 at a
   pinned revision (~32 GB, LFS SHA-256 checked, resumable, no .py files) to
   `Models/moonlight-16b-a3b/bf16`, then `tools/quantize_int4.py` writes

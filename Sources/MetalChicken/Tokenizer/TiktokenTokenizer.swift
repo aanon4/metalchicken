@@ -15,6 +15,9 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
     private let specialByID: [Int: String]
     private let splitter: SpecialTokenSplitter
     private let pattern: NSRegularExpression
+    /// Moonshot's encode splits long (non)whitespace runs before encoding;
+    /// plain tiktoken (e.g. Qwen) does not.
+    private let splitLongRuns: Bool
     private let cache = EncodeCache()
 
     /// Pre-tokenizer pattern from Moonshot's tokenization_kimi.py /
@@ -33,15 +36,29 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
     /// Kimi/Moonshot reserve 256 IDs after the base vocabulary for special tokens.
     public static let kimiReservedSpecialTokens = 256
 
-    /// Loads a Kimi/Moonshot-style tokenizer directory: `tiktoken.model` plus
+    /// Loads a tiktoken tokenizer directory: `tiktoken.model` plus
     /// `tokenizer_config.json` (special token names and bos/eos).
+    /// - Kimi/Moonshot (`tokenizer_class` TikTokenTokenizer): their pattern,
+    ///   256 reserved IDs, long runs split as their encode does.
+    /// - Others must give the pattern as `pretokenize_regex` (Qwen4); the IDs
+    ///   from the base vocabulary up to `vocab_size` in config.json (or its
+    ///   `text_config`) are special, and encoding is plain tiktoken.
     public convenience init(directory: URL) throws {
         let cfgURL = directory.appendingPathComponent("tokenizer_config.json")
         guard let cfg = try JSONSerialization.jsonObject(with: Data(contentsOf: cfgURL)) as? [String: Any] else {
             throw TokenizerError.badFormat("tokenizer_config.json is not an object")
         }
-        guard (cfg["tokenizer_class"] as? String) == "TikTokenTokenizer" else {
-            throw TokenizerError.unsupported("tokenizer_class \(cfg["tokenizer_class"] ?? "nil")")
+        let pattern: String, reserved: ReservedRange, splitLongRuns: Bool
+        if (cfg["tokenizer_class"] as? String) == "TikTokenTokenizer" {
+            (pattern, reserved, splitLongRuns) = (Self.kimiPattern, .count(Self.kimiReservedSpecialTokens), true)
+        } else if let p = cfg["pretokenize_regex"] as? String {
+            let modelURL = directory.appendingPathComponent("config.json")
+            guard let model = try? JSONSerialization.jsonObject(with: Data(contentsOf: modelURL)) as? [String: Any],
+                  let vocab = (model["vocab_size"] ?? (model["text_config"] as? [String: Any])?["vocab_size"]) as? Int
+            else { throw TokenizerError.badFormat("tiktoken tokenizer needs vocab_size from config.json") }
+            (pattern, reserved, splitLongRuns) = (p, .upTo(vocab), false)
+        } else {
+            throw TokenizerError.unsupported("tiktoken tokenizer_class \(cfg["tokenizer_class"] ?? "nil") without pretokenize_regex")
         }
         var names: [Int: String] = [:]
         for (k, v) in (cfg["added_tokens_decoder"] as? [String: Any]) ?? [:] {
@@ -52,17 +69,25 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
         }
         func tok(_ v: Any?) -> String? { (v as? String) ?? ((v as? [String: Any])?["content"] as? String) }
         try self.init(modelFile: directory.appendingPathComponent("tiktoken.model"),
-                      pattern: Self.kimiPattern,
-                      reservedSpecialTokens: Self.kimiReservedSpecialTokens,
-                      specialNames: names,
-                      bosToken: tok(cfg["bos_token"]), eosToken: tok(cfg["eos_token"]))
+                      pattern: pattern, reserved: reserved, specialNames: names,
+                      bosToken: tok(cfg["bos_token"]), eosToken: tok(cfg["eos_token"]),
+                      splitLongRuns: splitLongRuns)
+    }
+
+    /// The special IDs after the base vocabulary: a count, or up to a vocab size.
+    public enum ReservedRange: Sendable { case count(Int), upTo(Int) }
+
+    public convenience init(modelFile: URL, pattern: String, reservedSpecialTokens: Int,
+                            specialNames: [Int: String], bosToken: String?, eosToken: String?) throws {
+        try self.init(modelFile: modelFile, pattern: pattern, reserved: .count(reservedSpecialTokens),
+                      specialNames: specialNames, bosToken: bosToken, eosToken: eosToken, splitLongRuns: true)
     }
 
     /// - Parameters:
     ///   - specialNames: names for IDs in the reserved range; others are
     ///     called `<|reserved_token_N|>`, as in the reference implementation.
-    public init(modelFile: URL, pattern: String, reservedSpecialTokens: Int,
-                specialNames: [Int: String], bosToken: String?, eosToken: String?) throws {
+    public init(modelFile: URL, pattern: String, reserved: ReservedRange,
+                specialNames: [Int: String], bosToken: String?, eosToken: String?, splitLongRuns: Bool) throws {
         let text = try String(contentsOf: modelFile, encoding: .utf8)
         var ranks: [[UInt8]: Int] = [:]
         ranks.reserveCapacity(200_000)
@@ -86,6 +111,14 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
         for (bytes, rank) in ranks { tokenBytes[rank] = bytes }
 
         let base = ranks.count
+        let reservedSpecialTokens: Int
+        switch reserved {
+        case .count(let n): reservedSpecialTokens = n
+        case .upTo(let v): reservedSpecialTokens = v - base
+        }
+        guard reservedSpecialTokens >= 0 else {
+            throw TokenizerError.badFormat("vocab size below the \(base) base tokens")
+        }
         var special: [String: Int] = [:]
         for id in base..<(base + reservedSpecialTokens) {
             special[specialNames[id] ?? "<|reserved_token_\(id)|>"] = id
@@ -97,6 +130,7 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
         self.specialByID = Dictionary(special.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         self.splitter = try SpecialTokenSplitter(special)
         self.pattern = try NSRegularExpression(pattern: pattern)
+        self.splitLongRuns = splitLongRuns
         self.bosTokenID = bosToken.flatMap { special[$0] }
         self.eosTokenID = eosToken.flatMap { special[$0] }
     }
@@ -111,7 +145,7 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
         // As in Moonshot's encode: chunk at 400k code points, then split runs
         // of more than 25k consecutive whitespace / non-whitespace characters.
         // Each chunk is encoded independently (special tokens included).
-        for chunk in Self.chunks(text, maxChars: 400_000, maxRun: 25_000) {
+        for chunk in splitLongRuns ? Self.chunks(text, maxChars: 400_000, maxRun: 25_000) : [text] {
             splitter.split(chunk, ordinary: { part in
                 regexPieces(pattern, part) { encodePiece($0, into: &out) }
             }, special: { out.append($0) })

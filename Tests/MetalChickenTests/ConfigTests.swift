@@ -34,6 +34,23 @@ import Testing
         #expect(a.rmsNormEps == 1e-6)
     }
 
+    /// Generation stops on generation_config.json's EOS IDs too (Qwen4 ends
+    /// chat turns with <|im_end|>, absent from config.json); the n-gram reset
+    /// token stays config.json's.
+    @Test func generationConfigAddsStopTokens() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.copyItem(at: TestPaths.fixtures.appendingPathComponent("configs/qwen4-35b-a3b.json"),
+                                         to: dir.appendingPathComponent("config.json"))
+        #expect(try ModelArchitecture.load(directory: dir).eosTokenIDs == [248044])
+        try Data(#"{"bos_token_id": 248044, "eos_token_id": [248046, 248044]}"#.utf8)
+            .write(to: dir.appendingPathComponent("generation_config.json"))
+        let a = try ModelArchitecture.load(directory: dir)
+        #expect(a.eosTokenIDs == [248044, 248046])
+        #expect(a.ngram?.resetTokenID == 248044)
+    }
+
     @Test func qwen4NestedTextConfig() throws {
         let a = try ModelArchitecture.load(contentsOf: TestPaths.config("qwen4-35b-a3b"))
         #expect(a.wrapperModelType == "qwen4_moe" && a.modelType == "qwen4_moe_text")

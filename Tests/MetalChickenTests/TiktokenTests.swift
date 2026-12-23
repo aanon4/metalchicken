@@ -4,9 +4,10 @@ import Testing
 
 struct TiktokenCases: Decodable {
     struct LongCase: Decodable { let text: String; let ids: [Int] }
-    let bos_token_id: Int
+    let bos_token_id: Int?
     let eos_token_id: Int
     let num_base_tokens: Int
+    let vocab_size: Int?
     let cases: [TokenizerCase]
     let long_cases: [LongCase]
 
@@ -17,7 +18,7 @@ struct TiktokenCases: Decodable {
 }
 
 enum TiktokenFixtures {
-    static let names = ["kimi-k2.6", "moonlight-16b-a3b"]
+    static let names = ["kimi-k2.6", "moonlight-16b-a3b", "qwen4-35b-a3b"]
     static func dir(_ name: String) -> URL { TestPaths.models.appendingPathComponent("\(name)-tokenizer") }
     static var available: Bool {
         names.allSatisfy { FileManager.default.fileExists(atPath: dir($0).appendingPathComponent("tiktoken.model").path) }
@@ -50,8 +51,18 @@ struct TiktokenTests {
         let c = try #require(TiktokenFixtures.cases[name])
         #expect(tok.numBaseTokens == c.num_base_tokens)
         #expect(tok.bosTokenID == c.bos_token_id && tok.eosTokenID == c.eos_token_id)
-        #expect(tok.vocabSize == 163840)
-        #expect(tok.isSpecial(163584) && !tok.isSpecial(163583))
+        let vocab = c.vocab_size ?? 163840
+        #expect(tok.vocabSize == vocab)
+        #expect(tok.isSpecial(c.num_base_tokens) && !tok.isSpecial(c.num_base_tokens - 1))
+        #expect(tok.isSpecial(vocab - 1))
+    }
+
+    @Test func qwen4SpecialTokens() throws {
+        let q = try #require(TiktokenFixtures.tokenizers["qwen4-35b-a3b"])
+        #expect(q.specialTokens["<|im_start|>"] == 248045 && q.specialTokens["<|im_end|>"] == 248046)
+        #expect(q.specialTokens["<think>"] == 248068 && q.specialTokens["<|reserved_token_248319|>"] == 248319)
+        #expect(q.eosTokenID == 248046 && q.bosTokenID == nil)
+        #expect(try loadTokenizer(directory: TiktokenFixtures.dir("qwen4-35b-a3b")) is TiktokenTokenizer)
     }
 
     @Test func specialNamesDifferBetweenModels() throws {

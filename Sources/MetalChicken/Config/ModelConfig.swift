@@ -317,6 +317,28 @@ extension ModelArchitecture {
         try parse(json: Data(contentsOf: url))
     }
 
+    /// A model directory: config.json, plus the end-of-sequence IDs of
+    /// generation_config.json (what generation stops on in transformers;
+    /// Qwen4 lists <|im_end|> there but not in config.json), after config's.
+    public static func load(directory: URL) throws -> ModelArchitecture {
+        var a = try load(contentsOf: directory.appendingPathComponent("config.json"))
+        let gen = directory.appendingPathComponent("generation_config.json")
+        if FileManager.default.fileExists(atPath: gen.path) {
+            guard let g = try JSONSerialization.jsonObject(with: Data(contentsOf: gen)) as? [String: Any] else {
+                throw ConfigError.notAnObject
+            }
+            let ids: [Int]
+            switch g["eos_token_id"] {
+            case nil, is NSNull: ids = []
+            case let i as Int: ids = [i]
+            case let l as [Int]: ids = l
+            default: throw ConfigError.badField("generation_config eos_token_id")
+            }
+            for i in ids where !a.eosTokenIDs.contains(i) { a.eosTokenIDs.append(i) }
+        }
+        return a
+    }
+
     public static func parse(json data: Data) throws -> ModelArchitecture {
         guard let top = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ConfigError.notAnObject

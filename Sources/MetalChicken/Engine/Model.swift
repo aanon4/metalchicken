@@ -63,7 +63,7 @@ public final class Model: @unchecked Sendable {
     public var isHybrid: Bool { !arch.isDeepseekShaped }
 
     public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single) throws {
-        let arch = try ModelArchitecture.load(contentsOf: directory.appendingPathComponent("config.json"))
+        let arch = try ModelArchitecture.load(directory: directory)
         try self.init(arch: arch, store: WeightStore(directory: directory), context: context, plan: plan)
     }
 

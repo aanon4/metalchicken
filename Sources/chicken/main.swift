@@ -51,7 +51,7 @@ do {
         print("selftest OK: vector_add over \(n) elements on \(ctx.device.name)")
     case "inspect":
         let dir = modelDir(1)
-        let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
+        let arch = try ModelArchitecture.load(directory: dir)
         print(arch.summary)
         if let store = try? WeightStore(directory: dir) {
             var byType: [DType: (count: Int, bytes: Int)] = [:]

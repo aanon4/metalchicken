@@ -1,6 +1,7 @@
 #!/bin/bash
 # Downloads test models into Models/ (git-ignored) and verifies checksums.
 # Usage: tools/fetch_models.sh [tiny] [tokenizers] [moonlight]   (default: tiny)
+#   tokenizers: Kimi K2.6, Moonlight and Qwen4-35B-A3B tokenizer files.
 #   moonlight: Moonlight-16B-A3B BF16 (~32 GB download) into
 #   Models/moonlight-16b-a3b/bf16, then INT4 experts (~11 GB, Kimi K2's
 #   compressed-tensors format) into Models/moonlight-16b-a3b/int4.
@@ -31,6 +32,27 @@ fetch_tokenizer() {
         [ -f "$dest/$f" ] || curl -sfL -o "$dest/$f" "$base/$f"
     done
     echo "$TIKTOKEN_SHA256  $dest/tiktoken.model" | shasum -a 256 -c -
+    echo "tokenizer ready at $dest"
+}
+
+# Qwen4-35B-A3B tokenizer files at the pinned model revision (no .py files:
+# tokenization_qwen4.py is read, never run). tokenizer_config.json and
+# config.json are small git files, checked by git blob hash.
+QWEN4_REVISION=c93e56b88723044caa5fb44d752795e41f7a0cc8
+QWEN4_TIKTOKEN_SHA256=0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315
+fetch_qwen4_tokenizer() {
+    local dest="$ROOT/Models/qwen4-35b-a3b-tokenizer"
+    local base="https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/$QWEN4_REVISION"
+    mkdir -p "$dest"
+    for f in tiktoken.model tokenizer_config.json config.json; do
+        [ -f "$dest/$f" ] || curl -sfL -o "$dest/$f" "$base/$f"
+    done
+    echo "$QWEN4_TIKTOKEN_SHA256  $dest/tiktoken.model" | shasum -a 256 -c -
+    for pair in tokenizer_config.json:2b41c8b4e2d42db09607c728785cb5e2bb47b60a \
+                config.json:9158e5703f20a821b60b0b32ee7f56c228a4ca29; do
+        local f=${pair%%:*} want=${pair#*:}
+        [ "$(git hash-object "$dest/$f")" = "$want" ] || { echo "$f: git hash mismatch" >&2; exit 1; }
+    done
     echo "tokenizer ready at $dest"
 }
 
@@ -78,7 +100,8 @@ for what in "$@"; do
         tiny) fetch_tiny ;;
         tokenizers)
             fetch_tokenizer moonshotai/Kimi-K2.6 kimi-k2.6
-            fetch_tokenizer moonshotai/Moonlight-16B-A3B moonlight-16b-a3b ;;
+            fetch_tokenizer moonshotai/Moonlight-16B-A3B moonlight-16b-a3b
+            fetch_qwen4_tokenizer ;;
         moonlight) fetch_moonlight ;;
         *) echo "unknown model '$what'" >&2; exit 2 ;;
     esac
