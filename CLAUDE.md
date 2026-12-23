@@ -62,6 +62,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   not special-token names). `loadTokenizer(directory:)` picks one. Kimi
   reference IDs come from `tiktoken.Encoding` built like Moonshot's
   tokenization_kimi.py; their remote code is never executed.
+- `tools/fetch_models.sh moonlight` downloads Moonlight-16B-A3B BF16 at a
+  pinned revision (~32 GB, LFS SHA-256 checked, resumable, no .py files) to
+  `Models/moonlight-16b-a3b/bf16`, then `tools/quantize_int4.py` writes
+  `.../int4` (~11 GB): routed experts in Kimi K2.6's native format
+  (compressed-tensors pack-quantized: `weight_packed` I32 [out, in/8], value
+  k of a word at bits 4k, stored q+8; `weight_scale` BF16 [out, in/32] =
+  max|w|/7.5; `weight_shape` I32 [2]); everything else stays BF16, matching
+  K2.6's `ignore` list. K2.6 tensor names carry a `language_model.` prefix.
 - `.venv/` (git-ignored, Homebrew python3.14) holds torch + transformers 5.x
   from `tools/reference/requirements.txt`.
 - `.venv/bin/python tools/reference/make_fixtures.py` regenerates
