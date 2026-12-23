@@ -293,9 +293,11 @@ import Testing
         }
     }
 
-    /// Real Moonlight int4 shapes, 40 tokens (batched path; the reference
-    /// kernels over more tokens can trip the GPU watchdog under a busy suite).
-    @Test func batchedMatchesReferenceOnMoonlight() throws {
+    /// Real Moonlight int4 shapes, 40 tokens (batched path). The reference
+    /// kernels on real weights can trip the GPU watchdog in a busy debug
+    /// suite, so in debug only with METALCHICKEN_SLOW_TESTS=1.
+    @Test(.enabled(if: QuantizedExpertTests.runSlow, "slow in debug: set METALCHICKEN_SLOW_TESTS=1 or use -c release"))
+    func batchedMatchesReferenceOnMoonlight() throws {
         try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded")
         let dir = TestPaths.moonlightInt4
         let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))

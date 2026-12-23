@@ -144,6 +144,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   routed experts batched by expert (`moe_worklist` + `moe_*_mm`).
   Metal shader validation doubles threadgroup memory, so kernels keep it
   at or below half the device limit (`KernelLimitsTests`).
+  Tried 2026-12-23 and dropped: half staging in the prefill matrix kernels
+  (float accumulation) gave only +8% prefill on M1 Pro (staging-bound, not
+  ALU-bound) for max logit error 1.25 and 2/218 top-1 changes on Moonlight
+  (near-tie router flips); float staging matches decode within 1e-4.
   `chicken profile <dir> [context]` gives the per-block GPU breakdown for a
   decode step and a 512-token prefill chunk.
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
