@@ -1,0 +1,197 @@
+import Foundation
+import Metal
+
+/// Weights of one MLA attention block (HF DeepseekV3 naming).
+public struct MLAWeights: Sendable {
+    public enum Query: Sendable {
+        case direct(GPUTensor)                                   // q_proj
+        case compressed(a: GPUTensor, norm: GPUTensor, b: GPUTensor)  // q_a_proj, q_a_layernorm, q_b_proj
+    }
+    public let query: Query
+    public let kvA: GPUTensor       // kv_a_proj_with_mqa [kvLora + rope, hidden]
+    public let kvANorm: GPUTensor   // kv_a_layernorm [kvLora]
+    public let kvB: GPUTensor       // kv_b_proj [heads * (nope + v), kvLora]
+    public let o: GPUTensor         // o_proj [hidden, heads * v]
+
+    public init(weights: ModelWeights, layer: Int, spec m: MLASpec, hidden: Int) throws {
+        let p = "model.layers.\(layer).self_attn"
+        let qOut = m.numHeads * m.qkHeadDim
+        if let r = m.qLoraRank {
+            query = .compressed(a: try weights.tensor("\(p).q_a_proj.weight", shape: [r, hidden]),
+                                norm: try weights.tensor("\(p).q_a_layernorm.weight", shape: [r]),
+                                b: try weights.tensor("\(p).q_b_proj.weight", shape: [qOut, r]))
+        } else {
+            query = .direct(try weights.tensor("\(p).q_proj.weight", shape: [qOut, hidden]))
+        }
+        kvA = try weights.tensor("\(p).kv_a_proj_with_mqa.weight", shape: [m.kvCacheEntryWidth, hidden])
+        kvANorm = try weights.tensor("\(p).kv_a_layernorm.weight", shape: [m.kvLoraRank])
+        kvB = try weights.tensor("\(p).kv_b_proj.weight",
+                                 shape: [m.numHeads * (m.qkNopeHeadDim + m.vHeadDim), m.kvLoraRank])
+        o = try weights.tensor("\(p).o_proj.weight", shape: [hidden, m.numHeads * m.vHeadDim])
+    }
+}
+
+/// Latent KV cache: per layer, one row per position of
+/// [kvLora normed latent | rope key, rotated], float32.
+public final class KVCache: @unchecked Sendable {
+    public let spec: MLASpec
+    public let maxPositions: Int
+    public let layers: [MTLBuffer]
+
+    public init(context: MetalContext, spec: MLASpec, numLayers: Int, maxPositions: Int) throws {
+        self.spec = spec
+        self.maxPositions = maxPositions
+        layers = try (0..<numLayers).map { _ in try context.floatBuffer(count: maxPositions * spec.kvCacheEntryWidth) }
+    }
+
+    /// Byte offset of a position's row.
+    public func rowOffset(_ position: Int) -> Int { position * spec.kvCacheEntryWidth * 4 }
+}
+
+/// Scratch buffers for one attention call of up to `maxTokens` tokens.
+public final class MLAScratch: @unchecked Sendable {
+    public let maxTokens: Int
+    public let maxContext: Int
+    let kvA, qA, qANorm, q, qAbs, scores, outLatent, attnV: MTLBuffer
+
+    public init(context: MetalContext, spec m: MLASpec, maxTokens: Int, maxContext: Int) throws {
+        self.maxTokens = maxTokens
+        self.maxContext = maxContext
+        let t = maxTokens, h = m.numHeads
+        kvA = try context.floatBuffer(count: t * m.kvCacheEntryWidth)
+        qA = try context.floatBuffer(count: t * (m.qLoraRank ?? 1))
+        qANorm = try context.floatBuffer(count: t * (m.qLoraRank ?? 1))
+        q = try context.floatBuffer(count: t * h * m.qkHeadDim)
+        qAbs = try context.floatBuffer(count: t * h * m.kvLoraRank)
+        scores = try context.floatBuffer(count: t * h * maxContext)
+        outLatent = try context.floatBuffer(count: t * h * m.kvLoraRank)
+        attnV = try context.floatBuffer(count: t * h * m.vHeadDim)
+    }
+}
+
+/// Absorbed multi-head latent attention, built from reference kernels.
+public final class MLAAttention: @unchecked Sendable {
+    public let spec: MLASpec
+    public let rope: RopeSpec
+    public let eps: Float
+    let invFreq: MTLBuffer
+
+    public init(context: MetalContext, spec: MLASpec, rope: RopeSpec, eps: Float) throws {
+        precondition(rope.dim == spec.qkRopeHeadDim, "rope dim must equal qk_rope_head_dim")
+        self.spec = spec
+        self.rope = rope
+        self.eps = eps
+        invFreq = try context.floatBuffer(rope.inverseFrequencies().map(Float.init))
+    }
+
+    // Mirrors of the Metal parameter structs.
+    struct RopeParams {
+        var rows, heads, dim, inStride, inHeadStride, outStride, outHeadStride, interleaved: UInt32
+        var attnFactor: Float
+    }
+    struct AbsorbParams { var tokens, heads, nope, vDim, qkHead, kvLora: UInt32 }
+    struct AttnParams {
+        var tokens, heads, kvLora, rope, entryWidth, qkHead, nope, maxContext: UInt32
+        var scale: Float
+    }
+
+    static let file = "attention_ref"
+
+    /// Encodes attention for `tokens` consecutive positions starting at
+    /// `startPosition`: writes their KV rows into `cache`, attends causally over
+    /// cache rows 0...position, and writes [tokens, hidden] to `out`.
+    /// `positions` holds Int32 startPosition + t for each token.
+    public func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MLAWeights,
+                       x: BufferSlice, out: BufferSlice, tokens: Int, startPosition: Int,
+                       positions: BufferSlice, cache: MTLBuffer, scratch: MLAScratch) throws {
+        let m = spec, t = tokens, h = m.numHeads, width = m.kvCacheEntryWidth
+        precondition(t <= scratch.maxTokens, "chunk larger than scratch")
+        precondition(startPosition + t <= scratch.maxContext, "context larger than scratch")
+        precondition((startPosition + t) * width * 4 <= cache.length, "context larger than cache")
+        let cacheRow = BufferSlice(cache, offset: startPosition * width * 4)
+
+        // KV: latent (normed) and rotated rope key go straight into the cache.
+        try ops.linear(enc, x: x, weight: w.kvA, out: BufferSlice(scratch.kvA), rows: t)
+        try ops.rmsNorm(enc, x: BufferSlice(scratch.kvA), weight: w.kvANorm, out: cacheRow, rows: t, eps: eps,
+                        inStride: width, outStride: width)
+        try encodeRope(enc, ops: ops, in: BufferSlice(scratch.kvA, offset: m.kvLoraRank * 4),
+                       out: cacheRow.advanced(byBytes: m.kvLoraRank * 4), positions: positions, rows: t, heads: 1,
+                       inStride: width, inHeadStride: 0, outStride: width, outHeadStride: 0)
+
+        // Queries.
+        let q = BufferSlice(scratch.q)
+        switch w.query {
+        case .direct(let wq):
+            try ops.linear(enc, x: x, weight: wq, out: q, rows: t)
+        case .compressed(let a, let norm, let b):
+            try ops.linear(enc, x: x, weight: a, out: BufferSlice(scratch.qA), rows: t)
+            try ops.rmsNorm(enc, x: BufferSlice(scratch.qA), weight: norm, out: BufferSlice(scratch.qANorm),
+                            rows: t, eps: eps)
+            try ops.linear(enc, x: BufferSlice(scratch.qANorm), weight: b, out: q, rows: t)
+        }
+        let qRot = q.advanced(byBytes: m.qkNopeHeadDim * 4)
+        try encodeRope(enc, ops: ops, in: qRot, out: qRot, positions: positions, rows: t, heads: h,
+                       inStride: h * m.qkHeadDim, inHeadStride: m.qkHeadDim,
+                       outStride: h * m.qkHeadDim, outHeadStride: m.qkHeadDim)
+
+        let absorb = AbsorbParams(tokens: UInt32(t), heads: UInt32(h), nope: UInt32(m.qkNopeHeadDim),
+                                  vDim: UInt32(m.vHeadDim), qkHead: UInt32(m.qkHeadDim), kvLora: UInt32(m.kvLoraRank))
+        // Absorb q_nope into latent space.
+        let pq = try ops.weightPipeline("mla_absorb_q", w.kvB, file: Self.file)
+        enc.setComputePipelineState(pq)
+        ops.bind(enc, q, 0)
+        enc.setBuffer(w.kvB.buffer, offset: w.kvB.offset, index: 1)
+        ops.bind(enc, BufferSlice(scratch.qAbs), 2)
+        ops.set(enc, absorb, index: 3)
+        dispatch3D(enc, pq, m.kvLoraRank, h, t)
+
+        // Attention over the latent cache.
+        let pa = try ops.pipeline("mla_attention", file: Self.file)
+        enc.setComputePipelineState(pa)
+        ops.bind(enc, BufferSlice(scratch.qAbs), 0)
+        ops.bind(enc, q, 1)
+        enc.setBuffer(cache, offset: 0, index: 2)
+        ops.bind(enc, positions, 3)
+        ops.bind(enc, BufferSlice(scratch.scores), 4)
+        ops.bind(enc, BufferSlice(scratch.outLatent), 5)
+        ops.set(enc, AttnParams(tokens: UInt32(t), heads: UInt32(h), kvLora: UInt32(m.kvLoraRank),
+                                rope: UInt32(m.qkRopeHeadDim), entryWidth: UInt32(width), qkHead: UInt32(m.qkHeadDim),
+                                nope: UInt32(m.qkNopeHeadDim), maxContext: UInt32(scratch.maxContext),
+                                scale: m.softmaxScale), index: 6)
+        enc.dispatchThreadgroups(MTLSize(width: h, height: t, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        // Expand latent output to per-head values, then project.
+        let pv = try ops.weightPipeline("mla_expand_v", w.kvB, file: Self.file)
+        enc.setComputePipelineState(pv)
+        ops.bind(enc, BufferSlice(scratch.outLatent), 0)
+        enc.setBuffer(w.kvB.buffer, offset: w.kvB.offset, index: 1)
+        ops.bind(enc, BufferSlice(scratch.attnV), 2)
+        ops.set(enc, absorb, index: 3)
+        dispatch3D(enc, pv, m.vHeadDim, h, t)
+
+        try ops.linear(enc, x: BufferSlice(scratch.attnV), weight: w.o, out: out, rows: t)
+    }
+
+    func encodeRope(_ enc: MTLComputeCommandEncoder, ops: Ops, in: BufferSlice, out: BufferSlice,
+                    positions: BufferSlice, rows: Int, heads: Int,
+                    inStride: Int, inHeadStride: Int, outStride: Int, outHeadStride: Int) throws {
+        let p = try ops.pipeline("rope", file: Self.file)
+        enc.setComputePipelineState(p)
+        ops.bind(enc, `in`, 0); ops.bind(enc, out, 1); ops.bind(enc, positions, 2)
+        enc.setBuffer(invFreq, offset: 0, index: 3)
+        ops.set(enc, RopeParams(rows: UInt32(rows), heads: UInt32(heads), dim: UInt32(rope.dim),
+                                inStride: UInt32(inStride), inHeadStride: UInt32(inHeadStride),
+                                outStride: UInt32(outStride), outHeadStride: UInt32(outHeadStride),
+                                interleaved: rope.interleaved ? 1 : 0, attnFactor: Float(rope.attentionFactor)),
+                index: 4)
+        dispatch3D(enc, p, rope.dim / 2, heads, rows)
+    }
+
+    func dispatch3D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ x: Int, _ y: Int, _ z: Int) {
+        let w = min(p.threadExecutionWidth, max(x, 1))
+        let hh = max(1, min(p.maxTotalThreadsPerThreadgroup / w, y))
+        enc.dispatchThreads(MTLSize(width: x, height: y, depth: z),
+                            threadsPerThreadgroup: MTLSize(width: w, height: hh, depth: 1))
+    }
+}

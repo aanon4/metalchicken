@@ -10,18 +10,19 @@ public final class Ops: @unchecked Sendable {
 
     public init(context: MetalContext) { self.context = context }
 
-    func pipeline(_ function: String) throws -> MTLComputePipelineState {
+    func pipeline(_ function: String, file: String = "ops") throws -> MTLComputePipelineState {
         lock.lock(); defer { lock.unlock() }
-        if let p = pipelines[function] { return p }
-        let p = try context.pipeline(file: "ops", function: function)
-        pipelines[function] = p
+        let key = file + "/" + function
+        if let p = pipelines[key] { return p }
+        let p = try context.pipeline(file: file, function: function)
+        pipelines[key] = p
         return p
     }
 
-    func weightPipeline(_ base: String, _ w: GPUTensor) throws -> MTLComputePipelineState {
+    func weightPipeline(_ base: String, _ w: GPUTensor, file: String = "ops") throws -> MTLComputePipelineState {
         switch w.dtype {
-        case .f32: try pipeline(base + "_f32")
-        case .bf16: try pipeline(base + "_bf16")
+        case .f32: try pipeline(base + "_f32", file: file)
+        case .bf16: try pipeline(base + "_bf16", file: file)
         default: throw EngineError.unsupportedDType(w.name, w.dtype)
         }
     }
@@ -33,12 +34,12 @@ public final class Ops: @unchecked Sendable {
 
     static let normThreads = 256
 
-    private func set<T>(_ enc: MTLComputeCommandEncoder, _ value: T, index: Int) {
+    func set<T>(_ enc: MTLComputeCommandEncoder, _ value: T, index: Int) {
         var v = value
         enc.setBytes(&v, length: MemoryLayout<T>.stride, index: index)
     }
 
-    private func bind(_ enc: MTLComputeCommandEncoder, _ s: BufferSlice, _ index: Int) {
+    func bind(_ enc: MTLComputeCommandEncoder, _ s: BufferSlice, _ index: Int) {
         enc.setBuffer(s.buffer, offset: s.offset, index: index)
     }
 
