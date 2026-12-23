@@ -1,0 +1,101 @@
+import Foundation
+
+/// A text tokenizer. Implementations: `BPETokenizer` (Hugging Face
+/// tokenizer.json, byte-level BPE) and `TiktokenTokenizer` (tiktoken rank
+/// files, e.g. Kimi / Moonlight).
+public protocol Tokenizer: AnyObject, Sendable {
+    var bosTokenID: Int? { get }
+    var eosTokenID: Int? { get }
+    /// One past the largest token ID this tokenizer can produce.
+    var vocabSize: Int { get }
+    /// Encodes text. Special tokens written literally in the text are emitted
+    /// as their IDs (matching the reference tokenizers' default behaviour).
+    func encode(_ text: String, addBOS: Bool) throws -> [Int]
+    /// Decodes IDs to text; invalid UTF-8 sequences become U+FFFD.
+    func decode(_ ids: [Int], skipSpecialTokens: Bool) -> String
+    func isSpecial(_ id: Int) -> Bool
+}
+
+extension Tokenizer {
+    public func encode(_ text: String) throws -> [Int] { try encode(text, addBOS: false) }
+    public func decode(_ ids: [Int]) -> String { decode(ids, skipSpecialTokens: false) }
+}
+
+/// Picks the tokenizer for a model directory: `tokenizer.json` if present,
+/// else a tiktoken model described by `tokenizer_config.json`.
+public func loadTokenizer(directory: URL) throws -> any Tokenizer {
+    let fm = FileManager.default
+    let json = directory.appendingPathComponent("tokenizer.json")
+    if fm.fileExists(atPath: json.path) {
+        return try BPETokenizer(contentsOf: json)
+    }
+    if fm.fileExists(atPath: directory.appendingPathComponent("tiktoken.model").path) {
+        return try TiktokenTokenizer(directory: directory)
+    }
+    throw TokenizerError.badFormat("no tokenizer.json or tiktoken.model in \(directory.path)")
+}
+
+// MARK: - Shared pieces
+
+/// Splits text around literal occurrences of special/added tokens
+/// (longest match first, leftmost first).
+struct SpecialTokenSplitter {
+    private let regex: NSRegularExpression?
+    private let ids: [String: Int]
+
+    init(_ tokens: [String: Int]) throws {
+        ids = tokens
+        let alternatives = tokens.keys.sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
+            .map(NSRegularExpression.escapedPattern(for:))
+        regex = alternatives.isEmpty ? nil : try NSRegularExpression(pattern: alternatives.joined(separator: "|"))
+    }
+
+    func split(_ text: String, ordinary: (String) throws -> Void, special: (Int) -> Void) rethrows {
+        let ns = text as NSString
+        var cursor = 0
+        if let regex {
+            for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                if m.range.location > cursor {
+                    try ordinary(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
+                }
+                special(ids[ns.substring(with: m.range)]!)
+                cursor = m.range.location + m.range.length
+            }
+        }
+        if cursor < ns.length { try ordinary(ns.substring(from: cursor)) }
+    }
+}
+
+/// Regex pre-tokenization with "Isolated" semantics: every match is a piece,
+/// and so is any text between matches.
+func regexPieces(_ regex: NSRegularExpression, _ text: String, _ body: (String) throws -> Void) rethrows {
+    let ns = text as NSString
+    var cursor = 0
+    for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+        if m.range.location > cursor {
+            try body(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
+        }
+        if m.range.length > 0 { try body(ns.substring(with: m.range)) }
+        cursor = m.range.location + m.range.length
+    }
+    if cursor < ns.length { try body(ns.substring(from: cursor)) }
+}
+
+/// Small thread-safe memo of word -> token IDs.
+final class EncodeCache: @unchecked Sendable {
+    private var store: [String: [Int]] = [:]
+    private let lock = NSLock()
+    private let limit: Int
+
+    init(limit: Int = 100_000) { self.limit = limit }
+
+    func get(_ key: String) -> [Int]? {
+        lock.lock(); defer { lock.unlock() }
+        return store[key]
+    }
+    func put(_ key: String, _ value: [Int]) {
+        lock.lock(); defer { lock.unlock() }
+        if store.count >= limit { store.removeAll(keepingCapacity: true) }
+        store[key] = value
+    }
+}

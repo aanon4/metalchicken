@@ -59,7 +59,7 @@ do {
     case "tokenize":
         let dir = modelDir(1)
         guard args.count > 2 else { usage() }
-        let tok = try BPETokenizer(contentsOf: dir.appendingPathComponent("tokenizer.json"))
+        let tok = try loadTokenizer(directory: dir)
         let ids = try tok.encode(args[2...].joined(separator: " "), addBOS: true)
         print(ids.map(String.init).joined(separator: " "))
         print(ids.map { tok.decode([$0]).debugDescription }.joined(separator: " "))

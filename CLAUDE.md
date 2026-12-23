@@ -53,9 +53,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 
 ## Test data and reference harness
 
-- `tools/fetch_models.sh tiny` downloads the tiny model to `Models/`
-  (git-ignored, checksum-verified). Tests needing it skip when absent;
+- `tools/fetch_models.sh tiny tokenizers` downloads the tiny model and the
+  Kimi K2.6 / Moonlight tokenizer files to `Models/` (git-ignored,
+  checksum-verified). Tests needing them skip when absent;
   `METALCHICKEN_MODELS` overrides the location.
+- Tokenizers: `BPETokenizer` (tokenizer.json) and `TiktokenTokenizer`
+  (tiktoken.model + Kimi regex; K2.6 and Moonlight share the rank file but
+  not special-token names). `loadTokenizer(directory:)` picks one. Kimi
+  reference IDs come from `tiktoken.Encoding` built like Moonshot's
+  tokenization_kimi.py; their remote code is never executed.
 - `.venv/` (git-ignored, Homebrew python3.14) holds torch + transformers 5.x
   from `tools/reference/requirements.txt`.
 - `.venv/bin/python tools/reference/make_fixtures.py` regenerates

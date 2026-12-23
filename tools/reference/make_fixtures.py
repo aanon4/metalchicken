@@ -6,8 +6,9 @@ Writes to Tests/MetalChickenTests/Fixtures/reference/<name>/:
   forward.safetensors  input ids and every captured activation (float32)
   tokenizer_cases.json (real tokenizers only) text -> ids -> decoded
 
-Usage (from the repo root, after tools/fetch_models.sh):
-  .venv/bin/python tools/reference/make_fixtures.py
+Usage (from the repo root, after tools/fetch_models.sh tiny tokenizers):
+  .venv/bin/python tools/reference/make_fixtures.py [tiny] [synthetic] [tokenizers]
+  (no arguments: all of them)
 
 Models:
   tinydeepseekv3-3m  the real tiny model in Models/ (trained, F32)
@@ -15,9 +16,15 @@ Models:
                      cover paths the tiny model does not: no q_lora, YaRN rope,
                      grouped top-2 routing, BF16 weights. Its weights are
                      written to Fixtures/models/synthetic-mla/ and committed.
+  tokenizers         Kimi K2.6 and Moonlight tiktoken tokenizers (cases only;
+                     the rank file is not committed). Reference IDs come from
+                     tiktoken.Encoding built exactly as Moonshot's
+                     tokenization_kimi.py / tokenization_moonshot.py do, without
+                     executing that downloaded code.
 """
 import json
 import math
+import base64
 import sys
 from pathlib import Path
 
@@ -51,7 +58,40 @@ TOKENIZER_CASES = [
     "\n",
     "a",
     "The quick brown fox jumps over the lazy dog. " * 3,
+    # Whitespace that regex engines classify differently.
+    "vt\x0bff\x0cnel\x85nbsp\u00a0ideo\u3000ls\u2028ps\u2029end",
+    "  \n  \n\n   x  ",
+    # Scripts and marks.
+    "e\u0301 combining and \u00e9 precomposed",
+    "\ud55c\uad6d\uc5b4 \u0627\u0644\u0639\u0631\u0628\u064a\u0629 \u0939\u093f\u0928\u094d\u0926\u0940",
+    "\u6c49\u5b57\u548cEnglish\u6df7\u5408, \u304b\u306a\u3068\u6f22\u5b57\u30ab\u30bf\u30ab\u30ca",
+    "DON'T SHOUT I'LL Can't We'VE",
+    "1234567 12 123 1234 3.14 \u0661\u0662\u0663",
+    "def f(x):\n    return x**2  # comment\n\tif a != b: pass",
+    "\U0001F468\u200d\U0001F469\u200d\U0001F467 zero\u200bwidth",
 ]
+
+# Special tokens written in text for tiktoken tokenizers.
+TIKTOKEN_EXTRA_CASES = [
+    "[BOS]hello[EOS]",
+    "<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|><|im_user|>user<|im_middle|>hi<|im_end|>",
+    "<|reserved_token_163700|> and <|reserved_token_9|>",
+    "<think>reasoning</think>answer",
+]
+
+# Long runs exercise Moonshot's 25k consecutive (non)whitespace split.
+TIKTOKEN_LONG_CASES = ["a" * 30000, " " * 30000 + "x", ("ab " * 9000) + "c" * 26000]
+
+KIMI_PATTERN = "|".join([
+    r"""[\p{Han}]+""",
+    r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+    r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+    r"""\p{N}{1,3}""",
+    r""" ?[^\s\p{L}\p{N}]+[\r\n]*""",
+    r"""\s*[\r\n]+""",
+    r"""\s+(?!\S)""",
+    r"""\s+""",
+])
 
 
 def capture_forward(model, input_ids):
@@ -234,7 +274,81 @@ def synthetic_model():
     write_reference("synthetic-mla", model, ids, {"prompt": None, "prompt_prefixed_with_bos": False})
 
 
+def split_whitespaces_or_nonwhitespaces(s, max_len):
+    """Copy of Moonshot's _split_whitespaces_or_nonwhitespaces."""
+    cur_len = 0
+    cur_space = s[0].isspace() if len(s) > 0 else False
+    start = 0
+    for i in range(len(s)):
+        now_space = s[i].isspace()
+        if cur_space ^ now_space:
+            cur_len = 1
+            cur_space = now_space
+        else:
+            cur_len += 1
+            if cur_len > max_len:
+                yield s[start:i]
+                start = i
+                cur_len = 1
+    yield s[start:]
+
+
+def kimi_encode(enc, text):
+    """Moonshot's TikTokenTokenizer.encode with default arguments."""
+    ids = []
+    for i in range(0, len(text), 400_000):
+        for sub in split_whitespaces_or_nonwhitespaces(text[i:i + 400_000], 25_000):
+            ids.extend(enc.encode(sub, allowed_special="all"))
+    return ids
+
+
+def tiktoken_tokenizer(name, num_reserved=256):
+    import tiktoken
+    from tiktoken.load import load_tiktoken_bpe
+
+    path = MODELS / f"{name}-tokenizer"
+    if not (path / "tiktoken.model").exists():
+        sys.exit(f"missing {path}: run tools/fetch_models.sh tokenizers")
+    cfg = json.loads((path / "tokenizer_config.json").read_text())
+    names = {int(k): v["content"] for k, v in cfg["added_tokens_decoder"].items()}
+    ranks = load_tiktoken_bpe(str(path / "tiktoken.model"))
+    n = len(ranks)
+    special = {names.get(i, f"<|reserved_token_{i}|>"): i for i in range(n, n + num_reserved)}
+    enc = tiktoken.Encoding(name=name, pat_str=KIMI_PATTERN, mergeable_ranks=ranks, special_tokens=special)
+
+    cases = []
+    for text in TOKENIZER_CASES + TIKTOKEN_EXTRA_CASES:
+        ids = kimi_encode(enc, text)
+        cases.append({
+            "text": text,
+            "ids": ids,
+            "decoded": enc.decode(ids),
+            "decoded_skip_special": enc.decode([i for i in ids if i < n]),
+        })
+    long_cases = []
+    for text in TIKTOKEN_LONG_CASES:
+        ids = kimi_encode(enc, text)
+        long_cases.append({"text": text, "ids": ids})
+    out_dir = FIXTURES / "reference" / f"{name}-tokenizer"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "tokenizer_cases.json").write_text(json.dumps({
+        "bos_token_id": special[cfg["bos_token"]],
+        "eos_token_id": special[cfg["eos_token"]],
+        "num_base_tokens": n,
+        "tiktoken_version": tiktoken.__version__,
+        "cases": cases,
+        "long_cases": long_cases,
+    }, indent=1, ensure_ascii=False) + "\n")
+    print(f"wrote {out_dir} ({len(cases)} + {len(long_cases)} cases)")
+
+
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
-    tiny_model()
-    synthetic_model()
+    parts = sys.argv[1:] or ["tiny", "synthetic", "tokenizers"]
+    if "tiny" in parts:
+        tiny_model()
+    if "synthetic" in parts:
+        synthetic_model()
+    if "tokenizers" in parts:
+        tiktoken_tokenizer("kimi-k2.6")
+        tiktoken_tokenizer("moonlight-16b-a3b")

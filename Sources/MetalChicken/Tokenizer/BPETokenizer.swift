@@ -17,7 +17,7 @@ public enum TokenizerError: Error, CustomStringConvertible, Equatable {
 /// Byte-level BPE tokenizer (GPT-2 family), loaded from a Hugging Face
 /// `tokenizer.json`. Encoding: split out added/special tokens, pre-tokenize
 /// with a regex, map bytes to the byte-level alphabet, then apply merges by rank.
-public final class BPETokenizer: @unchecked Sendable {
+public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     public struct AddedToken: Sendable, Equatable {
         public let id: Int
         public let content: String
@@ -33,12 +33,9 @@ public final class BPETokenizer: @unchecked Sendable {
     private let mergeRanks: [Pair: Int]
     private let preTokenizer: NSRegularExpression
     private let ignoreMerges: Bool
-    private let addedByContent: [String: AddedToken]
-    private let addedSplitter: NSRegularExpression?
+    private let addedSplitter: SpecialTokenSplitter
     private let addedIDs: [Int: AddedToken]
-
-    private var cache: [String: [Int]] = [:]
-    private let cacheLock = NSLock()
+    private let cache = EncodeCache()
 
     struct Pair: Hashable { let a: String, b: String }
 
@@ -115,13 +112,8 @@ public final class BPETokenizer: @unchecked Sendable {
         self.ignoreMerges = (model["ignore_merges"] as? Bool) ?? false
         self.addedTokens = added
         let byContent = Dictionary(added.map { ($0.content, $0) }, uniquingKeysWith: { a, _ in a })
-        self.addedByContent = byContent
         self.addedIDs = Dictionary(added.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        // Longest first so that overlapping added tokens match greedily.
-        let alternatives = added.map(\.content).sorted { $0.count > $1.count }
-            .map(NSRegularExpression.escapedPattern(for:))
-        self.addedSplitter = alternatives.isEmpty ? nil
-            : try NSRegularExpression(pattern: alternatives.joined(separator: "|"))
+        self.addedSplitter = try SpecialTokenSplitter(byContent.mapValues(\.id))
         self.bosTokenID = bosToken.flatMap { byContent[$0]?.id ?? vocab[$0] }
         self.eosTokenID = eosToken.flatMap { byContent[$0]?.id ?? vocab[$0] }
     }
@@ -176,47 +168,21 @@ public final class BPETokenizer: @unchecked Sendable {
 
     // MARK: Encoding
 
+    public func isSpecial(_ id: Int) -> Bool { addedIDs[id]?.special ?? false }
+
     /// Encodes text. Added/special tokens that appear literally in the text are
     /// emitted as their IDs. Does not prepend BOS; use `addBOS` for that.
     public func encode(_ text: String, addBOS: Bool = false) throws -> [Int] {
         var out: [Int] = []
         if addBOS, let bos = bosTokenID { out.append(bos) }
-        let ns = text as NSString
-        var cursor = 0
-        if let splitter = addedSplitter {
-            for m in splitter.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                if m.range.location > cursor {
-                    try encodeOrdinary(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), into: &out)
-                }
-                out.append(addedByContent[ns.substring(with: m.range)]!.id)
-                cursor = m.range.location + m.range.length
-            }
-        }
-        if cursor < ns.length {
-            try encodeOrdinary(ns.substring(from: cursor), into: &out)
-        }
+        try addedSplitter.split(text, ordinary: { part in
+            try regexPieces(preTokenizer, part) { try encodeWord($0, into: &out) }
+        }, special: { out.append($0) })
         return out
     }
 
-    private func encodeOrdinary(_ text: String, into out: inout [Int]) throws {
-        let ns = text as NSString
-        // Split "Isolated": matched pieces and the gaps between them are all words.
-        var cursor = 0
-        for m in preTokenizer.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-            if m.range.location > cursor {
-                try encodeWord(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), into: &out)
-            }
-            if m.range.length > 0 { try encodeWord(ns.substring(with: m.range), into: &out) }
-            cursor = m.range.location + m.range.length
-        }
-        if cursor < ns.length { try encodeWord(ns.substring(from: cursor), into: &out) }
-    }
-
     private func encodeWord(_ word: String, into out: inout [Int]) throws {
-        cacheLock.lock()
-        if let hit = cache[word] { cacheLock.unlock(); out.append(contentsOf: hit); return }
-        cacheLock.unlock()
-
+        if let hit = cache.get(word) { out.append(contentsOf: hit); return }
         let mapped = word.utf8.map { ByteLevel.byteToChar[Int($0)] }
         var ids: [Int] = []
         if ignoreMerges, let id = vocab[String(mapped)] {
@@ -227,7 +193,7 @@ public final class BPETokenizer: @unchecked Sendable {
                 ids.append(id)
             }
         }
-        cacheLock.lock(); cache[word] = ids; cacheLock.unlock()
+        cache.put(word, ids)
         out.append(contentsOf: ids)
     }
 
