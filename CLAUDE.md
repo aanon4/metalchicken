@@ -93,7 +93,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   points per layer; `Collective` all-reduces partials (`LocalCollective` is a
   no-op, `InProcessGroup` simulates N ranks on threads in tests).
   Decision 2026-12-22: no 2x2 hybrid and no splitting of experts for now.
-- Not yet: per-step manifest, event-gated pre-queued segments, batching
+- Work arrives as a `StepManifest` (one request per step for now); the
+  session rejects a manifest that disagrees with its state. Multi-node steps
+  run as pre-queued command buffers chained by a `MTLSharedEvent`: segment k
+  signals done, the session's sync queue all-reduces and signals ready, and
+  segment k+1 waits on it. Single node: one command buffer.
+- Not yet: GPU-side sampling with a multi-step pre-queue window, batching
   across requests, quantised weights.
 
 ## Cluster-readiness rules (apply from day one)

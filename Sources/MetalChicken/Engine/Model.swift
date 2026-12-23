@@ -73,20 +73,39 @@ public final class Model: @unchecked Sendable {
         }.first.map { try MoEFFN(spec: $0, hidden: h) }
     }
 
-    public func makeSession(maxContext: Int, maxChunk: Int = 512,
+    public func makeSession(maxContext: Int, maxChunk: Int = 512, requestID: Int = 0,
                             collective: Collective = LocalCollective()) throws -> Session {
-        try Session(model: self, maxContext: maxContext, maxChunk: maxChunk, collective: collective)
+        try Session(model: self, maxContext: maxContext, maxChunk: maxChunk, requestID: requestID,
+                    collective: collective)
     }
 }
 
 /// One sequence being processed: its KV cache, position, and scratch.
+/// Work arrives as `StepManifest`s (`run`); `forward` is a convenience that
+/// makes the manifest itself.
 public final class Session: @unchecked Sendable {
     public let model: Model
     public let maxContext: Int
     public let maxChunk: Int
     public let collective: Collective
+    public let requestID: Int
     /// Number of tokens already in the cache.
     public private(set) var position = 0
+    /// Steps run so far (manifest step numbers are informational for now).
+    public private(set) var stepCount = 0
+
+    /// How the last chunk was executed (diagnostics and tests).
+    public struct ExecutionStats: Sendable, Equatable {
+        public var segments = 0
+        public var commandBuffers = 0
+        public var syncs = 0
+    }
+    public private(set) var lastStats = ExecutionStats()
+
+    // Event-gated segment chain (multi-node). Values only ever increase.
+    let event: MTLSharedEvent
+    var eventValue: UInt64 = 0
+    let syncQueue: DispatchQueue
 
     let cache: KVCache
     let attnScratch: MLAScratch
@@ -95,11 +114,17 @@ public final class Session: @unchecked Sendable {
     let x, normed, attnOut, ffnOut, logits: MTLBuffer
     let ids, positions: MTLBuffer
 
-    init(model: Model, maxContext: Int, maxChunk: Int, collective: Collective) throws {
+    init(model: Model, maxContext: Int, maxChunk: Int, requestID: Int, collective: Collective) throws {
         precondition(collective.rank == model.plan.rank && collective.worldSize == model.plan.worldSize,
                      "collective \(collective.rank)/\(collective.worldSize) does not match plan \(model.plan)")
         self.model = model
         self.collective = collective
+        self.requestID = requestID
+        guard let ev = model.context.device.makeSharedEvent() else {
+            throw EngineError.bufferCreationFailed("shared event")
+        }
+        event = ev
+        syncQueue = DispatchQueue(label: "metalchicken.sync.rank\(collective.rank)", qos: .userInteractive)
         self.maxContext = maxContext
         self.maxChunk = maxChunk
         let ctx = model.context, a = model.arch, h = a.hiddenSize
@@ -124,23 +149,46 @@ public final class Session: @unchecked Sendable {
     public enum LogitsMode { case last, all }
 
     /// Appends `tokens` to the sequence and returns logits: for the last token
-    /// ([vocab]) or for every token ([tokens * vocab]). Long inputs are split
-    /// into chunks of at most `maxChunk` tokens.
+    /// ([vocab]) or for every token ([tokens * vocab]).
     public func forward(_ tokens: [Int], logits mode: LogitsMode = .last) throws -> [Float] {
-        precondition(!tokens.isEmpty, "no tokens")
-        guard position + tokens.count <= maxContext else {
-            throw EngineError.contextFull(position + tokens.count, maxContext)
+        try run(StepManifest(step: stepCount, entries: [
+            .init(requestID: requestID, tokens: tokens, startPosition: position,
+                  logits: mode == .all ? .all : .last)
+        ]))
+    }
+
+    /// Runs one step. The manifest must describe this session's request at its
+    /// current position (a node whose state disagrees with the manifest fails
+    /// loudly instead of computing something different from its peers).
+    /// Returns the requested logits. Long inputs run in chunks of `maxChunk`.
+    public func run(_ manifest: StepManifest) throws -> [Float] {
+        guard manifest.entries.count == 1, let e = manifest.entries.first else {
+            throw manifest.entries.isEmpty ? ManifestError.empty
+                : ManifestError.unsupported("\(manifest.entries.count) requests in one step")
+        }
+        guard !e.tokens.isEmpty else { throw ManifestError.empty }
+        guard e.requestID == requestID else { throw ManifestError.wrongRequest(expected: requestID, got: e.requestID) }
+        guard e.startPosition == position else {
+            throw ManifestError.positionMismatch(requestID: e.requestID, cached: position, manifest: e.startPosition)
+        }
+        guard position + e.tokens.count <= maxContext else {
+            throw EngineError.contextFull(position + e.tokens.count, maxContext)
         }
         var all: [Float] = []
         var start = 0
-        while start < tokens.count {
-            let n = min(maxChunk, tokens.count - start)
-            let isLast = start + n == tokens.count
-            let rows = mode == .all ? n : (isLast ? 1 : 0)
-            let out = try forwardChunk(Array(tokens[start..<(start + n)]), headRows: rows)
-            all += out
+        while start < e.tokens.count {
+            let n = min(maxChunk, e.tokens.count - start)
+            let isLast = start + n == e.tokens.count
+            let rows: Int
+            switch e.logits {
+            case .none: rows = 0
+            case .last: rows = isLast ? 1 : 0
+            case .all: rows = n
+            }
+            all += try forwardChunk(Array(e.tokens[start..<(start + n)]), headRows: rows)
             start += n
         }
+        stepCount += 1
         return all
     }
 
@@ -221,15 +269,13 @@ public final class Session: @unchecked Sendable {
         }
         let segments = buildSegments(tokens: n, startPosition: start, headRows: headRows)
         if collective.worldSize == 1 {
-            // Sync points are no-ops: run everything in one command buffer.
+            // Gates are trivially satisfied: run everything in one command buffer.
             try m.context.run { enc in
                 for seg in segments { for w in seg.work { try w(enc) } }
             }
+            lastStats = ExecutionStats(segments: segments.count, commandBuffers: 1, syncs: 0)
         } else {
-            for seg in segments {
-                try m.context.run { enc in for w in seg.work { try w(enc) } }
-                if let r = seg.allReduce { try collective.allReduceSum(r.slice, count: r.count) }
-            }
+            try runGated(segments)
         }
         position += n
         return headRows > 0 ? logits.floats(count: headRows * m.arch.vocabSize) : []
@@ -237,6 +283,79 @@ public final class Session: @unchecked Sendable {
 }
 
 extension Session {
+    /// Multi-node execution: one command buffer per segment, all committed up
+    /// front. Segment k signals `done_k` on the shared event when it finishes;
+    /// the sync queue then all-reduces its partial and signals `ready_k`,
+    /// which segment k+1 waits for. The GPU never waits inside a kernel and
+    /// the CPU only handles data at sync points.
+    func runGated(_ segments: [Segment]) throws {
+        let ctx = model.context
+        let state = GatedRunState()
+        var buffers: [MTLCommandBuffer] = []
+        var waitFor: UInt64? = nil
+        for seg in segments {
+            guard let cmd = ctx.queue.makeCommandBuffer() else {
+                throw MetalChickenError.commandBufferFailed("could not create command buffer")
+            }
+            cmd.label = seg.label
+            if let w = waitFor { cmd.encodeWaitForEvent(event, value: w) }
+            guard let enc = cmd.makeComputeCommandEncoder() else {
+                throw MetalChickenError.commandBufferFailed("could not create encoder")
+            }
+            do { for w in seg.work { try w(enc) } } catch { enc.endEncoding(); throw error }
+            enc.endEncoding()
+            if let r = seg.allReduce {
+                eventValue += 1
+                let done = eventValue
+                eventValue += 1
+                let ready = eventValue
+                cmd.encodeSignalEvent(event, value: done)
+                let collective = self.collective
+                let event = self.event
+                // Runs on the sync queue once the GPU reaches `done`.
+                event.notify(Session.listener, atValue: done) { ev, _ in
+                    self.syncQueue.async {
+                        if state.error == nil {
+                            do { try collective.allReduceSum(r.slice, count: r.count) }
+                            catch { state.fail(error) }
+                        }
+                        state.syncs += 1
+                        // Always release the GPU, even after a failure, so no
+                        // command buffer is left waiting forever.
+                        ev.signaledValue = ready
+                    }
+                }
+                waitFor = ready
+            }
+            buffers.append(cmd)
+        }
+        // Pre-queue the whole chain, then wait only for its end.
+        for cmd in buffers { cmd.commit() }
+        buffers.last?.waitUntilCompleted()
+        // Drain the sync queue so stats and errors are final.
+        syncQueue.sync {}
+        for cmd in buffers where cmd.error != nil {
+            throw MetalChickenError.commandBufferFailed(cmd.error!.localizedDescription)
+        }
+        if let e = state.error { throw e }
+        lastStats = ExecutionStats(segments: segments.count, commandBuffers: buffers.count, syncs: state.syncs)
+    }
+
+    static let listener = MTLSharedEventListener(dispatchQueue: DispatchQueue(label: "metalchicken.events"))
+
+    /// Bookkeeping for one gated run, touched from the caller and sync queue.
+    final class GatedRunState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _syncs = 0
+        private var _error: Error?
+        var syncs: Int {
+            get { lock.lock(); defer { lock.unlock() }; return _syncs }
+            set { lock.lock(); _syncs = newValue; lock.unlock() }
+        }
+        var error: Error? { lock.lock(); defer { lock.unlock() }; return _error }
+        func fail(_ e: Error) { lock.lock(); if _error == nil { _error = e }; lock.unlock() }
+    }
+
     /// Greedy decoding: argmax with lowest-index tie-breaking. Stops after
     /// `maxNewTokens` or at an EOS token (which is included in the result).
     public func generateGreedy(prompt: [Int], maxNewTokens: Int, stopAtEOS: Bool = true,
