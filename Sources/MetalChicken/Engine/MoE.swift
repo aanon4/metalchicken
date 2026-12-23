@@ -267,10 +267,11 @@ public final class MoEFFN: @unchecked Sendable {
     static let worklistMaxExperts = 1024     // kWorklistMaxExperts
 
     /// Whether the fast kernels can run these shapes: row lengths in whole
-    /// 8-element words, and int4 scale groups that never split a word.
+    /// 8-element words, and int4 scale groups that never split a word and
+    /// are a power of two (the kernels index scales by shift).
     func fastSupported(_ format: ExpertFormat, inter: Int) -> Bool {
         guard hidden % 8 == 0, inter % 8 == 0 else { return false }
-        if case .int4(let g) = format { return g % 8 == 0 }
+        if case .int4(let g) = format { return g >= 8 && g & (g - 1) == 0 }
         return true
     }
 

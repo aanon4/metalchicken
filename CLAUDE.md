@@ -149,6 +149,11 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   norm), `linear_swiglu_fast` (decode gate + up + SwiGLU), `mla_prepare`
   (latent norm + key and query rope). A dependent dispatch costs ~3 us on
   M1 Pro; these remove ~135 of ~620 per Moonlight decode step (-0.4 ms).
+  Int4 expert kernels were ALU-bound, not memory-bound (M1 Pro decode:
+  102 GB/s, 179 with the int4 decode skipped): values are built from bits
+  (`int4_value`, exact) and scales indexed by shift (int4 groups must be
+  powers of two for the fast paths), giving 145 GB/s with identical
+  results. Wider loads and several rows per simdgroup did not help.
   Metal shader validation doubles threadgroup memory, so kernels keep it
   at or below half the device limit (`KernelLimitsTests`).
   Tried 2026-12-23 and dropped: half staging in the prefill matrix kernels

@@ -13,7 +13,8 @@ using namespace metal;
 // reference kernels (different summation order).
 //
 // Requirements (checked on the host): row lengths are multiples of 8; for
-// int4, the scale group is a multiple of 8 (a word never spans groups).
+// int4, the scale group is a power of two >= 8 (a word never spans groups;
+// the scale index is a shift).
 
 struct ExpertParams {
     uint tokens;
@@ -35,8 +36,9 @@ struct ExpertPtrs {
 
 static inline float bf16(ushort v) { return as_type<float>(uint(v) << 16); }
 
-// dot8(p, s, e, x, group): sum over j < 8 of w[e + j] * x[j], where e is a
-// multiple of 8 (row-major element index into the matrix).
+// dot8(p, s, e, x, groupShift): sum over j < 8 of w[e + j] * x[j], where e is
+// a multiple of 8 (row-major element index into the matrix); int4 scale
+// groups are 2^groupShift inputs.
 struct Dot8F32 {
     typedef float storage;
     static float dot8(device const float *p, device const ushort *, uint e, thread const float *x, uint) {
@@ -59,14 +61,23 @@ struct Dot8BF16 {
         return a;
     }
 };
+// Value j (0..7) of a packed int4 word (stored q + 8) as the float q - 8,
+// built from bits: 0x4B000000 | n is 2^23 + n exactly, so subtracting
+// 2^23 + 8 gives n - 8 exactly (cheaper than an int-to-float conversion;
+// measured +21% for the decode kernels on M1 Pro).
+static inline float int4_value(uint w, uint j) {
+    return as_type<float>(0x4B000000u | ((w >> (4 * j)) & 0xFu)) - 8388616.0f;
+}
+
 struct Dot8Int4 {
     typedef uint storage;
-    // One packed word: value j at bits 4j, stored q + 8; one scale per group.
-    static float dot8(device const uint *p, device const ushort *s, uint e, thread const float *x, uint group) {
+    // One packed word: value j at bits 4j, stored q + 8; one scale per
+    // 2^groupShift inputs (a runtime division here cost ~20% on M1 Pro).
+    static float dot8(device const uint *p, device const ushort *s, uint e, thread const float *x, uint groupShift) {
         uint w = p[e >> 3];
         float a = 0.0f;
-        for (uint j = 0; j < 8; ++j) a = fma(float(int((w >> (4 * j)) & 0xFu) - 8), x[j], a);
-        return a * bf16(s[e / group]);
+        for (uint j = 0; j < 8; ++j) a = fma(int4_value(w, j), x[j], a);
+        return a * bf16(s[e >> groupShift]);
     }
 };
 
@@ -99,8 +110,8 @@ kernel void moe_gate_up_fast(device const float *x                              
     float xv[8];
     for (uint w = lane; w < words; w += 32) {
         load8(xt + 8 * w, xv);
-        g += L::dot8(e.gate, e.gateScale, row + 8 * w, xv, p.group);
-        u += L::dot8(e.up, e.upScale, row + 8 * w, xv, p.group);
+        g += L::dot8(e.gate, e.gateScale, row + 8 * w, xv, ctz(p.group));
+        u += L::dot8(e.up, e.upScale, row + 8 * w, xv, ctz(p.group));
     }
     g = simd_sum(g);
     u = simd_sum(u);
@@ -130,7 +141,7 @@ kernel void moe_down_fast(device const float *h                                 
     float hv[8];
     for (uint w = lane; w < words; w += 32) {
         load8(ht + 8 * w, hv);
-        a += L::dot8(e.down, e.downScale, row + 8 * w, hv, p.group);
+        a += L::dot8(e.down, e.downScale, row + 8 * w, hv, ctz(p.group));
     }
     a = simd_sum(a);
     if (lane == 0) y[slot * p.hidden + o] = a;
@@ -291,7 +302,8 @@ template [[host_name("router_select_fast_bf16")]] kernel void router_select_fast
 // Output layout is that of moe_gate_up_fast / moe_down_fast (h and y per
 // slot), so moe_combine is shared. Each output element depends only on its
 // own row and a fixed k order, so results do not depend on how slots are
-// tiled. Requirements as for the fast kernels (hidden, inter, group % 8 == 0).
+// tiled. Requirements as for the fast kernels (hidden, inter % 8 == 0; int4
+// group a power of two >= 8).
 
 #ifndef EMM_ROWS
 #define EMM_ROWS 32u
@@ -354,7 +366,7 @@ kernel void moe_worklist(device const int *indices        [[buffer(0)]],
     }
 }
 
-// load8(p, s, e, group, out): the 8 weights at row-major element e (e % 8 == 0), as floats.
+// load8(p, s, e, groupShift, out): the 8 weights at row-major element e (e % 8 == 0), as floats.
 struct W8F32 {
     typedef float storage;
     static void load8(device const float *p, device const ushort *, uint e, uint, thread float *o) {
@@ -374,10 +386,10 @@ struct W8BF16 {
 };
 struct W8Int4 {
     typedef uint storage;
-    static void load8(device const uint *p, device const ushort *s, uint e, uint group, thread float *o) {
+    static void load8(device const uint *p, device const ushort *s, uint e, uint groupShift, thread float *o) {
         uint w = p[e >> 3];
-        float sc = bf16(s[e / group]);
-        for (uint j = 0; j < 8; ++j) o[j] = float(int((w >> (4 * j)) & 0xFu) - 8) * sc;
+        float sc = bf16(s[e >> groupShift]);
+        for (uint j = 0; j < 8; ++j) o[j] = int4_value(w, j) * sc;
     }
 };
 
@@ -444,14 +456,14 @@ struct EmmStager {
         }
     }
     void fetch(uint k0, uint inDim, device const float *act, thread const ExpertPtrs<typename W::storage> &e,
-               uint group, bool down) {
+               uint groupShift, bool down) {
         for (uint i = 0; i < perThread; ++i) {
             uint k = k0 + kw[i];
             if (!ok[i] || k >= inDim) { for (uint j = 0; j < 8; ++j) v[i][j] = 0.0f; continue; }
             if (kind[i] == 0) { for (uint j = 0; j < 8; ++j) v[i][j] = act[base[i] + k + j]; }
-            else if (down) W::load8(e.down, e.downScale, base[i] + k, group, v[i]);
-            else if (kind[i] == 1) W::load8(e.gate, e.gateScale, base[i] + k, group, v[i]);
-            else W::load8(e.up, e.upScale, base[i] + k, group, v[i]);
+            else if (down) W::load8(e.down, e.downScale, base[i] + k, groupShift, v[i]);
+            else if (kind[i] == 1) W::load8(e.gate, e.gateScale, base[i] + k, groupShift, v[i]);
+            else W::load8(e.up, e.upScale, base[i] + k, groupShift, v[i]);
         }
     }
     void store(threadgroup float *staging) {
@@ -489,11 +501,11 @@ kernel void moe_gate_up_mm(device const float *x                                
 
     EmmStager<W, 2> st;
     st.init(tid, n, o0, p.inter, p.hidden, p.topK, true, slotList + tile.y);
-    st.fetch(0, p.hidden, x, e, p.group, false);
+    st.fetch(0, p.hidden, x, e, ctz(p.group), false);
     for (uint k0 = 0; k0 < p.hidden; k0 += kEMMK) {
         st.store(shared);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + kEMMK < p.hidden) st.fetch(k0 + kEMMK, p.hidden, x, e, p.group, false);   // in flight
+        if (k0 + kEMMK < p.hidden) st.fetch(k0 + kEMMK, p.hidden, x, e, ctz(p.group), false);   // in flight
         emm_step(As, Gs, sg, g);
         emm_step(As, Us, sg, u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -541,11 +553,11 @@ kernel void moe_down_mm(device const float *h                                   
 
     EmmStager<W, 1> st;
     st.init(tid, n, o0, p.hidden, p.inter, p.topK, false, slotList + tile.y);
-    st.fetch(0, p.inter, h, e, p.group, true);
+    st.fetch(0, p.inter, h, e, ctz(p.group), true);
     for (uint k0 = 0; k0 < p.inter; k0 += kEMMK) {
         st.store(shared);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + kEMMK < p.inter) st.fetch(k0 + kEMMK, p.inter, h, e, p.group, true);
+        if (k0 + kEMMK < p.inter) st.fetch(k0 + kEMMK, p.inter, h, e, ctz(p.group), true);
         emm_step(As, Bs, sg, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

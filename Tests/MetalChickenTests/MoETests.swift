@@ -315,3 +315,57 @@ import Testing
         #expect(c.passed, "Moonlight layer 3: \(c)")
     }
 }
+
+/// Fast int4 expert kernels (decode and batched) at scale-group sizes other
+/// than the fixtures' 32, on a one-layer checkpoint written here.
+@Suite struct Int4GroupSizeTests {
+    @Test(arguments: [8, 16, 64, 128])
+    func fastMatchesReference(group: Int) throws {
+        let hidden = 256, inter = 128, experts = 4, topK = 2
+        var rng = SplitMix(seed: UInt64(group))
+        func bf16(_ v: Float) -> UInt16 { UInt16(v.bitPattern >> 16) }
+        var entries: [(String, String, [Int], [UInt8])] = [
+            ("model.layers.0.mlp.gate.weight", "F32", [experts, hidden],
+             rawBytes((0..<(experts * hidden)).map { _ in Float(rng.normal()) * 0.1 })),
+        ]
+        for e in 0..<experts {
+            for (name, out, inn) in [("gate_proj", inter, hidden), ("up_proj", inter, hidden), ("down_proj", hidden, inter)] {
+                let packed: [Int32] = (0..<(out * inn / 8)).map { _ in Int32(truncatingIfNeeded: rng.next()) }
+                let scales: [UInt16] = (0..<(out * inn / group)).map { _ in bf16(0.01 + abs(Float(rng.normal())) * 0.02) }
+                let p = "model.layers.0.mlp.experts.\(e).\(name)"
+                entries.append((p + ".weight_packed", "I32", [out, inn / 8], rawBytes(packed)))
+                entries.append((p + ".weight_scale", "BF16", [out, inn / group], rawBytes(scales)))
+            }
+        }
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try writeSafetensors(dir.appendingPathComponent("model.safetensors"), entries)
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let weights = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
+        let spec = MoESpec(numRoutedExperts: experts, numSharedExperts: 0, topK: topK, expertIntermediateSize: inter,
+                           router: RouterSpec(scoring: .sigmoid, usesCorrectionBias: false, normalizeTopK: true,
+                                              routedScalingFactor: 1, numGroups: 1, topKGroups: 1))
+        let moe = try MoEFFN(spec: spec, hidden: hidden)
+        let w = try MoEWeights(weights: weights, layer: 0, spec: spec, hidden: hidden,
+                               quantization: .int4Grouped(groupSize: group, ignore: []))
+        #expect(w.expertFormat == .int4(groupSize: group))
+        #expect(moe.fastSupported(w.expertFormat, inter: inter))
+        for t in [3, 40] {   // decode kernels, batched (prefill) kernels
+            let x = (0..<(t * hidden)).map { _ in Float(rng.normal()) }
+            let ref = try FastExpertKernelTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .reference)
+            let fast = try FastExpertKernelTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .fast)
+            let c = Comparison(fast, ref, atol: 1e-4, rtol: 1e-4)
+            #expect(c.passed, "group \(group) tokens \(t): \(c)")
+        }
+    }
+
+    /// Groups the shift-indexed kernels cannot take fall back to the reference.
+    @Test func nonPowerOfTwoGroupsUseReference() throws {
+        let spec = MoESpec(numRoutedExperts: 4, numSharedExperts: 0, topK: 2, expertIntermediateSize: 96,
+                           router: RouterSpec(scoring: .sigmoid, usesCorrectionBias: false, normalizeTopK: true,
+                                              routedScalingFactor: 1, numGroups: 1, topKGroups: 1))
+        let moe = try MoEFFN(spec: spec, hidden: 192)
+        for g in [24, 40, 4] { #expect(!moe.fastSupported(.int4(groupSize: g), inter: 96)) }
+        for g in [8, 32] { #expect(moe.fastSupported(.int4(groupSize: g), inter: 96)) }
+    }
+}
