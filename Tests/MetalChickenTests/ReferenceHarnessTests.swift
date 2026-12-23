@@ -55,7 +55,7 @@ import Testing
 
         // First MLA projection of layer 0: kv_a_proj_with_mqa(attn_norm), checking
         // the [out, in] weight layout. Width = kv_lora + rope.
-        guard case .mla(let mla) = arch.attention else { Issue.record("expected MLA"); return }
+        guard let mla = arch.mla else { Issue.record("expected MLA"); return }
         let n0 = try ref.activation("layers.0.attn_norm").values
         let kvA = linear(n0, rows: t, inDim: h, try w.floats("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
                          outDim: mla.kvCacheEntryWidth)

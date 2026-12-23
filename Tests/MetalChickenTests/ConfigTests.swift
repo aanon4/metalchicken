@@ -4,7 +4,7 @@ import Testing
 
 @Suite struct ConfigTests {
     func mla(_ a: ModelArchitecture) -> MLASpec {
-        guard case .mla(let m) = a.attention else { fatalError() }
+        guard let m = a.mla else { fatalError() }
         return m
     }
     func moe(_ a: ModelArchitecture, layer: Int) -> MoESpec? {
@@ -32,6 +32,33 @@ import Testing
                                        routedScalingFactor: 2.5, numGroups: 1, topKGroups: 1))
         #expect(a.bosTokenID == 1000 && a.eosTokenIDs == [1001])
         #expect(a.rmsNormEps == 1e-6)
+    }
+
+    @Test func qwen4NestedTextConfig() throws {
+        let a = try ModelArchitecture.load(contentsOf: TestPaths.config("qwen4-35b-a3b"))
+        #expect(a.wrapperModelType == "qwen4_moe" && a.modelType == "qwen4_moe_text")
+        #expect(a.numLayers == 40 && a.hiddenSize == 2048 && a.vocabSize == 248320)
+        #expect(a.residual == .hyper(streams: 4, rank: 256) && a.normWeightOffset == 1)
+        // 10 x (3 DeltaNet + 1 attention).
+        let kinds = a.layers.map { l -> Character in if case .gatedDeltaNet = l.mixer { "L" } else { "A" } }
+        #expect(String(kinds) == String(repeating: "LLLA", count: 10))
+        guard case .gatedDeltaNet(let d) = a.layers[0].mixer, case .indexedAttention(let at) = a.layers[3].mixer,
+              let ix = at.indexer, case .moe(let e) = a.layers[0].ffn else { Issue.record("layer kinds"); return }
+        #expect(d == GatedDeltaNetSpec(numKeyHeads: 16, numValueHeads: 32, keyHeadDim: 128, valueHeadDim: 128, convKernel: 4))
+        #expect(d.convDim == 8192)
+        #expect(at.numHeads == 16 && at.numKVHeads == 2 && at.headDim == 256 && at.outputGate)
+        #expect(ix == IndexerSpec(numHeads: 4, numKVHeads: 1, headDim: 128, compressRatio: 4, budget: 2048))
+        #expect(a.rope == RopeSpec(theta: 10_000_000, dim: 64, interleaved: false, kind: .standard))
+        #expect(e.numRoutedExperts == 256 && e.topK == 8 && e.expertIntermediateSize == 512)
+        #expect(e.sharedExpertGate && e.sharedIntermediateSize == 512 && e.router.scoring == .softmax)
+        let g = try #require(a.ngram)
+        #expect(g.layer == 1 && g.ngramSize == 3 && g.heads == 16 && g.headDim == 128 && g.tableShards == 128)
+        #expect(g.convKernel == 4 && g.convDilation == 3 && g.resetTokenID == 248044)
+        let m = try #require(a.mtp)
+        #expect(m.numLayers == 1 && m.mixers == [a.layers[3].mixer])
+        #expect(a.eosTokenIDs == [248044] && a.maxPositionEmbeddings == 1_048_576)
+        #expect(a.mla == nil && !a.isDeepseekShaped)
+        #expect(a.summary.contains("Gated DeltaNet"))
     }
 
     @Test func moonlightHasNoQueryCompression() throws {

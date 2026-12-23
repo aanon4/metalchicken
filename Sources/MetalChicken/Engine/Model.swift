@@ -38,7 +38,9 @@ public final class Model: @unchecked Sendable {
 
     public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext,
                 plan: PartitionPlan = .single) throws {
-        guard case .mla(let mla) = arch.attention else { throw ConfigError.unsupported("attention type") }
+        guard arch.isDeepseekShaped, let mla = arch.mla else {
+            throw ConfigError.unsupported("\(arch.modelType): only MLA layers with one residual stream run so far")
+        }
         if case .unsupported(let q) = arch.quantization { throw ConfigError.unsupported("quantization \(q)") }
         self.arch = arch
         self.plan = plan

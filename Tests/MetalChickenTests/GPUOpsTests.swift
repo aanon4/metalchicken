@@ -27,7 +27,7 @@ import Testing
         func expected(_ name: String) throws -> [Float] { try ref.activation(name).values }
         func w(_ name: String) throws -> GPUTensor { try weights.tensor(name) }
 
-        var mla: MLASpec { guard case .mla(let m) = arch.attention else { fatalError() }; return m }
+        var mla: MLASpec { guard let m = arch.mla else { fatalError() }; return m }
 
         /// Runs gate/up/down SwiGLU MLP with the given weight prefix.
         func mlp(_ prefix: String, x: MTLBuffer) throws -> [Float] {

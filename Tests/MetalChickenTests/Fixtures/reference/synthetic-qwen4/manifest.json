@@ -1,0 +1,490 @@
+{
+ "model": "synthetic-qwen4",
+ "transformers_version": "5.27.1",
+ "torch_version": "2.16.0",
+ "compute_dtype": "float32",
+ "input_ids": [
+  1,
+  13,
+  250,
+  90,
+  95,
+  201,
+  158,
+  93,
+  38,
+  45,
+  237,
+  155,
+  138,
+  109,
+  226,
+  239,
+  130,
+  70,
+  204,
+  110,
+  87,
+  1,
+  144,
+  3,
+  220,
+  123,
+  227,
+  139,
+  59,
+  87,
+  20,
+  103,
+  189,
+  70,
+  74,
+  45,
+  102,
+  128,
+  185,
+  160
+ ],
+ "prompt": null,
+ "prompt_prefixed_with_bos": true,
+ "tensors": {
+  "embed": [
+   40,
+   64
+  ],
+  "final_mix": [
+   40,
+   64
+  ],
+  "input_ids": [
+   40
+  ],
+  "layers.0.attn_in": [
+   40,
+   64
+  ],
+  "layers.0.attn_inject": [
+   40,
+   3
+  ],
+  "layers.0.attn_out": [
+   40,
+   64
+  ],
+  "layers.0.ffn_in": [
+   40,
+   64
+  ],
+  "layers.0.ffn_inject": [
+   40,
+   3
+  ],
+  "layers.0.ffn_out": [
+   40,
+   64
+  ],
+  "layers.0.input": [
+   40,
+   192
+  ],
+  "layers.0.linear_attn.in_proj_a": [
+   40,
+   4
+  ],
+  "layers.0.linear_attn.in_proj_b": [
+   40,
+   4
+  ],
+  "layers.0.linear_attn.in_proj_qkv": [
+   40,
+   128
+  ],
+  "layers.0.linear_attn.in_proj_z": [
+   40,
+   64
+  ],
+  "layers.0.linear_attn.norm": [
+   160,
+   16
+  ],
+  "layers.0.linear_attn.out_proj": [
+   40,
+   64
+  ],
+  "layers.0.output": [
+   40,
+   192
+  ],
+  "layers.0.router.indices": [
+   40,
+   2
+  ],
+  "layers.0.router.logits": [
+   40,
+   8
+  ],
+  "layers.0.router.weights": [
+   40,
+   2
+  ],
+  "layers.0.shared_gate": [
+   40,
+   1
+  ],
+  "layers.0.shared_out": [
+   40,
+   64
+  ],
+  "layers.1.attn_in": [
+   40,
+   64
+  ],
+  "layers.1.attn_inject": [
+   40,
+   3
+  ],
+  "layers.1.attn_out": [
+   40,
+   64
+  ],
+  "layers.1.ffn_in": [
+   40,
+   64
+  ],
+  "layers.1.ffn_inject": [
+   40,
+   3
+  ],
+  "layers.1.ffn_out": [
+   40,
+   64
+  ],
+  "layers.1.input": [
+   40,
+   192
+  ],
+  "layers.1.linear_attn.in_proj_a": [
+   40,
+   4
+  ],
+  "layers.1.linear_attn.in_proj_b": [
+   40,
+   4
+  ],
+  "layers.1.linear_attn.in_proj_qkv": [
+   40,
+   128
+  ],
+  "layers.1.linear_attn.in_proj_z": [
+   40,
+   64
+  ],
+  "layers.1.linear_attn.norm": [
+   160,
+   16
+  ],
+  "layers.1.linear_attn.out_proj": [
+   40,
+   64
+  ],
+  "layers.1.output": [
+   40,
+   192
+  ],
+  "layers.1.ple.key_proj": [
+   40,
+   192
+  ],
+  "layers.1.ple.ngram": [
+   40,
+   32
+  ],
+  "layers.1.ple.value_proj": [
+   40,
+   64
+  ],
+  "layers.1.ple_out": [
+   40,
+   192
+  ],
+  "layers.1.router.indices": [
+   40,
+   2
+  ],
+  "layers.1.router.logits": [
+   40,
+   8
+  ],
+  "layers.1.router.weights": [
+   40,
+   2
+  ],
+  "layers.1.shared_gate": [
+   40,
+   1
+  ],
+  "layers.1.shared_out": [
+   40,
+   64
+  ],
+  "layers.2.attn_in": [
+   40,
+   64
+  ],
+  "layers.2.attn_inject": [
+   40,
+   3
+  ],
+  "layers.2.attn_out": [
+   40,
+   64
+  ],
+  "layers.2.ffn_in": [
+   40,
+   64
+  ],
+  "layers.2.ffn_inject": [
+   40,
+   3
+  ],
+  "layers.2.ffn_out": [
+   40,
+   64
+  ],
+  "layers.2.indexer.index_qk_proj": [
+   40,
+   48
+  ],
+  "layers.2.indexer.indices": [
+   40,
+   11
+  ],
+  "layers.2.input": [
+   40,
+   192
+  ],
+  "layers.2.output": [
+   40,
+   192
+  ],
+  "layers.2.router.indices": [
+   40,
+   2
+  ],
+  "layers.2.router.logits": [
+   40,
+   8
+  ],
+  "layers.2.router.weights": [
+   40,
+   2
+  ],
+  "layers.2.self_attn.k_norm": [
+   80,
+   32
+  ],
+  "layers.2.self_attn.k_proj": [
+   40,
+   64
+  ],
+  "layers.2.self_attn.o_proj": [
+   40,
+   64
+  ],
+  "layers.2.self_attn.q_norm": [
+   160,
+   32
+  ],
+  "layers.2.self_attn.q_proj": [
+   40,
+   256
+  ],
+  "layers.2.self_attn.v_proj": [
+   40,
+   64
+  ],
+  "layers.2.shared_gate": [
+   40,
+   1
+  ],
+  "layers.2.shared_out": [
+   40,
+   64
+  ],
+  "layers.3.attn_in": [
+   40,
+   64
+  ],
+  "layers.3.attn_inject": [
+   40,
+   3
+  ],
+  "layers.3.attn_out": [
+   40,
+   64
+  ],
+  "layers.3.ffn_in": [
+   40,
+   64
+  ],
+  "layers.3.ffn_inject": [
+   40,
+   3
+  ],
+  "layers.3.ffn_out": [
+   40,
+   64
+  ],
+  "layers.3.input": [
+   40,
+   192
+  ],
+  "layers.3.linear_attn.in_proj_a": [
+   40,
+   4
+  ],
+  "layers.3.linear_attn.in_proj_b": [
+   40,
+   4
+  ],
+  "layers.3.linear_attn.in_proj_qkv": [
+   40,
+   128
+  ],
+  "layers.3.linear_attn.in_proj_z": [
+   40,
+   64
+  ],
+  "layers.3.linear_attn.norm": [
+   160,
+   16
+  ],
+  "layers.3.linear_attn.out_proj": [
+   40,
+   64
+  ],
+  "layers.3.output": [
+   40,
+   192
+  ],
+  "layers.3.router.indices": [
+   40,
+   2
+  ],
+  "layers.3.router.logits": [
+   40,
+   8
+  ],
+  "layers.3.router.weights": [
+   40,
+   2
+  ],
+  "layers.3.shared_gate": [
+   40,
+   1
+  ],
+  "layers.3.shared_out": [
+   40,
+   64
+  ],
+  "layers.4.attn_in": [
+   40,
+   64
+  ],
+  "layers.4.attn_inject": [
+   40,
+   3
+  ],
+  "layers.4.attn_out": [
+   40,
+   64
+  ],
+  "layers.4.ffn_in": [
+   40,
+   64
+  ],
+  "layers.4.ffn_inject": [
+   40,
+   3
+  ],
+  "layers.4.ffn_out": [
+   40,
+   64
+  ],
+  "layers.4.indexer.index_qk_proj": [
+   40,
+   48
+  ],
+  "layers.4.indexer.indices": [
+   40,
+   11
+  ],
+  "layers.4.input": [
+   40,
+   192
+  ],
+  "layers.4.output": [
+   40,
+   192
+  ],
+  "layers.4.router.indices": [
+   40,
+   2
+  ],
+  "layers.4.router.logits": [
+   40,
+   8
+  ],
+  "layers.4.router.weights": [
+   40,
+   2
+  ],
+  "layers.4.self_attn.k_norm": [
+   80,
+   32
+  ],
+  "layers.4.self_attn.k_proj": [
+   40,
+   64
+  ],
+  "layers.4.self_attn.o_proj": [
+   40,
+   64
+  ],
+  "layers.4.self_attn.q_norm": [
+   160,
+   32
+  ],
+  "layers.4.self_attn.q_proj": [
+   40,
+   256
+  ],
+  "layers.4.self_attn.v_proj": [
+   40,
+   64
+  ],
+  "layers.4.shared_gate": [
+   40,
+   1
+  ],
+  "layers.4.shared_out": [
+   40,
+   64
+  ],
+  "logits": [
+   40,
+   256
+  ],
+  "rope.inv_freq": [
+   1,
+   4
+  ]
+ },
+ "notes": [
+  "Activations are reshaped to [tokens, features] (batch 1); streams are [tokens, hc_count*hidden].",
+  "layers.N.input/output are the hyper-connection streams; attn_in/ffn_in the mixed block inputs; attn_inject/ffn_inject the per-stream injection weights.",
+  "router.indices/weights are sorted by expert index per token (softmax router, top-k renormalised).",
+  "indexer.indices: selected KV positions per token (-1 = none), in transformers' order.",
+  "shared_out is before the sigmoid gate; shared_gate is the gate's logit."
+ ]
+}

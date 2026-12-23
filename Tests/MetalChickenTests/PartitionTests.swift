@@ -10,7 +10,7 @@ import Testing
     @Test(arguments: configs, worldSizes)
     func everyUnitOwnedExactlyOnce(config: String, worldSize: Int) throws {
         let a = try ModelArchitecture.load(contentsOf: TestPaths.config(config))
-        guard case .mla(let m) = a.attention else { return }
+        guard let m = a.mla else { return }
         let plans = PartitionPlan.group(worldSize: worldSize)
         func checkPartition(_ n: Int, _ ranges: [Range<Int>], _ what: String) {
             var count = [Int](repeating: 0, count: n)

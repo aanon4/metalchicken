@@ -48,6 +48,22 @@ Dev Mac has 32 GB unified memory. Test models, in tiers:
    1536, qk_nope 128, v 128), 384 routed experts top-8 + 1 shared, expert
    inter 2048, layer 0 dense, native INT4 (group 32, BF16 scale) experts.
 
+5. **Qwen/Qwen4-35B-A3B** (in progress, revision c93e56b8, Apache-2.0):
+   40 layers = 10 x (3 Gated DeltaNet + 1 Qwen Sparse Attention), hidden
+   2048, 4 hyper-connection streams (rank 256), (1 + w) RMSNorms, GQA 16/2
+   heads x 256 with sigmoid output gate, per-head q/k norm, partial rope
+   (64 dims, half-split, theta 1e7; M-RoPE reduces to plain rope for text),
+   indexer (4 heads x 128, groups of 4, budget 2048 tokens), DeltaNet qk
+   16 x 128 / v 32 x 128 with conv 4, 256 experts top-8 softmax +
+   sigmoid-gated shared expert (inter 512), hashed n-gram embedding
+   ("PLE", 20B params, 2/3-grams reset at EOS) before layer 1, MTP head,
+   vision encoder (not used). BF16 is 113.6 GB; this Mac has ~56 GB free.
+   Decisions 2026-12-23: n-gram table stored int8 per row (lookup on the
+   CPU: a GPU buffer would be made resident, too big for 32 GB); download
+   and convert shard by shard; MTP in scope (transformers has no MTP
+   reference: check it by draft acceptance on the real model); text only;
+   multi-node may refuse Qwen4 layers for now (2 KV heads).
+
 Always read dims from config.json; never hard-code them. Kernels are templated
 / function-constant-parameterized over dims and instantiated per model.
 
@@ -83,6 +99,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   forward.safetensors of every activation, tokenizer cases) and the committed
   random model `Fixtures/models/synthetic-mla` (BF16; no q_lora, YaRN, grouped
   top-2 routing — the paths the tiny model doesn't cover).
+- `make_fixtures.py synthetic-qwen4` writes the committed random
+  Qwen4-MoE text model `Fixtures/models/synthetic-qwen4` (transformers'
+  Qwen4MoeForCausalLM; 3 streams so 4 is not assumed; indexer budget 8
+  so selection is sparse; EOS mid-prompt) and its reference.
+  `Qwen4ReferenceTests` is a plain CPU implementation of every Qwen4 block
+  checked against it (the oracle for the GPU kernels). save_pretrained
+  writes experts one tensor per expert; the published checkpoint has fused
+  `experts.gate_up_proj` [E, 2I, H] / `down_proj` [E, H, I]. The n-gram
+  table is `shard_K` tensors concatenated in K order.
 - Reference conventions: activations are [tokens, features]; router
   indices/weights sorted by expert index; transformers' interleaved rope
   outputs de-interleaved (evens then odds).
@@ -195,6 +220,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   numerics settings, engine kernel sources, GPU architecture and OS
   version: nodes must match before sharing a replicated router (no
   handshake yet: it belongs with the RDMA transport).
+- Architecture description: layers are (mixer, FFN) with `MixerSpec`
+  .mla / .indexedAttention / .gatedDeltaNet, plus `residual` (.single or
+  .hyper), `normWeightOffset`, `ngram`, `mtp`. `Model` runs only
+  DeepSeek-shaped models so far (`isDeepseekShaped`), rejecting others.
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 

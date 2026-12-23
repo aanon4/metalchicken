@@ -21,6 +21,14 @@ Models:
                      Fixtures/models/synthetic-int4/. The reference runs
                      transformers in float32 on weights dequantised here
                      (independently of the quantiser), which are exact.
+  synthetic-qwen4    a random Qwen4-MoE text model (transformers' Qwen4MoeForCausalLM):
+                     Gated DeltaNet and indexed sparse attention layers,
+                     hyper-connections (3 streams, so 4 is not assumed), the
+                     n-gram embedding at layer 2, softmax router and gated
+                     shared expert. The indexer budget (8 tokens) is far below
+                     the prompt length so sparse selection is exercised; the
+                     prompt contains EOS so the n-gram history reset is too.
+                     Committed to Fixtures/models/synthetic-qwen4/ (BF16).
   tokenizers         Kimi K2.6 and Moonlight tiktoken tokenizers (cases only;
                      the rank file is not committed). Reference IDs come from
                      tiktoken.Encoding built exactly as Moonshot's
@@ -37,6 +45,7 @@ import torch
 import transformers
 from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer, DeepseekV3Config, DeepseekV3ForCausalLM
+from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "Tests" / "MetalChickenTests" / "Fixtures"
@@ -312,6 +321,155 @@ def synthetic_model():
     write_greedy("synthetic-mla", model, ids[0, :6].tolist(), 32)
 
 
+def capture_qwen4(model, input_ids):
+    """Activations of a Qwen4-MoE text model, as {name: float32 [rows, features]}.
+    Streams are [tokens, hc_count * hidden]."""
+    caps = {}
+    hooks = []
+
+    def save(name, t):
+        caps[name] = t.detach().to(torch.float32).reshape(-1, t.shape[-1]).contiguous().clone()
+
+    def hook_out(name):
+        def fn(_m, _inp, out):
+            save(name, out[0] if isinstance(out, tuple) else out)
+        return fn
+
+    def hook_residual(name):
+        def fn(_m, _inp, out):
+            mixed, _streams, inject = out
+            save(name + "_in", mixed)
+            save(name + "_inject", inject)
+        return fn
+
+    m = model.model
+    hooks.append(m.embed_tokens.register_forward_hook(hook_out("embed")))
+    for i, layer in enumerate(m.layers):
+        p = f"layers.{i}"
+
+        def io(_m, inp, out, p=p):
+            save(p + ".input", inp[0])
+            save(p + ".output", out[0] if isinstance(out, tuple) else out)
+        hooks.append(layer.register_forward_hook(io))
+        if layer.ple is not None:
+            hooks.append(layer.ple.register_forward_hook(hook_out(p + ".ple_out")))
+            hooks.append(layer.ple.ple_embedding.register_forward_hook(hook_out(p + ".ple.ngram")))
+            for name in ("key_proj", "value_proj"):
+                hooks.append(getattr(layer.ple, name).register_forward_hook(hook_out(f"{p}.ple.{name}")))
+        hooks.append(layer.attn_hyper_connection.register_forward_hook(hook_residual(p + ".attn")))
+        hooks.append(layer.mlp_hyper_connection.register_forward_hook(hook_residual(p + ".ffn")))
+        mixer = layer.linear_attn if layer.layer_type == "linear_attention" else layer.self_attn
+        prefix = p + (".linear_attn" if layer.layer_type == "linear_attention" else ".self_attn")
+        hooks.append(mixer.register_forward_hook(hook_out(p + ".attn_out")))
+        for name, sub in mixer.named_children():
+            if isinstance(sub, torch.nn.Linear) or "norm" in name:
+                hooks.append(sub.register_forward_hook(hook_out(f"{prefix}.{name}")))
+        if layer.layer_type != "linear_attention":
+            def idx_hook(_m, _inp, out, p=p):
+                save(p + ".indexer.indices", out.to(torch.float32))
+            hooks.append(mixer.indexer.register_forward_hook(idx_hook))
+            hooks.append(mixer.indexer.index_qk_proj.register_forward_hook(hook_out(p + ".indexer.index_qk_proj")))
+        hooks.append(layer.mlp.register_forward_hook(hook_out(p + ".ffn_out")))
+
+        def gate_hook(_m, _inp, out, p=p):
+            logits, weights, indices = out
+            save(p + ".router.logits", logits)
+            order = indices.argsort(dim=-1)
+            save(p + ".router.indices", indices.gather(-1, order).to(torch.float32))
+            save(p + ".router.weights", weights.gather(-1, order))
+        hooks.append(layer.mlp.gate.register_forward_hook(gate_hook))
+        hooks.append(layer.mlp.shared_expert.register_forward_hook(hook_out(p + ".shared_out")))
+        hooks.append(layer.mlp.shared_expert_gate.register_forward_hook(hook_out(p + ".shared_gate")))
+    hooks.append(m.hyper_connection_mixer.register_forward_hook(hook_out("final_mix")))
+
+    with torch.inference_mode():
+        out = model(input_ids=input_ids, use_cache=False)
+    for h in hooks:
+        h.remove()
+    caps["logits"] = out.logits[0].to(torch.float32).contiguous()
+    caps["rope.inv_freq"] = m.rotary_emb.inv_freq.detach().to(torch.float32).reshape(1, -1).contiguous()
+    return caps
+
+
+def synthetic_qwen4_model():
+    cfg = Qwen4MoeTextConfig(
+        vocab_size=256, hidden_size=64, num_hidden_layers=5,
+        layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention",
+                     "full_attention"],
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        num_experts=8, num_experts_per_tok=2, moe_intermediate_size=32, shared_expert_intermediate_size=32,
+        hc_count=3, hc_lowrank=16,
+        indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16, indexer_compress_ratio=4, indexer_budget=8,
+        ple_layer_ids=[2], ple_embed_dim=32, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=1000,
+        make_ngram_vocab_size_divisible_by=64, ple_conv_kernel_size=4,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25,
+                         "mrope_interleaved": True, "mrope_section": [2, 1, 1]},
+        max_position_embeddings=512, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        bos_token_id=1, eos_token_id=1, pad_token_id=None, output_gate_type="sigmoid",
+    )
+    torch.manual_seed(4321)
+    model = Qwen4MoeForCausalLM(cfg).to(torch.float32)
+    # Re-initialise with useful magnitudes, rounded to bf16 (as synthetic-mla).
+    # (1 + w) RMSNorms get small weights; the gated norm multiplies by w.
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if n.endswith("A_log"):
+                p.copy_(torch.empty_like(p).uniform_(0.5, 4.0).log())
+            elif n.endswith("dt_bias"):
+                p.copy_(0.5 * torch.randn_like(p))
+            elif p.dim() == 1:
+                plain = n.endswith("linear_attn.norm.weight")
+                p.copy_((1.0 if plain else 0.0) + 0.1 * torch.randn_like(p))
+            elif n.endswith("ngram_embedding.weight"):
+                p.copy_(torch.randn_like(p))
+            else:
+                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
+            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+    model.eval()
+
+    out = FIXTURES / "models" / "synthetic-qwen4"
+    out.mkdir(parents=True, exist_ok=True)
+    for f in out.iterdir():
+        f.unlink()
+    model.to(torch.bfloat16).save_pretrained(out, safe_serialization=True)
+    model = AutoModelForCausalLM.from_pretrained(out, dtype=torch.float32)
+    model.eval()
+    g = torch.Generator().manual_seed(77)
+    ids = torch.randint(2, cfg.vocab_size, (1, 40), generator=g)
+    ids[0, 0] = cfg.bos_token_id
+    ids[0, 21] = cfg.eos_token_id   # resets the n-gram history mid-prompt
+
+    out_dir = FIXTURES / "reference" / "synthetic-qwen4"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    caps = capture_qwen4(model, ids)
+    tensors = {"input_ids": ids[0].to(torch.int32).contiguous()}
+    tensors.update(caps)
+    save_file(tensors, str(out_dir / "forward.safetensors"), metadata={"generator": "make_fixtures.py"})
+    manifest = {
+        "model": "synthetic-qwen4",
+        "transformers_version": transformers.__version__,
+        "torch_version": torch.__version__,
+        "compute_dtype": "float32",
+        "input_ids": ids[0].tolist(),
+        "prompt": None,
+        "prompt_prefixed_with_bos": True,
+        "tensors": {k: list(v.shape) for k, v in sorted(tensors.items())},
+        "notes": [
+            "Activations are reshaped to [tokens, features] (batch 1); streams are [tokens, hc_count*hidden].",
+            "layers.N.input/output are the hyper-connection streams; attn_in/ffn_in the mixed block inputs;"
+            " attn_inject/ffn_inject the per-stream injection weights.",
+            "router.indices/weights are sorted by expert index per token (softmax router, top-k renormalised).",
+            "indexer.indices: selected KV positions per token (-1 = none), in transformers' order.",
+            "shared_out is before the sigmoid gate; shared_gate is the gate's logit.",
+        ],
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
+    print(f"wrote {out_dir} ({len(tensors)} tensors)")
+    write_greedy("synthetic-qwen4", model, ids[0, :10].tolist(), 24)
+
+
 def dequantize_int4(packed, scale, shape, group):
     """Decode compressed-tensors pack-quantized int4 (written independently
     of tools/quantize_int4.py): value k of each int32 word at bits 4k, q+8."""
@@ -433,13 +591,15 @@ def tiktoken_tokenizer(name, num_reserved=256):
 
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
-    parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "tokenizers"]
+    parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
         synthetic_model()
     if "synthetic-int4" in parts:
         synthetic_int4_model()
+    if "synthetic-qwen4" in parts:
+        synthetic_qwen4_model()
     if "tokenizers" in parts:
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")

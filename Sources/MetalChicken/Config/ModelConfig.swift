@@ -36,9 +36,18 @@ public struct ModelArchitecture: Sendable, Equatable {
     public var tieWordEmbeddings: Bool
     public var activation: Activation
 
-    public var attention: AttentionSpec
     public var rope: RopeSpec
     public var layers: [LayerSpec]
+    /// How blocks read and write the residual stream.
+    public var residual: ResidualSpec
+    /// Added to every RMSNorm weight: 1 for checkpoints that store (scale - 1)
+    /// (Qwen3-Next / Qwen4: out = norm(x) * (1 + w)), else 0.
+    public var normWeightOffset: Float
+    /// Hashed n-gram embedding injected before one layer (Qwen4 "PLE").
+    public var ngram: NGramSpec?
+    /// Multi-token-prediction layers stored with the checkpoint (not part of
+    /// the main forward pass).
+    public var mtp: MTPSpec?
 
     public var bosTokenID: Int?
     public var eosTokenIDs: [Int]
@@ -52,6 +61,16 @@ public struct ModelArchitecture: Sendable, Equatable {
     public var storedDType: String?
 
     public var numLayers: Int { layers.count }
+
+    /// The MLA spec shared by this model's MLA layers, if it has any.
+    public var mla: MLASpec? {
+        for l in layers { if case .mla(let m) = l.mixer { return m } }
+        return nil
+    }
+    /// Whether every layer is DeepSeek-shaped (MLA, single residual stream).
+    public var isDeepseekShaped: Bool {
+        residual == .single && layers.allSatisfy { if case .mla = $0.mixer { true } else { false } }
+    }
 }
 
 /// How a checkpoint's quantised weights are stored.
@@ -84,8 +103,91 @@ public enum Activation: String, Sendable, Equatable {
     case silu
 }
 
-public enum AttentionSpec: Sendable, Equatable {
+/// The token-mixing block of a layer.
+public enum MixerSpec: Sendable, Equatable {
+    /// DeepSeek multi-head latent attention.
     case mla(MLASpec)
+    /// Grouped-query attention whose keys may be chosen by an indexer
+    /// (Qwen Sparse Attention); without an indexer, full causal attention.
+    case indexedAttention(IndexedAttentionSpec)
+    /// Gated DeltaNet linear attention (recurrent state per head).
+    case gatedDeltaNet(GatedDeltaNetSpec)
+}
+
+/// Qwen-style attention: q projected with a per-head output gate, per-head
+/// q/k RMSNorm, partial rope (the first `rope.dim` dims of each head,
+/// half-split), grouped KV heads.
+public struct IndexedAttentionSpec: Sendable, Equatable {
+    public var numHeads: Int
+    public var numKVHeads: Int
+    public var headDim: Int
+    public var softmaxScale: Float
+    /// q_proj also produces a sigmoid gate per output element.
+    public var outputGate: Bool
+    public var indexer: IndexerSpec?
+}
+
+/// Picks the keys each query attends to: keys are averaged over consecutive
+/// groups of `compressRatio` positions, scored against indexer queries, and
+/// the best groups up to `budget` tokens are kept, plus the unfinished group.
+public struct IndexerSpec: Sendable, Equatable {
+    public var numHeads: Int
+    public var numKVHeads: Int
+    public var headDim: Int
+    public var compressRatio: Int
+    public var budget: Int
+}
+
+public struct GatedDeltaNetSpec: Sendable, Equatable {
+    public var numKeyHeads: Int
+    public var numValueHeads: Int
+    public var keyHeadDim: Int
+    public var valueHeadDim: Int
+    public var convKernel: Int
+
+    public var keyDim: Int { numKeyHeads * keyHeadDim }
+    public var valueDim: Int { numValueHeads * valueHeadDim }
+    /// Channels of the causal convolution: q, k and v.
+    public var convDim: Int { 2 * keyDim + valueDim }
+}
+
+public enum ResidualSpec: Sendable, Equatable {
+    /// One residual stream: x += block(norm(x)).
+    case single
+    /// Gated hyper-connections: `streams` copies of the hidden state; each
+    /// block reads a gated mix of them (low-rank `rank` gate) and adds its
+    /// output to each stream with a learned weight. Norms live inside.
+    case hyper(streams: Int, rank: Int)
+
+    public var streams: Int { if case .hyper(let n, _) = self { n } else { 1 } }
+}
+
+/// Qwen4 hashed n-gram embedding ("PLE"): for each token, bigram and trigram
+/// hashes of the preceding tokens (reset after EOS) index a large table;
+/// the rows are projected and gated into every residual stream before
+/// `layer`.
+public struct NGramSpec: Sendable, Equatable {
+    /// 0-based index of the layer the embedding is injected before.
+    public var layer: Int
+    public var ngramSize: Int
+    public var headsPerNgram: Int
+    public var embedDim: Int
+    public var convKernel: Int
+    /// Token that resets the n-gram history (and pads it at the start).
+    public var resetTokenID: Int
+    /// Number of `shard_K` tensors the table is stored in.
+    public var tableShards: Int
+
+    /// Hash heads: (ngramSize - 1) * headsPerNgram.
+    public var heads: Int { (ngramSize - 1) * headsPerNgram }
+    public var headDim: Int { embedDim / heads }
+    /// Convolution dilation (= ngramSize).
+    public var convDilation: Int { ngramSize }
+}
+
+public struct MTPSpec: Sendable, Equatable {
+    public var numLayers: Int
+    public var mixers: [MixerSpec]
 }
 
 /// DeepSeek-style multi-head latent attention.
@@ -163,6 +265,7 @@ public struct YarnSpec: Sendable, Equatable {
 
 public struct LayerSpec: Sendable, Equatable {
     public var index: Int
+    public var mixer: MixerSpec
     public var ffn: FFNSpec
 }
 
@@ -179,9 +282,21 @@ public struct MoESpec: Sendable, Equatable {
     public var topK: Int
     public var expertIntermediateSize: Int
     public var router: RouterSpec
+    /// Shared experts are one MLP of this width (DeepSeek: numShared * expertIntermediate).
+    public var sharedIntermediateSize: Int
+    /// The shared expert's output is scaled by sigmoid(gate . x) (Qwen).
+    public var sharedExpertGate: Bool
 
-    /// Shared experts are one MLP of width numShared * expertIntermediate.
-    public var sharedIntermediateSize: Int { numSharedExperts * expertIntermediateSize }
+    public init(numRoutedExperts: Int, numSharedExperts: Int, topK: Int, expertIntermediateSize: Int,
+                router: RouterSpec, sharedIntermediateSize: Int? = nil, sharedExpertGate: Bool = false) {
+        self.numRoutedExperts = numRoutedExperts
+        self.numSharedExperts = numSharedExperts
+        self.topK = topK
+        self.expertIntermediateSize = expertIntermediateSize
+        self.router = router
+        self.sharedIntermediateSize = sharedIntermediateSize ?? numSharedExperts * expertIntermediateSize
+        self.sharedExpertGate = sharedExpertGate
+    }
 }
 
 public struct RouterSpec: Sendable, Equatable {
@@ -216,9 +331,11 @@ extension ModelArchitecture {
     }
 
     static let deepseekFamily: Set<String> = ["deepseek_v3", "kimi_k2"]
+    static let qwen4Family: Set<String> = ["qwen4_moe_text"]
 
     static func parse(_ c: Fields, wrapperModelType: String?) throws -> ModelArchitecture {
         let modelType = try c.string("model_type")
+        if qwen4Family.contains(modelType) { return try parseQwen4(c, wrapperModelType: wrapperModelType) }
         guard deepseekFamily.contains(modelType) else {
             throw ConfigError.unsupported("model_type '\(modelType)'")
         }
@@ -289,7 +406,7 @@ extension ModelArchitecture {
             scale *= m * m
         }
 
-        let attention = AttentionSpec.mla(MLASpec(
+        let attention = MixerSpec.mla(MLASpec(
             numHeads: numHeads,
             qLoraRank: c.optInt("q_lora_rank"),
             kvLoraRank: try c.int("kv_lora_rank"),
@@ -342,7 +459,7 @@ extension ModelArchitecture {
         let firstDense = c.optInt("first_k_dense_replace") ?? 0
         let freq = max(c.optInt("moe_layer_freq") ?? 1, 1)
         let layers = (0..<numLayers).map { i in
-            LayerSpec(index: i, ffn: (moe != nil && i >= firstDense && i % freq == 0) ? moe! : dense)
+            LayerSpec(index: i, mixer: attention, ffn: (moe != nil && i >= firstDense && i % freq == 0) ? moe! : dense)
         }
 
         let quantConfig = c.optObject("quantization_config")
@@ -357,13 +474,157 @@ extension ModelArchitecture {
             rmsNormEps: Float(c.optDouble("rms_norm_eps") ?? 1e-6),
             tieWordEmbeddings: c.optBool("tie_word_embeddings") ?? false,
             activation: activation,
-            attention: attention,
             rope: rope,
             layers: layers,
+            residual: .single,
+            normWeightOffset: 0,
+            ngram: nil,
+            mtp: nil,
             bosTokenID: c.optInt("bos_token_id"),
             eosTokenIDs: c.optIntList("eos_token_id"),
             padTokenID: c.optInt("pad_token_id"),
             quantMethod: quant,
+            quantization: quantConfig.map(WeightQuantization.parse),
+            storedDType: c.optString("torch_dtype") ?? c.optString("dtype"))
+    }
+}
+
+// MARK: - Qwen4
+
+extension ModelArchitecture {
+    /// Qwen4-MoE text model (`qwen4_moe_text`, possibly under `text_config`
+    /// of `qwen4_moe`): Gated DeltaNet and indexed-attention layers,
+    /// hyper-connections, hashed n-gram embedding, softmax router with a
+    /// gated shared expert. Vision settings are ignored (text only).
+    static func parseQwen4(_ c: Fields, wrapperModelType: String?) throws -> ModelArchitecture {
+        let modelType = try c.string("model_type")
+        let act = c.optString("hidden_act") ?? "silu"
+        guard let activation = Activation(rawValue: act) else { throw ConfigError.unsupported("hidden_act '\(act)'") }
+        if c.optBool("attention_bias") == true { throw ConfigError.unsupported("attention_bias = true") }
+        let gateType = c.optString("output_gate_type") ?? "sigmoid"
+        guard gateType == "sigmoid" else { throw ConfigError.unsupported("output_gate_type '\(gateType)'") }
+
+        let hidden = try c.int("hidden_size")
+        let numLayers = try c.int("num_hidden_layers")
+        let heads = try c.int("num_attention_heads")
+        let headDim = c.optInt("head_dim") ?? hidden / heads
+        let kvHeads = try c.int("num_key_value_heads")
+        guard kvHeads >= 1, heads % kvHeads == 0 else { throw ConfigError.badField("num_key_value_heads") }
+
+        // Rope: partial and half-split. M-RoPE sections only matter for
+        // image/video positions; for text all three position ids are equal and
+        // it reduces to standard rope.
+        let rp = c.optObject("rope_parameters")
+        let ropeType = rp?.optString("rope_type") ?? "default"
+        guard ropeType == "default" else { throw ConfigError.unsupported("rope type '\(ropeType)'") }
+        let theta = rp?.optDouble("rope_theta") ?? c.optDouble("rope_theta") ?? 10000
+        let partial = rp?.optDouble("partial_rotary_factor") ?? c.optDouble("partial_rotary_factor") ?? 1
+        let ropeDim = Int(Double(headDim) * partial)
+        guard ropeDim > 0, ropeDim % 2 == 0, ropeDim <= headDim else { throw ConfigError.badField("partial_rotary_factor") }
+        let rope = RopeSpec(theta: theta, dim: ropeDim, interleaved: false, kind: .standard)
+
+        var indexer: IndexerSpec? = nil
+        if let ih = c.optInt("indexer_n_heads") {
+            let ratio = try c.int("indexer_compress_ratio"), budget = try c.int("indexer_budget")
+            guard ratio >= 1, budget >= ratio, budget % ratio == 0 else { throw ConfigError.badField("indexer_budget") }
+            let ihd = try c.int("indexer_head_dim")
+            guard ihd >= ropeDim else { throw ConfigError.badField("indexer_head_dim") }
+            let ikv = c.optInt("indexer_kv_heads") ?? 1
+            guard ikv == 1 else { throw ConfigError.unsupported("indexer_kv_heads \(ikv)") }
+            indexer = IndexerSpec(numHeads: ih, numKVHeads: ikv, headDim: ihd, compressRatio: ratio, budget: budget)
+        }
+        let attention = MixerSpec.indexedAttention(IndexedAttentionSpec(
+            numHeads: heads, numKVHeads: kvHeads, headDim: headDim,
+            softmaxScale: Float(1 / Double(headDim).squareRoot()), outputGate: true, indexer: indexer))
+        let kh = try c.int("linear_num_key_heads"), vh = try c.int("linear_num_value_heads")
+        guard kh >= 1, vh % kh == 0 else { throw ConfigError.badField("linear_num_value_heads") }
+        let deltaNet = MixerSpec.gatedDeltaNet(GatedDeltaNetSpec(
+            numKeyHeads: kh, numValueHeads: vh, keyHeadDim: try c.int("linear_key_head_dim"),
+            valueHeadDim: try c.int("linear_value_head_dim"), convKernel: try c.int("linear_conv_kernel_dim")))
+
+        func mixer(_ type: String, _ field: String) throws -> MixerSpec {
+            switch type {
+            case "linear_attention": return deltaNet
+            case "full_attention", "indexed_attention": return attention
+            default: throw ConfigError.unsupported("\(field) entry '\(type)'")
+            }
+        }
+        let types: [String]
+        if let t = c.optStringList("layer_types") {
+            types = t
+        } else if let interval = c.optInt("full_attention_interval"), interval >= 1 {
+            types = (0..<numLayers).map { ($0 + 1) % interval == 0 ? "full_attention" : "linear_attention" }
+        } else {
+            throw ConfigError.missingField("layer_types")
+        }
+        guard types.count == numLayers else { throw ConfigError.badField("layer_types") }
+
+        let experts = try c.int("num_experts"), topK = try c.int("num_experts_per_tok")
+        guard topK >= 1, topK <= experts else { throw ConfigError.badField("num_experts_per_tok") }
+        if let step = c.optInt("decoder_sparse_step"), step != 1 { throw ConfigError.unsupported("decoder_sparse_step \(step)") }
+        if let only = c.dict["mlp_only_layers"] as? [Any], !only.isEmpty { throw ConfigError.unsupported("mlp_only_layers") }
+        let sharedInter = c.optInt("shared_expert_intermediate_size") ?? 0
+        let moe = FFNSpec.moe(MoESpec(
+            numRoutedExperts: experts, numSharedExperts: sharedInter > 0 ? 1 : 0, topK: topK,
+            expertIntermediateSize: try c.int("moe_intermediate_size"),
+            router: RouterSpec(scoring: .softmax, usesCorrectionBias: false,
+                               normalizeTopK: c.optBool("norm_topk_prob") ?? true,
+                               routedScalingFactor: 1, numGroups: 1, topKGroups: 1),
+            sharedIntermediateSize: sharedInter, sharedExpertGate: sharedInter > 0))
+        let layers = try types.enumerated().map { i, t in
+            LayerSpec(index: i, mixer: try mixer(t, "layer_types"), ffn: moe)
+        }
+
+        let streams = c.optInt("hc_count") ?? 1
+        let residual: ResidualSpec = streams > 1 ? .hyper(streams: streams, rank: try c.int("hc_lowrank")) : .single
+        guard streams >= 1 else { throw ConfigError.badField("hc_count") }
+
+        let eos = c.optIntList("eos_token_id")
+        var ngram: NGramSpec? = nil
+        let pleIDs = c.optIntList("ple_layer_ids")
+        if !pleIDs.isEmpty {
+            guard pleIDs.count == 1 else { throw ConfigError.unsupported("n-gram embedding at \(pleIDs.count) layers") }
+            let id = pleIDs[0]   // one-indexed
+            guard id >= 1, id <= numLayers else { throw ConfigError.badField("ple_layer_ids") }
+            guard case .hyper = residual else { throw ConfigError.unsupported("n-gram embedding without hyper-connections") }
+            let n = c.optInt("ngram_size") ?? 3, perHead = try c.int("heads_per_ngram")
+            let dim = try c.int("ple_embed_dim")
+            guard n >= 2, perHead >= 1, dim % ((n - 1) * perHead) == 0 else { throw ConfigError.badField("ple_embed_dim") }
+            guard let reset = eos.first else { throw ConfigError.missingField("eos_token_id") }
+            ngram = NGramSpec(layer: id - 1, ngramSize: n, headsPerNgram: perHead, embedDim: dim,
+                              convKernel: try c.int("ple_conv_kernel_size"), resetTokenID: reset,
+                              tableShards: c.optInt("split_ngram_parts") ?? 512)
+        }
+
+        var mtp: MTPSpec? = nil
+        let mtpLayers = c.optInt("num_mtp_layers") ?? c.optInt("mtp_num_hidden_layers") ?? 0
+        if mtpLayers > 0 {
+            let t = c.optStringList("mtp_layer_types") ?? c.optObject("mtp")?.optStringList("layer_types")
+                ?? Array(repeating: "full_attention", count: mtpLayers)
+            guard t.count == mtpLayers else { throw ConfigError.badField("mtp_layer_types") }
+            mtp = MTPSpec(numLayers: mtpLayers, mixers: try t.map { try mixer($0, "mtp_layer_types") })
+        }
+
+        let quantConfig = c.optObject("quantization_config")
+        return ModelArchitecture(
+            modelType: modelType,
+            wrapperModelType: wrapperModelType,
+            vocabSize: try c.int("vocab_size"),
+            hiddenSize: hidden,
+            maxPositionEmbeddings: c.optInt("max_position_embeddings") ?? 4096,
+            rmsNormEps: Float(c.optDouble("rms_norm_eps") ?? 1e-6),
+            tieWordEmbeddings: c.optBool("tie_word_embeddings") ?? false,
+            activation: activation,
+            rope: rope,
+            layers: layers,
+            residual: residual,
+            normWeightOffset: 1,
+            ngram: ngram,
+            mtp: mtp,
+            bosTokenID: c.optInt("bos_token_id"),
+            eosTokenIDs: eos,
+            padTokenID: c.optInt("pad_token_id"),
+            quantMethod: quantConfig?.optString("quant_method"),
             quantization: quantConfig.map(WeightQuantization.parse),
             storedDType: c.optString("torch_dtype") ?? c.optString("dtype"))
     }
@@ -417,6 +678,11 @@ struct Fields {
     }
     func optObject(_ key: String) -> Fields? {
         (value(key) as? [String: Any]).map { Fields($0) }
+    }
+    func optStringList(_ key: String) -> [String]? {
+        guard let a = value(key) as? [Any] else { return nil }
+        let s = a.compactMap { $0 as? String }
+        return s.count == a.count ? s : nil
     }
     /// An int, or a list of ints (eos_token_id may be either).
     func optIntList(_ key: String) -> [Int] {

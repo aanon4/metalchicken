@@ -14,7 +14,7 @@ import Testing
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         ops.fusedDecode = fused
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
-        guard case .mla(let spec) = arch.attention else { throw ConfigError.unsupported("mla") }
+        guard let spec = arch.mla else { throw ConfigError.unsupported("mla") }
         let weights = ModelWeights(store: try WeightStore(directory: m.weights), device: ctx.device)
         let w = try MLAWeights(weights: weights, layer: arch.numLayers - 1, spec: spec, hidden: arch.hiddenSize)
         let attn = try MLAAttention(context: ctx, spec: spec, rope: arch.rope, eps: arch.rmsNormEps)
