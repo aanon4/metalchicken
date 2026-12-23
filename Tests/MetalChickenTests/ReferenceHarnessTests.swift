@@ -16,6 +16,9 @@ import Testing
     static let models = [
         Model(name: "synthetic-mla", weights: TestPaths.syntheticModel, available: true),
         Model(name: "tinydeepseekv3-3m", weights: TestPaths.tinyModel, available: TestPaths.hasTinyModel),
+        // synthetic-mla with int4 routed experts (Kimi K2.6's format).
+        Model(name: "synthetic-int4", weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-int4"),
+              available: true),
     ]
 
     @Test(arguments: models)

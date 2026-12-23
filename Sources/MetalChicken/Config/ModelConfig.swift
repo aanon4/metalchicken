@@ -44,12 +44,40 @@ public struct ModelArchitecture: Sendable, Equatable {
     public var eosTokenIDs: [Int]
     public var padTokenID: Int?
 
-    /// Raw `quantization_config.quant_method`, if any. Interpreted in milestone 5.
+    /// Raw `quantization_config.quant_method`, if any.
     public var quantMethod: String?
+    /// Interpreted `quantization_config` (nil: unquantised).
+    public var quantization: WeightQuantization?
     /// Weight dtype recorded in the config (`torch_dtype` / `dtype`), e.g. bfloat16.
     public var storedDType: String?
 
     public var numLayers: Int { layers.count }
+}
+
+/// How a checkpoint's quantised weights are stored.
+public enum WeightQuantization: Sendable, Equatable {
+    /// compressed-tensors "pack-quantized", symmetric int4 with one BF16 scale
+    /// per `groupSize` inputs (Kimi K2 / K2.6 native). Linear `<p>.weight`
+    /// becomes `<p>.weight_packed` (I32 [out, in/8], value k of a word at bits
+    /// 4k, stored q+8), `<p>.weight_scale` (BF16 [out, in/groupSize]) and
+    /// `<p>.weight_shape` (I32 [2]). `ignore` lists the modules left
+    /// unquantised (regexes prefixed "re:", or exact names).
+    case int4Grouped(groupSize: Int, ignore: [String])
+    /// A scheme this engine does not read yet (e.g. "fp8").
+    case unsupported(String)
+
+    static func parse(_ q: Fields) -> WeightQuantization {
+        let method = q.optString("quant_method") ?? "unknown"
+        guard method == "compressed-tensors", q.optString("format") == "pack-quantized",
+              let groups = q.optObject("config_groups"), groups.dict.count == 1,
+              let g = groups.optObject(groups.dict.keys.first!), let w = g.optObject("weights"),
+              w.optInt("num_bits") == 4, w.optString("type") == "int", w.optBool("symmetric") == true,
+              w.optString("strategy") == "group", let size = w.optInt("group_size"), size > 0,
+              w.optBool("dynamic") != true
+        else { return .unsupported(method + (q.optString("format").map { " / " + $0 } ?? "")) }
+        let ignore = (q.dict["ignore"] as? [String]) ?? []
+        return .int4Grouped(groupSize: size, ignore: ignore)
+    }
 }
 
 public enum Activation: String, Sendable, Equatable {
@@ -317,7 +345,8 @@ extension ModelArchitecture {
             LayerSpec(index: i, ffn: (moe != nil && i >= firstDense && i % freq == 0) ? moe! : dense)
         }
 
-        let quant = c.optObject("quantization_config")?.optString("quant_method")
+        let quantConfig = c.optObject("quantization_config")
+        let quant = quantConfig?.optString("quant_method")
 
         return ModelArchitecture(
             modelType: modelType,
@@ -335,6 +364,7 @@ extension ModelArchitecture {
             eosTokenIDs: c.optIntList("eos_token_id"),
             padTokenID: c.optInt("pad_token_id"),
             quantMethod: quant,
+            quantization: quantConfig.map(WeightQuantization.parse),
             storedDType: c.optString("torch_dtype") ?? c.optString("dtype"))
     }
 }

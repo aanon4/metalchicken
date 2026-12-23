@@ -63,6 +63,10 @@ import Testing
         let e = try #require(moe(a, layer: 1))
         #expect(e.numRoutedExperts == 384 && e.topK == 8 && e.expertIntermediateSize == 2048)
         #expect(a.quantMethod == "compressed-tensors")
+        guard case .int4Grouped(let group, let ignore) = a.quantization else {
+            Issue.record("expected int4: \(String(describing: a.quantization))"); return
+        }
+        #expect(group == 32 && ignore.contains("re:.*shared_experts.*"))
         guard case .yarn(let y) = a.rope.kind else { Issue.record("expected yarn"); return }
         #expect(y.factor == 64 && y.originalMaxPositionEmbeddings == 4096)
         #expect(y.betaFast == 32 && y.attentionFactor == 1)
@@ -73,6 +77,7 @@ import Testing
     @Test func kimiK2InstructYarn() throws {
         let a = try ModelArchitecture.load(contentsOf: TestPaths.config("kimi-k2-instruct"))
         #expect(a.quantMethod == "fp8")
+        #expect(a.quantization == .unsupported("fp8"))
         guard case .yarn(let y) = a.rope.kind else { Issue.record("expected yarn"); return }
         #expect(y.factor == 32 && y.betaFast == 1)
     }

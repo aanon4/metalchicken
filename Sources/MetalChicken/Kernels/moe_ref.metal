@@ -8,13 +8,28 @@ using namespace metal;
 // selected experts are emitted sorted by expert index; the routed sum runs
 // in that order. Replicated routers on every node therefore agree exactly.
 
+// Expert weight loaders: element i (row-major index into [out, in]) of a
+// matrix stored as `p`, with per-group scales `s` where the format has them.
 struct LoadF32 {
     typedef float storage;
     static float load(device const float *p, uint i) { return p[i]; }
+    static float load(device const float *p, device const ushort *, uint i, uint) { return p[i]; }
 };
 struct LoadBF16 {
     typedef ushort storage;
     static float load(device const ushort *p, uint i) { return as_type<float>(uint(p[i]) << 16); }
+    static float load(device const ushort *p, device const ushort *, uint i, uint) { return load(p, i); }
+};
+// Packed int4 (compressed-tensors pack-quantized): 8 values per 32-bit word,
+// value k at bits 4k, stored q+8; one BF16 scale per `group` inputs. With
+// in % 8 == 0 and in % group == 0 the flat index addresses both directly.
+// w = q * scale is exact in fp32 (bf16 mantissa x 4-bit integer).
+struct LoadInt4 {
+    typedef uint storage;
+    static float load(device const uint *p, device const ushort *s, uint i, uint group) {
+        int q = int((p[i >> 3] >> ((i & 7u) * 4u)) & 0xFu) - 8;
+        return float(q) * as_type<float>(uint(s[i / group]) << 16);
+    }
 };
 
 constant uint kMaxTopK = 16;
@@ -117,8 +132,11 @@ template [[host_name("router_select_bf16")]] kernel void router_select<LoadBF16>
 template <typename T>
 struct ExpertPtrs {
     device const T *gate;
+    device const ushort *gateScale;   // null unless the format has scales
     device const T *up;
+    device const ushort *upScale;
     device const T *down;
+    device const ushort *downScale;
 };
 
 struct ExpertParams {
@@ -126,6 +144,7 @@ struct ExpertParams {
     uint topK;
     uint hidden;
     uint inter;
+    uint group;   // int4 scale group size (0 for float formats)
 };
 
 // h[t, k, i] = silu(x[t] . gate_e[i]) * (x[t] . up_e[i]), e = indices[t, k].
@@ -145,8 +164,8 @@ kernel void moe_gate_up(device const float *x                                  [
     device const float *xt = x + t * p.hidden;
     float g = 0.0f, u = 0.0f;
     for (uint j = 0; j < p.hidden; ++j) {
-        g = fma(xt[j], L::load(e.gate, i * p.hidden + j), g);
-        u = fma(xt[j], L::load(e.up, i * p.hidden + j), u);
+        g = fma(xt[j], L::load(e.gate, e.gateScale, i * p.hidden + j, p.group), g);
+        u = fma(xt[j], L::load(e.up, e.upScale, i * p.hidden + j, p.group), u);
     }
     h[(t * p.topK + k) * p.inter + i] = (g / (1.0f + exp(-g))) * u;
 }
@@ -166,7 +185,7 @@ kernel void moe_down(device const float *h                                    [[
     if (e.down == nullptr) { y[(t * p.topK + k) * p.hidden + o] = 0.0f; return; }   // expert not owned
     device const float *ht = h + (t * p.topK + k) * p.inter;
     float acc = 0.0f;
-    for (uint i = 0; i < p.inter; ++i) acc = fma(ht[i], L::load(e.down, o * p.inter + i), acc);
+    for (uint i = 0; i < p.inter; ++i) acc = fma(ht[i], L::load(e.down, e.downScale, o * p.inter + i, p.group), acc);
     y[(t * p.topK + k) * p.hidden + o] = acc;
 }
 
@@ -180,6 +199,7 @@ template [[host_name("moe_down_" SUFFIX)]] kernel void moe_down<L>(             
 
 INSTANTIATE_EXPERTS("f32", LoadF32, float)
 INSTANTIATE_EXPERTS("bf16", LoadBF16, ushort)
+INSTANTIATE_EXPERTS("int4", LoadInt4, uint)
 
 // out[t, o] = (sum over k, in expert-index order, of w[t, k] * y[t, k, o]) + shared[t, o].
 // `shared` may be null (hasShared = 0). Grid: (hidden, tokens).

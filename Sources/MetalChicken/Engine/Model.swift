@@ -39,6 +39,7 @@ public final class Model: @unchecked Sendable {
     public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext,
                 plan: PartitionPlan = .single) throws {
         guard case .mla(let mla) = arch.attention else { throw ConfigError.unsupported("attention type") }
+        if case .unsupported(let q) = arch.quantization { throw ConfigError.unsupported("quantization \(q)") }
         self.arch = arch
         self.plan = plan
         self.mla = mla
@@ -55,7 +56,8 @@ public final class Model: @unchecked Sendable {
             case .dense(let inter):
                 ffn = .dense(try SwiGLUWeights(weights: w, prefix: "\(p).mlp", hidden: h, intermediate: inter))
             case .moe(let spec):
-                ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan))
+                ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
+                                               quantization: arch.quantization))
             }
             return Layer(index: l.index,
                          attnNorm: try w.tensor("\(p).input_layernorm.weight", shape: [h]),

@@ -110,7 +110,17 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   index wins ties) straight into the next step's input slot, keeping up to
   `window` (default 2, max `maxWindow`) steps queued; the CPU reads tokens
   back for streaming and discards steps queued past a stop token.
-- Not yet: non-greedy sampling, batching across requests, quantised weights.
+- Quantisation: `quantization_config` parses to `WeightQuantization`
+  (`.int4Grouped` for compressed-tensors pack-quantized int4; anything else
+  `.unsupported`, rejected at model load). Routed experts may be F32, BF16 or
+  int4 (`ExpertFormat`); the expert table holds (values, scales) addresses
+  for gate/up/down and `LoadInt4` decodes in the reference kernels. Other
+  Linears are float only (as in K2.6's ignore list).
+- Fixture `synthetic-int4` (committed): synthetic-mla with int4 experts; its
+  reference is transformers on the exactly dequantised weights. It is in the
+  shared test model list, so every model-level test covers int4.
+- Not yet: non-greedy sampling, batching across requests, int4 outside routed
+  experts, `language_model.` name prefix (K2.6).
 
 ## Cluster-readiness rules (apply from day one)
 

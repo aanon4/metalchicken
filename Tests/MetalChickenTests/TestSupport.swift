@@ -29,6 +29,11 @@ enum TestPaths {
     static var hasTinyModel: Bool {
         FileManager.default.fileExists(atPath: tinyModel.appendingPathComponent("model.safetensors").path)
     }
+    /// Moonlight-16B-A3B with int4 experts (tools/fetch_models.sh moonlight).
+    static var moonlightInt4: URL { models.appendingPathComponent("moonlight-16b-a3b/int4") }
+    static var hasMoonlightInt4: Bool {
+        FileManager.default.fileExists(atPath: moonlightInt4.appendingPathComponent("model.safetensors.index.json").path)
+    }
 }
 
 /// A reference run produced by tools/reference/make_fixtures.py.

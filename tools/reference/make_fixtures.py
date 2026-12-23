@@ -7,7 +7,7 @@ Writes to Tests/MetalChickenTests/Fixtures/reference/<name>/:
   tokenizer_cases.json (real tokenizers only) text -> ids -> decoded
 
 Usage (from the repo root, after tools/fetch_models.sh tiny tokenizers):
-  .venv/bin/python tools/reference/make_fixtures.py [tiny] [synthetic] [tokenizers]
+  .venv/bin/python tools/reference/make_fixtures.py [tiny] [synthetic] [synthetic-int4] [tokenizers]
   (no arguments: all of them)
 
 Models:
@@ -16,6 +16,11 @@ Models:
                      cover paths the tiny model does not: no q_lora, YaRN rope,
                      grouped top-2 routing, BF16 weights. Its weights are
                      written to Fixtures/models/synthetic-mla/ and committed.
+  synthetic-int4     synthetic-mla with routed experts quantised by
+                     tools/quantize_int4.py (K2.6's int4 format), committed to
+                     Fixtures/models/synthetic-int4/. The reference runs
+                     transformers in float32 on weights dequantised here
+                     (independently of the quantiser), which are exact.
   tokenizers         Kimi K2.6 and Moonlight tiktoken tokenizers (cases only;
                      the rank file is not committed). Reference IDs come from
                      tiktoken.Encoding built exactly as Moonshot's
@@ -307,6 +312,57 @@ def synthetic_model():
     write_greedy("synthetic-mla", model, ids[0, :6].tolist(), 32)
 
 
+def dequantize_int4(packed, scale, shape, group):
+    """Decode compressed-tensors pack-quantized int4 (written independently
+    of tools/quantize_int4.py): value k of each int32 word at bits 4k, q+8."""
+    out, inn = shape
+    words = packed.to(torch.int64) & 0xFFFFFFFF
+    q = torch.stack([((words >> (4 * k)) & 0xF) - 8 for k in range(8)], dim=2).reshape(out, inn)
+    return q.to(torch.float32) * scale.to(torch.float32).repeat_interleave(group, dim=1)
+
+
+def synthetic_int4_model():
+    import subprocess
+    from safetensors import safe_open
+    src = FIXTURES / "models" / "synthetic-mla"
+    dst = FIXTURES / "models" / "synthetic-int4"
+    if dst.exists():
+        for f in dst.iterdir():
+            f.unlink()
+    subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), str(src), str(dst)], check=True)
+    cfg = json.loads((dst / "config.json").read_text())
+    group = cfg["quantization_config"]["config_groups"]["group_0"]["weights"]["group_size"]
+
+    # Float32 checkpoint with the dequantised experts, for transformers.
+    tensors = {}
+    for f in sorted(dst.glob("*.safetensors")):
+        with safe_open(str(f), framework="pt") as fh:
+            for n in fh.keys():
+                tensors[n] = fh.get_tensor(n)
+    deq = {}
+    for n, t in tensors.items():
+        if n.endswith(".weight_packed"):
+            base = n[: -len("_packed")]
+            shape = tensors[base + "_shape"].tolist()
+            deq[base] = dequantize_int4(t, tensors[base + "_scale"], shape, group)
+        elif not n.endswith((".weight_scale", ".weight_shape")):
+            deq[n] = t.to(torch.float32)
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        plain = {k: v for k, v in cfg.items() if k != "quantization_config"}
+        (Path(tmp) / "config.json").write_text(json.dumps(plain))
+        save_file({k: v.contiguous() for k, v in deq.items()}, str(Path(tmp) / "model.safetensors"),
+                  metadata={"format": "pt"})
+        model = AutoModelForCausalLM.from_pretrained(tmp, dtype=torch.float32)
+    model.eval()
+    ref = json.loads((FIXTURES / "reference" / "synthetic-mla" / "manifest.json").read_text())
+    ids = torch.tensor([ref["input_ids"]])
+    write_reference("synthetic-int4", model, ids,
+                    {"prompt": None, "prompt_prefixed_with_bos": False,
+                     "weights": "routed experts int4 (group %d), dequantised exactly to float32" % group})
+    write_greedy("synthetic-int4", model, ids[0, :6].tolist(), 32)
+
+
 def split_whitespaces_or_nonwhitespaces(s, max_len):
     """Copy of Moonshot's _split_whitespaces_or_nonwhitespaces."""
     cur_len = 0
@@ -377,11 +433,13 @@ def tiktoken_tokenizer(name, num_reserved=256):
 
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
-    parts = sys.argv[1:] or ["tiny", "synthetic", "tokenizers"]
+    parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
         synthetic_model()
+    if "synthetic-int4" in parts:
+        synthetic_int4_model()
     if "tokenizers" in parts:
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")

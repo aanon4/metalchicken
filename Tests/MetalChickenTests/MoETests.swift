@@ -15,7 +15,8 @@ import Testing
             guard case .moe(let spec) = layer.ffn else { continue }
             let p = "layers.\(layer.index)"
             let moe = try MoEFFN(spec: spec, hidden: s.hidden)
-            let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden)
+            let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
+                                   quantization: s.arch.quantization)
             let scratch = try MoEScratch(context: s.ctx, spec: spec, hidden: s.hidden, maxTokens: t)
             let x = try s.input("\(p).ffn_norm")
             let out = try s.ctx.floatBuffer(count: t * s.hidden)

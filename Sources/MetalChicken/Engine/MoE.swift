@@ -55,6 +55,69 @@ extension Ops {
 
 // MARK: - Mixture of experts
 
+/// Storage format of routed-expert matrices (the same for every expert of a
+/// model).
+public enum ExpertFormat: Sendable, Equatable {
+    case f32, bf16
+    /// Packed int4 with BF16 scales per `groupSize` inputs (`WeightQuantization`).
+    case int4(groupSize: Int)
+
+    var kernelSuffix: String {
+        switch self {
+        case .f32: "f32"
+        case .bf16: "bf16"
+        case .int4: "int4"
+        }
+    }
+}
+
+/// One routed-expert matrix [out, in]: plain weights, or packed int4 values
+/// plus scales.
+struct ExpertMatrix {
+    let values: GPUTensor
+    let scales: GPUTensor?
+    let format: ExpertFormat
+
+    /// Loads `<prefix>.weight`, or its int4 form when the checkpoint stores
+    /// one. Checks every shape against [out, in].
+    static func load(_ weights: ModelWeights, prefix: String, out: Int, in inn: Int,
+                     quantization: WeightQuantization?) throws -> ExpertMatrix {
+        let packedName = prefix + ".weight_packed"
+        guard weights.contains(packedName) else {
+            let t = try weights.tensor(prefix + ".weight", shape: [out, inn])
+            switch t.dtype {
+            case .f32: return ExpertMatrix(values: t, scales: nil, format: .f32)
+            case .bf16: return ExpertMatrix(values: t, scales: nil, format: .bf16)
+            default: throw EngineError.unsupportedDType(t.name, t.dtype)
+            }
+        }
+        guard case .int4Grouped(let group, _) = quantization else {
+            throw ConfigError.unsupported("'\(packedName)' present but config has no int4 quantization_config")
+        }
+        guard inn % 8 == 0, inn % group == 0 else {
+            throw ConfigError.unsupported("int4 '\(prefix)': input size \(inn) not a multiple of 8 and \(group)")
+        }
+        let packed = try weights.tensor(packedName, shape: [out, inn / 8])
+        let scale = try weights.tensor(prefix + ".weight_scale", shape: [out, inn / group])
+        guard packed.dtype == .i32 else { throw EngineError.unsupportedDType(packed.name, packed.dtype) }
+        guard scale.dtype == .bf16 else { throw EngineError.unsupportedDType(scale.name, scale.dtype) }
+        let shapeName = prefix + ".weight_shape"
+        if weights.contains(shapeName) {
+            let file = try weights.store.file(for: shapeName)
+            let info = try file.info(shapeName)
+            let raw = try file.bytes(shapeName)
+            let stored: [Int]
+            switch info.dtype {
+            case .i32: stored = raw.withMemoryRebound(to: Int32.self) { $0.map(Int.init) }
+            case .i64: stored = raw.withMemoryRebound(to: Int64.self) { $0.map(Int.init) }
+            default: throw EngineError.unsupportedDType(shapeName, info.dtype)
+            }
+            guard stored == [out, inn] else { throw EngineError.shapeMismatch(shapeName, expected: [out, inn], actual: stored) }
+        }
+        return ExpertMatrix(values: packed, scales: scale, format: .int4(groupSize: group))
+    }
+}
+
 /// Router and expert weights of one MoE layer. Routed experts are reached
 /// through a table of GPU addresses (gate, up, down per expert), so experts
 /// may live anywhere in any shard file without copying. Under a partition
@@ -64,9 +127,11 @@ public final class MoEWeights: @unchecked Sendable {
     public let spec: MoESpec
     public let router: GPUTensor           // [experts, hidden]
     public let bias: GPUTensor?            // [experts] e_score_correction_bias
-    public let expertDType: DType
+    public let expertFormat: ExpertFormat
     public let shared: SwiGLUWeights?
-    let expertTable: MTLBuffer             // experts x 3 UInt64 addresses (0 = not owned)
+    /// experts x 6 UInt64 addresses: (values, scales) for gate, up, down;
+    /// 0 = not owned / no scales.
+    let expertTable: MTLBuffer
     let expertBuffers: [MTLBuffer]         // buffers the table points into (made resident)
     /// Intermediate units computed per routed expert: the full size, or 0 if
     /// this node owns no routed experts.
@@ -76,7 +141,7 @@ public final class MoEWeights: @unchecked Sendable {
     public let plan: PartitionPlan
 
     public init(weights: ModelWeights, layer: Int, spec: MoESpec, hidden: Int,
-                plan: PartitionPlan = .single) throws {
+                plan: PartitionPlan = .single, quantization: WeightQuantization? = nil) throws {
         self.spec = spec
         self.plan = plan
         let p = "model.layers.\(layer).mlp"
@@ -89,26 +154,34 @@ public final class MoEWeights: @unchecked Sendable {
                                 intermediate: spec.sharedIntermediateSize) : nil
 
         var addresses: [UInt64] = []
-        addresses.reserveCapacity(e * 3)
+        addresses.reserveCapacity(e * 6)
         var buffers: [ObjectIdentifier: MTLBuffer] = [:]
-        var dtype: DType? = nil
+        var format: ExpertFormat? = nil
         let owned = plan.experts(e)
         for i in 0..<e {
-            let ew = try SwiGLUWeights(weights: weights, prefix: "\(p).experts.\(i)", hidden: hidden, intermediate: inter)
-            if dtype == nil { dtype = ew.gate.dtype }
-            for t in [ew.gate, ew.up, ew.down] where t.dtype != dtype {
-                throw EngineError.unsupportedDType(t.name, t.dtype)
+            let q = "\(p).experts.\(i)"
+            let mats = [
+                try ExpertMatrix.load(weights, prefix: q + ".gate_proj", out: inter, in: hidden, quantization: quantization),
+                try ExpertMatrix.load(weights, prefix: q + ".up_proj", out: inter, in: hidden, quantization: quantization),
+                try ExpertMatrix.load(weights, prefix: q + ".down_proj", out: hidden, in: inter, quantization: quantization),
+            ]
+            if format == nil { format = mats[0].format }
+            for m in mats where m.format != format {
+                throw ConfigError.unsupported("expert '\(m.values.name)' stored as \(m.format), others as \(format!)")
             }
             guard owned.contains(i) else {
-                addresses += [0, 0, 0]
+                addresses += [0, 0, 0, 0, 0, 0]
                 continue
             }
-            for t in [ew.gate, ew.up, ew.down] {
-                addresses.append(t.buffer.gpuAddress + UInt64(t.offset))
-                buffers[ObjectIdentifier(t.buffer)] = t.buffer
+            for m in mats {
+                for t in [m.values, m.scales] {
+                    guard let t else { addresses.append(0); continue }
+                    addresses.append(t.buffer.gpuAddress + UInt64(t.offset))
+                    buffers[ObjectIdentifier(t.buffer)] = t.buffer
+                }
             }
         }
-        expertDType = dtype!
+        expertFormat = format!
         localExpertIntermediate = owned.isEmpty ? 0 : inter
         sharedIntermediate = plan.intermediate(spec.sharedIntermediateSize)
         guard let table = weights.device.makeBuffer(bytes: addresses, length: addresses.count * 8,
@@ -155,7 +228,7 @@ public final class MoEFFN: @unchecked Sendable {
         var tokens, experts, topK, groups, topKGroups, hasBias, normalize: UInt32
         var scaling: Float
     }
-    struct ExpertParams { var tokens, topK, hidden, inter: UInt32 }
+    struct ExpertParams { var tokens, topK, hidden, inter, group: UInt32 }
 
     static let file = "moe_ref"
     static let maxTopK = 16, maxGroups = 64
@@ -179,13 +252,10 @@ public final class MoEFFN: @unchecked Sendable {
                          indices: BufferSlice(s.indices), weights: BufferSlice(s.weights), tokens: tokens)
 
         let ep = ExpertParams(tokens: UInt32(tokens), topK: UInt32(spec.topK), hidden: UInt32(hidden),
-                              inter: UInt32(w.localExpertIntermediate))
-        let suffix: String
-        switch w.expertDType {
-        case .f32: suffix = "f32"
-        case .bf16: suffix = "bf16"
-        default: throw EngineError.unsupportedDType("experts", w.expertDType)
-        }
+                              inter: UInt32(w.localExpertIntermediate), group: 0)
+        var groupParams = ep
+        if case .int4(let g) = w.expertFormat { groupParams.group = UInt32(g) }
+        let suffix = w.expertFormat.kernelSuffix
         enc.useResources(w.expertBuffers, usage: .read)
 
         let pg = try ops.pipeline("moe_gate_up_" + suffix, file: Self.file)
@@ -194,7 +264,7 @@ public final class MoEFFN: @unchecked Sendable {
         enc.setBuffer(w.expertTable, offset: 0, index: 1)
         ops.bind(enc, BufferSlice(s.indices), 2)
         ops.bind(enc, BufferSlice(s.h), 3)
-        ops.set(enc, ep, index: 4)
+        ops.set(enc, groupParams, index: 4)
         dispatch3D(enc, pg, max(w.localExpertIntermediate, 1), spec.topK, tokens)
 
         let pd = try ops.pipeline("moe_down_" + suffix, file: Self.file)
@@ -203,7 +273,7 @@ public final class MoEFFN: @unchecked Sendable {
         enc.setBuffer(w.expertTable, offset: 0, index: 1)
         ops.bind(enc, BufferSlice(s.indices), 2)
         ops.bind(enc, BufferSlice(s.y), 3)
-        ops.set(enc, ep, index: 4)
+        ops.set(enc, groupParams, index: 4)
         dispatch3D(enc, pd, hidden, spec.topK, tokens)
 
         if let shared = w.shared, let ss = s.shared {
