@@ -137,6 +137,13 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   kernels" are the oracle for optimised TensorOps kernels: keep them.
 - Weights stay in the mmap'd files (`ModelWeights`, no-copy views); routed
   experts are reached via a per-layer GPU-address table.
+  `ModelWeights.lockGPUFiles()` mlocks the GPU files (not `embed-*`, not
+  the n-gram table): without it macOS drops pages of a model that barely
+  fits and re-reads routed experts from the SSD every token (Qwen4 on
+  32 GB: 24 GB read per 48 tokens, 2.2 tok/s; locked 22.8 GB: ~11 tok/s;
+  user wire limit ~27 GB here). `chicken generate` and `profile` lock by
+  default (`--no-lock` for generate) and warn about bytes the limit
+  refuses; tests do not lock.
 - Absorbed MLA with latent cache rows `[kv_lora | rope]` (fp32 for now);
   chunks must be consecutive positions of one sequence.
 - Router: selections sorted by expert index, summed in that order, then

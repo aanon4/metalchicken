@@ -193,4 +193,21 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("ngram-model.safetensors").path))
         #expect(model.ngram?.table.shards.allSatisfy { $0.dtype == .i8 } == true)
     }
+
+    /// Locking wires exactly the GPU files except the token embedding (not
+    /// the CPU-side n-gram table either) and changes no result.
+    @Test func lockingWeightsLocksGPUFilesOnly() throws {
+        let dir = TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4")
+        let ids = try ReferenceFixture("synthetic-qwen4-int4").inputIDs
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let before = try model.makeSession(maxContext: 64).forward(ids)
+        let r = model.weights.lockGPUFiles()
+        let page = Int(getpagesize())
+        let expected = try ["model.safetensors"].reduce(0) { acc, f in
+            let size = try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(f).path)[.size] as! Int
+            return acc + (size + page - 1) / page * page
+        }
+        #expect(r.locked == expected && r.refused == 0)
+        #expect(try model.makeSession(maxContext: 64).forward(ids) == before)
+    }
 }

@@ -101,6 +101,23 @@ public final class ModelWeights: @unchecked Sendable {
         return Set(store.files.filter { fileBuffers[ObjectIdentifier($0)] != nil }.map { $0.url.lastPathComponent })
     }
 
+    /// Wires the files wrapped as GPU buffers into memory, so their weights
+    /// are never re-read from disk: on a model whose weights barely fit,
+    /// macOS otherwise drops routed-expert pages between tokens (Qwen4 on
+    /// 32 GB: 2.2 -> 11 tok/s). Token-embedding files (`embed-*`, written by
+    /// the converter) stay unlocked: one row per token is read, so their
+    /// pages are worth little next to the system's wire limit. Locks file
+    /// by file; returns the bytes locked and those the limit refused.
+    @discardableResult
+    public func lockGPUFiles() -> (locked: Int, refused: Int) {
+        lock.lock(); defer { lock.unlock() }
+        var locked = 0, refused = 0
+        for f in store.files where fileBuffers[ObjectIdentifier(f)] != nil && !f.url.lastPathComponent.hasPrefix("embed-") {
+            if (try? f.lockInMemory()) != nil { locked += f.mappedByteCount } else { refused += f.mappedByteCount }
+        }
+        return (locked, refused)
+    }
+
     /// Looks up a tensor, optionally checking its shape.
     public func tensor(_ name: String, shape: [Int]? = nil,
                        alignment: Int = ModelWeights.defaultAlignment) throws -> GPUTensor {

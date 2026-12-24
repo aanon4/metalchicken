@@ -13,14 +13,29 @@ func usage() -> Never {
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir>        parse config.json and summarise the weights
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
-      generate <model-dir> TEXT [-n N]
+      generate <model-dir> TEXT [-n N] [--no-lock]
+                                 greedy continuation of TEXT (default 64 tokens);
+                                 weights are locked in memory unless --no-lock
       profile <model-dir> [context]   GPU time per block of one decode step
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
                                  write them to its tuning file (see info)
-                                 greedy continuation of TEXT (default 64 tokens)
     """)
     exit(2)
+}
+
+/// Wires the model's GPU weights into memory so decode never re-reads them
+/// from disk; warns when the system's wire limit refuses some.
+func lockInMemory(_ model: Model) {
+    let t0 = Date()
+    let r = model.weights.lockGPUFiles()
+    let gb = { (b: Int) in String(format: "%.2f GB", Double(b) / 1e9) }
+    var msg = "[locked \(gb(r.locked)) of weights in memory in " + String(format: "%.1f s", Date().timeIntervalSince(t0)) + "]\n"
+    if r.refused > 0 {
+        msg += "warning: \(gb(r.refused)) of weights could not be locked (system wire limit); "
+            + "they may be re-read from disk while generating\n"
+    }
+    FileHandle.standardError.write(Data(msg.utf8))
 }
 
 func modelDir(_ i: Int) -> URL {
@@ -98,12 +113,18 @@ do {
         }
     case "profile":
         let model = try Model(directory: modelDir(1), context: MetalContext())
+        lockInMemory(model)
         let n = args.count > 2 ? Int(args[2]) ?? 32 : 32
         print(try model.profileDecode(context: n))
     case "generate":
         let dir = modelDir(1)
         var rest = Array(args.dropFirst(2))
         var maxTokens = 64
+        var lockWeights = true
+        if let i = rest.firstIndex(of: "--no-lock") {
+            lockWeights = false
+            rest.remove(at: i)
+        }
         if let i = rest.firstIndex(of: "-n"), i + 1 < rest.count, let n = Int(rest[i + 1]) {
             maxTokens = n
             rest.removeSubrange(i...(i + 1))
@@ -112,6 +133,7 @@ do {
         let text = rest.joined(separator: " ")
         let ctx = try MetalContext()
         let model = try Model(directory: dir, context: ctx)
+        if lockWeights { lockInMemory(model) }
         let tok = try loadTokenizer(directory: dir)
         let prompt = try tok.encode(text, addBOS: true)
         let session = try model.makeSession(maxContext: prompt.count + maxTokens)

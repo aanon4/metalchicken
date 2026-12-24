@@ -33,6 +33,7 @@ public struct TensorInfo: Sendable, Equatable {
 
 public enum SafeTensorsError: Error, CustomStringConvertible, Equatable {
     case openFailed(String, Int32)
+    case lockFailed(String, Int32)
     case fileTooSmall(String)
     case badHeaderLength(Int)
     case badHeaderJSON(String)
@@ -48,6 +49,7 @@ public enum SafeTensorsError: Error, CustomStringConvertible, Equatable {
     public var description: String {
         switch self {
         case .openFailed(let p, let e): "cannot open \(p): \(String(cString: strerror(e)))"
+        case .lockFailed(let p, let e): "cannot lock \(p) in memory: \(String(cString: strerror(e)))"
         case .fileTooSmall(let p): "\(p) is too small to be a safetensors file"
         case .badHeaderLength(let n): "implausible safetensors header length \(n)"
         case .badHeaderJSON(let m): "bad safetensors header: \(m)"
@@ -183,6 +185,15 @@ public final class SafeTensorsFile: @unchecked Sendable {
         return try convertToFloat(UnsafeRawBufferPointer(start: base + t.fileOffset, count: t.byteCount),
                                   dtype: t.dtype, name: name)
     }
+
+    /// Wires the whole mapping into memory (mlock): reads it in now and keeps
+    /// the OS from dropping its pages later. Throws with errno on failure
+    /// (e.g. over vm.user_wire_limit).
+    public func lockInMemory() throws {
+        guard mlock(base, mappedLength) == 0 else { throw SafeTensorsError.lockFailed(url.path, errno) }
+    }
+
+    public var mappedByteCount: Int { mappedLength }
 
     /// Wraps the whole mapping as a shared MTLBuffer with no copy. Address a tensor
     /// inside it with `info(name).fileOffset`. The buffer keeps this file alive.
