@@ -457,12 +457,18 @@ public struct IndexedAttentionWeights: Sendable {
 /// raw indexer keys and compressed indexer keys. Rows past the sequence are
 /// rewritten when those positions are fed again, so no slots are needed.
 final class IndexedAttentionCache: @unchecked Sendable {
-    let keys, values: MTLBuffer          // [maxPositions, kvHeads * headDim]
+    /// [paddedPositions(maxPositions), kvHeads * headDim]: whole key blocks,
+    /// so the prefill matrix kernel may read 8-key tiles past the last position.
+    let keys, values: MTLBuffer
     let rawIndexKeys, indexKeys: MTLBuffer?   // [maxPositions, d], [maxGroups, d]
     let maxGroups: Int
+    static func paddedPositions(_ n: Int) -> Int {
+        let k = IndexedAttentionScratch.splitKeys
+        return (n + k - 1) / k * k
+    }
     init(context c: MetalContext, spec a: IndexedAttentionSpec, maxPositions: Int) throws {
-        keys = try c.floatBuffer(count: maxPositions * a.numKVHeads * a.headDim)
-        values = try c.floatBuffer(count: maxPositions * a.numKVHeads * a.headDim)
+        keys = try c.floatBuffer(count: Self.paddedPositions(maxPositions) * a.numKVHeads * a.headDim)
+        values = try c.floatBuffer(count: Self.paddedPositions(maxPositions) * a.numKVHeads * a.headDim)
         if let ix = a.indexer {
             maxGroups = maxPositions / ix.compressRatio
             rawIndexKeys = try c.floatBuffer(count: maxPositions * ix.headDim)
@@ -491,6 +497,8 @@ final class IndexedAttentionScratch: @unchecked Sendable {
     var splitSimdgroups: Int?
     /// Keys per split block (= kQSASplitKeys in hybrid/qsa_split.metal).
     static let splitKeys = 64
+    /// Tokens per prefill matrix threadgroup (= kQSAMMTokens in hybrid/qsa_split.metal).
+    static let mmTokens = 4
     /// Budget for the split-key partials.
     static let splitBudgetBytes = 64 << 20
 
@@ -607,7 +615,11 @@ extension Ops {
     /// [kvHeads * headDim] by position): every earlier position, or with
     /// `selected` ([tokens, groups] flags) only the selected complete
     /// indexer groups and the unfinished one. Writes `out` [tokens, heads,
-    /// headDim]. Split-key or reference kernels by `scratch.kernels`.
+    /// headDim]. Split-key or reference kernels by `scratch.kernels`; with
+    /// the split kernels, chunks of at least `matmulMinRows` tokens compute
+    /// the block partials on simdgroup matrices (headDim a multiple of 8;
+    /// `keys` and `values` padded to whole key blocks, as
+    /// `IndexedAttentionCache` makes them).
     func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                       selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: IndexedAttentionSpec,
                       ratio: Int, groups: Int, scratch s: IndexedAttentionScratch) throws {
@@ -624,7 +636,8 @@ extension Ops {
             precondition(start + n <= s.maxBlocks * IndexedAttentionScratch.splitKeys, "attention scratch too small")
             // Dims per lane: the smallest instantiated power of two with 32 R >= headDim.
             let rows = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
-            let ps = try hybridPipeline("qsa_attention_split_r\(rows)")
+            let matrix = n >= matmulMinRows && hd % 8 == 0
+            let ps = try hybridPipeline(matrix ? "qsa_attention_mm" : "qsa_attention_split_r\(rows)")
             let pm = try hybridPipeline("qsa_attention_merge")
             var t0 = 0
             while t0 < n {
@@ -640,9 +653,16 @@ extension Ops {
                 bind(enc, selected.map { BufferSlice($0, offset: t0 * max(groups, 1)) } ?? q, 3)
                 bind(enc, BufferSlice(partO), 4); bind(enc, BufferSlice(partML), 5)
                 set(enc, params, index: 6)
-                let threads = min(32 * min(heads / kvh, s.splitSimdgroups ?? .max), ps.maxTotalThreadsPerThreadgroup / 32 * 32)
-                enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: g),
-                                         threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+                if matrix {
+                    let tt = IndexedAttentionScratch.mmTokens
+                    enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: (g + tt - 1) / tt),
+                                             threadsPerThreadgroup: MTLSize(width: 32 * tt, height: 1, depth: 1))
+                } else {
+                    let threads = min(32 * min(heads / kvh, s.splitSimdgroups ?? .max),
+                                      ps.maxTotalThreadsPerThreadgroup / 32 * 32)
+                    enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: g),
+                                             threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+                }
                 enc.setComputePipelineState(pm)
                 bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1)
                 bind(enc, BufferSlice(out, offset: t0 * heads * hd * 4), 2)

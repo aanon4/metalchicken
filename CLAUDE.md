@@ -303,7 +303,18 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   ms (13.5 at 4000); 600-token generate 13.9 -> 16.8 tok/s, same text.
   With dims per lane as a template parameter (as DeltaNet below): 7.9 ms
   at 1024, 10.6 at 4000; prefill attention 27.5 ms per layer (no reuse
-  across tokens: needs a matrix kernel over query tiles). DeltaNet recurrence fast path
+  across tokens). Prefill chunks (>= `Ops.matmulMinRows`) compute the
+  same block partials on simdgroup matrices (`qsa_attention_mm`, same
+  merge): one simdgroup per token whose 8 rows are query heads of the KV
+  head (zero-padded when fewer, octets in turn when more), S = Q K^T
+  8 x 64 and O = P V, 4 tokens per threadgroup sharing the key block;
+  keys and values loaded straight from the cache (padded to whole key
+  blocks); headDim % 8 == 0. Close to the split kernel (Qwen4 logits
+  4.6e-5 apart), bit-identical for any chunking of chunks >= 16 tokens
+  (tested). Kernel alone, 512 tokens, every group selected: 13.5 -> 3.2
+  ms at context 512, 233 -> 43 ms at 4096; attention block 27 -> 16.7 ms
+  per layer (the rest is its projections). 8 tokens per threadgroup: no
+  faster. DeltaNet recurrence fast path
   (`hybrid/deltanet_fast`, `numerics.deltaNetKernels`;
   `Ops.deltaNetRecurrence`): one simdgroup per state column, rows in
   registers, sums by simd_sum; bit-identical for any chunking (tested).
