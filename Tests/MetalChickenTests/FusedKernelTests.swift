@@ -82,4 +82,46 @@ import Testing
         #expect(fused.map(\.bitPattern) == separate.map(\.bitPattern))
         #expect(fused.contains { $0 != 0 })
     }
+
+    struct HyperCase: Sendable, CustomTestStringConvertible {
+        let dtype: DType, hidden: Int, streams: Int, rank: Int, inject: Bool, tokens: Int
+        var testDescription: String {
+            "\(dtype.rawValue) \(streams) x \(hidden) rank \(rank)\(inject ? " inject" : "") tokens \(tokens)"
+        }
+    }
+
+    /// hc_down_inject + hc_up_mix == norm, linear (wide) down, scale_silu,
+    /// linear (fast) up, hc_mix and linear (wide) inject.
+    @Test(arguments: [HyperCase(dtype: .bf16, hidden: 2048, streams: 4, rank: 256, inject: true, tokens: 1),
+                      HyperCase(dtype: .bf16, hidden: 256, streams: 3, rank: 32, inject: true, tokens: 13),
+                      HyperCase(dtype: .f32, hidden: 200, streams: 3, rank: 40, inject: false, tokens: 5)])
+    func hyperReadIsBitIdentical(_ c: HyperCase) throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        var rng = SplitMix(seed: UInt64(c.hidden + c.rank + c.tokens))
+        let width = c.streams * c.hidden
+        func rand(_ n: Int, _ s: Float) -> [Float] { (0..<n).map { _ in Float(rng.normal()) * s } }
+        let w = HyperWeights(norm: Self.weight(ctx, rand(width, 0.1), dtype: c.dtype, shape: [width]),
+                             down: Self.weight(ctx, rand(c.rank * width, 0.05), dtype: c.dtype, shape: [c.rank, width]),
+                             up: Self.weight(ctx, rand(width * c.rank, 0.2), dtype: c.dtype, shape: [width, c.rank]),
+                             inject: c.inject ? Self.weight(ctx, rand(c.streams * width, 0.05), dtype: c.dtype,
+                                                            shape: [c.streams, width]) : nil)
+        let x = try ctx.floatBuffer(rand(c.tokens * width, 2))
+        func run(fused: Bool) throws -> [Float] {
+            ops.fusedDecode = fused
+            #expect(ops.canFuseHyperRead(w, tokens: c.tokens) == fused)
+            let scratch = try HyperScratch(context: ctx, maxTokens: c.tokens, hidden: c.hidden, streams: c.streams,
+                                           rank: c.rank)
+            let mixed = try ctx.floatBuffer(count: c.tokens * c.hidden)
+            try ctx.run { enc in
+                try ops.hyperRead(enc, w: w, streams: BufferSlice(x), mixed: BufferSlice(mixed), tokens: c.tokens,
+                                  hidden: c.hidden, count: c.streams, eps: 1e-6, scratch: scratch)
+            }
+            return mixed.floats(count: c.tokens * c.hidden)
+                + scratch.down.floats(count: c.tokens * c.rank)
+                + (c.inject ? scratch.inject.floats(count: c.tokens * c.streams) : [])
+        }
+        let plain = try run(fused: false), fused = try run(fused: true)
+        #expect(plain.contains { $0 != 0 })
+        #expect(fused == plain)
+    }
 }

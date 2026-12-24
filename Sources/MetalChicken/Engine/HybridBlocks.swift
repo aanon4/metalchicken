@@ -156,6 +156,10 @@ public struct HyperWeights: Sendable {
         up = try w.tensor("\(p).input_mix_weight_up.weight", shape: [width, rank])
         self.inject = inject ? try w.tensor("\(p).block_inject_weight.weight", shape: [streams, width]) : nil
     }
+
+    init(norm: GPUTensor, down: GPUTensor, up: GPUTensor, inject: GPUTensor?) {
+        self.norm = norm; self.down = down; self.up = up; self.inject = inject
+    }
 }
 
 /// Scratch for hyper-connection reads of up to `maxTokens` rows.
@@ -175,6 +179,35 @@ extension Ops {
     func hyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice,
                    tokens: Int, hidden: Int, count n: Int, eps: Float, scratch s: HyperScratch) throws {
         try normRows(enc, x: x, weight: w.norm, out: BufferSlice(s.xn), rows: tokens * n, dim: hidden, eps: eps, offset: 1)
+        if canFuseHyperRead(w, tokens: tokens) {
+            // Bit-identical to the dispatches below.
+            let rank = w.down.shape[0], width = w.down.shape[1], injectOuts = w.inject?.shape[0] ?? 0
+            let rowsPer = 8   // kLinRows in include/linear.h
+            let pd = try weightPipeline("hc_down_inject", w.down)
+            enc.setComputePipelineState(pd)
+            bind(enc, BufferSlice(s.xn), 0)
+            enc.setBuffer(w.down.buffer, offset: w.down.offset, index: 1)
+            let wi = w.inject ?? w.down
+            enc.setBuffer(wi.buffer, offset: wi.offset, index: 2)
+            bind(enc, BufferSlice(s.down), 3); bind(enc, BufferSlice(s.inject), 4)
+            set(enc, LinearParams(rows: UInt32(tokens), inDim: UInt32(width), outDim: UInt32(rank), inStride: UInt32(width),
+                                  outStride: UInt32(rank), wStride: UInt32(w.down.rowStride)), index: 5)
+            set(enc, UInt32(injectOuts), index: 6); set(enc, 1 / Float(n), index: 7)
+            enc.dispatchThreadgroups(MTLSize(width: rank + injectOuts, height: (tokens + rowsPer - 1) / rowsPer, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            let pu = try weightPipeline("hc_up_mix", w.up)
+            enc.setComputePipelineState(pu)
+            bind(enc, BufferSlice(s.down), 0)
+            enc.setBuffer(w.up.buffer, offset: w.up.offset, index: 1)
+            bind(enc, BufferSlice(s.xn), 2); bind(enc, mixed, 3)
+            set(enc, LinearParams(rows: UInt32(tokens), inDim: UInt32(rank), outDim: UInt32(width), inStride: UInt32(rank),
+                                  outStride: UInt32(width), wStride: UInt32(w.up.rowStride)), index: 4)
+            set(enc, hyperParams(tokens, hidden, n), index: 5)
+            let outs = 4   // kLinOutsPerGroup
+            enc.dispatchThreadgroups(MTLSize(width: (hidden + outs - 1) / outs, height: (tokens + rowsPer - 1) / rowsPer, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32 * outs, height: 1, depth: 1))
+            return
+        }
         try linear(enc, x: BufferSlice(s.xn), weight: w.down, out: BufferSlice(s.down), rows: tokens)
         try scaleSiLU(enc, x: BufferSlice(s.down), scale: 1 / Float(n), count: tokens * w.down.shape[0])
         try linear(enc, x: BufferSlice(s.down), weight: w.up, out: BufferSlice(s.up), rows: tokens)
@@ -186,6 +219,20 @@ extension Ops {
         if let inj = w.inject {
             try linear(enc, x: BufferSlice(s.xn), weight: inj, out: BufferSlice(s.inject), rows: tokens)
         }
+    }
+
+    /// Whether `hyperRead` can run its fused decode kernels: exactly when the
+    /// unfused path would run the down and inject projections on
+    /// `linear_wide` and the up projection on `linear_fast`.
+    func canFuseHyperRead(_ w: HyperWeights, tokens: Int) -> Bool {
+        guard fusedDecode, fastLinear, tokens < matmulMinRows else { return false }
+        guard fastLinearSupported(w.down), usesWideLinear(w.down),
+              fastLinearSupported(w.up), !usesWideLinear(w.up) else { return false }
+        if let inj = w.inject {
+            guard fastLinearSupported(inj), usesWideLinear(inj), inj.dtype == w.down.dtype,
+                  inj.rowStride == w.down.rowStride else { return false }
+        }
+        return true
     }
 
     /// streams += y * 2 sigmoid(inject / streams), per stream.

@@ -1,5 +1,4 @@
-#include "../include/core.h"
-#include "../include/load8.h"
+#include "../include/linear.h"
 
 // y[r, o] = sum_i x[r, i] * w[o, i]  (PyTorch Linear layout, w is [out, in]).
 // Grid: (outDim, rows). One thread per output element.
@@ -35,9 +34,6 @@ template [[host_name("linear_bf16")]] kernel void linear<LoadBF16>(
 // Host requirements: inDim % 8 == 0; for BF16, weight rows 4-byte aligned
 // (even wStride, buffer offset % 4 == 0).
 
-constant uint kLinRows = 8;
-constant uint kLinOutsPerGroup = 4;   // simdgroups per threadgroup
-
 // Threadgroups: (ceil(outDim / kLinOutsPerGroup), ceil(rows / kLinRows)) x (32 * kLinOutsPerGroup).
 template <typename L>
 kernel void linear_fast(device const float *x                   [[buffer(0)]],
@@ -52,19 +48,8 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
     if (o >= p.outDim) return;
     uint r0 = tg.y * kLinRows;
     uint nr = min(kLinRows, p.rows - r0);
-    uint words = p.inDim / 8, base = o * p.wStride;
     float acc[kLinRows];
-    for (uint r = 0; r < kLinRows; ++r) acc[r] = 0.0f;
-    float wv[8];
-    for (uint k = lane; k < words; k += 32) {
-        L::load8(w, base + 8 * k, wv);
-        for (uint r = 0; r < nr; ++r) {
-            device const float *xr = x + (r0 + r) * p.inStride + 8 * k;
-            float a = acc[r];
-            for (uint j = 0; j < 8; ++j) a = fma(wv[j], xr[j], a);
-            acc[r] = a;
-        }
-    }
+    lin_partials<L>(x, w, o * p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, 32, acc);
     for (uint r = 0; r < nr; ++r) {
         float s = simd_sum(acc[r]);
         if (lane == 0) y[(r0 + r) * p.outStride + o] = s;
@@ -132,9 +117,6 @@ template [[host_name("linear_swiglu_fast_bf16")]] kernel void linear_swiglu_fast
 // and each row's result does not depend on its block. Not bit-identical to
 // linear_fast (different summation order). Host requirements as linear_fast.
 
-constant uint kLinWideThreads = 256;
-constant uint kLinWideSimdgroups = kLinWideThreads / 32;
-
 // Threadgroups: (outDim, ceil(rows / kLinRows)) x kLinWideThreads.
 template <typename L>
 kernel void linear_wide(device const float *x                   [[buffer(0)]],
@@ -151,31 +133,10 @@ kernel void linear_wide(device const float *x                   [[buffer(0)]],
     if (o >= p.outDim) return;
     uint r0 = tg.y * kLinRows;
     uint nr = min(kLinRows, p.rows - r0);
-    uint words = p.inDim / 8, base = o * p.wStride;
     float acc[kLinRows];
-    for (uint r = 0; r < kLinRows; ++r) acc[r] = 0.0f;
-    float wv[8];
-    for (uint k = tid; k < words; k += kLinWideThreads) {
-        L::load8(w, base + 8 * k, wv);
-        for (uint r = 0; r < kLinRows; ++r) {
-            if (r >= nr) break;
-            device const float *xr = x + (r0 + r) * p.inStride + 8 * k;
-            float a = acc[r];
-            for (uint j = 0; j < 8; ++j) a = fma(wv[j], xr[j], a);
-            acc[r] = a;
-        }
-    }
-    for (uint r = 0; r < kLinRows; ++r) {
-        if (r >= nr) break;
-        float s = simd_sum(acc[r]);
-        if (lane == 0) partial[r][sg] = s;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0 && lane < nr) {
-        float s = 0.0f;
-        for (uint g = 0; g < kLinWideSimdgroups; ++g) s += partial[lane][g];
-        y[(r0 + lane) * p.outStride + o] = s;
-    }
+    lin_partials<L>(x, w, o * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
+    float s = lin_wide_reduce(acc, nr, partial, sg, lane);
+    if (sg == 0 && lane < nr) y[(r0 + lane) * p.outStride + o] = s;
 }
 
 template [[host_name("linear_wide_f32")]] kernel void linear_wide<Load8F32>(

@@ -214,7 +214,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Fused kernels (`Ops.fusedDecode`, default on; bit-identical to the
   dispatches they replace, tested): `add_rms_norm` (residual add + next
   norm), `linear_swiglu_fast` (decode gate + up + SwiGLU), `mla_prepare`
-  (latent norm + key and query rope). A dependent dispatch costs ~3 us on
+  (latent norm + key and query rope), `hc_down_inject` / `hc_up_mix`
+  (Qwen4 hyper reads). A dependent dispatch costs ~3 us on
   M1 Pro; these remove ~135 of ~620 per Moonlight decode step (-0.4 ms).
   Int4 expert kernels were ALU-bound, not memory-bound (M1 Pro decode:
   102 GB/s, 179 with the int4 decode skipped): values are built from bits
@@ -234,6 +235,11 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   idle there: 4 x 8192 43 -> 7 us); fused SwiGLU steps aside for those
   shapes so it stays bit-identical to what it replaces. Qwen4 hyper reads
   8.0 -> 6.1 ms per token (decode 47.7 -> 44.0), Moonlight 22.8 -> 22.3.
+  The decode loops live in `include/linear.h` (`lin_partials`,
+  `lin_wide_reduce`), shared with the fused hyper reads `hc_down_inject`
+  (down + SiLU and inject in one wide dispatch) and `hc_up_mix` (up +
+  mix): bit-identical (tested; all model snapshots unchanged), hyper
+  reads 6.1 -> 5.65 ms per token.
   Metal shader validation doubles threadgroup memory, so kernels keep it
   at or below half the device limit (`KernelLimitsTests`).
   Tried 2026-12-23 and dropped: half staging in the prefill matrix kernels
