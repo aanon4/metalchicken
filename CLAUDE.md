@@ -260,6 +260,13 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   -> 32.7), so it keeps its stager. 1024-token chunks: experts ~20%
   less per token, no faster overall; 2048 exceed the GPU watchdog (one
   command buffer per chunk).
+  Tried 2026-12-24 and dropped: thin tiles with the slots' rows gathered
+  (contiguous) and activation fragments loaded from device memory, each
+  simdgroup staging only its own 32 weight lines (lane = line) with
+  simdgroup barriers only: 35.4 ms per layer (vs 20.6); with activations
+  from threadgroup memory instead (timing only) 26.3, so device-memory
+  fragment loads cost ~9 ms and lane-per-line staging ~6; prefetching the
+  next slice's fragments into registers: 46 (spills).
   Metal shader validation doubles threadgroup memory, so kernels keep it
   at or below half the device limit (`KernelLimitsTests`).
   Tried 2026-12-23 and dropped: half staging in the prefill matrix kernels

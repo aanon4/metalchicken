@@ -387,7 +387,6 @@ public final class MoEFFN: @unchecked Sendable {
         if batched {
             struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX, tileRows: UInt32 }
             let thin = tokens * spec.topK < thinBelow * spec.numRoutedExperts
-            if tokens > 100 { FileHandle.standardError.write("ZZTHIN \(thin) tokens \(tokens) below \(thinBelow)\n".data(using: .utf8)!) }
             let rows = thin ? Self.thinRows : Self.batchRows(ops.context)
             let gateUpOuts = thin ? Self.thinGateUpOuts : Self.batchOuts
             let downOuts = thin ? Self.thinDownOuts : Self.batchOuts
