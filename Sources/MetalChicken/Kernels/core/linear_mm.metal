@@ -79,6 +79,7 @@ kernel void linear_mm(device const float *x                   [[buffer(0)]],
 // every output is bit-identical to it (FastLinearTests); the host picks
 // the tile by shape (Ops.linear).
 constant uint kMM64 = 64;
+constant uint kMM64LD = kLMK + 4;   // staged line stride (floats)
 
 // Threadgroups: (ceil(out / 64), ceil(rows / 64)) x 128.
 template <typename L>
@@ -91,8 +92,10 @@ kernel void linear_mm64(device const float *x                   [[buffer(0)]],
                         uint sg    [[simdgroup_index_in_threadgroup]])
 {
     // Staging (A then B, [line][k]) during the k loop; the results tile after it.
+    // Staged lines are kMM64LD floats apart (padded: 16 would put a
+    // fragment's 8 rows on 2 banks; 2026-12-24, M1 Pro: ~5% faster).
     threadgroup float shared[kMM64 * kMM64];
-    threadgroup float *As = shared, *Bs = shared + kMM64 * kLMK, *Cs = shared;
+    threadgroup float *As = shared, *Bs = shared + kMM64 * kMM64LD, *Cs = shared;
     uint o0 = tg.x * kMM64, r0 = tg.y * kMM64;
     uint sr = (sg / 2) * 32, so = (sg % 2) * 32;
     simdgroup_float8x8 acc[4][4];
@@ -114,7 +117,7 @@ kernel void linear_mm64(device const float *x                   [[buffer(0)]],
         lineOk[m] = isX[m] ? r0 + line < p.rows : o0 + line < p.outDim;
         xr[m] = x + (isX[m] && lineOk[m] ? r0 + line : 0) * p.inStride;
         wrow[m] = (!isX[m] && lineOk[m] ? o0 + line : 0) * p.wStride;
-        dst[m] = (isX[m] ? As : Bs) + line * kLMK + kw[m];
+        dst[m] = (isX[m] ? As : Bs) + line * kMM64LD + kw[m];
     }
     float v[2][8];
     auto fetch = [&](uint k0) {
@@ -132,8 +135,8 @@ kernel void linear_mm64(device const float *x                   [[buffer(0)]],
         if (k0 + kLMK < p.inDim) fetch(k0 + kLMK);
         _Pragma("clang loop unroll(full)") for (uint kk = 0; kk < kLMK; kk += 8) {
             simdgroup_float8x8 a[4], b[4];
-            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], As, kLMK, ulong2(kk, sr + 8 * i));
-            _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) simdgroup_load(b[j], Bs, kLMK, ulong2(kk, so + 8 * j), true);
+            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], As, kMM64LD, ulong2(kk, sr + 8 * i));
+            _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) simdgroup_load(b[j], Bs, kMM64LD, ulong2(kk, so + 8 * j), true);
             _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i)
                 _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
         }

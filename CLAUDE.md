@@ -223,6 +223,16 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   decode (4 x 8192, 512 rows: 0.47 -> 0.12 ms). Qwen4 prefill GPU per
   chunk: DeltaNet 586 -> 508 ms, hyper reads 231 -> 191, attention 166 ->
   144; Moonlight ~ -60 ms.
+  Its staged lines are padded to 20 floats (bank spread): -3%. Swept
+  2026-12-24 (~40 variants, all bit-identical): 64 x 128 / 128 x 64 /
+  128 x 128 tiles with 4 simdgroups spill (8x slower); with 8 or 16
+  simdgroups of 32 x 32, double-buffered staging, k slices of 8 or 32,
+  float4 staging with raw bf16 words, no register prefetch, fragments
+  straight from device memory (bfloat weight fragments): none beats
+  2.95 TFLOPS. The products alone (no loads or staging) run at 5.2
+  TFLOPS and bf16 conversion costs ~2%, so staging into threadgroup
+  memory (not overlapped) is the limit; MPS fp32 reaches 3.75. The same
+  padding slowed the thin expert tiles (20.3 -> 22.4 ms per layer).
   Fused kernels (`Ops.fusedDecode`, default on; bit-identical to the
   dispatches they replace, tested): `add_rms_norm` (residual add + next
   norm), `linear_swiglu_fast` (decode gate + up + SwiGLU), `mla_prepare`
