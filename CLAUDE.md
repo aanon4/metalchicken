@@ -470,6 +470,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Break-even is ~50% of drafts accepted; measured 64-88% (prose, code,
   French translation, random hex, a surreal story: CLI 150 tokens
   17.9 -> 19.5 tok/s at 64%, 18.2 -> 21.4 at 81%).
+  Draft vocabulary (`draftVocabulary`, default the first 65536 ids,
+  `--draft-vocab`): the head scores only a prefix of lm_head's rows (BPE
+  ids are merge ranks, common first); tokens unchanged (tested, also with
+  512 ids). Teacher-forced over five generated texts: all 76.2% accepted,
+  128k 75.3, 64k 74.0, 32k 71.5, 8k 64.6 (correct token in the first 64k:
+  94.7%). 150 tokens, median of 4: prose 26.8 -> 29.2 tok/s, code 29.3 ->
+  31.7, French 27.1 -> 28.0 (accepts fewer drafts there); 32k slower than
+  64k on all three.
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 

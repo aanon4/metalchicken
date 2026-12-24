@@ -2,6 +2,10 @@ import Foundation
 import Metal
 
 extension Session {
+    /// Draft vocabulary of `generateSpeculative` unless given: the first
+    /// 65536 token ids.
+    public static let defaultDraftVocabulary: Int? = 65536
+
     /// Counts from the last `generateSpeculative` call.
     public struct SpeculativeStats: Sendable, Equatable {
         /// Two-token verify steps run, and drafts accepted among them.
@@ -23,8 +27,17 @@ extension Session {
     /// guesses the one after the last; tests use it on models without a
     /// head). One step at a time: the CPU reads each step's result before
     /// encoding the next.
+    ///
+    /// The head drafts from the first `draftVocabulary` token ids only
+    /// (default `defaultDraftVocabulary`; nil or 0: all). In a BPE vocabulary
+    /// ids are merge ranks, common tokens first, so reading only those rows
+    /// of the 1 GB lm_head costs few drafts. The tokens are the same either
+    /// way. Qwen4 (2026-12-24, five generated texts): 64k ids accept 74.0%
+    /// of drafts vs 76.2% (correct token in range 94.7%), with the head's
+    /// read a quarter; French drops most (76 -> 68%).
     public func generateSpeculative(prompt: [Int], maxNewTokens: Int, stopAtEOS: Bool = true,
                                     stopTokens: Set<Int> = [], draft: (([Int]) -> Int)? = nil,
+                                    draftVocabulary: Int? = Session.defaultDraftVocabulary,
                                     onToken: ((Int) -> Void)? = nil) throws -> [Int] {
         guard let r = hybrid else { throw ConfigError.unsupported("speculative decoding needs a hyper-connection model") }
         let useHead = draft == nil
@@ -36,6 +49,7 @@ extension Session {
             throw EngineError.contextFull(position + prompt.count + maxNewTokens, maxContext)
         }
         let v = model.arch.vocabSize, ops = model.ops
+        let dv = min(draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
         let stops = stopTokens.union(stopAtEOS ? Set(model.arch.eosTokenIDs) : [])
         guard let results = model.context.device.makeBuffer(length: 8 * 4, options: .storageModeShared) else {
             throw EngineError.bufferCreationFailed("speculative results")
@@ -74,10 +88,10 @@ extension Session {
                 writeInputs(slot: 1, tokens: next, startPosition: p0)
                 if isLast { writeInputs(slot: 1, tokens: nil, startPosition: p0, count: n) }
                 extra += try buildMTPWork(tokens: n, hidden: BufferSlice(r.streams), slot: 1, start: p0,
-                                          headRows: isLast ? 1 : 0).work
+                                          headRows: isLast ? 1 : 0, vocabulary: dv).work
                 if isLast {
                     extra.append(Work(label: "sample draft", bytes: 0) { enc in
-                        try ops.argmaxSample(enc, logits: logitsRow(0), vocab: v, nextID: dummy, generated: res, outIndex: 1)
+                        try ops.argmaxSample(enc, logits: logitsRow(0), vocab: dv, nextID: dummy, generated: res, outIndex: 1)
                     })
                 }
             }
@@ -105,10 +119,11 @@ extension Session {
                 }
             }]
             if useHead {
-                extra += try buildMTPWork(tokens: 2, hidden: BufferSlice(r.streams), slot: 1, start: p0, headRows: 2).work
+                extra += try buildMTPWork(tokens: 2, hidden: BufferSlice(r.streams), slot: 1, start: p0, headRows: 2,
+                                          vocabulary: dv).work
                 extra.append(Work(label: "sample draft", bytes: 0) { enc in
                     for i in 0..<2 {
-                        try ops.argmaxSample(enc, logits: logitsRow(i), vocab: v, nextID: dummy, generated: res,
+                        try ops.argmaxSample(enc, logits: logitsRow(i), vocab: dv, nextID: dummy, generated: res,
                                              outIndex: 2 + i)
                     }
                 })

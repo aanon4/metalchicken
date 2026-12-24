@@ -74,10 +74,15 @@ extension Session {
     /// The MTP head over `n` positions starting at `start`: hidden streams
     /// from `hidden` (n rows of streams * hidden), the next tokens from ids
     /// slot `slot` (positions from the same slot). Writes logits for the last
-    /// `headRows` rows (default all). Uses the main step's scratch, so it
-    /// must not overlap a main step.
-    func buildMTPWork(tokens n: Int, hidden: BufferSlice, slot: Int, start: Int, headRows: Int? = nil) throws -> Segment {
+    /// `headRows` rows (default all), for the first `vocabulary` token ids
+    /// (default all; rows keep the full vocabulary's stride). Uses the main
+    /// step's scratch, so it must not overlap a main step.
+    func buildMTPWork(tokens n: Int, hidden: BufferSlice, slot: Int, start: Int, headRows: Int? = nil,
+                      vocabulary: Int? = nil) throws -> Segment {
         let rows = headRows ?? n, first = n - rows
+        let v = model.arch.vocabSize, k = min(vocabulary ?? v, v)
+        precondition(k >= 1, "empty draft vocabulary")
+        let headWeight = k == v ? model.head : model.head.rows(0..<k)
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, sN = a.residual.streams, eps = a.rmsNormEps
         guard let head = m.mtp, let r = hybrid, let mr = r.mtp else { throw ConfigError.unsupported("model without MTP head") }
         guard case .indexedAttention(let att) = head.layer.mixer, case .moe(let moe) = head.layer.ffn,
@@ -111,11 +116,12 @@ extension Session {
             try m.moe!.encode(enc, ops: ops, weights: moe, x: mixed, out: y, tokens: n, scratch: self.moeScratch!)
             try ops.hyperWrite(enc, streams: B, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper)
         }
-        if rows > 0 { seg.add("mtp head", bytes: head.mixer.byteCount + m.head.byteCount) { enc in
+        if rows > 0 { seg.add("mtp head", bytes: head.mixer.byteCount + headWeight.byteCount) { enc in
             try ops.hyperRead(enc, w: head.mixer, streams: BufferSlice(mr.b, offset: first * sN * h * 4),
                               mixed: BufferSlice(self.normed), tokens: rows, hidden: h, count: sN, eps: eps,
                               scratch: r.hyper)
-            try ops.linear(enc, x: BufferSlice(self.normed), weight: m.head, out: BufferSlice(self.logits), rows: rows)
+            try ops.linear(enc, x: BufferSlice(self.normed), weight: headWeight, out: BufferSlice(self.logits), rows: rows,
+                           outStride: v)
         } }
         return seg
     }

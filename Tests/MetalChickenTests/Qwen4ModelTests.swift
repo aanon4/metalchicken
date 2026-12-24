@@ -68,9 +68,15 @@ import Testing
         let model = try Self.load()
         let prompt = try loadTokenizer(directory: TestPaths.qwen4Int4).encode("The history of the printing press begins")
         let greedy = try model.makeSession(maxContext: 160).generateGreedy(prompt: prompt, maxNewTokens: 64, stopAtEOS: false)
-        let s = try model.makeSession(maxContext: 160)
-        let spec = try s.generateSpeculative(prompt: prompt, maxNewTokens: 64, stopAtEOS: false)
-        #expect(spec == greedy)
-        #expect(s.lastSpeculativeStats.accepted * 2 > s.lastSpeculativeStats.cycles, "\(s.lastSpeculativeStats)")
+        // Default draft vocabulary, all of it, and a tiny one (most drafts
+        // rejected): the same tokens every time.
+        for dv in [Session.defaultDraftVocabulary, nil, 512] {
+            let s = try model.makeSession(maxContext: 160)
+            let spec = try s.generateSpeculative(prompt: prompt, maxNewTokens: 64, stopAtEOS: false, draftVocabulary: dv)
+            #expect(spec == greedy, "draft vocabulary \(String(describing: dv))")
+            if dv != 512 {
+                #expect(s.lastSpeculativeStats.accepted * 2 > s.lastSpeculativeStats.cycles, "\(s.lastSpeculativeStats)")
+            }
+        }
     }
 }

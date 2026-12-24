@@ -13,11 +13,13 @@ func usage() -> Never {
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir>        parse config.json and summarise the weights
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
-      generate <model-dir> TEXT [-n N] [--no-lock] [--no-speculative]
+      generate <model-dir> TEXT [-n N] [--no-lock] [--no-speculative] [--draft-vocab K]
                                  greedy continuation of TEXT (default 64 tokens);
                                  weights are locked in memory unless --no-lock;
                                  models with an MTP head draft with it (same
-                                 tokens, fewer steps) unless --no-speculative
+                                 tokens, fewer steps) unless --no-speculative,
+                                 from the first K token ids (default 65536,
+                                 0: all)
       profile <model-dir> [context]   GPU time per block of one decode step
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
@@ -127,6 +129,11 @@ do {
             lockWeights = false
             rest.remove(at: i)
         }
+        var draftVocab = Session.defaultDraftVocabulary
+        if let i = rest.firstIndex(of: "--draft-vocab"), i + 1 < rest.count, let k = Int(rest[i + 1]) {
+            draftVocab = k
+            rest.removeSubrange(i...(i + 1))
+        }
         var allowSpeculative = true
         if let i = rest.firstIndex(of: "--no-speculative") {
             allowSpeculative = false
@@ -163,7 +170,8 @@ do {
             }
         }
         if speculative {
-            _ = try session.generateSpeculative(prompt: prompt, maxNewTokens: maxTokens, onToken: onToken)
+            _ = try session.generateSpeculative(prompt: prompt, maxNewTokens: maxTokens, draftVocabulary: draftVocab,
+                                                onToken: onToken)
         } else {
             _ = try session.generateGreedy(prompt: prompt, maxNewTokens: maxTokens, onToken: onToken)
         }
