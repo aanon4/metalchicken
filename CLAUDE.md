@@ -250,7 +250,16 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   kernels in `qwen4_ref.metal` (linear layers and routed experts use the
   usual fast kernels; router is the reference softmax path; MLA-only fast
   attention does not apply). Matches transformers (logits ~4e-6, greedy
-  text, windows 1-3). Single node only; Tuner/Profiler refuse hybrids.
+  text, windows 1-3). Single node only; Tuner refuses hybrids.
+  `chicken profile` on a hybrid times each labelled work item of a real
+  step (`Segment.add(label, bytes:)`; replays are harmless: state goes slot
+  to slot, caches are positional) and sums by label. Qwen4 on M1 Pro
+  (2026-12-23, weights locked): decode 77.6 ms GPU at context 32, of
+  which MoE 35.7 (24 GB/s: reference softmax router), DeltaNet 18.3,
+  hyper reads 8.2, attention 6.5, head 5.6; ~5.1 GB of weights read per
+  token (floor ~30-35 ms). Prefill 109 tok/s: reference DeltaNet and
+  attention kernels are sequential over tokens (62 / 43 ms per layer for
+  512 tokens).
 - Hybrid state: DeltaNet recurrent + conv state and the n-gram conv state
   live in `maxWindow + 1` slots; chunk k reads slot k and writes k + 1
   (`Session.stateIndex`), so decode steps queued past a stop are dropped

@@ -339,9 +339,21 @@ public final class Session: @unchecked Sendable {
 
     /// GPU work between two sync points, and the partial result to all-reduce
     /// once it has run.
+    /// One block of encoded GPU work, labelled for profiling, with the
+    /// weight bytes it reads (0 if not meaningful).
+    struct Work {
+        let label: String
+        let bytes: Int
+        let body: (MTLComputeCommandEncoder) throws -> Void
+    }
+
     struct Segment {
         var label: String
-        var work: [(MTLComputeCommandEncoder) throws -> Void] = []
+        var work: [Work] = []
+
+        mutating func add(_ label: String, bytes: Int = 0, _ body: @escaping (MTLComputeCommandEncoder) throws -> Void) {
+            work.append(Work(label: label, bytes: bytes, body: body))
+        }
         var allReduce: (slice: BufferSlice, count: Int)? = nil
         /// CPU work run at the sync point after this segment, before the
         /// next one starts (e.g. the n-gram lookup).
@@ -369,7 +381,7 @@ public final class Session: @unchecked Sendable {
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
         var segs: [Segment] = []
         var cur = Segment(label: "embed")
-        cur.work.append { enc in
+        cur.add("embed") { enc in
             try ops.embedding(enc, table: m.embedding, ids: idsIn, out: BufferSlice(self.x), tokens: n)
         }
         // Each residual add is done with the norm that follows it: `pending`
@@ -377,7 +389,7 @@ public final class Session: @unchecked Sendable {
         var pending: MTLBuffer? = nil
         for layer in m.layers {
             let delta = pending
-            cur.work.append { enc in
+            cur.add("attention") { enc in
                 try ops.residualNorm(enc, x: BufferSlice(self.x), delta: delta.map { BufferSlice($0) },
                                      weight: layer.attnNorm, out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
                 try m.attention.encode(enc, ops: ops, weights: layer.attention, x: BufferSlice(self.normed),
@@ -388,7 +400,7 @@ public final class Session: @unchecked Sendable {
             cur.allReduce = (BufferSlice(attnOut), n * h)
             segs.append(cur)
             cur = Segment(label: "layer \(layer.index) ffn")
-            cur.work.append { enc in
+            cur.add("ffn") { enc in
                 try ops.residualNorm(enc, x: BufferSlice(self.x), delta: BufferSlice(self.attnOut), weight: layer.ffnNorm,
                                      out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
                 switch layer.ffn {
@@ -409,7 +421,7 @@ public final class Session: @unchecked Sendable {
             let first = n - headRows
             let v = a.vocabSize
             let delta = pending
-            cur.work.append { enc in
+            cur.add("head") { enc in
                 // Only the head rows of x are still needed: add and norm just those.
                 try ops.residualNorm(enc, x: BufferSlice(self.x, offset: first * h * 4),
                                      delta: delta.map { BufferSlice($0, offset: first * h * 4) }, weight: m.finalNorm,
@@ -457,7 +469,7 @@ public final class Session: @unchecked Sendable {
         if collective.worldSize == 1 && !segments.contains(where: { $0.host != nil }) {
             // Gates are trivially satisfied: the whole step is one command buffer.
             let (cmd, enc) = try newEncoder("step")
-            do { for seg in segments { for w in seg.work { try w(enc) } } } catch { enc.endEncoding(); throw error }
+            do { for seg in segments { for w in seg.work { try w.body(enc) } } } catch { enc.endEncoding(); throw error }
             enc.endEncoding()
             buffers.append(cmd)
         } else {
@@ -475,7 +487,7 @@ public final class Session: @unchecked Sendable {
                 guard let enc = cmd.makeComputeCommandEncoder() else {
                     throw MetalChickenError.commandBufferFailed("could not create encoder")
                 }
-                do { for w in seg.work { try w(enc) } } catch { enc.endEncoding(); throw error }
+                do { for w in seg.work { try w.body(enc) } } catch { enc.endEncoding(); throw error }
                 enc.endEncoding()
                 if seg.allReduce != nil || seg.host != nil {
                     let reduce = collective.worldSize > 1 ? seg.allReduce : nil

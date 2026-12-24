@@ -94,7 +94,7 @@ extension Session {
         let streams = BufferSlice(r.streams), mixed = BufferSlice(r.mixed), y = BufferSlice(r.blockOut)
         var segs: [Segment] = []
         var cur = Segment(label: "embed")
-        cur.work.append { enc in
+        cur.add("embed") { enc in
             try ops.embedding(enc, table: m.embedding, ids: idsIn, out: BufferSlice(self.x), tokens: n)
             try ops.hyperExpand(enc, x: BufferSlice(self.x), streams: streams, tokens: n, hidden: h, count: sN)
         }
@@ -103,38 +103,53 @@ extension Session {
                 cur.host = { [unowned self] in self.lookupNGrams(slot: slot, start: start, count: n) }
                 segs.append(cur)
                 cur = Segment(label: "layer \(layer.index) n-gram")
-                cur.work.append { enc in
+                cur.add("n-gram inject", bytes: g.weights.byteCount) { enc in
                     try ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streams, tokens: n, hidden: h, count: sN,
                                         eps: eps, convIn: BufferSlice(r.ngramConv[from]),
                                         convOut: BufferSlice(r.ngramConv[to]), scratch: r.ngram!)
                 }
             }
             let hp = layer.hyper!
-            cur.work.append { enc in
+            cur.add("hyper read", bytes: hp.attn.byteCount) { enc in
                 try ops.hyperRead(enc, w: hp.attn, streams: streams, mixed: mixed, tokens: n, hidden: h, count: sN,
                                   eps: eps, scratch: r.hyper)
-                switch layer.mixer {
-                case .gatedDeltaNet(let w):
+            }
+            switch layer.mixer {
+            case .gatedDeltaNet(let w):
+                cur.add("DeltaNet", bytes: w.byteCount) { enc in
                     try ops.deltaNet(enc, w: w, x: mixed, out: y, tokens: n, state: r.deltaStates[layer.index]!,
                                      from: from, to: to, eps: eps, scratch: r.delta!)
-                case .indexedAttention(let w):
+                }
+            case .indexedAttention(let w):
+                cur.add("attention", bytes: w.byteCount) { enc in
                     try ops.indexedAttention(enc, w: w, x: mixed, out: y, tokens: n, start: start, positions: posIn,
                                              invFreq: m.invFreq!, ropeDim: a.rope.dim, cache: r.attnCaches[layer.index]!,
                                              eps: eps, scratch: r.attn!)
-                case .mla:
-                    throw ConfigError.unsupported("MLA layer in a hyper-connection model")
                 }
+            case .mla:
+                cur.add("unsupported") { _ in throw ConfigError.unsupported("MLA layer in a hyper-connection model") }
+            }
+            cur.add("hyper write") { enc in
                 try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper)
+            }
+            cur.add("hyper read", bytes: hp.ffn.byteCount) { enc in
                 try ops.hyperRead(enc, w: hp.ffn, streams: streams, mixed: mixed, tokens: n, hidden: h, count: sN,
                                   eps: eps, scratch: r.hyper)
-                guard case .moe(let w) = layer.ffn else { throw ConfigError.unsupported("dense FFN in a hybrid model") }
-                try m.moe!.encode(enc, ops: ops, weights: w, x: mixed, out: y, tokens: n, scratch: self.moeScratch!)
+            }
+            if case .moe(let w) = layer.ffn {
+                cur.add("MoE", bytes: w.bytesRead(tokens: n)) { enc in
+                    try m.moe!.encode(enc, ops: ops, weights: w, x: mixed, out: y, tokens: n, scratch: self.moeScratch!)
+                }
+            } else {
+                cur.add("unsupported") { _ in throw ConfigError.unsupported("dense FFN in a hybrid model") }
+            }
+            cur.add("hyper write") { enc in
                 try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper)
             }
         }
         if headRows > 0 {
             let first = n - headRows, v = a.vocabSize
-            cur.work.append { enc in
+            cur.add("head", bytes: m.head.byteCount + m.finalMixer!.byteCount) { enc in
                 try ops.hyperRead(enc, w: m.finalMixer!, streams: BufferSlice(r.streams, offset: first * sN * h * 4),
                                   mixed: BufferSlice(self.normed), tokens: headRows, hidden: h, count: sN, eps: eps,
                                   scratch: r.hyper)

@@ -68,23 +68,10 @@ extension Model {
     /// Profiles a decode step at `context` cached positions (single node).
     public func profileDecode(context ctxLen: Int = 32, reps: Int = 5, prefill: Int = 512) throws -> DecodeProfile {
         precondition(plan.worldSize == 1, "profile on a single-node model")
-        guard !isHybrid else { throw ConfigError.unsupported("profiling \(arch.modelType): only MLA models so far") }
+        if isHybrid { return try profileSteps(context: ctxLen, reps: reps, prefill: prefill) }
         let ctx = context, h = arch.hiddenSize, v = arch.vocabSize
-
         func time(_ body: (MTLComputeCommandEncoder) throws -> Void) throws -> Double {
-            func once(_ n: Int) throws -> Double {
-                guard let cmd = ctx.queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
-                    throw MetalChickenError.commandBufferFailed("profile")
-                }
-                do { for _ in 0..<n { try body(enc) } } catch { enc.endEncoding(); throw error }
-                enc.endEncoding()
-                cmd.commit()
-                cmd.waitUntilCompleted()
-                if let e = cmd.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
-                return cmd.gpuEndTime - cmd.gpuStartTime
-            }
-            _ = try once(1)                      // warm up: pipelines, page-in
-            return try once(reps) / Double(reps)
+            try gpuTime(reps: reps, body)
         }
         func bytes(_ ts: GPUTensor?...) -> Int { ts.compactMap { $0 }.reduce(0) { $0 + $1.byteCount } }
 
@@ -202,6 +189,88 @@ extension Model {
         let entries = try blocks(1, start: ctxLen)
         let prefillEntries = prefill > 0 ? try blocks(prefill, start: 0) : []
 
+        return DecodeProfile(entries: entries, stepSeconds: step, wallSeconds: wall, prefillTokens: prefill,
+                             prefillSeconds: prefillTime, prefillEntries: prefillEntries, context: ctxLen)
+    }
+
+    /// GPU time of `body`, encoded `reps` times in one command buffer, per
+    /// repetition (after one warm-up run: pipelines, page-in).
+    func gpuTime(reps: Int, _ body: (MTLComputeCommandEncoder) throws -> Void) throws -> Double {
+        func once(_ n: Int) throws -> Double {
+            guard let cmd = context.queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
+                throw MetalChickenError.commandBufferFailed("profile")
+            }
+            do { for _ in 0..<n { try body(enc) } } catch { enc.endEncoding(); throw error }
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            if let e = cmd.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
+            return cmd.gpuEndTime - cmd.gpuStartTime
+        }
+        _ = try once(1)
+        return try once(reps) / Double(reps)
+    }
+
+    /// Profile from the session's own labelled work items (hybrid models):
+    /// every item of one real step is timed on its own (replaying an item is
+    /// harmless: recurrent state goes slot to slot, caches are positional),
+    /// then items are summed by label. Host actions (the CPU n-gram lookup)
+    /// are timed on the CPU.
+    func profileSteps(context ctxLen: Int, reps: Int, prefill: Int) throws -> DecodeProfile {
+        // Whole step, as a session runs it.
+        let session = try makeSession(maxContext: ctxLen + 1 + reps + 2, maxChunk: 256)
+        let fill = (0..<ctxLen).map { 2 + ($0 * 7919) % max(arch.vocabSize - 2, 1) }
+        _ = try session.forward(fill)
+        var stepTimes: [Double] = [], wallTimes: [Double] = []
+        for _ in 0...reps {
+            let t0 = Date()
+            session.writeInputs(slot: 0, tokens: [1], startPosition: session.position)
+            let s = try session.encodeStep(tokens: 1, slot: 0, headRows: 1, sample: nil)
+            try session.finish(s)
+            wallTimes.append(Date().timeIntervalSince(t0))
+            stepTimes.append(s.buffers.reduce(0) { $0 + $1.gpuEndTime - $1.gpuStartTime })
+        }
+        let step = stepTimes.dropFirst().sorted()[reps / 2]
+        let wall = wallTimes.dropFirst().sorted()[reps / 2]
+
+        func items(_ s: Session, tokens: [Int]) throws -> [DecodeProfile.Entry] {
+            s.writeInputs(slot: 0, tokens: tokens, startPosition: s.position)
+            let segs = s.buildSegments(tokens: tokens.count, slot: 0, startPosition: s.position, headRows: 1, sample: nil)
+            var order: [String] = []
+            var sums: [String: (seconds: Double, count: Int, bytes: Int)] = [:]
+            func add(_ label: String, _ seconds: Double, _ bytes: Int) {
+                if sums[label] == nil { order.append(label) }
+                let e = sums[label] ?? (0, 0, 0)
+                sums[label] = (e.seconds + seconds, e.count + 1, e.bytes + bytes)
+            }
+            for seg in segs {
+                for w in seg.work { add(w.label, try gpuTime(reps: reps) { try w.body($0) }, w.bytes) }
+                if let host = seg.host {
+                    try host()
+                    let t0 = Date()
+                    for _ in 0..<reps { try host() }
+                    add("n-gram lookup (CPU)", Date().timeIntervalSince(t0) / Double(reps), 0)
+                }
+            }
+            return order.map { l in
+                let e = sums[l]!
+                return .init(name: l, seconds: e.seconds / Double(e.count), count: e.count, bytes: e.bytes / e.count)
+            }
+        }
+        let entries = try items(session, tokens: [1])
+
+        var prefillTime = 0.0, prefillEntries: [DecodeProfile.Entry] = []
+        if prefill > 0 {
+            let pre = try makeSession(maxContext: prefill, maxChunk: prefill)
+            let prompt = (0..<prefill).map { 2 + ($0 * 7919) % max(arch.vocabSize - 2, 1) }
+            _ = try pre.forward(prompt)
+            pre.reset()
+            let p0 = Date()
+            _ = try pre.forward(prompt)
+            prefillTime = Date().timeIntervalSince(p0)
+            pre.reset()
+            prefillEntries = try items(pre, tokens: prompt)
+        }
         return DecodeProfile(entries: entries, stepSeconds: step, wallSeconds: wall, prefillTokens: prefill,
                              prefillSeconds: prefillTime, prefillEntries: prefillEntries, context: ctxLen)
     }

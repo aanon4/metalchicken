@@ -611,3 +611,38 @@ extension Ops {
         try addSum(enc, x: x, BufferSlice(s.gated), BufferSlice(s.conv), count: n * width)
     }
 }
+
+// MARK: - Weight bytes read per use (profiling)
+
+func totalBytes(_ ts: [GPUTensor?]) -> Int { ts.compactMap { $0 }.reduce(0) { $0 + $1.byteCount } }
+
+extension HyperWeights {
+    var byteCount: Int { totalBytes([norm, down, up, inject]) }
+}
+extension DeltaNetWeights {
+    var byteCount: Int { totalBytes([qkv, z, b, a, conv, aLog, dtBias, norm, out]) }
+}
+extension IndexedAttentionWeights {
+    var byteCount: Int { totalBytes([q, k, v, o, qNorm, kNorm, indexQ, indexK, indexQNorm, indexKNorm]) }
+}
+extension NGramWeights {
+    var byteCount: Int { totalBytes([keyProj, valueProj, normKey, normQuery, normConv, conv]) }
+}
+extension MoEWeights {
+    /// Routed expert bytes read for one token: topK experts x (gate, up, down).
+    var routedBytesPerToken: Int {
+        let perValue: Double
+        switch expertFormat {
+        case .f32: perValue = 4
+        case .bf16: perValue = 2
+        case .int4(let g): perValue = 0.5 + 2 / Double(g)
+        }
+        return Int(Double(spec.topK * 3 * router.shape[1] * spec.expertIntermediateSize) * perValue)
+    }
+    /// Router, shared expert and gate, plus routed experts for `tokens` tokens
+    /// (at most every expert once).
+    func bytesRead(tokens: Int) -> Int {
+        let routed = routedBytesPerToken * min(tokens, max(spec.numRoutedExperts / max(spec.topK, 1), 1))
+        return routed + totalBytes([router, bias, sharedGate, shared?.gate, shared?.up, shared?.down])
+    }
+}
