@@ -2,14 +2,6 @@
 
 // ---- causal depthwise convolution with state -----------------------------------------
 
-struct ConvParams {
-    uint tokens;
-    uint channels;
-    uint taps;       // kernel size
-    uint dilation;
-    uint stateRows;   // (kernel - 1) * dilation previous inputs
-};
-
 // out[t, c] = silu(sum_j w[c, j] * in(t - (kernel - 1 - j) * dilation, c)),
 // where in(r) is x[r] for r >= 0 and the saved state row stateRows + r
 // before that. Grid: (channels, tokens).

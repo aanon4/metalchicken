@@ -54,17 +54,20 @@ extension Ops {
     }
 
     /// RMSNorm of `dim`-wide rows times (offset + w); the weight may hold
-    /// several dim-wide parts (row r uses part r % parts).
+    /// several dim-wide parts (row r uses part r % parts). With `gate`
+    /// (values, row stride) the result is then multiplied by sigmoid(gate)
+    /// in the same dispatch (bit-identical to `mulSigmoid` after it).
     public func normRows(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
                          rows: Int, dim: Int, eps: Float, offset: Float,
-                         inStride: Int? = nil, outStride: Int? = nil) throws {
+                         inStride: Int? = nil, outStride: Int? = nil, gate: (BufferSlice, Int)? = nil) throws {
         precondition(w.elementCount % dim == 0, "norm weight is not a whole number of rows")
-        let p = try weightPipeline("norm_rows", w)
+        let p = try weightPipeline(gate == nil ? "norm_rows" : "norm_rows_gate", w)
         enc.setComputePipelineState(p)
         bind(enc, x, 0); enc.setBuffer(w.buffer, offset: w.offset, index: 1); bind(enc, out, 2)
         set(enc, NormRowsParams(rows: UInt32(rows), dim: UInt32(dim), groups: UInt32(w.elementCount / dim),
                                 inStride: UInt32(inStride ?? dim), outStride: UInt32(outStride ?? dim),
                                 eps: eps, offset: offset), index: 3)
+        if let (g, stride) = gate { bind(enc, g, 4); set(enc, UInt32(stride), index: 5) }
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
@@ -269,6 +272,12 @@ public struct DeltaNetWeights: Sendable {
         out = try w.tensor("\(p).out_proj.weight", shape: [hidden, d.valueDim])
         guard aLog.dtype == dtBias.dtype else { throw ConfigError.unsupported("\(p): A_log and dt_bias dtypes differ") }
     }
+
+    init(spec: GatedDeltaNetSpec, qkv: GPUTensor, z: GPUTensor, b: GPUTensor, a: GPUTensor, conv: GPUTensor,
+         aLog: GPUTensor, dtBias: GPUTensor, norm: GPUTensor, out: GPUTensor) {
+        self.spec = spec; self.qkv = qkv; self.z = z; self.b = b; self.a = a; self.conv = conv
+        self.aLog = aLog; self.dtBias = dtBias; self.norm = norm; self.out = out
+    }
 }
 
 final class DeltaNetScratch: @unchecked Sendable {
@@ -292,7 +301,7 @@ final class DeltaNetScratch: @unchecked Sendable {
 /// convolution history, one copy per state slot (a step reads slot k and
 /// writes slot k + 1, so steps queued past a stop can be dropped).
 final class DeltaNetState: @unchecked Sendable {
-    let recurrent: [MTLBuffer]   // [vHeads, kDim, vDim]
+    let recurrent: [MTLBuffer]   // [vHeads, vDim, kDim]: S[h] ([kDim, vDim]) column by column
     let conv: [MTLBuffer]        // [kernel - 1, convDim]
     init(context c: MetalContext, spec d: GatedDeltaNetSpec, slots: Int) throws {
         recurrent = try (0..<slots).map { _ in try c.floatBuffer(count: d.numValueHeads * d.keyHeadDim * d.valueHeadDim) }
@@ -310,38 +319,83 @@ extension Ops {
     func deltaNet(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, x: BufferSlice, out: BufferSlice, tokens n: Int,
                   state: DeltaNetState, from: Int, to: Int, eps: Float, scratch s: DeltaNetScratch) throws {
         let d = w.spec
-        try linear(enc, x: x, weight: w.qkv, out: BufferSlice(s.qkv), rows: n)
-        try linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n)
-        try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n)
-        try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n)
-        try causalConv(enc, x: BufferSlice(s.qkv), weight: w.conv, out: BufferSlice(s.conv),
-                       stateIn: BufferSlice(state.conv[from]), stateOut: BufferSlice(state.conv[to]),
-                       tokens: n, channels: d.convDim, kernel: d.convKernel, dilation: 1)
         let dp = DeltaParams(tokens: UInt32(n), kHeads: UInt32(d.numKeyHeads), vHeads: UInt32(d.numValueHeads),
                              kDim: UInt32(d.keyHeadDim), vDim: UInt32(d.valueHeadDim), convDim: UInt32(d.convDim))
-        let pg = try weightPipeline("deltanet_gates", w.aLog)
-        enc.setComputePipelineState(pg)
-        bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
-        enc.setBuffer(w.aLog.buffer, offset: w.aLog.offset, index: 2)
-        enc.setBuffer(w.dtBias.buffer, offset: w.dtBias.offset, index: 3)
-        bind(enc, BufferSlice(s.beta), 4); bind(enc, BufferSlice(s.decay), 5); set(enc, dp, index: 6)
-        grid(enc, pg, d.numValueHeads, n)
-        let pn = try hybridPipeline("deltanet_qk_norm")
-        enc.setComputePipelineState(pn)
-        bind(enc, BufferSlice(s.conv), 0); bind(enc, BufferSlice(s.qn), 1); bind(enc, BufferSlice(s.kn), 2)
-        set(enc, dp, index: 3)
-        simdgroups(enc, d.numKeyHeads, n)
+        try linear(enc, x: x, weight: w.qkv, out: BufferSlice(s.qkv), rows: n)
+        try linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n)
+        // The fused kernels below are bit-identical to the dispatches they replace.
+        if canFuseDeltaNetGates(w, tokens: n) {
+            func suffix(_ t: GPUTensor) -> String { t.dtype == .bf16 ? "bf16" : "f32" }
+            let pg = try pipeline("deltanet_ba_gates_\(suffix(w.b))_\(suffix(w.aLog))")
+            enc.setComputePipelineState(pg)
+            bind(enc, x, 0)
+            for (i, t) in [w.b, w.a, w.aLog, w.dtBias].enumerated() { enc.setBuffer(t.buffer, offset: t.offset, index: 1 + i) }
+            bind(enc, BufferSlice(s.beta), 5); bind(enc, BufferSlice(s.decay), 6)
+            let inDim = w.b.shape[1]
+            set(enc, LinearParams(rows: UInt32(n), inDim: UInt32(inDim), outDim: UInt32(d.numValueHeads),
+                                  inStride: UInt32(inDim), outStride: UInt32(d.numValueHeads),
+                                  wStride: UInt32(w.b.rowStride)), index: 7)
+            let rowsPer = 8   // kLinRows in include/linear.h
+            enc.dispatchThreadgroups(MTLSize(width: d.numValueHeads, height: (n + rowsPer - 1) / rowsPer, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        } else {
+            try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n)
+            try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n)
+            let pg = try weightPipeline("deltanet_gates", w.aLog)
+            enc.setComputePipelineState(pg)
+            bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
+            enc.setBuffer(w.aLog.buffer, offset: w.aLog.offset, index: 2)
+            enc.setBuffer(w.dtBias.buffer, offset: w.dtBias.offset, index: 3)
+            bind(enc, BufferSlice(s.beta), 4); bind(enc, BufferSlice(s.decay), 5); set(enc, dp, index: 6)
+            grid(enc, pg, d.numValueHeads, n)
+        }
+        if fusedDecode && n < matmulMinRows {
+            let cp = ConvParams(tokens: UInt32(n), channels: UInt32(d.convDim), taps: UInt32(d.convKernel),
+                                dilation: 1, stateRows: UInt32(d.convKernel - 1))
+            let pc = try weightPipeline("deltanet_conv_norm", w.conv)
+            enc.setComputePipelineState(pc)
+            bind(enc, BufferSlice(s.qkv), 0); bind(enc, BufferSlice(state.conv[from]), 1)
+            enc.setBuffer(w.conv.buffer, offset: w.conv.offset, index: 2)
+            bind(enc, BufferSlice(s.conv), 3); bind(enc, BufferSlice(state.conv[to]), 4)
+            bind(enc, BufferSlice(s.qn), 5); bind(enc, BufferSlice(s.kn), 6)
+            set(enc, cp, index: 7); set(enc, dp, index: 8)
+            simdgroups(enc, (d.convDim + d.keyHeadDim - 1) / d.keyHeadDim, 1)
+        } else {
+            try causalConv(enc, x: BufferSlice(s.qkv), weight: w.conv, out: BufferSlice(s.conv),
+                           stateIn: BufferSlice(state.conv[from]), stateOut: BufferSlice(state.conv[to]),
+                           tokens: n, channels: d.convDim, kernel: d.convKernel, dilation: 1)
+            let pn = try hybridPipeline("deltanet_qk_norm")
+            enc.setComputePipelineState(pn)
+            bind(enc, BufferSlice(s.conv), 0); bind(enc, BufferSlice(s.qn), 1); bind(enc, BufferSlice(s.kn), 2)
+            set(enc, dp, index: 3)
+            simdgroups(enc, d.numKeyHeads, n)
+        }
         try deltaNetRecurrence(enc, qn: s.qn, kn: s.kn, conv: s.conv, beta: s.beta, decay: s.decay,
                                stateIn: state.recurrent[from], stateOut: state.recurrent[to], core: s.core, params: dp)
-        try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
-                     rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0)
-        try mulSigmoid(enc, x: BufferSlice(s.normed), gate: BufferSlice(s.z), rows: n, cols: d.valueDim)
+        if fusedDecode {
+            try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
+                         rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0,
+                         gate: (BufferSlice(s.z), d.valueHeadDim))
+        } else {
+            try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
+                         rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0)
+            try mulSigmoid(enc, x: BufferSlice(s.normed), gate: BufferSlice(s.z), rows: n, cols: d.valueDim)
+        }
         try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
+    }
+
+    /// Whether `deltaNet` can compute beta and decay with the b and a
+    /// projections in one dispatch: exactly when the unfused path would run
+    /// both on `linear_wide`.
+    func canFuseDeltaNetGates(_ w: DeltaNetWeights, tokens: Int) -> Bool {
+        guard fusedDecode, fastLinear, tokens < matmulMinRows else { return false }
+        return fastLinearSupported(w.b) && usesWideLinear(w.b) && fastLinearSupported(w.a) && usesWideLinear(w.a)
+            && w.a.dtype == w.b.dtype && w.a.rowStride == w.b.rowStride && w.a.shape == w.b.shape
     }
 
     /// The gated delta rule over `params.tokens` tokens (normalised q, k
     /// [tokens, kHeads, kDim]; v inside the conv output; beta, decay
-    /// [tokens, vHeads]) from `stateIn` to `stateOut` ([vHeads, kDim, vDim]),
+    /// [tokens, vHeads]) from `stateIn` to `stateOut` ([vHeads, vDim, kDim]),
     /// writing `core` [tokens, vHeads, vDim]. Fast or reference kernel by
     /// `deltaNetKernels`.
     func deltaNetRecurrence(_ enc: MTLComputeCommandEncoder, qn: MTLBuffer, kn: MTLBuffer, conv: MTLBuffer,

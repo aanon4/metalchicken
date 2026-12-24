@@ -53,7 +53,7 @@ kernel void deltanet_qk_norm(device const float *conv     [[buffer(0)]],
 }
 
 // The gated delta rule, one token after another. State S[vHead] is
-// [kDim, vDim]; column j only ever mixes with itself, so one thread owns
+// [kDim, vDim], stored column by column ([vDim, kDim]); column j only ever mixes with itself, so one thread owns
 // one column: it copies the column from stateIn to stateOut and updates it
 // there:  S *= decay;  delta = (v - S^T k) * beta;  S += k delta^T;
 // out = S^T q. Value head h reads key head h / (vHeads / kHeads).
@@ -73,8 +73,9 @@ kernel void deltanet_recurrent(device const float *qn       [[buffer(0)]],
     if (j >= p.vDim || h >= p.vHeads) return;
     uint kh = h / (p.vHeads / p.kHeads);
     uint base = h * p.kDim * p.vDim;
-    device float *S = stateOut + base;
-    for (uint i = 0; i < p.kDim; ++i) S[i * p.vDim + j] = stateIn[base + i * p.vDim + j];
+    device float *S = stateOut + base + j * p.kDim;
+    device const float *S0 = stateIn + base + j * p.kDim;
+    for (uint i = 0; i < p.kDim; ++i) S[i] = S0[i];
     uint vOff = 2 * p.kHeads * p.kDim + h * p.vDim + j;
     for (uint t = 0; t < p.tokens; ++t) {
         device const float *k = kn + (t * p.kHeads + kh) * p.kDim;
@@ -82,15 +83,15 @@ kernel void deltanet_recurrent(device const float *qn       [[buffer(0)]],
         float d = decay[t * p.vHeads + h];
         float mem = 0.0f;
         for (uint i = 0; i < p.kDim; ++i) {
-            float s = S[i * p.vDim + j] * d;
-            S[i * p.vDim + j] = s;
+            float s = S[i] * d;
+            S[i] = s;
             mem += s * k[i];
         }
         float delta = (conv[t * p.convDim + vOff] - mem) * beta[t * p.vHeads + h];
         float o = 0.0f;
         for (uint i = 0; i < p.kDim; ++i) {
-            float s = S[i * p.vDim + j] + k[i] * delta;
-            S[i * p.vDim + j] = s;
+            float s = S[i] + k[i] * delta;
+            S[i] = s;
             o += s * q[i];
         }
         core[(t * p.vHeads + h) * p.vDim + j] = o;

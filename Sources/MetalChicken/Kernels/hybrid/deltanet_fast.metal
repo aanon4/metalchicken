@@ -16,6 +16,8 @@
 // and 8; the host picks the smallest with 32 R >= kDim), so the per-lane
 // arrays stay in registers: indexed by a runtime count they spilled to
 // memory (measured 19.3 ms for 512 tokens at the Qwen4 shape).
+// The state is stored column by column ([vHeads, vDim, kDim]), so a
+// simdgroup reads and writes its column as contiguous memory.
 
 constant uint kDNColumnsPerGroup = 4;  // simdgroups per threadgroup (Ops.deltaNetColumnsPerGroup)
 
@@ -41,7 +43,7 @@ kernel void deltanet_recurrent_fast(device const float *qn       [[buffer(0)]],
     float s[R];
     for (uint m = 0; m < R; ++m) {
         uint i = lane + 32 * m;
-        s[m] = i < p.kDim ? stateIn[base + i * p.vDim + j] : 0.0f;
+        s[m] = i < p.kDim ? stateIn[base + j * p.kDim + i] : 0.0f;
     }
     uint vOff = 2 * p.kHeads * p.kDim + h * p.vDim + j;
     for (uint t = 0; t < p.tokens; ++t) {
@@ -65,7 +67,7 @@ kernel void deltanet_recurrent_fast(device const float *qn       [[buffer(0)]],
     }
     for (uint m = 0; m < R; ++m) {
         uint i = lane + 32 * m;
-        if (i < p.kDim) stateOut[base + i * p.vDim + j] = s[m];
+        if (i < p.kDim) stateOut[base + j * p.kDim + i] = s[m];
     }
 }
 

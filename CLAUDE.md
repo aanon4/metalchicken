@@ -215,7 +215,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   dispatches they replace, tested): `add_rms_norm` (residual add + next
   norm), `linear_swiglu_fast` (decode gate + up + SwiGLU), `mla_prepare`
   (latent norm + key and query rope), `hc_down_inject` / `hc_up_mix`
-  (Qwen4 hyper reads). A dependent dispatch costs ~3 us on
+  (Qwen4 hyper reads), `deltanet_ba_gates` / `deltanet_conv_norm` /
+  `norm_rows_gate` (Qwen4 DeltaNet). A dependent dispatch costs ~3 us on
   M1 Pro; these remove ~135 of ~620 per Moonlight decode step (-0.4 ms).
   Int4 expert kernels were ALU-bound, not memory-bound (M1 Pro decode:
   102 GB/s, 179 with the int4 decode skipped): values are built from bits
@@ -311,6 +312,16 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   reference takes 45). Qwen4 prefill 111 -> 181 tok/s (208 with the
   attention fix), DeltaNet decode
   18.3 -> 15.6 ms (the rest is its projections and small dispatches).
+  The recurrent state is stored column by column ([vHeads, vDim, kDim])
+  so each simdgroup reads its column contiguously: decode recurrence
+  75 -> 23 us per layer (decode 42.1 -> 40.2 ms). Measured per stage
+  (decode, per layer): projections qkv + z + b + a 296 us, out 79 us
+  (~170-210 GB/s), recurrence 23 us, the five small kernels ~25 us in
+  all. Fused decode kernels `deltanet_ba_gates` (b and a projections +
+  gates, one wide dispatch), `deltanet_conv_norm` (conv + state update +
+  q/k norm) and `norm_rows_gate` (norm + output gate, every chunk size)
+  take a layer from 12 dispatches to 7, bit-identical (tested), but gain
+  only ~0.2 ms per token: the small dispatches were not the cost.
 - Hybrid state: DeltaNet recurrent + conv state and the n-gram conv state
   live in `maxWindow + 1` slots; chunk k reads slot k and writes k + 1
   (`Session.stateIndex`), so decode steps queued past a stop are dropped

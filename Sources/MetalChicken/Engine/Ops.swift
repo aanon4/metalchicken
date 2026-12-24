@@ -233,11 +233,11 @@ public final class Ops: @unchecked Sendable {
             enc.dispatchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else if wide {
-            let rowsPer = 8   // kLinRows in core/linear.metal
+            let rowsPer = 8   // kLinRows in include/linear.h
             enc.dispatchThreadgroups(MTLSize(width: outDim, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else if fast {
-            let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in core/linear.metal
+            let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in include/linear.h
             enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32 * outs, height: 1, depth: 1))
         } else {
@@ -269,7 +269,7 @@ public final class Ops: @unchecked Sendable {
         bind(enc, out, 3)
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim), inStride: UInt32(inDim),
                               outStride: UInt32(outDim), wStride: UInt32(gate.rowStride)), index: 4)
-        let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in core/linear.metal
+        let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in include/linear.h
         enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32 * outs, height: 1, depth: 1))
     }

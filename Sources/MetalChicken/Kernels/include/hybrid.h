@@ -22,6 +22,15 @@ static inline float row_sum(float v, threadgroup float *partial, uint lane, uint
 
 struct HyperParams { uint tokens, hidden, streams; };
 
+// Causal depthwise convolutions (hybrid/conv.metal, hybrid/deltanet_fused.metal).
+struct ConvParams {
+    uint tokens;
+    uint channels;
+    uint taps;       // kernel size
+    uint dilation;
+    uint stateRows;   // (kernel - 1) * dilation previous inputs
+};
+
 // Gated DeltaNet (hybrid/deltanet.metal, hybrid/deltanet_fast.metal).
 struct DeltaParams {
     uint tokens;

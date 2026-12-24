@@ -124,4 +124,64 @@ import Testing
         #expect(plain.contains { $0 != 0 })
         #expect(fused == plain)
     }
+
+    struct DeltaCase: Sendable, CustomTestStringConvertible {
+        let dtype: DType, gateDType: DType, hidden: Int, kHeads: Int, vHeads: Int, kDim: Int, vDim: Int, taps: Int
+        let tokens: Int
+        var testDescription: String {
+            "\(dtype.rawValue)/\(gateDType.rawValue) hidden \(hidden) k \(kHeads)x\(kDim) v \(vHeads)x\(vDim) "
+                + "taps \(taps) tokens \(tokens)"
+        }
+    }
+
+    /// deltanet_ba_gates, deltanet_conv_norm and norm_rows_gate == the b and
+    /// a projections (wide) + deltanet_gates, causal_conv_silu +
+    /// conv_state_update + deltanet_qk_norm, and norm_rows + mul_sigmoid:
+    /// the block output and the next conv and recurrent states, from a
+    /// random state. The last case's b and a are not wide (gates unfused).
+    @Test(arguments: [DeltaCase(dtype: .bf16, gateDType: .f32, hidden: 2048, kHeads: 16, vHeads: 32, kDim: 128, vDim: 128,
+                                taps: 4, tokens: 1),
+                      DeltaCase(dtype: .bf16, gateDType: .bf16, hidden: 256, kHeads: 2, vHeads: 6, kDim: 40, vDim: 24,
+                                taps: 4, tokens: 5),
+                      DeltaCase(dtype: .f32, gateDType: .f32, hidden: 160, kHeads: 3, vHeads: 3, kDim: 64, vDim: 16,
+                                taps: 3, tokens: 13),
+                      DeltaCase(dtype: .f32, gateDType: .bf16, hidden: 48, kHeads: 2, vHeads: 8, kDim: 32, vDim: 8,
+                                taps: 2, tokens: 3)])
+    func deltaNetIsBitIdentical(_ c: DeltaCase) throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        var rng = SplitMix(seed: UInt64(c.hidden + c.kDim + c.tokens))
+        func rand(_ n: Int, _ s: Float) -> [Float] { (0..<n).map { _ in Float(rng.normal()) * s } }
+        let d = GatedDeltaNetSpec(numKeyHeads: c.kHeads, numValueHeads: c.vHeads, keyHeadDim: c.kDim,
+                                  valueHeadDim: c.vDim, convKernel: c.taps)
+        func wt(_ shape: [Int], _ s: Float, _ dtype: DType? = nil) -> GPUTensor {
+            Self.weight(ctx, rand(shape.reduce(1, *), s), dtype: dtype ?? c.dtype, shape: shape)
+        }
+        let h = c.hidden, sc = 1 / Float(h).squareRoot()
+        let w = DeltaNetWeights(spec: d, qkv: wt([d.convDim, h], sc), z: wt([d.valueDim, h], sc),
+                                b: wt([c.vHeads, h], sc), a: wt([c.vHeads, h], sc), conv: wt([d.convDim, 1, c.taps], 0.5),
+                                aLog: wt([c.vHeads], 0.5, c.gateDType), dtBias: wt([c.vHeads], 0.5, c.gateDType),
+                                norm: wt([c.vDim], 0.5), out: wt([h, d.valueDim], 1 / Float(d.valueDim).squareRoot()))
+        let x = try ctx.floatBuffer(rand(c.tokens * h, 1))
+        let recurrent0 = rand(c.vHeads * c.kDim * c.vDim, 0.3), conv0 = rand((c.taps - 1) * d.convDim, 1)
+        func run(fused: Bool) throws -> [Float] {
+            ops.fusedDecode = fused
+            if c.vHeads * 8 <= h { #expect(ops.canFuseDeltaNetGates(w, tokens: c.tokens) == fused) }
+            else { #expect(!ops.canFuseDeltaNetGates(w, tokens: c.tokens)) }
+            let state = try DeltaNetState(context: ctx, spec: d, slots: 2)
+            recurrent0.withUnsafeBytes { state.recurrent[0].contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            conv0.withUnsafeBytes { state.conv[0].contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            let scratch = try DeltaNetScratch(context: ctx, spec: d, maxTokens: c.tokens)
+            let out = try ctx.floatBuffer(count: c.tokens * h)
+            try ctx.run { enc in
+                try ops.deltaNet(enc, w: w, x: BufferSlice(x), out: BufferSlice(out), tokens: c.tokens, state: state,
+                                 from: 0, to: 1, eps: 1e-6, scratch: scratch)
+            }
+            return out.floats(count: c.tokens * h) + state.conv[1].floats(count: conv0.count)
+                + state.recurrent[1].floats(count: recurrent0.count)
+        }
+        let plain = try run(fused: false), fused = try run(fused: true)
+        #expect(plain.contains { $0 != 0 })
+        #expect(plain.allSatisfy { $0.isFinite })
+        #expect(fused == plain)
+    }
 }
