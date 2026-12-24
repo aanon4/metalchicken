@@ -33,6 +33,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// Decode linears with outputs x ratio <= inputs use `linear_wide`
         /// (0: never).
         public var linearWideRatio = 8
+        /// Matrix-sized chunks (>= matmulMinRows) whose linear has at most
+        /// this many outputs, and is wide by linearWideRatio, use
+        /// `linear_wide` too (a 32-output tile would be mostly empty;
+        /// M1 Pro, 512 rows: 4 x 8192 0.47 -> 0.12 ms). 0: never.
+        public var matmulWideMaxOutputs = 8
         /// Attention: `MLAAttention`, and indexed attention (`Ops.indexedAttention`).
         public var attentionKernels: KernelFamily = .fast
         /// Gated DeltaNet recurrence: `Ops.deltaNet`.
@@ -65,6 +70,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// Batched experts: thin tiles (16 rows) below this many slots per
         /// expert on average (0: never).
         public var expertThinBelow = 24
+        /// Matrix linears: the 64 x 64 tile (linear_mm64) from this many tiles
+        /// (M1 Pro: 64; at 16-32 the 32 x 32 tile is faster).
+        public var linearLargeTileFrom = 64
         public init() {}
     }
 
@@ -115,6 +123,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.matmulMinRows >= 1, "matmulMinRows must be >= 1")
         try require(n.batchedExpertMinTokens >= 1, "batchedExpertMinTokens must be >= 1")
         try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")
+        try require(n.matmulWideMaxOutputs >= 0, "matmulWideMaxOutputs must be >= 0")
         try require(p.attentionTokensPerGroup >= 1, "attentionTokensPerGroup must be >= 1")
         try require(p.attentionPairedFrom >= 1 && p.attentionNarrowFrom >= 1, "attention thresholds must be >= 1")
         for (name, threads) in [("attentionWideThreads", p.attentionWideThreads),
@@ -127,6 +136,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require([16, 32, 64].contains(p.expertTileRows), "expertTileRows \(p.expertTileRows): 16, 32 or 64")
         try require([8, 16, 32].contains(p.expertTileK), "expertTileK \(p.expertTileK): 8, 16 or 32")
         try require(p.expertThinBelow >= 0, "expertThinBelow must be >= 0")
+        try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
     }
 
     /// Built-in values, overlaid with a JSON file if one applies: the file

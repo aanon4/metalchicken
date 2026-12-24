@@ -22,10 +22,17 @@ public final class Ops: @unchecked Sendable {
     /// Decode linears with outputs x ratio <= inputs use `linear_wide` (one
     /// threadgroup per output) instead of `linear_fast`; 0 disables it.
     public var linearWideRatio: Int
+    /// Matrix-sized chunks whose wide linear has at most this many outputs
+    /// use `linear_wide` instead of `linear_mm`; 0 disables it.
+    public var matmulWideMaxOutputs: Int
     /// Gated DeltaNet recurrence: `.fast` keeps the state in registers
     /// (`deltanet_recurrent_fast`) where the shapes allow; `.reference`
     /// runs `deltanet_recurrent`.
     public var deltaNetKernels: KernelFamily
+    /// Matrix linears whose 64 x 64 tiles number at least this many use
+    /// `linear_mm64` (bit-identical to `linear_mm`); fewer underfill the
+    /// GPU. `Int.max`: never.
+    public var linearLargeTileFrom: Int
 
     public init(context: MetalContext) {
         self.context = context
@@ -34,7 +41,9 @@ public final class Ops: @unchecked Sendable {
         matmulMinRows = t.numerics.matmulMinRows
         fusedDecode = t.performance.fusedDecode
         linearWideRatio = t.numerics.linearWideRatio
+        matmulWideMaxOutputs = t.numerics.matmulWideMaxOutputs
         deltaNetKernels = t.numerics.deltaNetKernels
+        linearLargeTileFrom = t.performance.linearLargeTileFrom
     }
 
     /// Whether `linear` runs the fast kernel family (and which shapes it takes
@@ -217,10 +226,13 @@ public final class Ops: @unchecked Sendable {
     public func linear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
                        rows: Int, inStride: Int? = nil, outStride: Int? = nil) throws {
         let outDim = w.shape[0], inDim = w.shape[1]
-        let mm = fastLinear && rows >= matmulMinRows && fastLinearSupported(w)
-        let fast = !mm && fastLinear && fastLinearSupported(w)
+        let supported = fastLinear && fastLinearSupported(w)
+        let narrow = outDim <= matmulWideMaxOutputs && usesWideLinear(w)
+        let mm = supported && rows >= matmulMinRows && !narrow
+        let fast = !mm && supported
         let wide = fast && usesWideLinear(w)
-        let p = try weightPipeline(mm ? "linear_mm" : wide ? "linear_wide" : fast ? "linear_fast" : "linear", w)
+        let large = mm && ((outDim + 63) / 64) * ((rows + 63) / 64) >= linearLargeTileFrom
+        let p = try weightPipeline(large ? "linear_mm64" : mm ? "linear_mm" : wide ? "linear_wide" : fast ? "linear_fast" : "linear", w)
         enc.setComputePipelineState(p)
         bind(enc, x, 0)
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
@@ -228,7 +240,11 @@ public final class Ops: @unchecked Sendable {
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim),
                               inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
                               wStride: UInt32(w.rowStride)), index: 3)
-        if mm {
+        if large {
+            let tile = 64   // kMM64 in core/linear_mm.metal
+            enc.dispatchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        } else if mm {
             let tile = 32   // kMMRows = kMMOuts in core/linear_mm.metal
             enc.dispatchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))

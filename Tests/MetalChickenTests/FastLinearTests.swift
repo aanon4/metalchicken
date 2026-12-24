@@ -164,6 +164,54 @@ import Testing
         #expect(c.passed, "\(s.testDescription): \(c)")
     }
 
+    /// The 64 x 64 tile (linear_mm64) gives the same bits as the 32 x 32 one.
+    @Test(arguments: shapes + [Shape(dtype: .bf16, out: 130, inDim: 512, rows: 129),
+                               Shape(dtype: .f32, out: 64, inDim: 24, rows: 64)])
+    func largeTileIsBitIdentical(_ s: Shape) throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        ops.matmulMinRows = 1
+        var w = try Self.weights(ctx, out: s.out, inDim: s.inDim, dtype: s.dtype, seed: UInt64(s.out * 3 + s.rows))
+        if let c = s.columns { w = w.columns(c) }
+        var rng = SplitMix(seed: 9)
+        let x = try ctx.floatBuffer((0..<(s.rows * w.shape[1])).map { _ in Float(rng.normal()) })
+        func run(_ large: Bool) throws -> [Float] {
+            ops.linearLargeTileFrom = large ? 1 : .max
+            let y = try ctx.floatBuffer(count: s.rows * s.out)
+            try ctx.run { enc in try ops.linear(enc, x: BufferSlice(x), weight: w, out: BufferSlice(y), rows: s.rows) }
+            return y.floats(count: s.rows * s.out)
+        }
+        let small = try run(false), large = try run(true)
+        #expect(small.contains { $0 != 0 })
+        #expect(large == small, "\(s.testDescription)")
+    }
+
+    /// Matrix-sized chunks of a narrow wide linear run linear_wide, so each
+    /// row matches the decode result exactly; wider ones keep linear_mm.
+    @Test func narrowChunksUseWideKernel() throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        ops.matmulMinRows = 16
+        var rng = SplitMix(seed: 5)
+        let rows = 40
+        for (out, inDim, expectWide) in [(4, 512, true), (8, 512, true), (9, 512, false), (8, 32, false)] {
+            let w = try Self.weights(ctx, out: out, inDim: inDim, dtype: .bf16, seed: UInt64(out))
+            let x = try ctx.floatBuffer((0..<(rows * inDim)).map { _ in Float(rng.normal()) })
+            func run(rows n: Int, start: Int = 0) throws -> [Float] {
+                let y = try ctx.floatBuffer(count: n * out)
+                try ctx.run { enc in
+                    try ops.linear(enc, x: BufferSlice(x, offset: start * inDim * 4), weight: w, out: BufferSlice(y), rows: n)
+                }
+                return y.floats(count: n * out)
+            }
+            let chunk = try run(rows: rows)
+            var decode: [Float] = []
+            for r in 0..<rows { decode += try run(rows: 1, start: r) }
+            #expect((chunk == decode) == expectWide, "\(out) x \(inDim)")
+            ops.matmulWideMaxOutputs = 0
+            #expect((try run(rows: rows) == chunk) == !expectWide, "\(out) x \(inDim) with the setting off")
+            ops.matmulWideMaxOutputs = 8
+        }
+    }
+
     /// A row's result does not depend on which rows share its tile.
     @Test func rowTilingIsBitExact() throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)

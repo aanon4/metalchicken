@@ -211,6 +211,18 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   routed experts batched by expert (`moe_worklist` + `moe_*_mm`); these
   stage 16-wide k slices with the next slice prefetched into registers
   (tile shapes swept on M1 Pro: register pressure, not reuse, limits them).
+  `linear_mm64` (2026-12-24): 64 x 64 tile, 32 x 32 per simdgroup, same
+  k slices and order (bit-identical, tested) for chunks of at least
+  `performance.linearLargeTileFrom` (64) tiles: 2.3 -> 2.8 TFLOPS on
+  Qwen4's large shapes (MPS fp32: 3.3-3.9); fewer tiles underfill the GPU.
+  Its loops need `clang loop unroll(full)`: without it 0.25 TFLOPS
+  (forcing it in linear_mm and the expert tiles changed nothing).
+  32-wide k slices: 2.5. Narrow linears in matrix-sized chunks (at most
+  `numerics.matmulWideMaxOutputs` (8) outputs, wide by linearWideRatio:
+  Qwen4's hyper inject, shared-expert gate) run `linear_wide`, as in
+  decode (4 x 8192, 512 rows: 0.47 -> 0.12 ms). Qwen4 prefill GPU per
+  chunk: DeltaNet 586 -> 508 ms, hyper reads 231 -> 191, attention 166 ->
+  144; Moonlight ~ -60 ms.
   Fused kernels (`Ops.fusedDecode`, default on; bit-identical to the
   dispatches they replace, tested): `add_rms_norm` (residual add + next
   norm), `linear_swiglu_fast` (decode gate + up + SwiGLU), `mla_prepare`
