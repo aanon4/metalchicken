@@ -80,6 +80,7 @@ extension Session {
     func buildMTPWork(tokens n: Int, hidden: BufferSlice, slot: Int, start: Int, headRows: Int? = nil,
                       vocabulary: Int? = nil) throws -> Segment {
         let rows = headRows ?? n, first = n - rows
+        try ensureLogitRows(rows)
         let v = model.arch.vocabSize, k = min(vocabulary ?? v, v)
         precondition(k >= 1, "empty draft vocabulary")
         let headWeight = k == v ? model.head : model.head.rows(0..<k)

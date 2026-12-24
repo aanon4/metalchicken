@@ -163,7 +163,11 @@ public final class Model: @unchecked Sendable {
         }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
     }
 
-    public func makeSession(maxContext: Int, maxChunk: Int = 512, requestID: Int = 0, maxWindow: Int = 3,
+    /// Chunks of at most `maxChunk` tokens (capped at the context; at least
+    /// 2 for speculative steps). 1024 (2026-12-24, M1 Pro prefill of 2048
+    /// tokens): Moonlight 274 -> 290 tok/s and Qwen4 256 -> 264 vs 512; 2048
+    /// adds 2-3% more for +0.5-0.8 GB of scratch.
+    public func makeSession(maxContext: Int, maxChunk: Int = 1024, requestID: Int = 0, maxWindow: Int = 3,
                             collective: Collective = LocalCollective()) throws -> Session {
         try Session(model: self, maxContext: maxContext, maxChunk: maxChunk, requestID: requestID,
                     collective: collective, maxWindow: maxWindow)
@@ -223,7 +227,21 @@ public final class Session: @unchecked Sendable {
     var stateFromOverride: Int? = nil
     let mlpScratch: SwiGLUScratch?
     let moeScratch: MoEScratch?
-    let x, normed, attnOut, ffnOut, logits: MTLBuffer
+    let x, normed, attnOut, ffnOut: MTLBuffer
+    /// Logits rows ([rows, vocab]): a few to start with (decode, speculative
+    /// steps, a chunk's last row), grown when a step asks for more (logits
+    /// for every row of a chunk). Sized for whole chunks it was most of a
+    /// session's memory (Qwen4: 485 MB at 512-token chunks).
+    private(set) var logits: MTLBuffer
+    static let initialLogitRows = 4
+
+    /// Makes room for `rows` logits rows. The buffer is replaced, so only
+    /// between steps whose logits have been read (steps in flight keep the
+    /// old one alive, as Metal retains it).
+    func ensureLogitRows(_ rows: Int) throws {
+        let v = model.arch.vocabSize
+        if logits.length < rows * v * 4 { logits = try model.context.floatBuffer(count: rows * v) }
+    }
     /// Per-step input slots: `slotCount` x maxChunk Int32 ids and positions.
     let ids, positions: MTLBuffer
     let slotCount: Int
@@ -232,6 +250,7 @@ public final class Session: @unchecked Sendable {
 
     init(model: Model, maxContext: Int, maxChunk: Int, requestID: Int, collective: Collective,
          maxWindow: Int = 3) throws {
+        let maxChunk = max(2, min(maxChunk, maxContext))
         commandBufferTokenLayers = model.context.tuning.performance.commandBufferTokenLayers
         precondition(collective.rank == model.plan.rank && collective.worldSize == model.plan.worldSize,
                      "collective \(collective.rank)/\(collective.worldSize) does not match plan \(model.plan)")
@@ -267,7 +286,7 @@ public final class Session: @unchecked Sendable {
         normed = try ctx.floatBuffer(count: maxChunk * h)
         attnOut = try ctx.floatBuffer(count: maxChunk * h)
         ffnOut = try ctx.floatBuffer(count: maxChunk * h)
-        logits = try ctx.floatBuffer(count: maxChunk * a.vocabSize)
+        logits = try ctx.floatBuffer(count: min(maxChunk, Self.initialLogitRows) * a.vocabSize)
         // A step in flight reads slot k and its sampler writes slot k+1; with up
         // to maxWindow in flight the CPU must be able to fill one more.
         slotCount = maxWindow + 2
@@ -474,6 +493,7 @@ public final class Session: @unchecked Sendable {
     func encodeStep(tokens n: Int, slot: Int, headRows: Int, sample: SampleTarget?,
                     mid: Int? = nil, extra: [Work] = []) throws -> InFlight {
         precondition(sample == nil || headRows > 0, "sampling needs logits")
+        try ensureLogitRows(headRows)
         var segments = buildSegments(tokens: n, slot: slot, startPosition: position, headRows: headRows,
                                      sample: sample, mid: mid)
         segments[segments.count - 1].work += extra

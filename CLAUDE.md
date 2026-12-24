@@ -405,7 +405,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   512-token chunk is 6 buffers. Bit-identical for every split (tested,
   with the event wait mutation caught). Qwen4 prefill of 2048 tokens
   (median of 3): chunks of 512 256 tok/s unsplit / 240 split (runs
-  overlap), 1024 264, 2048 270 (no watchdog). Default maxChunk stays 512.
+  overlap), 1024 264, 2048 270 (no watchdog). Moonlight: 274 / 290 /
+  299. Default maxChunk is 1024 (capped at maxContext). The logits buffer
+  starts at 4 rows and grows when a step asks for more
+  (`Session.ensureLogitRows`): sized for whole chunks it was most of a
+  session (Qwen4, context 4096: 512-token chunks 1529 -> 1048 MB, 1024
+  2413 -> 1447, 2048 4181 -> 2245; Moonlight 1024: 694 MB).
   `KernelTuningTests.m1ProBuiltInsArePinned` compares the M1 Pro
   built-ins with `Fixtures/tuning/apple-m1-pro.json`: tuning for another
   chip adds an entry in `builtIn(for:)` rather than changing them.
