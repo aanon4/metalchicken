@@ -40,4 +40,23 @@ import Testing
         let out = try s.generateGreedy(prompt: g.prompt_ids, maxNewTokens: g.generated.count, stopAtEOS: false)
         #expect(out == g.generated)
     }
+
+    /// The MTP head has no transformers reference (it ignores mtp.*): its
+    /// wiring is checked by how often its draft for token t + 2 equals the
+    /// main model's greedy prediction, teacher-forced on the model's own
+    /// greedy text. Measured 2026-12-24 (M1 Pro): 72.6% on this prose prompt,
+    /// 78.6% over three prompts (code 90.5%); a wrong wiring gives ~0 (an
+    /// ungrouped hidden norm: 68.4% here).
+    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs fetch_models.sh qwen4 + qwen4_reference.py"))
+    func mtpDraftsAgree() throws {
+        let model = try Self.load()
+        #expect(model.mtp != nil)
+        let prompt = try loadTokenizer(directory: TestPaths.qwen4Int4).encode("The history of the printing press begins")
+        let gen = try model.makeSession(maxContext: 160, maxChunk: 160)
+            .generateGreedy(prompt: prompt, maxNewTokens: 96, stopAtEOS: false)
+        let (main, draft) = try model.makeSession(maxContext: 160, maxChunk: 160).mtpAcceptance(prompt + gen)
+        let range = (prompt.count - 1)..<main.count
+        let rate = Double(range.filter { main[$0] == draft[$0] }.count) / Double(range.count)
+        #expect(rate >= 0.7, "MTP draft agreement \(rate)")
+    }
 }

@@ -53,6 +53,8 @@ public final class Model: @unchecked Sendable {
     public let finalNorm: GPUTensor!
     /// Hyper-connection models: the stream mix before the head.
     public let finalMixer: HyperWeights?
+    /// Multi-token prediction head (hyper-connection models that have one).
+    public let mtp: MTPHead?
     public let ngram: NGram?
     public let head: GPUTensor
     let attention: MLAAttention!
@@ -113,6 +115,7 @@ public final class Model: @unchecked Sendable {
             }
             finalMixer = try HyperWeights(weights: w, prefix: "\(root)hyper_connection_mixer", hidden: h, streams: streams,
                                           rank: rank, inject: false)
+            mtp = try MTPHead.load(weights: w, arch: arch, plan: plan)
             if let g = arch.ngram {
                 let p = "\(root)layers.\(g.layer).ple"
                 ngram = NGram(spec: g, weights: try NGramWeights(weights: w, prefix: p, spec: g, hidden: h, streams: streams),
@@ -129,6 +132,7 @@ public final class Model: @unchecked Sendable {
         }
         self.mla = mla
         finalMixer = nil
+        mtp = nil
         ngram = nil
         invFreq = nil
         embedding = try w.tensor("model.embed_tokens.weight", shape: [arch.vocabSize, h])

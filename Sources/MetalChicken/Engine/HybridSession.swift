@@ -12,6 +12,7 @@ final class HybridResources: @unchecked Sendable {
     let delta: DeltaNetScratch?
     let attn: IndexedAttentionScratch?
     let ngram: NGramScratch?
+    let mtp: MTPResources?
     let deltaStates: [Int: DeltaNetState]
     let attnCaches: [Int: IndexedAttentionCache]
     /// N-gram convolution history, one per slot.
@@ -56,6 +57,7 @@ final class HybridResources: @unchecked Sendable {
             ngram = nil
             ngramConv = []
         }
+        mtp = try m.mtp.map { try MTPResources(model: m, head: $0, maxContext: maxContext, maxChunk: t) }
         history = .allocate(capacity: max(maxContext, 1))
         history.initialize(repeating: 0, count: max(maxContext, 1))
         for s in 0..<slots { clear(slot: s) }
