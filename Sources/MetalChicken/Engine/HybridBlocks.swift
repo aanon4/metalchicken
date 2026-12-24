@@ -25,6 +25,10 @@ extension Ops {
     struct ScoreParams { var tokens, heads, dim, ratio, groups, startPos: UInt32; var scale: Float }
     struct SelectParams { var tokens, groups, budgetGroups, startPos, ratio: UInt32 }
     struct QSAParams { var tokens, heads, kvHeads, headDim, startPos, ratio, hasIndexer, groups: UInt32; var scale: Float }
+    struct QSASplitParams {
+        var tokens, heads, kvHeads, headDim, startPos, ratio, hasIndexer, groups, maxBlocks: UInt32
+        var scale: Float
+    }
     struct RopeParams {
         var rows, heads, dim, inStride, inHeadStride, outStride, outHeadStride, interleaved: UInt32
         var attnFactor: Float
@@ -344,7 +348,39 @@ final class IndexedAttentionScratch: @unchecked Sendable {
     let indexQRaw, indexQ, scores: MTLBuffer?
     let selected: MTLBuffer?
     let maxGroups: Int
-    init(context c: MetalContext, spec a: IndexedAttentionSpec, maxTokens t: Int, maxPositions: Int) throws {
+    /// `.fast`: split-key attention (`qsa_attention_split` + merge) where
+    /// the shapes allow; `.reference`: `qsa_attention`. From the context's
+    /// `numerics.attentionKernels`; tests override it.
+    var kernels: KernelFamily
+    /// Split-key partials for `splitTokens` tokens at a time: per (token,
+    /// head, block) the unnormalised output [headDim] and (m, l).
+    let partO, partML: MTLBuffer?
+    let maxBlocks: Int
+    let splitTokens: Int
+    /// Simdgroups per split threadgroup, at most (tests; default: one per query head of a KV head).
+    var splitSimdgroups: Int?
+    /// Keys per split block (= kQSASplitKeys in hybrid/qsa_split.metal).
+    static let splitKeys = 64
+    /// Budget for the split-key partials.
+    static let splitBudgetBytes = 64 << 20
+
+    /// Whether the split-key kernels take this shape (their fixed-size arrays).
+    static func splitSupported(_ a: IndexedAttentionSpec) -> Bool {
+        a.numKVHeads > 0 && a.numHeads % a.numKVHeads == 0 && a.numHeads / a.numKVHeads <= 32 && a.headDim <= 512
+    }
+
+    init(context c: MetalContext, spec a: IndexedAttentionSpec, maxTokens t: Int, maxPositions: Int,
+         splitTokens group: Int? = nil) throws {
+        kernels = c.tuning.numerics.attentionKernels
+        if Self.splitSupported(a) {
+            maxBlocks = (maxPositions + Self.splitKeys - 1) / Self.splitKeys
+            let perToken = a.numHeads * maxBlocks * (a.headDim + 2) * 4
+            splitTokens = max(1, min(t, group ?? Self.splitBudgetBytes / perToken))
+            partO = try c.floatBuffer(count: splitTokens * a.numHeads * maxBlocks * a.headDim)
+            partML = try c.floatBuffer(count: splitTokens * a.numHeads * maxBlocks * 2)
+        } else {
+            maxBlocks = 0; splitTokens = 0; partO = nil; partML = nil
+        }
         qg = try c.floatBuffer(count: t * a.numHeads * a.headDim * 2)
         q = try c.floatBuffer(count: t * a.numHeads * a.headDim)
         out = try c.floatBuffer(count: t * a.numHeads * a.headDim)
@@ -427,19 +463,72 @@ extension Ops {
                 grid(enc, psel, groups, n)
             }
         }
-        let pa = try hybridPipeline("qsa_attention")
-        enc.setComputePipelineState(pa)
-        bind(enc, BufferSlice(s.q), 0); bind(enc, BufferSlice(c.keys), 1); bind(enc, BufferSlice(c.values), 2)
-        bind(enc, BufferSlice(s.selected ?? s.q), 3); bind(enc, BufferSlice(s.out), 4)
-        set(enc, QSAParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
-                           startPos: UInt32(start), ratio: UInt32(ratio), hasIndexer: hasIndexer && groups > 0 ? 1 : 0,
-                           groups: UInt32(max(groups, 1)), scale: a.softmaxScale), index: 5)
-        simdgroups(enc, heads, n)
+        try qsaAttention(enc, q: BufferSlice(s.q), keys: c.keys, values: c.values, selected: s.selected, out: s.out,
+                         tokens: n, start: start, spec: a, ratio: ratio, groups: hasIndexer ? groups : 0, scratch: s)
         if a.outputGate {
             try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg, offset: hd * 4), rows: n * heads, cols: hd,
                            xStride: hd, gateStride: 2 * hd)
         }
         try linear(enc, x: BufferSlice(s.out), weight: w.o, out: out, rows: n)
+    }
+
+    /// Attention of `tokens` queries (`q`: [tokens, heads, headDim], roped)
+    /// from position `start` over the cached keys and values (rows
+    /// [kvHeads * headDim] by position): every earlier position, or with
+    /// `selected` ([tokens, groups] flags) only the selected complete
+    /// indexer groups and the unfinished one. Writes `out` [tokens, heads,
+    /// headDim]. Split-key or reference kernels by `scratch.kernels`.
+    func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
+                      selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: IndexedAttentionSpec,
+                      ratio: Int, groups: Int, scratch s: IndexedAttentionScratch) throws {
+        let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
+        let useIndexer: UInt32 = selected != nil && groups > 0 ? 1 : 0
+        let fast: Bool = switch s.kernels {
+        case .reference: false
+        case .fast: IndexedAttentionScratch.splitSupported(a)
+        }
+        if fast, let partO = s.partO, let partML = s.partML {
+            // Split-key: blocks of keys in parallel per KV head (all its query
+            // heads at once), then a fixed-order merge; tokens in passes so the
+            // partials fit their scratch.
+            precondition(start + n <= s.maxBlocks * IndexedAttentionScratch.splitKeys, "attention scratch too small")
+            let ps = try hybridPipeline("qsa_attention_split")
+            let pm = try hybridPipeline("qsa_attention_merge")
+            var t0 = 0
+            while t0 < n {
+                let g = min(s.splitTokens, n - t0)
+                let blocks = (start + t0 + g - 1) / IndexedAttentionScratch.splitKeys + 1
+                let params = QSASplitParams(tokens: UInt32(g), heads: UInt32(heads), kvHeads: UInt32(kvh),
+                                            headDim: UInt32(hd), startPos: UInt32(start + t0), ratio: UInt32(ratio),
+                                            hasIndexer: useIndexer, groups: UInt32(max(groups, 1)),
+                                            maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale)
+                enc.setComputePipelineState(ps)
+                bind(enc, q.advanced(byBytes: t0 * heads * hd * 4), 0)
+                bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(values), 2)
+                bind(enc, selected.map { BufferSlice($0, offset: t0 * max(groups, 1)) } ?? q, 3)
+                bind(enc, BufferSlice(partO), 4); bind(enc, BufferSlice(partML), 5)
+                set(enc, params, index: 6)
+                let threads = min(32 * min(heads / kvh, s.splitSimdgroups ?? .max), ps.maxTotalThreadsPerThreadgroup / 32 * 32)
+                enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: g),
+                                         threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+                enc.setComputePipelineState(pm)
+                bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1)
+                bind(enc, BufferSlice(out, offset: t0 * heads * hd * 4), 2)
+                set(enc, params, index: 3)
+                enc.dispatchThreadgroups(MTLSize(width: heads, height: g, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                t0 += g
+            }
+        } else {
+            let pa = try hybridPipeline("qsa_attention")
+            enc.setComputePipelineState(pa)
+            bind(enc, q, 0); bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(values), 2)
+            bind(enc, selected.map { BufferSlice($0) } ?? q, 3); bind(enc, BufferSlice(out), 4)
+            set(enc, QSAParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
+                               startPos: UInt32(start), ratio: UInt32(ratio), hasIndexer: useIndexer,
+                               groups: UInt32(max(groups, 1)), scale: a.softmaxScale), index: 5)
+            simdgroups(enc, heads, n)
+        }
     }
 }
 

@@ -30,7 +30,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var linearKernels: KernelFamily = .fast
         /// Rows from which `linear` uses the tiled matrix kernel (`linear_mm`).
         public var matmulMinRows = 16
-        /// MLA attention: `MLAAttention`.
+        /// Attention: `MLAAttention`, and indexed attention (`Ops.indexedAttention`).
         public var attentionKernels: KernelFamily = .fast
         /// Routed experts: `MoEFFN`.
         public var expertKernels: KernelFamily = .fast

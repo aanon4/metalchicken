@@ -281,7 +281,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (MoE 8.9, DeltaNet 18.5, hyper reads 8.1, attention 6.6, head 5.6);
   ~5.1 GB of weights read per token (floor ~30-35 ms). Prefill 109 tok/s: reference DeltaNet and
   attention kernels are sequential over tokens (62 / 43 ms per layer for
-  512 tokens).
+  512 tokens). Indexed attention has a split-key fast path
+  (`hybrid/qsa_split`, `numerics.attentionKernels`; `Ops.qsaAttention`):
+  64-key blocks at absolute positions, one threadgroup per (KV head,
+  block, token) computing all its query heads, fixed-order merge,
+  partials capped at 64 MB; bit-identical for any chunking, pass size or
+  threadgroup size (tested). Decode attention at context 1024: 74 -> 8.8
+  ms (13.5 at 4000); 600-token generate 13.9 -> 16.8 tok/s, same text.
+  Prefill attention is still ~39 ms per layer (no reuse across tokens:
+  needs a matrix kernel over query tiles).
 - Hybrid state: DeltaNet recurrent + conv state and the n-gram conv state
   live in `maxWindow + 1` slots; chunk k reads slot k and writes k + 1
   (`Session.stateIndex`), so decode steps queued past a stop are dropped
