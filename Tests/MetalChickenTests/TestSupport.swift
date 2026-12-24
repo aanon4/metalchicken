@@ -36,6 +36,13 @@ enum TestPaths {
     static var hasMoonlightInt4: Bool {
         FileManager.default.fileExists(atPath: moonlightInt4.appendingPathComponent("model.safetensors.index.json").path)
     }
+    /// Qwen4-35B-A3B converted (tools/fetch_models.sh qwen4).
+    static var qwen4Int4: URL { models.appendingPathComponent("qwen4-35b-a3b/int4") }
+    /// tools/reference/qwen4_reference.py output.
+    static var qwen4Reference: URL { models.appendingPathComponent("qwen4-35b-a3b/reference") }
+    static var hasQwen4Int4: Bool {
+        FileManager.default.fileExists(atPath: qwen4Int4.appendingPathComponent("model.safetensors.index.json").path)
+    }
 }
 
 /// A reference run produced by tools/reference/make_fixtures.py.

@@ -100,6 +100,13 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   loaded one at a time (BF16 -> fp32, int4 experts dequantised exactly).
   `MoonlightTests` (opt-in, METALCHICKEN_SLOW_TESTS=1, use -c release) check
   last-token logits (max abs err 2.5e-4) and 16 greedy tokens.
+- `.venv/bin/python -I tools/reference/qwen4_reference.py` does the same for
+  Qwen4-35B-A3B from the converted `Models/qwen4-35b-a3b/int4` (~35 min,
+  ~20 GB peak RSS): experts dequantised from int4, and the n-gram table
+  replaced by a module that reads only the looked-up rows from the int8
+  shards (transformers still computes the hashes); deterministic indexer.
+  `Qwen4ModelTests` (opt-in, as above) check last-token logits (measured
+  max abs err 2.9e-5) and 16 greedy tokens.
 - `.venv/` (git-ignored, Homebrew python3.14) holds torch + transformers 5.x
   from `tools/reference/requirements.txt`.
 - `.venv/bin/python tools/reference/make_fixtures.py` regenerates

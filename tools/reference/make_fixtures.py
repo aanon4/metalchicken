@@ -745,6 +745,26 @@ def tiktoken_tokenizer(name, num_reserved=256):
     print(f"wrote {out_dir} ({len(cases)} + {len(long_cases)} cases)")
 
 
+def qwen4_encoding(path, name="qwen4-35b-a3b"):
+    """tiktoken.Encoding as Qwen4Tokenizer builds it from a directory holding
+    tiktoken.model, tokenizer_config.json and config.json.
+    Returns (encoding, tokenizer config, base vocabulary size, specials, vocab size)."""
+    import tiktoken
+    from tiktoken.load import load_tiktoken_bpe
+
+    cfg = json.loads((path / "tokenizer_config.json").read_text())
+    if cfg["pretokenize_regex"] != QWEN4_PATTERN:
+        sys.exit("tokenizer_config.json pretokenize_regex differs from tokenization_qwen4.py")
+    vocab = json.loads((path / "config.json").read_text())["text_config"]["vocab_size"]
+    names = {int(k): v["content"] for k, v in cfg["added_tokens_decoder"].items()}
+    ranks = load_tiktoken_bpe(str(path / "tiktoken.model"))
+    n = len(ranks)
+    special = {names.get(i, f"<|reserved_token_{i}|>"): i for i in range(n, vocab)}
+    enc = tiktoken.Encoding(name=name, pat_str=QWEN4_PATTERN, mergeable_ranks=ranks, special_tokens=special)
+    assert enc.n_vocab == vocab == 248320
+    return enc, cfg, n, special, vocab
+
+
 def qwen4_tokenizer(name="qwen4-35b-a3b"):
     """As Qwen4Tokenizer builds it: tiktoken.Encoding over the rank file with
     its pattern; IDs from the base size up to the config vocab size are
@@ -756,16 +776,7 @@ def qwen4_tokenizer(name="qwen4-35b-a3b"):
     path = MODELS / f"{name}-tokenizer"
     if not (path / "tiktoken.model").exists():
         sys.exit(f"missing {path}: run tools/fetch_models.sh tokenizers")
-    cfg = json.loads((path / "tokenizer_config.json").read_text())
-    if cfg["pretokenize_regex"] != QWEN4_PATTERN:
-        sys.exit("tokenizer_config.json pretokenize_regex differs from tokenization_qwen4.py")
-    vocab = json.loads((path / "config.json").read_text())["text_config"]["vocab_size"]
-    names = {int(k): v["content"] for k, v in cfg["added_tokens_decoder"].items()}
-    ranks = load_tiktoken_bpe(str(path / "tiktoken.model"))
-    n = len(ranks)
-    special = {names.get(i, f"<|reserved_token_{i}|>"): i for i in range(n, vocab)}
-    enc = tiktoken.Encoding(name=name, pat_str=QWEN4_PATTERN, mergeable_ranks=ranks, special_tokens=special)
-    assert enc.n_vocab == vocab == 248320
+    enc, cfg, n, special, vocab = qwen4_encoding(path, name)
 
     def encode(text):
         return enc.encode(text, allowed_special="all")
