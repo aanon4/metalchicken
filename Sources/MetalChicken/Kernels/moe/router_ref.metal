@@ -2,19 +2,6 @@
 
 // ---- router selection -------------------------------------------------------
 
-struct RouterParams {
-    uint tokens;
-    uint experts;
-    uint topK;
-    uint groups;
-    uint topKGroups;
-    uint hasBias;
-    uint normalize;
-    float scaling;
-    uint softmax;    // 1: softmax over all experts (Qwen), 0: sigmoid (DeepSeek)
-};
-
-
 // One thread per token. Sigmoid scores; selection uses score + bias; groups
 // are ranked by the sum of their top-2 biased scores (transformers'
 // DeepseekV3TopkRouter); weights use the unbiased scores.

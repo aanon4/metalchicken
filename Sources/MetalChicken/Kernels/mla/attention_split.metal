@@ -1,5 +1,4 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "../include/common.h"
 
 // Decode-oriented MLA attention; mla/attention_ref.metal stays the reference.
 // Same buffers, parameters and output layout as the reference kernels.

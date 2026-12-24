@@ -1,4 +1,5 @@
 #include "../include/core.h"
+#include "../include/select.h"
 
 // ---- greedy sampler -----------------------------------------------------------
 
@@ -8,13 +9,6 @@ struct ArgmaxParams {
 };
 
 constant uint kMaxSimdgroups = 32;
-
-// Better candidate: larger value, or equal value at a lower index. NaN never wins.
-static inline bool better(float v, uint i, float bv, uint bi) {
-    if (isnan(v)) return false;
-    if (isnan(bv)) return true;
-    return v > bv || (v == bv && i < bi);
-}
 
 // Deterministic argmax over one logits row (lowest index wins ties). Writes
 // the token to nextId[0] (the next step's input) and generated[outIndex].
@@ -34,13 +28,13 @@ kernel void argmax_sample(device const float *logits   [[buffer(0)]],
     uint bi = 0xffffffffu;
     for (uint i = tid; i < p.vocab; i += nthreads) {
         float v = logits[i];
-        if (better(v, i, bv, bi)) { bv = v; bi = i; }
+        if (better_skip_nan(v, i, bv, bi)) { bv = v; bi = i; }
     }
     // Reduce within the simdgroup, then across simdgroups, in fixed order.
     for (ushort off = 16; off > 0; off >>= 1) {
         float ov = simd_shuffle_down(bv, off);
         uint oi = simd_shuffle_down(bi, off);
-        if (lane + off < 32 && better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        if (lane + off < 32 && better_skip_nan(ov, oi, bv, bi)) { bv = ov; bi = oi; }
     }
     threadgroup float tv[kMaxSimdgroups];
     threadgroup uint ti[kMaxSimdgroups];
@@ -50,7 +44,7 @@ kernel void argmax_sample(device const float *logits   [[buffer(0)]],
         float v = tv[0];
         uint idx = ti[0];
         for (uint s = 1; s < nsg; ++s)
-            if (better(tv[s], ti[s], v, idx)) { v = tv[s]; idx = ti[s]; }
+            if (better_skip_nan(tv[s], ti[s], v, idx)) { v = tv[s]; idx = ti[s]; }
         int tok = (idx == 0xffffffffu) ? 0 : int(idx);   // all NaN: token 0
         nextId[0] = tok;
         generated[p.outIndex] = tok;

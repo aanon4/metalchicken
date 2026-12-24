@@ -1,5 +1,6 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "../include/load.h"
+#include "../include/moe.h"
+#include "../include/select.h"
 
 // ---- router selection ---------------------------------------------------------
 //
@@ -8,36 +9,8 @@ using namespace metal;
 // chosen experts and weights are bit-identical to the reference.
 // Host limits: experts <= kRouterMaxExperts, groups <= 64, topK <= 16.
 
-struct RouterParams {
-    uint tokens;
-    uint experts;
-    uint topK;
-    uint groups;
-    uint topKGroups;
-    uint hasBias;
-    uint normalize;
-    float scaling;
-    uint softmax;    // 1: softmax over all experts (Qwen), 0: sigmoid (DeepSeek)
-};
-
 constant uint kRouterMaxExperts = 1024;
 constant uint kRouterMaxTopK = 16;
-
-static inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
-
-struct BiasF32 {
-    typedef float storage;
-    static float load(device const float *p, uint i) { return p[i]; }
-};
-struct BiasBF16 {
-    typedef ushort storage;
-    static float load(device const ushort *p, uint i) { return as_type<float>(uint(p[i]) << 16); }
-};
-
-// Better candidate: larger score, or equal score at a lower index.
-static inline bool router_better(float v, uint i, float bv, uint bi) {
-    return v > bv || (v == bv && i < bi);
-}
 
 template <typename L>
 kernel void router_select_fast(device const float *logits              [[buffer(0)]],
@@ -113,12 +86,12 @@ kernel void router_select_fast(device const float *logits              [[buffer(
             if (!(groupMask & (1ul << (e / perGroup)))) continue;
             if (taken & (1u << (e / 32))) continue;
             float c = choice[e];
-            if (bi == 0xffffffffu || router_better(c, e, bv, bi)) { bv = c; bi = e; }
+            if (bi == 0xffffffffu || better(c, e, bv, bi)) { bv = c; bi = e; }
         }
         for (ushort off = 16; off > 0; off >>= 1) {
             float ov = simd_shuffle_xor(bv, off);
             uint oi = simd_shuffle_xor(bi, off);
-            if (oi != 0xffffffffu && (bi == 0xffffffffu || router_better(ov, oi, bv, bi))) { bv = ov; bi = oi; }
+            if (oi != 0xffffffffu && (bi == 0xffffffffu || better(ov, oi, bv, bi))) { bv = ov; bi = oi; }
         }
         chosen[k] = bi;
         if (lane == bi % 32) taken |= 1u << (bi / 32);
@@ -150,7 +123,7 @@ kernel void router_select_fast(device const float *logits              [[buffer(
     }
 }
 
-template [[host_name("router_select_fast_f32")]] kernel void router_select_fast<BiasF32>(
+template [[host_name("router_select_fast_f32")]] kernel void router_select_fast<LoadF32>(
     device const float *, device const float *, device int *, device float *, constant RouterParams &, uint, uint);
-template [[host_name("router_select_fast_bf16")]] kernel void router_select_fast<BiasBF16>(
+template [[host_name("router_select_fast_bf16")]] kernel void router_select_fast<LoadBF16>(
     device const float *, device const ushort *, device int *, device float *, constant RouterParams &, uint, uint);

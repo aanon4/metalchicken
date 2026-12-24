@@ -1,0 +1,29 @@
+#include "common.h"
+
+// Element loaders, the template parameter of kernels over weight formats:
+// load(p, i) is element i (row-major index) of a tensor stored as `p`, as
+// float32. The scaled overload load(p, s, i, group) takes per-group scales
+// `s` (one per `group` elements), so the routed-expert reference kernels
+// take every expert format; float formats ignore the scales.
+struct LoadF32 {
+    typedef float storage;
+    static float load(device const float *p, uint i) { return p[i]; }
+    static float load(device const float *p, device const ushort *, uint i, uint) { return p[i]; }
+};
+struct LoadBF16 {
+    typedef ushort storage;
+    static float load(device const ushort *p, uint i) { return bf16(p[i]); }
+    static float load(device const ushort *p, device const ushort *, uint i, uint) { return load(p, i); }
+};
+// Packed int4 (compressed-tensors pack-quantized): 8 values per 32-bit word,
+// value k at bits 4k, stored q+8; one BF16 scale per `group` inputs. With
+// in % 8 == 0 and in % group == 0 the flat index addresses both directly.
+// w = q * scale is exact in fp32 (bf16 mantissa x 4-bit integer). The
+// straightforward decode, for the reference kernels; load8.h has the fast one.
+struct LoadInt4 {
+    typedef uint storage;
+    static float load(device const uint *p, device const ushort *s, uint i, uint group) {
+        int q = int((p[i >> 3] >> ((i & 7u) * 4u)) & 0xFu) - 8;
+        return float(q) * bf16(s[i / group]);
+    }
+};

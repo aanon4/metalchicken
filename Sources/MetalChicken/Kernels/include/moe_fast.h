@@ -1,5 +1,5 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "load8.h"
+#include "moe.h"
 
 // Decode-oriented routed-expert kernels (one simdgroup per output row).
 // Same buffers and results layout as moe/experts_ref.metal's moe_gate_up / moe_down,
@@ -15,26 +15,6 @@ using namespace metal;
 // Requirements (checked on the host): row lengths are multiples of 8; for
 // int4, the scale group is a power of two >= 8 (a word never spans groups;
 // the scale index is a shift).
-
-struct ExpertParams {
-    uint tokens;
-    uint topK;
-    uint hidden;
-    uint inter;
-    uint group;
-};
-
-template <typename T>
-struct ExpertPtrs {
-    device const T *gate;
-    device const ushort *gateScale;
-    device const T *up;
-    device const ushort *upScale;
-    device const T *down;
-    device const ushort *downScale;
-};
-
-static inline float bf16(ushort v) { return as_type<float>(uint(v) << 16); }
 
 // dot8(p, s, e, x, groupShift): sum over j < 8 of w[e + j] * x[j], where e is
 // a multiple of 8 (row-major element index into the matrix); int4 scale
@@ -61,13 +41,6 @@ struct Dot8BF16 {
         return a;
     }
 };
-// Value j (0..7) of a packed int4 word (stored q + 8) as the float q - 8,
-// built from bits: 0x4B000000 | n is 2^23 + n exactly, so subtracting
-// 2^23 + 8 gives n - 8 exactly (cheaper than an int-to-float conversion;
-// measured +21% for the decode kernels on M1 Pro).
-static inline float int4_value(uint w, uint j) {
-    return as_type<float>(0x4B000000u | ((w >> (4 * j)) & 0xFu)) - 8388616.0f;
-}
 
 struct Dot8Int4 {
     typedef uint storage;

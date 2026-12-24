@@ -1,5 +1,5 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "../include/load.h"
+#include "../include/mla.h"
 
 // Reference (straightforward) absorbed-MLA attention.
 //
@@ -8,15 +8,6 @@ using namespace metal;
 // (W_UK), attention runs over latent rows, and the result is expanded with
 // the value half (W_UV). kv_b_proj weight is [heads * (nope + v), kvLora]:
 // rows h*(nope+v) + [0, nope) are W_UK for head h, the next v rows are W_UV.
-
-struct LoadF32 {
-    typedef float storage;
-    static float load(device const float *p, uint i) { return p[i]; }
-};
-struct LoadBF16 {
-    typedef ushort storage;
-    static float load(device const ushort *p, uint i) { return as_type<float>(uint(p[i]) << 16); }
-};
 
 // ---- rope -------------------------------------------------------------------
 
@@ -59,15 +50,6 @@ kernel void rope(device const float *in        [[buffer(0)]],
 
 // ---- query absorption -------------------------------------------------------
 
-struct AbsorbQParams {
-    uint tokens;
-    uint heads;
-    uint nope;
-    uint vDim;
-    uint qkHead;   // elements per head in q (nope + rope)
-    uint kvLora;
-};
-
 // qAbs[t, h, c] = sum_n q[t, h, n] * W_UK[h][n, c]. Grid: (kvLora, heads, tokens).
 template <typename L>
 kernel void mla_absorb_q(device const float *q                  [[buffer(0)]],
@@ -104,14 +86,14 @@ struct MLAAttnParams {
     float scale;
 };
 
-constant uint kAttnThreads = 256;
+constant uint kAttnRefThreads = 256;
 
 float tg_reduce_max(float v, threadgroup float *buf, uint lane, uint sg) {
     v = simd_max(v);
     if (lane == 0) buf[sg] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float r = buf[0];
-    for (uint s = 1; s < kAttnThreads / 32; ++s) r = max(r, buf[s]);
+    for (uint s = 1; s < kAttnRefThreads / 32; ++s) r = max(r, buf[s]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return r;
 }
@@ -121,7 +103,7 @@ float tg_reduce_sum(float v, threadgroup float *buf, uint lane, uint sg) {
     if (lane == 0) buf[sg] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float r = 0.0f;
-    for (uint s = 0; s < kAttnThreads / 32; ++s) r += buf[s];
+    for (uint s = 0; s < kAttnRefThreads / 32; ++s) r += buf[s];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return r;
 }
@@ -146,10 +128,10 @@ kernel void mla_attention(device const float *qAbs       [[buffer(0)]],
     device const float *qa = qAbs + (t * p.heads + h) * p.kvLora;
     device const float *qr = q + (t * p.heads + h) * p.qkHead + p.nope;
     device float *sc = scores + (t * p.heads + h) * p.maxContext;
-    threadgroup float buf[kAttnThreads / 32];
+    threadgroup float buf[kAttnRefThreads / 32];
 
     float localMax = -INFINITY;
-    for (uint s = tid; s < n; s += kAttnThreads) {
+    for (uint s = tid; s < n; s += kAttnRefThreads) {
         device const float *row = cache + s * p.entryWidth;
         float acc = 0.0f;
         for (uint c = 0; c < p.kvLora; ++c) acc = fma(qa[c], row[c], acc);
@@ -161,7 +143,7 @@ kernel void mla_attention(device const float *qAbs       [[buffer(0)]],
     float m = tg_reduce_max(localMax, buf, lane, sg);
 
     float localSum = 0.0f;
-    for (uint s = tid; s < n; s += kAttnThreads) {
+    for (uint s = tid; s < n; s += kAttnRefThreads) {
         float e = exp(sc[s] - m);
         sc[s] = e;
         localSum += e;
@@ -171,7 +153,7 @@ kernel void mla_attention(device const float *qAbs       [[buffer(0)]],
 
     float inv = 1.0f / total;
     device float *o = outLatent + (t * p.heads + h) * p.kvLora;
-    for (uint c = tid; c < p.kvLora; c += kAttnThreads) {
+    for (uint c = tid; c < p.kvLora; c += kAttnRefThreads) {
         float acc = 0.0f;
         for (uint s = 0; s < n; ++s) acc = fma(sc[s], cache[s * p.entryWidth + c], acc);
         o[c] = acc * inv;

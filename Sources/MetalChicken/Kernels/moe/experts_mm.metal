@@ -76,33 +76,6 @@ kernel void moe_worklist(device const int *indices        [[buffer(0)]],
     }
 }
 
-// load8(p, s, e, groupShift, out): the 8 weights at row-major element e (e % 8 == 0), as floats.
-struct W8F32 {
-    typedef float storage;
-    static void load8(device const float *p, device const ushort *, uint e, uint, thread float *o) {
-        for (uint j = 0; j < 8; ++j) o[j] = p[e + j];
-    }
-};
-struct W8BF16 {
-    typedef ushort storage;
-    static void load8(device const ushort *p, device const ushort *, uint e, uint, thread float *o) {
-        device const uint *u = (device const uint *)(p + e);
-        for (uint j = 0; j < 4; ++j) {
-            uint v = u[j];
-            o[2 * j] = as_type<float>(v << 16);
-            o[2 * j + 1] = as_type<float>(v & 0xffff0000u);
-        }
-    }
-};
-struct W8Int4 {
-    typedef uint storage;
-    static void load8(device const uint *p, device const ushort *s, uint e, uint groupShift, thread float *o) {
-        uint w = p[e >> 3];
-        float sc = bf16(s[e >> groupShift]);
-        for (uint j = 0; j < 8; ++j) o[j] = int4_value(w, j) * sc;
-    }
-};
-
 // Tile: kEMMRows slots x kEMMOuts outputs, k in slices of kEMMK, staged in
 // threadgroup memory as 8-element words (each thread stages up to
 // EMM_PER_THREAD words per slice, the next slice prefetched into registers
@@ -287,6 +260,6 @@ template [[host_name("moe_down_mm_" SUFFIX)]] kernel void moe_down_mm<W>(       
     device const float *, device const ExpertPtrs<T> *, device const int *, device const uint4 *, \
     device float *, constant ExpertParams &, uint2, uint, uint);
 
-INSTANTIATE_MM("f32", W8F32, float)
-INSTANTIATE_MM("bf16", W8BF16, ushort)
-INSTANTIATE_MM("int4", W8Int4, uint)
+INSTANTIATE_MM("f32", Load8F32, float)
+INSTANTIATE_MM("bf16", Load8BF16, ushort)
+INSTANTIATE_MM("int4", Load8Int4, uint)

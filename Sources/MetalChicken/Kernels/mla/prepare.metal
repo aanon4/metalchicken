@@ -1,5 +1,4 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "../include/load.h"
 
 // ---- fused KV/query preparation --------------------------------------------
 //
@@ -22,15 +21,6 @@ struct PrepParams {
     uint interleaved;    // 1: pairs (2i, 2i+1); 0: pairs (i, i + rope/2)
     float attnFactor;
     float eps;
-};
-
-struct NormF32 {
-    typedef float storage;
-    static float load(device const float *p, uint i) { return p[i]; }
-};
-struct NormBF16 {
-    typedef ushort storage;
-    static float load(device const ushort *p, uint i) { return as_type<float>(uint(p[i]) << 16); }
 };
 
 // As mla/attention_ref.metal's rope for one pair.
@@ -87,9 +77,9 @@ kernel void mla_prepare(device const float *kvA                  [[buffer(0)]],
     }
 }
 
-template [[host_name("mla_prepare_f32")]] kernel void mla_prepare<NormF32>(
+template [[host_name("mla_prepare_f32")]] kernel void mla_prepare<LoadF32>(
     device const float *, device const float *, device float *, device float *, device const int *,
     device const float *, constant PrepParams &, uint, uint, uint, uint);
-template [[host_name("mla_prepare_bf16")]] kernel void mla_prepare<NormBF16>(
+template [[host_name("mla_prepare_bf16")]] kernel void mla_prepare<LoadBF16>(
     device const float *, device const ushort *, device float *, device float *, device const int *,
     device const float *, constant PrepParams &, uint, uint, uint, uint);

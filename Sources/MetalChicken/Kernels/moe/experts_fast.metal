@@ -1,6 +1,5 @@
 #include "../include/moe_fast.h"
 
-
 // h[t, k, i] = silu(x[t] . gate_e[i]) * (x[t] . up_e[i]).
 // Threadgroups: (ceil(inter / kRowsPerGroup), topK, tokens) x (32 * kRowsPerGroup).
 template <typename L>

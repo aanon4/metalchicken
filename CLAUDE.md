@@ -24,15 +24,23 @@ read it before making structural decisions.
   compiled at runtime) as resources: `core/` (embedding, norms, linear
   decode / prefill tiles, element-wise, sampling), `mla/`, `moe/` (router
   and experts, `_ref` / `_fast` / `_mm`), `hybrid/` (Qwen4-style reference
-  blocks), `include/` (headers shared within a group), `drafts/` (TensorOps
+  blocks), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
+  softplus; `load.h` element loaders `LoadF32/BF16/Int4` (int4: plain
+  decode, the reference); `load8.h` 8-wide loaders `Load8F32/BF16/Int4`
+  (int4: bit-built values); `select.h` the tie rule `better` and the
+  sampler's `better_skip_nan`; `moe.h` / `mla.h` params shared by
+  reference and fast kernels; per-group `core.h`, `hybrid.h`, `moe_ref.h`,
+  `moe_fast.h`), `drafts/` (TensorOps
   drafts, not compiled), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
   function name (`MetalContext.kernelIndex`, scanned from the sources
   including instantiation macros; KernelIndexTests checks it against the
   compiled libraries and that no name is in two files). Reorganised
-  2026-12-23 from six large files with no change to kernel code (logits
-  byte-identical on every model and kernel setting).
+  2026-12-23 from six large files, then duplicated helpers merged into
+  the shared headers (each helper name is defined once; MoE decode's
+  `Dot8*` are dot products, distinct from `Load8*`), both with logits
+  byte-identical on every model and kernel setting.
 - `Sources/chicken/` — CLI executable
 - `Tests/MetalChickenTests/` — correctness tests against reference outputs
 - Build/test via `swift build`, `swift test`, `xcodebuild`; Xcode is the

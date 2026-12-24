@@ -1,4 +1,5 @@
 #include "../include/core.h"
+#include "../include/load8.h"
 
 // ---- tiled linear (prefill) -----------------------------------------------------
 //
@@ -11,23 +12,6 @@
 
 constant uint kMMRows = 32, kMMOuts = 32, kMMK = 32;
 constant uint kLMK = 16;   // linear_mm's k slice (one staged word per thread)
-
-// load8(p, i, out): 8 consecutive weights from element i (i % 8 == 0) as floats.
-struct MMLoadF32 {
-    typedef float storage;
-    static void load8(device const float *p, uint i, thread float *o) { for (uint j = 0; j < 8; ++j) o[j] = p[i + j]; }
-};
-struct MMLoadBF16 {
-    typedef ushort storage;
-    static void load8(device const ushort *p, uint i, thread float *o) {
-        device const uint *u = (device const uint *)(p + i);   // 4-byte aligned (checked on the host)
-        for (uint j = 0; j < 4; ++j) {
-            uint v = u[j];
-            o[2 * j] = as_type<float>(v << 16);
-            o[2 * j + 1] = as_type<float>(v & 0xffff0000u);
-        }
-    }
-};
 
 // Requires inDim % 8 == 0 and, for BF16, 4-byte aligned rows (as linear_fast).
 // Threadgroups: (ceil(out / kMMOuts), ceil(rows / kMMRows)) x 128.
@@ -160,12 +144,12 @@ kernel void linear_mm_batched(device const float *x                   [[buffer(0
 #define INSTANTIATE_BMM(NAME, L, T, KM)                                                          \
 template [[host_name(NAME)]] kernel void linear_mm_batched<L, KM>(                              \
     device const float *, device const T *, device float *, constant BMMParams &, uint3, uint, uint);
-INSTANTIATE_BMM("linear_mm_batched_f32", MMLoadF32, float, false)
-INSTANTIATE_BMM("linear_mm_batched_bf16", MMLoadBF16, ushort, false)
-INSTANTIATE_BMM("linear_mm_batched_kmajor_f32", MMLoadF32, float, true)
-INSTANTIATE_BMM("linear_mm_batched_kmajor_bf16", MMLoadBF16, ushort, true)
+INSTANTIATE_BMM("linear_mm_batched_f32", Load8F32, float, false)
+INSTANTIATE_BMM("linear_mm_batched_bf16", Load8BF16, ushort, false)
+INSTANTIATE_BMM("linear_mm_batched_kmajor_f32", Load8F32, float, true)
+INSTANTIATE_BMM("linear_mm_batched_kmajor_bf16", Load8BF16, ushort, true)
 
-template [[host_name("linear_mm_f32")]] kernel void linear_mm<MMLoadF32>(
+template [[host_name("linear_mm_f32")]] kernel void linear_mm<Load8F32>(
     device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_mm_bf16")]] kernel void linear_mm<MMLoadBF16>(
+template [[host_name("linear_mm_bf16")]] kernel void linear_mm<Load8BF16>(
     device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);

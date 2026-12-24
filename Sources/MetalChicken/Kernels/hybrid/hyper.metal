@@ -2,7 +2,6 @@
 
 // ---- hyper-connections -------------------------------------------------------------
 
-
 // streams[t, s*h + j] = x[t, j]. Grid: (streams * hidden, tokens).
 kernel void hc_expand(device const float *x     [[buffer(0)]],
                       device float *streams     [[buffer(1)]],
