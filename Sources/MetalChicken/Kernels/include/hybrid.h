@@ -21,3 +21,13 @@ static inline float row_sum(float v, threadgroup float *partial, uint lane, uint
 }
 
 struct HyperParams { uint tokens, hidden, streams; };
+
+// Gated DeltaNet (hybrid/deltanet.metal, hybrid/deltanet_fast.metal).
+struct DeltaParams {
+    uint tokens;
+    uint kHeads;
+    uint vHeads;
+    uint kDim;       // per head
+    uint vDim;       // per head
+    uint convDim;    // row width of the conv output: q | k | v
+};

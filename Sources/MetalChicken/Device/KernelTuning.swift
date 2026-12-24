@@ -32,6 +32,8 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var matmulMinRows = 16
         /// Attention: `MLAAttention`, and indexed attention (`Ops.indexedAttention`).
         public var attentionKernels: KernelFamily = .fast
+        /// Gated DeltaNet recurrence: `Ops.deltaNet`.
+        public var deltaNetKernels: KernelFamily = .fast
         /// Routed experts: `MoEFFN`.
         public var expertKernels: KernelFamily = .fast
         /// Tokens from which routed experts run batched by expert.

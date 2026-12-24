@@ -19,6 +19,10 @@ public final class Ops: @unchecked Sendable {
     /// apply; `false` runs the separate dispatches they replace (tests
     /// compare the two: results are bit-identical).
     public var fusedDecode: Bool
+    /// Gated DeltaNet recurrence: `.fast` keeps the state in registers
+    /// (`deltanet_recurrent_fast`) where the shapes allow; `.reference`
+    /// runs `deltanet_recurrent`.
+    public var deltaNetKernels: KernelFamily
 
     public init(context: MetalContext) {
         self.context = context
@@ -26,6 +30,7 @@ public final class Ops: @unchecked Sendable {
         linearKernels = t.numerics.linearKernels
         matmulMinRows = t.numerics.matmulMinRows
         fusedDecode = t.performance.fusedDecode
+        deltaNetKernels = t.numerics.deltaNetKernels
     }
 
     /// Whether `linear` runs the fast kernel family (and which shapes it takes

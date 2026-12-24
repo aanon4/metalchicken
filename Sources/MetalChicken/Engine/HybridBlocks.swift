@@ -36,6 +36,11 @@ extension Ops {
 
     func hybridPipeline(_ name: String) throws -> MTLComputePipelineState { try pipeline(name) }
 
+    /// State columns per `deltanet_recurrent_fast` threadgroup (= kDNColumnsPerGroup).
+    static let deltaNetColumnsPerGroup = 4
+    /// Largest key head dim the fast recurrence takes (32 lanes x 8 rows).
+    static let deltaNetMaxKeyDim = 256
+
     func grid(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ width: Int, _ height: Int = 1) {
         let w = min(p.threadExecutionWidth, max(width, 1))
         let h = max(1, min(p.maxTotalThreadsPerThreadgroup / w, height))
@@ -279,17 +284,41 @@ extension Ops {
         bind(enc, BufferSlice(s.conv), 0); bind(enc, BufferSlice(s.qn), 1); bind(enc, BufferSlice(s.kn), 2)
         set(enc, dp, index: 3)
         simdgroups(enc, d.numKeyHeads, n)
-        let pr = try hybridPipeline("deltanet_recurrent")
-        enc.setComputePipelineState(pr)
-        for (i, b) in [s.qn, s.kn, s.conv, s.beta, s.decay, state.recurrent[from], state.recurrent[to], s.core].enumerated() {
-            bind(enc, BufferSlice(b), i)
-        }
-        set(enc, dp, index: 8)
-        grid(enc, pr, d.valueHeadDim, d.numValueHeads)
+        try deltaNetRecurrence(enc, qn: s.qn, kn: s.kn, conv: s.conv, beta: s.beta, decay: s.decay,
+                               stateIn: state.recurrent[from], stateOut: state.recurrent[to], core: s.core, params: dp)
         try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
                      rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0)
         try mulSigmoid(enc, x: BufferSlice(s.normed), gate: BufferSlice(s.z), rows: n, cols: d.valueDim)
         try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
+    }
+
+    /// The gated delta rule over `params.tokens` tokens (normalised q, k
+    /// [tokens, kHeads, kDim]; v inside the conv output; beta, decay
+    /// [tokens, vHeads]) from `stateIn` to `stateOut` ([vHeads, kDim, vDim]),
+    /// writing `core` [tokens, vHeads, vDim]. Fast or reference kernel by
+    /// `deltaNetKernels`.
+    func deltaNetRecurrence(_ enc: MTLComputeCommandEncoder, qn: MTLBuffer, kn: MTLBuffer, conv: MTLBuffer,
+                            beta: MTLBuffer, decay: MTLBuffer, stateIn: MTLBuffer, stateOut: MTLBuffer,
+                            core: MTLBuffer, params dp: DeltaParams) throws {
+        let fastRecurrent: Bool = switch deltaNetKernels {
+        case .reference: false
+        case .fast: Int(dp.kDim) <= Self.deltaNetMaxKeyDim
+        }
+        // Rows per lane: the smallest instantiated power of two with 32 R >= kDim.
+        let rows = [1, 2, 4, 8].first { 32 * $0 >= Int(dp.kDim) } ?? 8
+        let pr = try hybridPipeline(fastRecurrent ? "deltanet_recurrent_fast_r\(rows)" : "deltanet_recurrent")
+        enc.setComputePipelineState(pr)
+        for (i, b) in [qn, kn, conv, beta, decay, stateIn, stateOut, core].enumerated() {
+            bind(enc, BufferSlice(b), i)
+        }
+        set(enc, dp, index: 8)
+        if fastRecurrent {
+            let cols = Self.deltaNetColumnsPerGroup
+            enc.dispatchThreadgroups(MTLSize(width: (Int(dp.vDim) + cols - 1) / cols, height: Int(dp.vHeads), depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32 * cols, height: 1, depth: 1))
+        } else {
+            grid(enc, pr, Int(dp.vDim), Int(dp.vHeads))
+        }
     }
 }
 

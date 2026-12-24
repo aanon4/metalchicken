@@ -2,15 +2,6 @@
 
 // ---- Gated DeltaNet -----------------------------------------------------------------
 
-struct DeltaParams {
-    uint tokens;
-    uint kHeads;
-    uint vHeads;
-    uint kDim;       // per head
-    uint vDim;       // per head
-    uint convDim;    // row width of the conv output: q | k | v
-};
-
 // beta = sigmoid(b), decay = exp(-exp(A_log) * softplus(a + dt_bias)).
 // Grid: (vHeads, tokens).
 template <typename L>
