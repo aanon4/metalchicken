@@ -32,4 +32,30 @@ import Testing
         #expect(src.components(separatedBy: "struct LinearParams {").count == 2)
         #expect(throws: MetalChickenError.self) { try MetalContext.kernelSource("core/no_such_file") }
     }
+
+    /// Each helper (struct, static inline function, constant, macro) is
+    /// defined in one file only, engine files and shared headers together:
+    /// shared definitions belong in Kernels/include/, and two helpers
+    /// that differ must not share a name.
+    @Test func everyHelperIsDefinedOnce() throws {
+        let root = MetalContext.kernelsRoot
+        let headers = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("include").path)
+            .filter { $0.hasSuffix(".h") }.map { "include/" + $0 }
+        let files = MetalContext.engineKernelFiles.map { $0 + ".metal" } + headers
+        let pattern = try NSRegularExpression(pattern:
+            #"^(?:template <[^>]*>\s*)?(?:struct\s+(\w+)\s*\{|static inline [^(=]*?\b(\w+)\s*\(|constant\s+\w+\s+(\w+)\s*[=\[]|#define\s+(\w+))"#,
+            options: [.anchorsMatchLines])
+        var definedIn: [String: Set<String>] = [:]
+        for f in files {
+            let text = try String(contentsOf: root.appendingPathComponent(f), encoding: .utf8)
+            for m in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                for g in 1...4 {
+                    if let r = Range(m.range(at: g), in: text) { definedIn[String(text[r]), default: []].insert(f) }
+                }
+            }
+        }
+        #expect(definedIn.count > 80, "scanner found only \(definedIn.count) helpers")
+        let dup = definedIn.filter { $0.value.count > 1 }.mapValues { $0.sorted() }
+        #expect(dup.isEmpty, "defined in several files: \(dup)")
+    }
 }

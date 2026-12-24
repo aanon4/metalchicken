@@ -36,7 +36,7 @@ read it before making structural decisions.
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
   function name (`MetalContext.kernelIndex`, scanned from the sources
   including instantiation macros; KernelIndexTests checks it against the
-  compiled libraries and that no name is in two files). Reorganised
+  compiled libraries and that no kernel or helper name is in two files). Reorganised
   2026-12-23 from six large files, then duplicated helpers merged into
   the shared headers (each helper name is defined once; MoE decode's
   `Dot8*` are dot products, distinct from `Load8*`), both with logits
