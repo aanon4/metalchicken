@@ -127,6 +127,28 @@ struct ExpertMatrix {
         }
         return ExpertMatrix(values: packed, scales: scale, format: .int4(groupSize: group))
     }
+
+    /// Whether every BF16 scale s makes q * s exact in half precision for
+    /// all int4 values q in [-8, 7]: s is +-0, or 2^-17 <= |s| < 2^13 (the
+    /// products then have at most 11 significant bits, no bit below 2^-24
+    /// and magnitude at most 65280). Then staging the decoded weights as half
+    /// changes no product (moe_*_thinh).
+    static func scalesExactInHalf(_ bits: UnsafeBufferPointer<UInt16>) -> Bool {
+        var bad: UInt16 = 0
+        for b in bits {
+            let mag = b & 0x7FFF, e = mag >> 7
+            // Out of range unless zero: exponent field below 110 (2^-17) or above 139 (2^12).
+            bad |= (mag != 0 && (e < 110 || e > 139)) ? 1 : 0
+        }
+        return bad == 0
+    }
+
+    /// `scalesExactInHalf` for this matrix's scales (false without int4 scales).
+    var scalesExactInHalf: Bool {
+        guard let sc = scales, case .int4 = format else { return false }
+        let p = (sc.buffer.contents() + sc.offset).bindMemory(to: UInt16.self, capacity: sc.elementCount)
+        return Self.scalesExactInHalf(UnsafeBufferPointer(start: p, count: sc.elementCount))
+    }
 }
 
 /// Router and expert weights of one MoE layer. Routed experts are reached
@@ -149,6 +171,36 @@ public final class MoEWeights: @unchecked Sendable {
     /// Intermediate units computed per routed expert: the full size, or 0 if
     /// this node owns no routed experts.
     public let localExpertIntermediate: Int
+    /// Whether the owned int4 experts' every scale passes
+    /// `ExpertMatrix.scalesExactInHalf`, so the thin prefill tiles may stage
+    /// their weights as half (bit-identically). False until
+    /// `checkHalfExactScales` has run: scanning the scales reads every scale
+    /// page (Qwen4: ~2 GB, 11 s at load, before the weights are resident),
+    /// so the first thin-tile chunk starts it in the background
+    /// (`halfExactScalesOrStartCheck`); results are the same either way.
+    public var halfExactScales: Bool { exactLock.withLock { exact ?? false } }
+    private let exactLock = NSLock()
+    private var exact: Bool?
+    private var checkStarted = false
+    private let int4Matrices: [ExpertMatrix]
+
+    /// `halfExactScales`, starting the scan in the background if it has not run.
+    func halfExactScalesOrStartCheck() -> Bool {
+        let (known, start) = exactLock.withLock { () -> (Bool?, Bool) in
+            defer { checkStarted = true }
+            return (exact, exact == nil && !checkStarted)
+        }
+        if start { DispatchQueue.global(qos: .utility).async { [self] in checkHalfExactScales() } }
+        return known ?? false
+    }
+
+    /// Scans the scales once (later calls return the stored answer).
+    @discardableResult public func checkHalfExactScales() -> Bool {
+        if let e = exactLock.withLock({ exact }) { return e }
+        let e = !int4Matrices.isEmpty && int4Matrices.allSatisfy(\.scalesExactInHalf)
+        exactLock.withLock { exact = e }
+        return e
+    }
     /// This node's slice of the shared experts' intermediate dimension.
     public let sharedIntermediate: Range<Int>
     public let plan: PartitionPlan
@@ -176,6 +228,7 @@ public final class MoEWeights: @unchecked Sendable {
         addresses.reserveCapacity(e * 6)
         var buffers: [ObjectIdentifier: MTLBuffer] = [:]
         var format: ExpertFormat? = nil
+        var int4: [ExpertMatrix] = []
         let owned = plan.experts(e)
         for i in 0..<e {
             let q = "\(p).experts.\(i)"
@@ -193,6 +246,7 @@ public final class MoEWeights: @unchecked Sendable {
                 continue
             }
             for m in mats {
+                if case .int4 = m.format { int4.append(m) }
                 for t in [m.values, m.scales] {
                     guard let t else { addresses.append(0); continue }
                     addresses.append(t.buffer.gpuAddress + UInt64(t.offset))
@@ -201,6 +255,7 @@ public final class MoEWeights: @unchecked Sendable {
             }
         }
         expertFormat = format!
+        int4Matrices = int4
         localExpertIntermediate = owned.isEmpty ? 0 : inter
         sharedIntermediate = plan.intermediate(spec.sharedIntermediateSize)
         guard let table = weights.device.makeBuffer(bytes: addresses, length: addresses.count * 8,
@@ -230,7 +285,7 @@ public final class MoEScratch: @unchecked Sendable {
         sharedOut = try context.floatBuffer(count: t * hidden)
         sharedGate = try context.floatBuffer(count: t)
         slotList = try context.floatBuffer(count: t * k)
-        let rows = MoEFFN.batchRows(context)
+        let rows = min(MoEFFN.batchRows(context), MoEFFN.thinRows)   // the most tiles either shape cuts
         tiles = try context.floatBuffer(count: 4 * ((t * k + rows - 1) / rows + spec.numRoutedExperts))
         dispatchArgs = try context.floatBuffer(count: 6)
         shared = spec.numSharedExperts > 0
@@ -275,6 +330,14 @@ public final class MoEFFN: @unchecked Sendable {
     /// Batched tile rows: EMM_ROWS, which the context compiled moe/experts_mm.metal with.
     static func batchRows(_ context: MetalContext) -> Int { context.tuning.performance.expertTileRows }
     static let batchOuts = 32                // kEMMOuts
+    /// Thin tiles (moe_*_thin): rows, gate_up and down outputs, threads (kETRows, 2 / 4 x kETSubOuts, kETThreads).
+    static let thinRows = 16, thinGateUpOuts = 64, thinDownOuts = 128, thinThreads = 128
+    /// Batched chunks whose average slots per expert (tokens x topK / experts)
+    /// are below this use thin tiles; 0: never. Bit-identical either way.
+    public var thinBelow: Int
+    /// Thin tiles stage weights as half when `MoEWeights.halfExactScales`
+    /// (bit-identical; tests turn it off to compare).
+    public var halfStaging = true
     static let worklistMaxExperts = 1024     // kWorklistMaxExperts
 
     /// Whether the fast kernels can run these shapes: row lengths in whole
@@ -298,6 +361,7 @@ public final class MoEFFN: @unchecked Sendable {
         expertKernels = tuning.numerics.expertKernels
         routerKernels = tuning.performance.routerKernels
         batchMinTokens = tuning.numerics.batchedExpertMinTokens
+        thinBelow = tuning.performance.expertThinBelow
     }
 
     public func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MoEWeights, x: BufferSlice,
@@ -321,8 +385,12 @@ public final class MoEFFN: @unchecked Sendable {
 
         let batched = fast && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
         if batched {
-            struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX: UInt32 }
-            let b = Self.batchOuts
+            struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX, tileRows: UInt32 }
+            let thin = tokens * spec.topK < thinBelow * spec.numRoutedExperts
+            if tokens > 100 { FileHandle.standardError.write("ZZTHIN \(thin) tokens \(tokens) below \(thinBelow)\n".data(using: .utf8)!) }
+            let rows = thin ? Self.thinRows : Self.batchRows(ops.context)
+            let gateUpOuts = thin ? Self.thinGateUpOuts : Self.batchOuts
+            let downOuts = thin ? Self.thinDownOuts : Self.batchOuts
             let pw = try ops.pipeline("moe_worklist")
             enc.setComputePipelineState(pw)
             ops.bind(enc, BufferSlice(s.indices), 0)
@@ -330,14 +398,16 @@ public final class MoEFFN: @unchecked Sendable {
             ops.bind(enc, BufferSlice(s.tiles), 2)
             ops.bind(enc, BufferSlice(s.dispatchArgs), 3)
             ops.set(enc, WorklistParams(slots: UInt32(tokens * spec.topK), experts: UInt32(spec.numRoutedExperts),
-                                        gateUpTilesX: UInt32((w.localExpertIntermediate + b - 1) / b),
-                                        downTilesX: UInt32((hidden + b - 1) / b)), index: 4)
+                                        gateUpTilesX: UInt32((w.localExpertIntermediate + gateUpOuts - 1) / gateUpOuts),
+                                        downTilesX: UInt32((hidden + downOuts - 1) / downOuts),
+                                        tileRows: UInt32(rows)), index: 4)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
                                                                     height: 1, depth: 1))
-            let tg = MTLSize(width: 4 * Self.batchRows(ops.context), height: 1, depth: 1)   // kEMMThreads
-            for (name, input, output, argOffset) in [("moe_gate_up_mm_", x, BufferSlice(s.h), 0),
-                                                      ("moe_down_mm_", BufferSlice(s.h), BufferSlice(s.y), 12)] {
+            let tg = MTLSize(width: thin ? Self.thinThreads : 4 * rows, height: 1, depth: 1)   // kETThreads / kEMMThreads
+            let kind = !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
+            for (name, input, output, argOffset) in [("moe_gate_up_" + kind, x, BufferSlice(s.h), 0),
+                                                      ("moe_down_" + kind, BufferSlice(s.h), BufferSlice(s.y), 12)] {
                 let pm = try ops.pipeline(name + suffix)
                 enc.setComputePipelineState(pm)
                 ops.bind(enc, input, 0)

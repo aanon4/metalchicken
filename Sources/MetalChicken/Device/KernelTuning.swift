@@ -62,6 +62,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var expertTileRows = 32
         /// Batched expert tile: k slice staged per step (EMM_K).
         public var expertTileK = 16
+        /// Batched experts: thin tiles (16 rows) below this many slots per
+        /// expert on average (0: never).
+        public var expertThinBelow = 24
         public init() {}
     }
 
@@ -123,6 +126,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         // k slices of whole 8-element words (32 and above spill registers on M1 Pro).
         try require([16, 32, 64].contains(p.expertTileRows), "expertTileRows \(p.expertTileRows): 16, 32 or 64")
         try require([8, 16, 32].contains(p.expertTileK), "expertTileK \(p.expertTileK): 8, 16 or 32")
+        try require(p.expertThinBelow >= 0, "expertThinBelow must be >= 0")
     }
 
     /// Built-in values, overlaid with a JSON file if one applies: the file

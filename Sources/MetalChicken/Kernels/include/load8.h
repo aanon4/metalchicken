@@ -5,6 +5,10 @@
 // to o as float32; load8(p, s, e, groupShift, o) also applies per-group
 // scales (one per 2^groupShift elements; float formats ignore them).
 // BF16 reads 4 uints, so rows must be 4-byte aligned (checked on the host).
+// fetch(p, s, e, groupShift) reads the same 8 weights undecoded (a Raw:
+// int4 one word and its scale, bf16 four words) and decode(raw, o) finishes
+// the scaled load8, so a kernel can hold raw words in registers while
+// they are in flight (moe/experts_mm.metal); load8 is fetch then decode.
 
 // Value j (0..7) of a packed int4 word (stored q + 8) as the float q - 8,
 // built from bits: 0x4B000000 | n is 2^23 + n exactly, so subtracting
@@ -20,6 +24,13 @@ struct Load8F32 {
         for (uint j = 0; j < 8; ++j) o[j] = p[e + j];
     }
     static void load8(device const float *p, device const ushort *, uint e, uint, thread float *o) { load8(p, e, o); }
+    struct Raw { float v[8]; };
+    static Raw fetch(device const float *p, device const ushort *, uint e, uint) {
+        Raw r;
+        for (uint j = 0; j < 8; ++j) r.v[j] = p[e + j];
+        return r;
+    }
+    static void decode(thread const Raw &r, thread float *o) { for (uint j = 0; j < 8; ++j) o[j] = r.v[j]; }
 };
 struct Load8BF16 {
     typedef ushort storage;
@@ -32,13 +43,31 @@ struct Load8BF16 {
         }
     }
     static void load8(device const ushort *p, device const ushort *, uint e, uint, thread float *o) { load8(p, e, o); }
+    struct Raw { uint v[4]; };
+    static Raw fetch(device const ushort *p, device const ushort *, uint e, uint) {
+        device const uint *u = (device const uint *)(p + e);
+        Raw r;
+        for (uint j = 0; j < 4; ++j) r.v[j] = u[j];
+        return r;
+    }
+    static void decode(thread const Raw &r, thread float *o) {
+        for (uint j = 0; j < 4; ++j) {
+            o[2 * j] = as_type<float>(r.v[j] << 16);
+            o[2 * j + 1] = as_type<float>(r.v[j] & 0xffff0000u);
+        }
+    }
 };
 // Int4 (format as LoadInt4): each value times its group's scale.
 struct Load8Int4 {
     typedef uint storage;
+    struct Raw { uint w; float sc; };
+    static Raw fetch(device const uint *p, device const ushort *s, uint e, uint groupShift) {
+        return Raw{p[e >> 3], bf16(s[e >> groupShift])};
+    }
+    static void decode(thread const Raw &r, thread float *o) {
+        for (uint j = 0; j < 8; ++j) o[j] = int4_value(r.w, j) * r.sc;
+    }
     static void load8(device const uint *p, device const ushort *s, uint e, uint groupShift, thread float *o) {
-        uint w = p[e >> 3];
-        float sc = bf16(s[e >> groupShift]);
-        for (uint j = 0; j < 8; ++j) o[j] = int4_value(w, j) * sc;
+        decode(fetch(p, s, e, groupShift), o);
     }
 };

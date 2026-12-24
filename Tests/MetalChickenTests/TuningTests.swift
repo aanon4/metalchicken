@@ -129,9 +129,9 @@ import Testing
         #expect(plain.ops.linearKernels == .fast && plain.attention.kernels == .fast && plain.moe?.expertKernels == .fast)
     }
 
-    /// The expert tile shape (EMM_ROWS x EMM_K, compiled per context) does not
-    /// change a bit of the batched expert results: the evidence for listing
-    /// it under `performance`.
+    /// The expert tile shape (EMM_ROWS x EMM_K, compiled per context, or the
+    /// thin tiles) does not change a bit of the batched expert results: the
+    /// evidence for listing it under `performance`.
     @Test(arguments: GPUOpsTests.models)
     func expertTileShapesAreBitIdentical(_ model: ReferenceHarnessTests.Model) throws {
         try #require(model.available, "model weights not downloaded")
@@ -141,17 +141,25 @@ import Testing
         var results: [String: [UInt32]] = [:]
         for rows in [16, 32, 64] {
             for k in [8, 16, 32] {
+              for thin in [0, 1, 2] where thin == 0 || (rows == 32 && k == 16) {   // default, thin, thin + half
                 var t = KernelTuning.defaults
                 t.performance.expertTileRows = rows
                 t.performance.expertTileK = k
                 let ctx = try MetalContext(tuning: t), ops = Ops(context: ctx)
                 let weights = ModelWeights(store: try WeightStore(directory: model.weights), device: ctx.device)
                 let moe = try MoEFFN(spec: spec, hidden: arch.hiddenSize, tuning: t)
+                moe.thinBelow = thin > 0 ? .max / 1024 : 0
+                moe.halfStaging = thin == 2
                 let w = try MoEWeights(weights: weights, layer: layer.index, spec: spec, hidden: arch.hiddenSize,
                                        quantization: arch.quantization)
+                if thin == 2, case .int4 = w.expertFormat {
+                    #expect(!w.halfExactScales, "unknown until checked")
+                    #expect(w.checkHalfExactScales(), "\(model.name): random int4 scales are in the half-exact range")
+                }
                 let out = try BatchedExpertTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: 70, kernels: .fast,
                                                      batchMin: 16)
-                results["\(rows)x\(k)"] = out.map(\.bitPattern)
+                results[["\(rows)x\(k)", "thin", "thin half"][thin]] = out.map(\.bitPattern)
+              }
             }
         }
         let base = try #require(results["32x16"])
@@ -207,3 +215,49 @@ import Testing
         #expect(try MetalContext(tuning: fam).numericsFingerprint != a)
     }
 }
+
+@Suite struct HalfExactScaleTests {
+    /// The scan starts on first use, in the background: unknown (false)
+    /// at first, then the answer.
+    @Test func checkStartsInBackground() throws {
+        let dir = TestPaths.fixtures.appendingPathComponent("models/synthetic-int4")
+        let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
+        guard let layer = arch.layers.first(where: \.ffn.isMoE), case .moe(let spec) = layer.ffn else {
+            Issue.record("no MoE layer"); return
+        }
+        let ctx = try MetalContext()
+        let mw = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
+        let w = try MoEWeights(weights: mw,
+                               layer: layer.index, spec: spec, hidden: arch.hiddenSize, quantization: arch.quantization)
+        #expect(!w.halfExactScalesOrStartCheck())
+        let deadline = Date().addingTimeInterval(10)
+        while !w.halfExactScales && Date() < deadline { usleep(1000) }
+        #expect(w.halfExactScales && w.halfExactScalesOrStartCheck())
+    }
+
+    /// The condition holds exactly where it should: for every BF16 pattern
+    /// it accepts, q * s is exact in half for every int4 q; boundary
+    /// patterns are refused.
+    @Test func acceptedScalesAreExactInHalf() {
+        var accepted = 0
+        for bits in 0...UInt16.max {
+            let ok = [bits].withUnsafeBufferPointer { ExpertMatrix.scalesExactInHalf($0) }
+            guard ok else { continue }
+            accepted += 1
+            let s = Float(bitPattern: UInt32(bits) << 16)
+            for q in -8...7 {
+                let v = Float(q) * s
+                #expect(Float(Float16(v)) == v, "scale bits \(String(bits, radix: 16)), q \(q)")
+            }
+        }
+        #expect(accepted == 2 * (30 * 128) + 2)   // 30 exponents x 128 mantissas, both signs, and +-0
+        func ok(_ b: UInt16) -> Bool { [b].withUnsafeBufferPointer { ExpertMatrix.scalesExactInHalf($0) } }
+        #expect(ok(0x3700) && ok(0x45FF) && ok(0x8000) && ok(0xC5FF))   // 2^-17, 8160, -0, -8160
+        #expect(!ok(0x36FF) && !ok(0x4600) && !ok(0x0001) && !ok(0x7F80) && !ok(0x7FC0))   // below, 8192, subnormal, inf, nan
+        // One bad scale among good ones refuses the whole matrix.
+        let good = [UInt16](repeating: 0x3C00, count: 99)
+        #expect(good.withUnsafeBufferPointer { ExpertMatrix.scalesExactInHalf($0) })
+        #expect(!(good + [0x0001]).withUnsafeBufferPointer { ExpertMatrix.scalesExactInHalf($0) })
+    }
+}
+

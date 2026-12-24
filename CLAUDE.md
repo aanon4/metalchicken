@@ -241,6 +241,25 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (down + SiLU and inject in one wide dispatch) and `hc_up_mix` (up +
   mix): bit-identical (tested; all model snapshots unchanged), hyper
   reads 6.1 -> 5.65 ms per token.
+  MoE prefill (2026-12-24, Qwen4 512-token chunk, per layer): routed
+  experts 20.8 of 24.0 ms at ~1.25 TFLOPS useful work. Not the int4
+  decode alone (removing it: -4 ms) nor weight bandwidth (< 30 GB/s);
+  latency per 16-wide k step dominates (8-wide steps: 34 ms). Thin tiles
+  (`moe_*_thin`: 16 slots x 64 / 128 outputs, 4 simdgroups of 16 x 32,
+  raw weight words in flight and decoded at store) for
+  `performance.expertThinBelow` (24) slots per expert or fewer: Qwen4 has
+  ~16 (32-row tiles half empty). With float staging 24.0 -> 22.1; int4
+  experts stage weights as half (`moe_*_thinh_int4`, k slices of 32,
+  float x half products into float) when every scale makes q * s exact
+  in half (`ExpertMatrix.scalesExactInHalf`: s = 0 or 2^-17 <= |s| <
+  2^13, tested over all BF16 patterns): 20.6. Bit-identical to the
+  default tiles (tested; all snapshots unchanged). The scale scan reads
+  ~2 GB of scale pages on Qwen4 (11 s at load), so the first thin chunk
+  of a layer starts it in the background and float staging runs until
+  it is known. Raw-word staging slowed the default tile (Moonlight 30.2
+  -> 32.7), so it keeps its stager. 1024-token chunks: experts ~20%
+  less per token, no faster overall; 2048 exceed the GPU watchdog (one
+  command buffer per chunk).
   Metal shader validation doubles threadgroup memory, so kernels keep it
   at or below half the device limit (`KernelLimitsTests`).
   Tried 2026-12-23 and dropped: half staging in the prefill matrix kernels
