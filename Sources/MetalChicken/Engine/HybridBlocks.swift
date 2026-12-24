@@ -521,7 +521,9 @@ extension Ops {
             // heads at once), then a fixed-order merge; tokens in passes so the
             // partials fit their scratch.
             precondition(start + n <= s.maxBlocks * IndexedAttentionScratch.splitKeys, "attention scratch too small")
-            let ps = try hybridPipeline("qsa_attention_split")
+            // Dims per lane: the smallest instantiated power of two with 32 R >= headDim.
+            let rows = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
+            let ps = try hybridPipeline("qsa_attention_split_r\(rows)")
             let pm = try hybridPipeline("qsa_attention_merge")
             var t0 = 0
             while t0 < n {

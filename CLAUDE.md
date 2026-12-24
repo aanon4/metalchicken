@@ -288,14 +288,16 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   partials capped at 64 MB; bit-identical for any chunking, pass size or
   threadgroup size (tested). Decode attention at context 1024: 74 -> 8.8
   ms (13.5 at 4000); 600-token generate 13.9 -> 16.8 tok/s, same text.
-  Prefill attention is still ~39 ms per layer (no reuse across tokens:
-  needs a matrix kernel over query tiles). DeltaNet recurrence fast path
+  With dims per lane as a template parameter (as DeltaNet below): 7.9 ms
+  at 1024, 10.6 at 4000; prefill attention 27.5 ms per layer (no reuse
+  across tokens: needs a matrix kernel over query tiles). DeltaNet recurrence fast path
   (`hybrid/deltanet_fast`, `numerics.deltaNetKernels`;
   `Ops.deltaNetRecurrence`): one simdgroup per state column, rows in
   registers, sums by simd_sum; bit-identical for any chunking (tested).
   Rows per lane are a template parameter: per-lane arrays indexed by a
   runtime count spill to memory (19.3 -> 3.7 ms for 512 tokens; the
-  reference takes 45). Qwen4 prefill 111 -> 181 tok/s, DeltaNet decode
+  reference takes 45). Qwen4 prefill 111 -> 181 tok/s (208 with the
+  attention fix), DeltaNet decode
   18.3 -> 15.6 ms (the rest is its projections and small dispatches).
 - Hybrid state: DeltaNet recurrent + conv state and the n-gram conv state
   live in `maxWindow + 1` slots; chunk k reads slot k and writes k + 1

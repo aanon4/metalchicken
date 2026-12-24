@@ -14,7 +14,6 @@
 
 constant uint kQSASplitKeys = 64;          // keys per block (Ops.qsaSplitKeys)
 constant uint kQSASplitMaxHeadsPerKV = 32; // simdgroups per threadgroup, at most
-constant uint kQSASplitMaxDimPerLane = 16; // headDim <= 512
 constant uint kQSAMergeThreads = 256;      // threads per merge threadgroup (Ops.qsaMergeThreads)
 
 struct QSASplitParams {
@@ -38,7 +37,11 @@ struct QSASplitParams {
 // (the merge does not read them). Simdgroup sg takes the query heads
 // sg, sg + simdgroups, ... of the KV head (each head computed alone, so the
 // threadgroup size does not change a bit).
+// R = dims per lane, a compile-time constant (instantiated for 1, 2, 4, 8
+// and 16; the host picks the smallest with 32 R >= headDim) so the per-lane
+// arrays stay in registers.
 // Grid: (kvHeads, blocks, tokens) x (32 * simdgroups), simdgroups <= heads / kvHeads.
+template <uint R>
 kernel void qsa_attention_split(device const float *q          [[buffer(0)]],
                                 device const float *kCache     [[buffer(1)]],
                                 device const float *vCache     [[buffer(2)]],
@@ -60,14 +63,13 @@ kernel void qsa_attention_split(device const float *q          [[buffer(0)]],
     if (j0 > pos) return;
     uint j1 = min(j0 + kQSASplitKeys, pos + 1);
     uint complete = (pos + 1) / p.ratio;
-    uint per = (p.headDim + 31) / 32;
     uint row = p.kvHeads * p.headDim;
 
     for (uint hl = sg; hl < perKV; hl += nsg) {
         uint h = kv * perKV + hl;
-        float qv[kQSASplitMaxDimPerLane];
+        float qv[R];
         device const float *qh = q + (t * p.heads + h) * p.headDim;
-        for (uint m = 0; m < per; ++m) {
+        for (uint m = 0; m < R; ++m) {
             uint d = lane + 32 * m;
             qv[m] = d < p.headDim ? qh[d] : 0.0f;
         }
@@ -83,7 +85,7 @@ kernel void qsa_attention_split(device const float *q          [[buffer(0)]],
             if (!skip) {
                 device const float *k = kCache + j * row + kv * p.headDim;
                 float d = 0.0f;
-                for (uint m = 0; m < per; ++m) { uint e = lane + 32 * m; if (e < p.headDim) d += qv[m] * k[e]; }
+                for (uint m = 0; m < R; ++m) { uint e = lane + 32 * m; if (e < p.headDim) d += qv[m] * k[e]; }
                 s = simd_sum(d) * p.scale;
             }
             if (lane == 0) scores[hl][j - j0] = s;
@@ -91,8 +93,8 @@ kernel void qsa_attention_split(device const float *q          [[buffer(0)]],
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        float acc[kQSASplitMaxDimPerLane];
-        for (uint m = 0; m < per; ++m) acc[m] = 0.0f;
+        float acc[R];
+        for (uint m = 0; m < R; ++m) acc[m] = 0.0f;
         float l = 0.0f;
         if (mx > -INFINITY) {
             for (uint j = j0; j < j1; ++j) {
@@ -101,12 +103,12 @@ kernel void qsa_attention_split(device const float *q          [[buffer(0)]],
                 float e = exp(s - mx);
                 l += e;
                 device const float *v = vCache + j * row + kv * p.headDim;
-                for (uint m = 0; m < per; ++m) { uint d = lane + 32 * m; if (d < p.headDim) acc[m] = fma(e, v[d], acc[m]); }
+                for (uint m = 0; m < R; ++m) { uint d = lane + 32 * m; if (d < p.headDim) acc[m] = fma(e, v[d], acc[m]); }
             }
         }
         uint slot = (t * p.heads + h) * p.maxBlocks + b;
         device float *o = partO + slot * p.headDim;
-        for (uint m = 0; m < per; ++m) { uint d = lane + 32 * m; if (d < p.headDim) o[d] = acc[m]; }
+        for (uint m = 0; m < R; ++m) { uint d = lane + 32 * m; if (d < p.headDim) o[d] = acc[m]; }
         if (lane == 0) { partML[2 * slot] = mx; partML[2 * slot + 1] = l; }
     }
 }
@@ -131,7 +133,6 @@ kernel void qsa_attention_merge(device const float *partO      [[buffer(0)]],
     float M = -INFINITY;
     for (uint b = 0; b < blocks; ++b) M = max(M, ml[2 * b]);
 
-    uint per = (p.headDim + kQSAMergeThreads - 1) / kQSAMergeThreads;   // dims per thread (<= 2)
     float acc[2] = {0.0f, 0.0f};
     float L = 0.0f;
     for (uint c0 = 0; c0 < blocks; c0 += kQSAMergeThreads) {
@@ -145,7 +146,7 @@ kernel void qsa_attention_merge(device const float *partO      [[buffer(0)]],
             float w = weights[b - c0];
             L = fma(ml[2 * b + 1], w, L);
             device const float *o = partO + (base + b) * p.headDim;
-            for (uint m = 0; m < per; ++m) {
+            for (uint m = 0; m < 2; ++m) {
                 uint d = tid + kQSAMergeThreads * m;
                 if (d < p.headDim) acc[m] = fma(o[d], w, acc[m]);
             }
@@ -153,8 +154,19 @@ kernel void qsa_attention_merge(device const float *partO      [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     device float *dst = out + (t * p.heads + h) * p.headDim;
-    for (uint m = 0; m < per; ++m) {
+    for (uint m = 0; m < 2; ++m) {
         uint d = tid + kQSAMergeThreads * m;
         if (d < p.headDim) dst[d] = acc[m] / L;
     }
 }
+
+#define INSTANTIATE_QSA_SPLIT(SUFFIX, R)                                                                      \
+template [[host_name("qsa_attention_split_" SUFFIX)]] kernel void qsa_attention_split<R>(                 \
+    device const float *, device const float *, device const float *, device const uchar *, device float *,  \
+    device float *, constant QSASplitParams &, uint3, uint, uint, uint);
+
+INSTANTIATE_QSA_SPLIT("r1", 1)
+INSTANTIATE_QSA_SPLIT("r2", 2)
+INSTANTIATE_QSA_SPLIT("r4", 4)
+INSTANTIATE_QSA_SPLIT("r8", 8)
+INSTANTIATE_QSA_SPLIT("r16", 16)
