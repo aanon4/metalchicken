@@ -81,6 +81,17 @@ import Testing
         #expect(!invalid { $0.performance.expertTileRows = 64 })
     }
 
+    /// The M1 Pro built-ins are pinned: tuning for another chip must add an
+    /// entry for it in `builtIn(for:)`, not change these. (A new setting
+    /// changes the file too: decide its M1 Pro value and update it.)
+    @Test func m1ProBuiltInsArePinned() throws {
+        let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m1-pro.json")
+        let pinned = try JSONDecoder().decode(KernelTuning.self, from: Data(contentsOf: file))
+        for name in ["Apple M1 Pro", "Apple M1 Max"] {
+            #expect(KernelTuning.builtIn(for: DeviceInfoTests.info(name)) == pinned, "\(name)")
+        }
+    }
+
     @Test func builtInRespectsDeviceLimits() throws {
         let small = DeviceInfoTests.info("Apple M9", maxThreads: 384)
         let t = KernelTuning.builtIn(for: small)

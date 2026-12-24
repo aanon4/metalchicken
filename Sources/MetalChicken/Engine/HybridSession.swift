@@ -98,7 +98,7 @@ extension Session {
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
         let streams = BufferSlice(r.streams), mixed = BufferSlice(r.mixed), y = BufferSlice(r.blockOut)
         var segs: [Segment] = []
-        var cur = Segment(label: "embed")
+        var cur = Segment(label: "embed", startsLayer: true)
         cur.add("embed") { enc in
             try ops.embedding(enc, table: m.embedding, ids: idsIn, out: BufferSlice(self.x), tokens: n)
             try ops.hyperExpand(enc, x: BufferSlice(self.x), streams: streams, tokens: n, hidden: h, count: sN)
@@ -107,12 +107,15 @@ extension Session {
             if let g = m.ngram, g.spec.layer == layer.index {
                 cur.host = { [unowned self] in self.lookupNGrams(slot: slot, start: start, count: n) }
                 segs.append(cur)
-                cur = Segment(label: "layer \(layer.index) n-gram")
+                cur = Segment(label: "layer \(layer.index) n-gram", startsLayer: layer.index != m.layers.first!.index)
                 cur.add("n-gram inject", bytes: g.weights.byteCount) { enc in
                     try ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streams, tokens: n, hidden: h, count: sN,
                                         eps: eps, convIn: BufferSlice(r.ngramConv[from]),
                                         convOut: BufferSlice(r.ngramConv[to]), scratch: r.ngram!)
                 }
+            } else if layer.index != m.layers.first!.index {
+                segs.append(cur)
+                cur = Segment(label: "layer \(layer.index)", startsLayer: true)
             }
             let hp = layer.hyper!
             cur.add("hyper read", bytes: hp.attn.byteCount) { enc in

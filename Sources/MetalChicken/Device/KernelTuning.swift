@@ -77,6 +77,12 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// Matrix linears: the 64 x 64 tile (linear_mm64) from this many tiles
         /// (M1 Pro: 64; at 16-32 the 32 x 32 tile is faster).
         public var linearLargeTileFrom = 64
+        /// A step's command buffers hold at most this many tokens x layers
+        /// each (at least one layer; 0: one buffer per step). The GPU
+        /// watchdog stops long command buffers (2048-token chunks did);
+        /// 4096 keeps Qwen4 512-token chunks to ~0.5 s per buffer, and
+        /// decode steps whole.
+        public var commandBufferTokenLayers = 4096
         public init() {}
     }
 
@@ -142,6 +148,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require([8, 16, 32].contains(p.expertTileK), "expertTileK \(p.expertTileK): 8, 16 or 32")
         try require(p.expertThinBelow >= 0, "expertThinBelow must be >= 0")
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
+        try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
     }
 
     /// Built-in values, overlaid with a JSON file if one applies: the file

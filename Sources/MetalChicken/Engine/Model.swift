@@ -199,6 +199,10 @@ public final class Session: @unchecked Sendable {
     public private(set) var lastMaxInFlight = 0
     /// Verify steps and accepted drafts of the last `generateSpeculative`.
     public internal(set) var lastSpeculativeStats = SpeculativeStats()
+    /// Tokens x layers per command buffer, at most (at least one layer
+    /// each; 0: one buffer per step). From `performance`; results do not
+    /// depend on it.
+    public var commandBufferTokenLayers: Int
 
     // Event-gated segment chain (multi-node). Values only ever increase.
     let event: MTLSharedEvent
@@ -228,6 +232,7 @@ public final class Session: @unchecked Sendable {
 
     init(model: Model, maxContext: Int, maxChunk: Int, requestID: Int, collective: Collective,
          maxWindow: Int = 3) throws {
+        commandBufferTokenLayers = model.context.tuning.performance.commandBufferTokenLayers
         precondition(collective.rank == model.plan.rank && collective.worldSize == model.plan.worldSize,
                      "collective \(collective.rank)/\(collective.worldSize) does not match plan \(model.plan)")
         precondition(maxWindow >= 1, "window must be at least 1")
@@ -368,6 +373,9 @@ public final class Session: @unchecked Sendable {
         /// CPU work run at the sync point after this segment, before the
         /// next one starts (e.g. the n-gram lookup).
         var host: (() throws -> Void)? = nil
+        /// Starts a layer (the embedding counts with layer 0): where a long
+        /// chunk may be split into command buffers.
+        var startsLayer = false
     }
 
     /// Greedy sampling of the last logits row into the next step's slot.
@@ -393,7 +401,7 @@ public final class Session: @unchecked Sendable {
         let heads = plan.heads(m.mla.numHeads)
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
         var segs: [Segment] = []
-        var cur = Segment(label: "embed")
+        var cur = Segment(label: "embed", startsLayer: true)
         cur.add("embed") { enc in
             try ops.embedding(enc, table: m.embedding, ids: idsIn, out: BufferSlice(self.x), tokens: n)
         }
@@ -427,7 +435,8 @@ public final class Session: @unchecked Sendable {
             }
             cur.allReduce = (BufferSlice(ffnOut), n * h)
             segs.append(cur)
-            cur = Segment(label: layer.index + 1 < m.layers.count ? "layer \(layer.index + 1) attention" : "head")
+            let more = layer.index + 1 < m.layers.count
+            cur = Segment(label: more ? "layer \(layer.index + 1) attention" : "head", startsLayer: more)
             pending = ffnOut
         }
         if headRows > 0 {
@@ -471,69 +480,76 @@ public final class Session: @unchecked Sendable {
         let ctx = model.context
         let state = GatedRunState()
         var buffers: [MTLCommandBuffer] = []
-        func newEncoder(_ label: String) throws -> (MTLCommandBuffer, MTLComputeCommandEncoder) {
+        func newEncoder(_ label: String, waitFor: UInt64?) throws -> (MTLCommandBuffer, MTLComputeCommandEncoder) {
             guard let cmd = ctx.queue.makeCommandBuffer() else {
                 throw MetalChickenError.commandBufferFailed("could not create command buffer")
             }
             cmd.label = label
+            if let w = waitFor { cmd.encodeWaitForEvent(event, value: w) }
             guard let enc = cmd.makeComputeCommandEncoder() else {
                 throw MetalChickenError.commandBufferFailed("could not create encoder")
             }
             return (cmd, enc)
         }
-        if collective.worldSize == 1 && !segments.contains(where: { $0.host != nil }) {
-            // Gates are trivially satisfied: the whole step is one command buffer.
-            let (cmd, enc) = try newEncoder("step")
-            do { for seg in segments { for w in seg.work { try w.body(enc) } } } catch { enc.endEncoding(); throw error }
-            enc.endEncoding()
-            buffers.append(cmd)
-        } else {
-            // One command buffer per segment, chained through the shared event:
-            // segment k signals `done`, the sync queue all-reduces and signals
-            // `ready`, segment k+1 waits on it. The first segment waits on the
-            // previous step's last `ready`.
-            var waitFor = lastReady
-            for seg in segments {
-                guard let cmd = ctx.queue.makeCommandBuffer() else {
-                    throw MetalChickenError.commandBufferFailed("could not create command buffer")
+        // Group segments into command buffers. A group ends at a sync point
+        // (host action, or all-reduce across nodes), or before a layer that
+        // would take it past `commandBufferTokenLayers` tokens x layers (at
+        // least one layer each), so long chunks stay under the GPU watchdog.
+        // Buffers without a sync between them follow in queue order (tracked
+        // resources); after a sync point the next one waits on the event:
+        // segment k signals `done`, the sync queue runs the host action /
+        // all-reduce and signals `ready`. The first buffer of a step with
+        // sync points waits on the previous one's last `ready`.
+        let reduces = collective.worldSize > 1
+        func syncs(_ s: Segment) -> Bool { s.host != nil || (reduces && s.allReduce != nil) }
+        let budget = commandBufferTokenLayers
+        var groups: [[Segment]] = [], group: [Segment] = [], layers = 0
+        for seg in segments {
+            if seg.startsLayer {
+                if budget > 0 && layers > 0 && (layers + 1) * n > budget {
+                    groups.append(group); group = []; layers = 0
                 }
-                cmd.label = seg.label
-                if let w = waitFor { cmd.encodeWaitForEvent(event, value: w) }
-                guard let enc = cmd.makeComputeCommandEncoder() else {
-                    throw MetalChickenError.commandBufferFailed("could not create encoder")
-                }
-                do { for w in seg.work { try w.body(enc) } } catch { enc.endEncoding(); throw error }
-                enc.endEncoding()
-                if seg.allReduce != nil || seg.host != nil {
-                    let reduce = collective.worldSize > 1 ? seg.allReduce : nil
-                    let host = seg.host
-                    eventValue += 1
-                    let done = eventValue
-                    eventValue += 1
-                    let ready = eventValue
-                    cmd.encodeSignalEvent(event, value: done)
-                    let collective = self.collective
-                    let syncQueue = self.syncQueue
-                    event.notify(Session.listener, atValue: done) { ev, _ in
-                        syncQueue.async {
-                            if state.error == nil {
-                                do {
-                                    try host?()
-                                    if let r = reduce { try collective.allReduceSum(r.slice, count: r.count) }
-                                } catch { state.fail(error) }
-                            }
-                            state.syncs += 1
-                            // Always release the GPU, even after a failure, so
-                            // no command buffer is left waiting forever.
-                            ev.signaledValue = ready
-                        }
-                    }
-                    waitFor = ready
-                }
-                buffers.append(cmd)
+                layers += 1
             }
-            lastReady = waitFor
+            group.append(seg)
+            if syncs(seg) { groups.append(group); group = []; layers = 0 }
         }
+        if !group.isEmpty { groups.append(group) }
+        let chained = segments.contains(where: syncs)
+        var waitFor = chained ? lastReady : nil
+        for g in groups {
+            let (cmd, enc) = try newEncoder(groups.count == 1 ? "step" : g[0].label, waitFor: waitFor)
+            do { for seg in g { for w in seg.work { try w.body(enc) } } } catch { enc.endEncoding(); throw error }
+            enc.endEncoding()
+            if let seg = g.last, syncs(seg) {
+                let reduce = reduces ? seg.allReduce : nil
+                let host = seg.host
+                eventValue += 1
+                let done = eventValue
+                eventValue += 1
+                let ready = eventValue
+                cmd.encodeSignalEvent(event, value: done)
+                let collective = self.collective
+                let syncQueue = self.syncQueue
+                event.notify(Session.listener, atValue: done) { ev, _ in
+                    syncQueue.async {
+                        if state.error == nil {
+                            do {
+                                try host?()
+                                if let r = reduce { try collective.allReduceSum(r.slice, count: r.count) }
+                            } catch { state.fail(error) }
+                        }
+                        state.syncs += 1
+                        // Always release the GPU, even after a failure, so
+                        // no command buffer is left waiting forever.
+                        ev.signaledValue = ready
+                    }
+                }
+                waitFor = ready
+            }
+            buffers.append(cmd)
+        }
+        if chained { lastReady = waitFor }
         // Pre-queue the whole chain; callers wait only for its end.
         for cmd in buffers { cmd.commit() }
         position += n

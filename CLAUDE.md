@@ -280,8 +280,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   of a layer starts it in the background and float staging runs until
   it is known. Raw-word staging slowed the default tile (Moonlight 30.2
   -> 32.7), so it keeps its stager. 1024-token chunks: experts ~20%
-  less per token, no faster overall; 2048 exceed the GPU watchdog (one
-  command buffer per chunk).
+  less per token; 2048 exceeded the GPU watchdog as one command buffer
+  (now split, below).
   Tried 2026-12-24 and dropped: thin tiles with the slots' rows gathered
   (contiguous) and activation fragments loaded from device memory, each
   simdgroup staging only its own 32 weight lines (lane = line) with
@@ -396,6 +396,19 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   16.5 -> 14.85 ms per layer. Its test's Qwen4-shape oracle is the
   per-token fast kernel: the reference takes ~140 ms there and several
   at once trip the GPU watchdog.
+- Command buffers (2026-12-24): a step is split into buffers of at most
+  `performance.commandBufferTokenLayers` (4096) tokens x layers, at least
+  one layer each, at layer starts (`Segment.startsLayer`) and at sync
+  points (host action, cross-node all-reduce); buffers between sync
+  points follow in queue order (tracked resources), after one they wait
+  on the shared event. Decode and speculative steps stay whole; a Qwen4
+  512-token chunk is 6 buffers. Bit-identical for every split (tested,
+  with the event wait mutation caught). Qwen4 prefill of 2048 tokens
+  (median of 3): chunks of 512 256 tok/s unsplit / 240 split (runs
+  overlap), 1024 264, 2048 270 (no watchdog). Default maxChunk stays 512.
+  `KernelTuningTests.m1ProBuiltInsArePinned` compares the M1 Pro
+  built-ins with `Fixtures/tuning/apple-m1-pro.json`: tuning for another
+  chip adds an entry in `builtIn(for:)` rather than changing them.
 - Hybrid state: DeltaNet recurrent + conv state and the n-gram conv state
   live in `maxWindow + 1` slots; chunk k reads slot k and writes k + 1
   (`Session.stateIndex`), so decode steps queued past a stop are dropped
