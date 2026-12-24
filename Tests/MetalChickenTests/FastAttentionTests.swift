@@ -3,7 +3,7 @@ import Metal
 import Testing
 @testable import MetalChicken
 
-/// attention_fast.metal against attention_ref.metal on identical inputs.
+/// mla/attention_split + mla/project_fast against mla/attention_ref on identical inputs.
 @Suite struct FastAttentionTests {
     /// Runs one MLA layer for `tokens` new positions after `start` cached ones
     /// (cache pre-filled with random rows), with fast or reference kernels.

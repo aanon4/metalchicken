@@ -1,7 +1,7 @@
 import Foundation
 import Metal
 
-/// Encodes the reference kernels in `Kernels/ops.metal`. All activations are
+/// Encodes the reference kernels in `Kernels/core/`. All activations are
 /// float32 row-major [rows, features]; strides are in elements.
 public final class Ops: @unchecked Sendable {
     public let context: MetalContext
@@ -48,24 +48,25 @@ public final class Ops: @unchecked Sendable {
         }
     }
 
-    func pipeline(_ function: String, file: String = "ops") throws -> MTLComputePipelineState {
+    /// The pipeline for an engine kernel, by function name (the kernel
+    /// index finds its file under Kernels/).
+    func pipeline(_ function: String) throws -> MTLComputePipelineState {
         lock.lock(); defer { lock.unlock() }
-        let key = file + "/" + function
-        if let p = pipelines[key] { return p }
-        let p = try context.pipeline(file: file, function: function)
-        pipelines[key] = p
+        if let p = pipelines[function] { return p }
+        let p = try context.pipeline(function: function)
+        pipelines[function] = p
         return p
     }
 
-    func weightPipeline(_ base: String, _ w: GPUTensor, file: String = "ops") throws -> MTLComputePipelineState {
+    func weightPipeline(_ base: String, _ w: GPUTensor) throws -> MTLComputePipelineState {
         switch w.dtype {
-        case .f32: try pipeline(base + "_f32", file: file)
-        case .bf16: try pipeline(base + "_bf16", file: file)
+        case .f32: try pipeline(base + "_f32")
+        case .bf16: try pipeline(base + "_bf16")
         default: throw EngineError.unsupportedDType(w.name, w.dtype)
         }
     }
 
-    // Parameter structs mirror ops.metal exactly.
+    // Parameter structs mirror the kernels' structs exactly.
     struct EmbeddingParams { var tokens, hidden, vocab: UInt32 }
     struct RMSNormParams { var rows, dim, inStride, outStride: UInt32; var eps: Float }
     struct LinearParams { var rows, inDim, outDim, inStride, outStride, wStride: UInt32 }
@@ -153,7 +154,7 @@ public final class Ops: @unchecked Sendable {
         }
     }
 
-    /// Strides of one batched matrix product (see linear_mm_batched in ops.metal),
+    /// Strides of one batched matrix product (see linear_mm_batched in core/linear_mm.metal),
     /// in elements: Y_b[r, o] = sum_k X_b[r, k] W_b(o, k).
     public struct BatchedLinear: Sendable {
         public var batches, rows, outDim, inDim: Int
@@ -218,11 +219,11 @@ public final class Ops: @unchecked Sendable {
                               inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
                               wStride: UInt32(w.rowStride)), index: 3)
         if mm {
-            let tile = 32   // kMMRows = kMMOuts in ops.metal
+            let tile = 32   // kMMRows = kMMOuts in core/linear_mm.metal
             enc.dispatchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else if fast {
-            let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in ops.metal
+            let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in core/linear.metal
             enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32 * outs, height: 1, depth: 1))
         } else {
@@ -246,7 +247,7 @@ public final class Ops: @unchecked Sendable {
         bind(enc, out, 3)
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim), inStride: UInt32(inDim),
                               outStride: UInt32(outDim), wStride: UInt32(gate.rowStride)), index: 4)
-        let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in ops.metal
+        let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in core/linear.metal
         enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32 * outs, height: 1, depth: 1))
     }

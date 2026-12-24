@@ -1,0 +1,51 @@
+#include "../include/hybrid.h"
+
+// ---- causal depthwise convolution with state -----------------------------------------
+
+struct ConvParams {
+    uint tokens;
+    uint channels;
+    uint taps;       // kernel size
+    uint dilation;
+    uint stateRows;   // (kernel - 1) * dilation previous inputs
+};
+
+// out[t, c] = silu(sum_j w[c, j] * in(t - (kernel - 1 - j) * dilation, c)),
+// where in(r) is x[r] for r >= 0 and the saved state row stateRows + r
+// before that. Grid: (channels, tokens).
+template <typename L>
+kernel void causal_conv_silu(device const float *x               [[buffer(0)]],
+                             device const float *state           [[buffer(1)]],
+                             device const typename L::storage *w [[buffer(2)]],
+                             device float *out                   [[buffer(3)]],
+                             constant ConvParams &p              [[buffer(4)]],
+                             uint2 gid [[thread_position_in_grid]])
+{
+    uint c = gid.x, t = gid.y;
+    if (c >= p.channels || t >= p.tokens) return;
+    float acc = 0.0f;
+    for (uint j = 0; j < p.taps; ++j) {
+        int r = int(t) - int((p.taps - 1 - j) * p.dilation);
+        float v = r >= 0 ? x[uint(r) * p.channels + c] : state[uint(int(p.stateRows) + r) * p.channels + c];
+        acc += L::load(w, c * p.taps + j) * v;
+    }
+    out[t * p.channels + c] = silu_f(acc);
+}
+
+template [[host_name("causal_conv_silu_f32")]] kernel void causal_conv_silu<LoadF32>(
+    device const float *, device const float *, device const float *, device float *, constant ConvParams &, uint2);
+template [[host_name("causal_conv_silu_bf16")]] kernel void causal_conv_silu<LoadBF16>(
+    device const float *, device const float *, device const ushort *, device float *, constant ConvParams &, uint2);
+
+// stateOut = the last stateRows rows of [stateIn; x]. Grid: (channels, stateRows).
+kernel void conv_state_update(device const float *x       [[buffer(0)]],
+                              device const float *stateIn [[buffer(1)]],
+                              device float *stateOut      [[buffer(2)]],
+                              constant ConvParams &p      [[buffer(3)]],
+                              uint2 gid [[thread_position_in_grid]])
+{
+    uint c = gid.x, s = gid.y;
+    if (c >= p.channels || s >= p.stateRows) return;
+    uint r = p.tokens + s;   // row in [stateIn; x]
+    stateOut[s * p.channels + c] = r < p.stateRows ? stateIn[r * p.channels + c] : x[(r - p.stateRows) * p.channels + c];
+}

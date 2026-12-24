@@ -92,7 +92,7 @@ public final class MLAAttention: @unchecked Sendable {
     public let rope: RopeSpec
     public let eps: Float
     let invFreq: MTLBuffer
-    /// Attention kernels: `.fast` uses attention_fast.metal where possible,
+    /// Attention kernels: `.fast` uses mla/attention_split.metal and mla/project_fast.metal where possible,
     /// `.reference` the reference kernels only (tests compare the two).
     /// Defaults to the context's tuning.
     public var kernels: KernelFamily
@@ -104,8 +104,7 @@ public final class MLAAttention: @unchecked Sendable {
     }
     /// Shape thresholds of the head-batched kernel (performance-only).
     var tuning: KernelTuning.Performance
-    static let fastFile = "attention_fast"
-    /// Keys per block in split-key attention (kSplitKeys in attention_fast.metal).
+    /// Keys per block in split-key attention (kSplitKeys in mla/attention_split.metal).
     static let splitKeys = 64
     static let headBatchedMaxRows = 64    // kHBMaxRows: heads x tokens per threadgroup
     static let mergeThreads = 128         // kMergeThreads: latent columns per merge threadgroup
@@ -144,7 +143,6 @@ public final class MLAAttention: @unchecked Sendable {
         var scale: Float
     }
 
-    static let file = "attention_ref"
 
     /// Encodes attention for `tokens` consecutive positions starting at
     /// `startPosition`: writes their KV rows into `cache`, attends causally over
@@ -238,7 +236,7 @@ public final class MLAAttention: @unchecked Sendable {
                                   out: BufferSlice(scratch.qAbs), absorbMM)
         } else if fastKernels && m.kvLoraRank % 8 == 0
                     && (kvB.dtype == .f32 || (kvB.dtype == .bf16 && kvB.offset % 4 == 0)) {
-            let pq = try ops.weightPipeline("mla_absorb_q_fast", kvB, file: Self.fastFile)
+            let pq = try ops.weightPipeline("mla_absorb_q_fast", kvB)
             enc.setComputePipelineState(pq)
             ops.bind(enc, q, 0)
             enc.setBuffer(kvB.buffer, offset: kvB.offset, index: 1)
@@ -248,7 +246,7 @@ public final class MLAAttention: @unchecked Sendable {
             enc.dispatchThreadgroups(MTLSize(width: (m.kvLoraRank + cols - 1) / cols, height: h, depth: t),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else {
-            let pq = try ops.weightPipeline("mla_absorb_q", kvB, file: Self.file)
+            let pq = try ops.weightPipeline("mla_absorb_q", kvB)
             enc.setComputePipelineState(pq)
             ops.bind(enc, q, 0)
             enc.setBuffer(kvB.buffer, offset: kvB.offset, index: 1)
@@ -263,9 +261,9 @@ public final class MLAAttention: @unchecked Sendable {
             // merge; tokens in groups so the partials fit their scratch.
             let headBatched = h % 8 == 0 && h <= Self.headBatchedMaxRows && m.kvLoraRank % 8 == 0
                 && m.qkRopeHeadDim % 8 == 0
-            let ps0 = try ops.pipeline(headBatched ? "mla_attention_split_hb" : "mla_attention_split", file: Self.fastFile)
-            let psPaired = headBatched ? try ops.pipeline("mla_attention_split_hb_paired", file: Self.fastFile) : ps0
-            let pm = try ops.pipeline("mla_attention_merge", file: Self.fastFile)
+            let ps0 = try ops.pipeline(headBatched ? "mla_attention_split_hb" : "mla_attention_split")
+            let psPaired = headBatched ? try ops.pipeline("mla_attention_split_hb_paired") : ps0
+            let pm = try ops.pipeline("mla_attention_merge")
             let tg = MTLSize(width: 256, height: 1, depth: 1)
             var g0 = 0
             while g0 < t {
@@ -314,7 +312,7 @@ public final class MLAAttention: @unchecked Sendable {
                 g0 += g
             }
         } else {
-            let pa = try ops.pipeline("mla_attention", file: Self.file)
+            let pa = try ops.pipeline("mla_attention")
             enc.setComputePipelineState(pa)
             ops.bind(enc, BufferSlice(scratch.qAbs), 0)
             ops.bind(enc, q, 1)
@@ -339,8 +337,8 @@ public final class MLAAttention: @unchecked Sendable {
         }
         let fastExpand = fastKernels && m.kvLoraRank % 8 == 0
             && (kvB.dtype == .f32 || (kvB.dtype == .bf16 && kvB.offset % 4 == 0))
-        let pv = fastExpand ? try ops.weightPipeline("mla_expand_v_fast", kvB, file: Self.fastFile)
-                            : try ops.weightPipeline("mla_expand_v", kvB, file: Self.file)
+        let pv = fastExpand ? try ops.weightPipeline("mla_expand_v_fast", kvB)
+                            : try ops.weightPipeline("mla_expand_v", kvB)
         enc.setComputePipelineState(pv)
         ops.bind(enc, BufferSlice(scratch.outLatent), 0)
         enc.setBuffer(kvB.buffer, offset: kvB.offset, index: 1)
@@ -367,7 +365,7 @@ public final class MLAAttention: @unchecked Sendable {
     func encodePrepare(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MLAWeights, scratch: MLAScratch,
                        cacheRow: BufferSlice, q: BufferSlice, positions: BufferSlice, tokens: Int, heads: Int) throws {
         let m = spec
-        let p = try ops.weightPipeline("mla_prepare", w.kvANorm, file: Self.fastFile)
+        let p = try ops.weightPipeline("mla_prepare", w.kvANorm)
         enc.setComputePipelineState(p)
         ops.bind(enc, BufferSlice(scratch.kvA), 0)
         enc.setBuffer(w.kvANorm.buffer, offset: w.kvANorm.offset, index: 1)
@@ -387,7 +385,7 @@ public final class MLAAttention: @unchecked Sendable {
     func encodeRope(_ enc: MTLComputeCommandEncoder, ops: Ops, in: BufferSlice, out: BufferSlice,
                     positions: BufferSlice, rows: Int, heads: Int,
                     inStride: Int, inHeadStride: Int, outStride: Int, outHeadStride: Int) throws {
-        let p = try ops.pipeline("rope", file: Self.file)
+        let p = try ops.pipeline("rope")
         enc.setComputePipelineState(p)
         ops.bind(enc, `in`, 0); ops.bind(enc, out, 1); ops.bind(enc, positions, 2)
         enc.setBuffer(invFreq, offset: 0, index: 3)

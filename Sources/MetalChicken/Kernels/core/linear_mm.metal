@@ -1,0 +1,171 @@
+#include "../include/core.h"
+
+// ---- tiled linear (prefill) -----------------------------------------------------
+//
+// Y[rows, out] = X[rows, in] W[out, in]^T on the simdgroup matrix units.
+// Threadgroup tile: kMMRows rows x kMMOuts outputs; 4 simdgroups in 2 x 2,
+// each owning 16 x 16 (2 x 2 tiles of 8 x 8). K is consumed in chunks of
+// kMMK staged in threadgroup memory (weights converted to float), always in
+// the same order, and each output element depends only on its own row of X,
+// so a row's result does not depend on which rows share its tile.
+
+constant uint kMMRows = 32, kMMOuts = 32, kMMK = 32;
+constant uint kLMK = 16;   // linear_mm's k slice (one staged word per thread)
+
+// load8(p, i, out): 8 consecutive weights from element i (i % 8 == 0) as floats.
+struct MMLoadF32 {
+    typedef float storage;
+    static void load8(device const float *p, uint i, thread float *o) { for (uint j = 0; j < 8; ++j) o[j] = p[i + j]; }
+};
+struct MMLoadBF16 {
+    typedef ushort storage;
+    static void load8(device const ushort *p, uint i, thread float *o) {
+        device const uint *u = (device const uint *)(p + i);   // 4-byte aligned (checked on the host)
+        for (uint j = 0; j < 4; ++j) {
+            uint v = u[j];
+            o[2 * j] = as_type<float>(v << 16);
+            o[2 * j + 1] = as_type<float>(v & 0xffff0000u);
+        }
+    }
+};
+
+// Requires inDim % 8 == 0 and, for BF16, 4-byte aligned rows (as linear_fast).
+// Threadgroups: (ceil(out / kMMOuts), ceil(rows / kMMRows)) x 128.
+template <typename L>
+kernel void linear_mm(device const float *x                   [[buffer(0)]],
+                      device const typename L::storage *w     [[buffer(1)]],
+                      device float *y                         [[buffer(2)]],
+                      constant LinearParams &p                [[buffer(3)]],
+                      uint2 tg   [[threadgroup_position_in_grid]],
+                      uint tid   [[thread_index_in_threadgroup]],
+                      uint sg    [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float As[kMMRows * kLMK];
+    threadgroup float Bs[kMMOuts * kLMK];      // [out][k]
+    threadgroup float Cs[kMMRows * kMMOuts];
+    uint o0 = tg.x * kMMOuts, r0 = tg.y * kMMRows;
+    uint sr = (sg / 2) * 16, so = (sg % 2) * 16;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+    // Each thread stages one 8-element word per slice: threads 0..63 of X
+    // (row line), 64..127 of W (output line); the next slice is prefetched
+    // into registers during the products.
+    constexpr uint lineWords = kLMK / 8;
+    bool isX = tid < kMMRows * lineWords;
+    uint u = isX ? tid : tid - kMMRows * lineWords;
+    uint line = u / lineWords, kw = 8 * (u % lineWords);
+    bool lineOk = isX ? r0 + line < p.rows : o0 + line < p.outDim;
+    device const float *xr = x + (isX && lineOk ? r0 + line : 0) * p.inStride;
+    uint wrow = (!isX && lineOk ? o0 + line : 0) * p.wStride;
+    threadgroup float *dst = (isX ? As : Bs) + line * kLMK + kw;
+    float v[8];
+    auto fetch = [&](uint k0) {
+        uint k = k0 + kw;
+        if (!lineOk || k >= p.inDim) { for (uint j = 0; j < 8; ++j) v[j] = 0.0f; }
+        else if (isX) { for (uint j = 0; j < 8; ++j) v[j] = xr[k + j]; }
+        else L::load8(w, wrow + k, v);
+    };
+    fetch(0);
+    for (uint k0 = 0; k0 < p.inDim; k0 += kLMK) {
+        for (uint j = 0; j < 8; ++j) dst[j] = v[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + kLMK < p.inDim) fetch(k0 + kLMK);
+        for (uint kk = 0; kk < kLMK; kk += 8) {
+            simdgroup_float8x8 a[2], b[2];
+            for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], As, kLMK, ulong2(kk, sr + 8 * i));
+            for (uint j = 0; j < 2; ++j) simdgroup_load(b[j], Bs, kLMK, ulong2(kk, so + 8 * j), true);
+            for (uint i = 0; i < 2; ++i)
+                for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Cs, kMMOuts, ulong2(so + 8 * j, sr + 8 * i));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < kMMRows * kMMOuts; e += 128) {
+        uint r = e / kMMOuts, o = e % kMMOuts;
+        if (r0 + r < p.rows && o0 + o < p.outDim) y[(r0 + r) * p.outStride + o0 + o] = Cs[e];
+    }
+}
+
+// Batched form, one matrix product per batch b (grid z), general strides:
+//   Y_b[r, o] = sum_k X_b[r, k] W_b(o, k)
+//   X_b[r, k] = x[b * xBatch + r * xRow + k],  Y_b[r, o] = y[b * yBatch + r * yRow + o]
+//   W_b(o, k) = w[b * wBatch + o * wOut + k * wK]
+// KMajor = false: W rows contiguous along k (wK == 1); true: contiguous along
+// o (wOut == 1), e.g. a transposed weight. Same tiles and k order as
+// linear_mm. Requires inDim % 8 == 0 (and outDim % 8 == 0 when KMajor), BF16
+// strides and offsets keeping 8-element runs 4-byte aligned (host checks).
+struct BMMParams {
+    uint rows, outDim, inDim;
+    uint xRow, xBatch, yRow, yBatch;
+    uint wBatch, wOut, wK;
+};
+
+template <typename L, bool KMajor>
+kernel void linear_mm_batched(device const float *x                   [[buffer(0)]],
+                              device const typename L::storage *w     [[buffer(1)]],
+                              device float *y                         [[buffer(2)]],
+                              constant BMMParams &p                   [[buffer(3)]],
+                              uint3 tg   [[threadgroup_position_in_grid]],
+                              uint tid   [[thread_index_in_threadgroup]],
+                              uint sg    [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float As[kMMRows * kMMK];
+    threadgroup float Bs[kMMOuts * kMMK];      // [out][k]
+    threadgroup float Cs[kMMRows * kMMOuts];
+    uint o0 = tg.x * kMMOuts, r0 = tg.y * kMMRows, b = tg.z;
+    x += b * p.xBatch; y += b * p.yBatch; w += b * p.wBatch;
+    uint sr = (sg / 2) * 16, so = (sg % 2) * 16;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+    uint r = tid / 4, kw = 8 * (tid % 4);      // X: row r, word kw; W (k contiguous): output r, word kw
+    bool rowOk = r0 + r < p.rows;
+    device const float *xr = x + (rowOk ? r0 + r : 0) * p.xRow;
+    for (uint k0 = 0; k0 < p.inDim; k0 += kMMK) {
+        float v[8];
+        bool kOk = k0 + kw < p.inDim;
+        for (uint j = 0; j < 8; ++j) As[r * kMMK + kw + j] = rowOk && kOk ? xr[k0 + kw + j] : 0.0f;
+        if (KMajor) {
+            // Thread: k = k0 + r, outputs o0 + kw .. +8 (contiguous in memory).
+            bool ok = k0 + r < p.inDim && o0 + kw < p.outDim;
+            if (ok) L::load8(w, (o0 + kw) * p.wOut + (k0 + r) * p.wK, v);
+            for (uint j = 0; j < 8; ++j) Bs[(kw + j) * kMMK + r] = ok ? v[j] : 0.0f;
+        } else {
+            bool ok = o0 + r < p.outDim && kOk;
+            if (ok) L::load8(w, (o0 + r) * p.wOut + (k0 + kw) * p.wK, v);
+            for (uint j = 0; j < 8; ++j) Bs[r * kMMK + kw + j] = ok ? v[j] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < kMMK; kk += 8) {
+            simdgroup_float8x8 a[2], bm[2];
+            for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], As, kMMK, ulong2(kk, sr + 8 * i));
+            for (uint j = 0; j < 2; ++j) simdgroup_load(bm[j], Bs, kMMK, ulong2(kk, so + 8 * j), true);
+            for (uint i = 0; i < 2; ++i)
+                for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Cs, kMMOuts, ulong2(so + 8 * j, sr + 8 * i));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < kMMRows * kMMOuts; e += 128) {
+        uint rr = e / kMMOuts, o = e % kMMOuts;
+        if (r0 + rr < p.rows && o0 + o < p.outDim) y[(r0 + rr) * p.yRow + o0 + o] = Cs[e];
+    }
+}
+
+#define INSTANTIATE_BMM(NAME, L, T, KM)                                                          \
+template [[host_name(NAME)]] kernel void linear_mm_batched<L, KM>(                              \
+    device const float *, device const T *, device float *, constant BMMParams &, uint3, uint, uint);
+INSTANTIATE_BMM("linear_mm_batched_f32", MMLoadF32, float, false)
+INSTANTIATE_BMM("linear_mm_batched_bf16", MMLoadBF16, ushort, false)
+INSTANTIATE_BMM("linear_mm_batched_kmajor_f32", MMLoadF32, float, true)
+INSTANTIATE_BMM("linear_mm_batched_kmajor_bf16", MMLoadBF16, ushort, true)
+
+template [[host_name("linear_mm_f32")]] kernel void linear_mm<MMLoadF32>(
+    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
+template [[host_name("linear_mm_bf16")]] kernel void linear_mm<MMLoadBF16>(
+    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);

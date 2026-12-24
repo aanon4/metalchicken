@@ -1,0 +1,88 @@
+#include "../include/core.h"
+
+// ---- RMSNorm ----------------------------------------------------------------
+
+struct RMSNormParams {
+    uint rows;
+    uint dim;
+    uint inStride;   // elements between rows of x
+    uint outStride;  // elements between rows of out
+    float eps;
+};
+
+constant uint kNormThreads = 256;
+
+// out = w * x / sqrt(mean(x^2) + eps), per row. One threadgroup of
+// kNormThreads per row; reduction order is fixed (deterministic).
+template <typename L>
+kernel void rms_norm(device const float *x                   [[buffer(0)]],
+                     device const typename L::storage *w     [[buffer(1)]],
+                     device float *out                       [[buffer(2)]],
+                     constant RMSNormParams &p               [[buffer(3)]],
+                     uint row  [[threadgroup_position_in_grid]],
+                     uint tid  [[thread_position_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg   [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.rows) return;
+    device const float *xr = x + row * p.inStride;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.dim; i += kNormThreads) ss += xr[i] * xr[i];
+    ss = simd_sum(ss);
+    threadgroup float partial[kNormThreads / 32];
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint s = 0; s < kNormThreads / 32; ++s) total += partial[s];
+    float inv = rsqrt(total / float(p.dim) + p.eps);
+    device float *outr = out + row * p.outStride;
+    for (uint i = tid; i < p.dim; i += kNormThreads) outr[i] = L::load(w, i) * (xr[i] * inv);
+}
+
+template [[host_name("rms_norm_f32")]] kernel void rms_norm<LoadF32>(
+    device const float *, device const float *, device float *, constant RMSNormParams &, uint, uint, uint, uint);
+template [[host_name("rms_norm_bf16")]] kernel void rms_norm<LoadBF16>(
+    device const float *, device const ushort *, device float *, constant RMSNormParams &, uint, uint, uint, uint);
+
+// Residual add then RMSNorm (one dispatch for `add` + `rms_norm`, bit-identical
+// to them): x += d, written back, and out = rms_norm(x). Rows are dense
+// (stride dim) in x, d and out. One threadgroup of kNormThreads per row; each
+// thread touches the same elements as rms_norm, so no barrier is needed
+// between the add and the norm's reads.
+template <typename L>
+kernel void add_rms_norm(device float *x                         [[buffer(0)]],
+                         device const float *d                   [[buffer(1)]],
+                         device const typename L::storage *w     [[buffer(2)]],
+                         device float *out                       [[buffer(3)]],
+                         constant RMSNormParams &p               [[buffer(4)]],
+                         uint row  [[threadgroup_position_in_grid]],
+                         uint tid  [[thread_position_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg   [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.rows) return;
+    device float *xr = x + row * p.dim;
+    device const float *dr = d + row * p.dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.dim; i += kNormThreads) {
+        float v = xr[i] + dr[i];
+        xr[i] = v;
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    threadgroup float partial[kNormThreads / 32];
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint s = 0; s < kNormThreads / 32; ++s) total += partial[s];
+    float inv = rsqrt(total / float(p.dim) + p.eps);
+    device float *outr = out + row * p.dim;
+    for (uint i = tid; i < p.dim; i += kNormThreads) outr[i] = L::load(w, i) * (xr[i] * inv);
+}
+
+template [[host_name("add_rms_norm_f32")]] kernel void add_rms_norm<LoadF32>(
+    device float *, device const float *, device const float *, device float *, constant RMSNormParams &,
+    uint, uint, uint, uint);
+template [[host_name("add_rms_norm_bf16")]] kernel void add_rms_norm<LoadBF16>(
+    device float *, device const float *, device const ushort *, device float *, constant RMSNormParams &,
+    uint, uint, uint, uint);

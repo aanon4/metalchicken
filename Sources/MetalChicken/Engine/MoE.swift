@@ -256,24 +256,22 @@ public final class MoEFFN: @unchecked Sendable {
     }
     struct ExpertParams { var tokens, topK, hidden, inter, group: UInt32 }
 
-    static let file = "moe_ref"
-    static let fastFile = "moe_fast"
     static let maxTopK = 16, maxGroups = 64
 
     // Defaults come from the tuning given at init; tests override them per object.
-    /// Which routed-expert kernels to run. `.fast` (moe_fast.metal, one
+    /// Which routed-expert kernels to run. `.fast` (moe/experts_fast.metal, one
     /// simdgroup per output row) is used when the shapes allow it; the
-    /// reference kernels (moe_ref.metal) remain the oracle in tests.
+    /// reference kernels (moe/experts_ref.metal) remain the oracle in tests.
     public var expertKernels: KernelFamily
     /// Router selection kernel: `.fast` (one simdgroup per token,
     /// bit-identical to the reference) or `.reference`.
     public var routerKernels: KernelFamily
-    static let fastRouterMaxExperts = 1024   // kRouterMaxExperts in moe_fast.metal
+    static let fastRouterMaxExperts = 1024   // kRouterMaxExperts in moe/router_fast.metal
     /// From this many tokens, `.fast` runs the routed experts batched by
     /// expert (moe_worklist + moe_*_mm): each expert's weights are read once
     /// per tile of `batchRows` of its tokens. `Int.max` disables it.
     public var batchMinTokens: Int
-    /// Batched tile rows: EMM_ROWS, which the context compiled moe_fast.metal with.
+    /// Batched tile rows: EMM_ROWS, which the context compiled moe/experts_mm.metal with.
     static func batchRows(_ context: MetalContext) -> Int { context.tuning.performance.expertTileRows }
     static let batchOuts = 32                // kEMMOuts
     static let worklistMaxExperts = 1024     // kWorklistMaxExperts
@@ -324,7 +322,7 @@ public final class MoEFFN: @unchecked Sendable {
         if batched {
             struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX: UInt32 }
             let b = Self.batchOuts
-            let pw = try ops.pipeline("moe_worklist", file: Self.fastFile)
+            let pw = try ops.pipeline("moe_worklist")
             enc.setComputePipelineState(pw)
             ops.bind(enc, BufferSlice(s.indices), 0)
             ops.bind(enc, BufferSlice(s.slotList), 1)
@@ -339,7 +337,7 @@ public final class MoEFFN: @unchecked Sendable {
             let tg = MTLSize(width: 4 * Self.batchRows(ops.context), height: 1, depth: 1)   // kEMMThreads
             for (name, input, output, argOffset) in [("moe_gate_up_mm_", x, BufferSlice(s.h), 0),
                                                       ("moe_down_mm_", BufferSlice(s.h), BufferSlice(s.y), 12)] {
-                let pm = try ops.pipeline(name + suffix, file: Self.fastFile)
+                let pm = try ops.pipeline(name + suffix)
                 enc.setComputePipelineState(pm)
                 ops.bind(enc, input, 0)
                 enc.setBuffer(w.expertTable, offset: 0, index: 1)
@@ -351,9 +349,9 @@ public final class MoEFFN: @unchecked Sendable {
                                          threadsPerThreadgroup: tg)
             }
         } else if fast {
-            let rows = 4   // kRowsPerGroup in moe_fast.metal
+            let rows = 4   // kRowsPerGroup in include/moe_fast.h
             let tg = MTLSize(width: 32 * rows, height: 1, depth: 1)
-            let pg = try ops.pipeline("moe_gate_up_fast_" + suffix, file: Self.fastFile)
+            let pg = try ops.pipeline("moe_gate_up_fast_" + suffix)
             enc.setComputePipelineState(pg)
             ops.bind(enc, x, 0)
             enc.setBuffer(w.expertTable, offset: 0, index: 1)
@@ -362,7 +360,7 @@ public final class MoEFFN: @unchecked Sendable {
             ops.set(enc, groupParams, index: 4)
             enc.dispatchThreadgroups(MTLSize(width: (max(w.localExpertIntermediate, 1) + rows - 1) / rows,
                                              height: spec.topK, depth: tokens), threadsPerThreadgroup: tg)
-            let pd = try ops.pipeline("moe_down_fast_" + suffix, file: Self.fastFile)
+            let pd = try ops.pipeline("moe_down_fast_" + suffix)
             enc.setComputePipelineState(pd)
             ops.bind(enc, BufferSlice(s.h), 0)
             enc.setBuffer(w.expertTable, offset: 0, index: 1)
@@ -372,7 +370,7 @@ public final class MoEFFN: @unchecked Sendable {
             enc.dispatchThreadgroups(MTLSize(width: (hidden + rows - 1) / rows, height: spec.topK, depth: tokens),
                                      threadsPerThreadgroup: tg)
         } else {
-            let pg = try ops.pipeline("moe_gate_up_" + suffix, file: Self.file)
+            let pg = try ops.pipeline("moe_gate_up_" + suffix)
             enc.setComputePipelineState(pg)
             ops.bind(enc, x, 0)
             enc.setBuffer(w.expertTable, offset: 0, index: 1)
@@ -381,7 +379,7 @@ public final class MoEFFN: @unchecked Sendable {
             ops.set(enc, groupParams, index: 4)
             dispatch3D(enc, pg, max(w.localExpertIntermediate, 1), spec.topK, tokens)
 
-            let pd = try ops.pipeline("moe_down_" + suffix, file: Self.file)
+            let pd = try ops.pipeline("moe_down_" + suffix)
             enc.setComputePipelineState(pd)
             ops.bind(enc, BufferSlice(s.h), 0)
             enc.setBuffer(w.expertTable, offset: 0, index: 1)
@@ -399,7 +397,7 @@ public final class MoEFFN: @unchecked Sendable {
             try ops.linear(enc, x: x, weight: g, out: BufferSlice(s.sharedGate), rows: tokens)
         }
 
-        let pc = try ops.pipeline("moe_combine", file: Self.file)
+        let pc = try ops.pipeline("moe_combine")
         enc.setComputePipelineState(pc)
         ops.bind(enc, BufferSlice(s.y), 0)
         ops.bind(enc, BufferSlice(s.weights), 1)
@@ -421,16 +419,16 @@ public final class MoEFFN: @unchecked Sendable {
         case .reference: fast = false
         case .fast: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts
         }
-        let (name, file) = fast ? ("router_select_fast_", Self.fastFile) : ("router_select_", Self.file)
+        let name = fast ? "router_select_fast_" : "router_select_"
         let p: MTLComputePipelineState
         if let bias {
             switch bias.dtype {
-            case .f32: p = try ops.pipeline(name + "f32", file: file)
-            case .bf16: p = try ops.pipeline(name + "bf16", file: file)
+            case .f32: p = try ops.pipeline(name + "f32")
+            case .bf16: p = try ops.pipeline(name + "bf16")
             default: throw EngineError.unsupportedDType(bias.name, bias.dtype)
             }
         } else {
-            p = try ops.pipeline(name + "f32", file: file)
+            p = try ops.pipeline(name + "f32")
         }
         enc.setComputePipelineState(p)
         ops.bind(enc, logits, 0)

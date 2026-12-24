@@ -7,6 +7,7 @@ public enum MetalChickenError: Error, CustomStringConvertible {
     case noCommandQueue
     case kernelSourceNotFound(String)
     case functionNotFound(String)
+    case duplicateKernel(String, [String])
     case bufferAllocationFailed(Int)
     case commandBufferFailed(String)
 
@@ -16,6 +17,7 @@ public enum MetalChickenError: Error, CustomStringConvertible {
         case .noCommandQueue: "Failed to create a Metal command queue"
         case .kernelSourceNotFound(let name): "Kernel source '\(name).metal' not found in bundle"
         case .functionNotFound(let name): "Kernel function '\(name)' not found in library"
+        case .duplicateKernel(let name, let files): "Kernel function '\(name)' is defined in several files: \(files)"
         case .bufferAllocationFailed(let bytes): "Failed to allocate Metal buffer of \(bytes) bytes"
         case .commandBufferFailed(let msg): "Command buffer failed: \(msg)"
         }
@@ -54,12 +56,35 @@ public final class MetalContext: @unchecked Sendable {
         }
     }
 
-    /// Source text of a bundled kernel file, e.g. `kernelSource("basic")`.
+    /// The bundled kernel sources: `Kernels/` in the package resources.
+    static var kernelsRoot: URL { Bundle.module.resourceURL!.appendingPathComponent("Kernels", isDirectory: true) }
+
+    /// Source text of a bundled kernel file, named by its path under
+    /// `Kernels/` without the extension (e.g. "basic", "moe/router_fast").
+    /// `#include "relative/path.h"` lines are replaced by that file's text
+    /// (each file once), because the runtime compiler sees one source string.
     public static func kernelSource(_ name: String) throws -> String {
-        guard let url = Bundle.module.url(forResource: name, withExtension: "metal", subdirectory: "Kernels") else {
-            throw MetalChickenError.kernelSourceNotFound(name)
+        var seen = Set<String>()
+        func expand(_ url: URL, _ display: String) throws -> String {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+                throw MetalChickenError.kernelSourceNotFound(display)
+            }
+            var out: [Substring] = []
+            for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("#include \""), t.hasSuffix("\""), t.count > 11 {
+                    let rel = String(t.dropFirst(10).dropLast())
+                    let target = url.deletingLastPathComponent().appendingPathComponent(rel).standardizedFileURL
+                    if seen.insert(target.path).inserted {
+                        out.append(Substring(try expand(target, rel)))
+                    }
+                } else {
+                    out.append(line)
+                }
+            }
+            return out.joined(separator: "\n")
         }
-        return try String(contentsOf: url, encoding: .utf8)
+        return try expand(kernelsRoot.appendingPathComponent(name + ".metal"), name)
     }
 
     /// Compiles (once, then caches) the library for a bundled kernel file.
@@ -83,8 +108,124 @@ public final class MetalContext: @unchecked Sendable {
         return try device.makeComputePipelineState(function: fn)
     }
 
-    /// Kernel files the engine compiles (the drafted TensorOps files are not among them yet).
-    public static let engineKernelFiles = ["ops", "attention_ref", "attention_fast", "moe_ref", "moe_fast", "qwen4_ref"]
+    /// Builds a compute pipeline for an engine kernel, found by name in
+    /// `kernelIndex`.
+    public func pipeline(function: String) throws -> MTLComputePipelineState {
+        try pipeline(file: try Self.kernelFile(for: function), function: function)
+    }
+
+    /// Directories of engine kernels under `Kernels/`. `include/` holds shared
+    /// headers; `drafts/` (TensorOps drafts) is not compiled yet.
+    public static let engineKernelDirectories = ["core", "mla", "moe", "hybrid"]
+
+    /// Engine kernel files ("core/linear", ...), sorted.
+    public static let engineKernelFiles: [String] = {
+        let fm = FileManager.default
+        return engineKernelDirectories.flatMap { dir -> [String] in
+            let names = (try? fm.contentsOfDirectory(atPath: kernelsRoot.appendingPathComponent(dir).path)) ?? []
+            return names.filter { $0.hasSuffix(".metal") }.map { "\(dir)/\($0.dropLast(6))" }
+        }.sorted()
+    }()
+
+    /// Kernel function name -> the engine files defining it. Names come from
+    /// non-template `kernel void NAME(`, `host_name("NAME")`, and
+    /// instantiation macros whose body names kernels from their arguments
+    /// (`#define M(SUFFIX, ...) ... host_name("prefix_" SUFFIX) ...` invoked
+    /// as `M("f32", ...)`). KernelIndexTests checks this against the compiled
+    /// libraries' function names.
+    public static let kernelIndex: [String: [String]] = {
+        var index: [String: [String]] = [:]
+        for file in engineKernelFiles {
+            guard let text = try? String(contentsOf: kernelsRoot.appendingPathComponent(file + ".metal"), encoding: .utf8)
+            else { continue }
+            for n in kernelNames(inSource: text) { index[n, default: []].append(file) }
+        }
+        return index
+    }()
+
+    /// Kernel function names a source file defines (see `kernelIndex`).
+    static func kernelNames(inSource text: String) -> Set<String> {
+        // Join macro continuation lines.
+        let lines = text.replacingOccurrences(of: "\\\n", with: " ").split(separator: "\n").map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        func identifier(_ s: Substring) -> String { String(s.prefix { $0.isLetter || $0.isNumber || $0 == "_" }) }
+        /// Parenthesised, comma-separated arguments starting at `s` (just after "(").
+        func arguments(_ s: Substring) -> [String] {
+            var depth = 0, cur = "", out: [String] = []
+            for c in s {
+                if c == "(" { depth += 1 } else if c == ")" { if depth == 0 { break }; depth -= 1 }
+                if c == "," && depth == 0 { out.append(cur.trimmingCharacters(in: .whitespaces)); cur = "" } else { cur.append(c) }
+            }
+            out.append(cur.trimmingCharacters(in: .whitespaces))
+            return out
+        }
+        /// A host_name argument: string literals and macro parameters, concatenated.
+        func evaluate(_ expr: String, _ bindings: [String: String]) -> String? {
+            var out = "", rest = Substring(expr)
+            while let c = rest.first {
+                if c == " " { rest = rest.dropFirst(); continue }
+                if c == "\"" {
+                    let body = rest.dropFirst().prefix { $0 != "\"" }
+                    out += body
+                    rest = rest.dropFirst(body.count + 2)
+                } else {
+                    let id = identifier(rest)
+                    guard !id.isEmpty, let v = bindings[id] else { return nil }
+                    out += v
+                    rest = rest.dropFirst(id.count)
+                }
+            }
+            return out
+        }
+        var names = Set<String>()
+        var macros: [String: (params: [String], hostNames: [String])] = [:]
+        var previous = ""
+        for line in lines {
+            if line.hasPrefix("#define ") {
+                let rest = line.dropFirst(8)
+                let name = identifier(rest)
+                let afterName = rest.dropFirst(name.count)
+                if afterName.hasPrefix("(") {
+                    let params = arguments(afterName.dropFirst())
+                    var hostNames: [String] = []
+                    var body = afterName
+                    while let r = body.range(of: "host_name(") {
+                        hostNames.append(arguments(body[r.upperBound...])[0])
+                        body = body[r.upperBound...]
+                    }
+                    if !hostNames.isEmpty { macros[name] = (params, hostNames) }
+                }
+                continue
+            }
+            if line.hasPrefix("kernel void "), !previous.hasPrefix("template <") {
+                names.insert(identifier(line.dropFirst(12)))
+            }
+            var rest = Substring(line)
+            while let r = rest.range(of: "host_name(") {
+                if let n = evaluate(arguments(rest[r.upperBound...])[0], [:]) { names.insert(n) }
+                rest = rest[r.upperBound...]
+            }
+            let id = identifier(Substring(line))
+            if let m = macros[id], line.dropFirst(id.count).hasPrefix("(") {
+                let args = arguments(line.dropFirst(id.count + 1))
+                var bindings: [String: String] = [:]
+                for (p, a) in zip(m.params, args) where a.hasPrefix("\"") && a.hasSuffix("\"") && a.count >= 2 {
+                    bindings[p] = String(a.dropFirst().dropLast())
+                }
+                for h in m.hostNames { if let n = evaluate(h, bindings) { names.insert(n) } }
+            }
+            if !line.isEmpty { previous = line }
+        }
+        return names
+    }
+
+    /// The engine file defining `function`; throws if none or several do.
+    static func kernelFile(for function: String) throws -> String {
+        guard let files = kernelIndex[function] else { throw MetalChickenError.functionNotFound(function) }
+        guard files.count == 1 else { throw MetalChickenError.duplicateKernel(function, files) }
+        return files[0]
+    }
 
     /// SHA-256 (hex) of everything that decides this context's arithmetic:
     /// the `numerics` settings, the engine's kernel sources, the GPU

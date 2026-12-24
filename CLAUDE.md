@@ -20,7 +20,19 @@ read it before making structural decisions.
 ## Package layout
 
 - `Package.swift` — Swift package `MetalChicken`
-- `Sources/MetalChicken/` — library (Swift) + `Kernels/*.metal` as resources
+- `Sources/MetalChicken/` — library (Swift) + `Kernels/` (Metal sources,
+  compiled at runtime) as resources: `core/` (embedding, norms, linear
+  decode / prefill tiles, element-wise, sampling), `mla/`, `moe/` (router
+  and experts, `_ref` / `_fast` / `_mm`), `hybrid/` (Qwen4-style reference
+  blocks), `include/` (headers shared within a group), `drafts/` (TensorOps
+  drafts, not compiled), `basic.metal` (selftest). Each `.metal` file is
+  one library; `#include "../include/x.h"` is pasted in by
+  `MetalContext.kernelSource` (each file once). Kernels are looked up by
+  function name (`MetalContext.kernelIndex`, scanned from the sources
+  including instantiation macros; KernelIndexTests checks it against the
+  compiled libraries and that no name is in two files). Reorganised
+  2026-12-23 from six large files with no change to kernel code (logits
+  byte-identical on every model and kernel setting).
 - `Sources/chicken/` — CLI executable
 - `Tests/MetalChickenTests/` — correctness tests against reference outputs
 - Build/test via `swift build`, `swift test`, `xcodebuild`; Xcode is the
@@ -131,7 +143,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 
 ## Engine status (reference path)
 
-- `Engine/` + `Kernels/{ops,attention_ref,moe_ref}.metal` form a complete,
+- `Engine/` + the `_ref` kernels (`core/`, `mla/attention_ref`, `moe/*_ref`) form a complete,
   unoptimised forward pass that matches transformers (logits within ~2e-5,
   greedy text token-identical on tiny + synthetic). These "reference
   kernels" are the oracle for optimised TensorOps kernels: keep them.
@@ -175,7 +187,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - Fixture `synthetic-int4` (committed): synthetic-mla with int4 experts; its
   reference is transformers on the exactly dequantised weights. It is in the
   shared test model list, so every model-level test covers int4.
-- Fast kernels (`moe_fast`, `attention_fast`, `linear_fast` in ops.metal):
+- Fast kernels (`moe/experts_fast`, `mla/attention_split`, `linear_fast` in core/linear):
   decode-oriented, one simdgroup per output row, fixed reduction order;
   default wherever shapes allow, each with a switch back to the reference
   (`KernelFamily`: `Ops.linearKernels`, `MoEFFN.expertKernels/routerKernels`,
@@ -247,7 +259,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   .hyper), `normWeightOffset`, `ngram`, `mtp`. DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
   `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference
-  kernels in `qwen4_ref.metal` (linear layers and routed experts use the
+  kernels in `Kernels/hybrid/` (linear layers and routed experts use the
   usual fast kernels; router is the reference softmax path; MLA-only fast
   attention does not apply). Matches transformers (logits ~4e-6, greedy
   text, windows 1-3). Single node only; Tuner refuses hybrids.
@@ -325,7 +337,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - Scheduler: interactive requests first, chunked prefill (4k-16k tokens per
   step), per-step token budget, preemption, prefix caching.
 
-## Kernels drafted so far (in `Kernels/`, NOT yet compiled — expect fixes)
+## Kernels drafted so far (in `Kernels/drafts/`, NOT yet compiled — expect fixes)
 
 Written against Metal 4 TensorOps / MetalPerformancePrimitives with K2.6
 constants hard-coded; must be templated over dims. Lines marked `VERIFY` are

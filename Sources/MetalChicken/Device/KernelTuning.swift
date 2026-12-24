@@ -1,7 +1,7 @@
 import Foundation
 
 /// Which implementation of an operation runs. `reference` is the oracle
-/// (attention_ref, moe_ref, ops.metal's plain kernels); `fast` the tuned
+/// (mla/attention_ref, moe/*_ref, core's plain kernels); `fast` the tuned
 /// simdgroup kernels, which run on every Apple GPU this engine supports.
 /// A new variant (for example Metal 4 TensorOps on GPUs with neural
 /// accelerators) becomes a new case: every selection point then has to say
@@ -113,7 +113,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
             try require(threads >= 32 && threads % 32 == 0 && threads <= device.maxThreadsPerThreadgroup,
                         "\(name) \(threads): a multiple of 32, at most \(device.maxThreadsPerThreadgroup)")
         }
-        // moe_fast.metal: 4 threads per row, simdgroups own 16-row blocks;
+        // moe/experts_mm.metal: 4 threads per row, simdgroups own 16-row blocks;
         // k slices of whole 8-element words (32 and above spill registers on M1 Pro).
         try require([16, 32, 64].contains(p.expertTileRows), "expertTileRows \(p.expertTileRows): 16, 32 or 64")
         try require([8, 16, 32].contains(p.expertTileK), "expertTileK \(p.expertTileK): 8, 16 or 32")

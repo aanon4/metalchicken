@@ -3,7 +3,7 @@ import Metal
 
 // Blocks of Qwen3-Next / Qwen4-style models (hyper-connections, Gated
 // DeltaNet, indexed attention, n-gram embedding), encoded with the
-// reference kernels in Kernels/qwen4_ref.metal. Shapes come from the
+// reference kernels in Kernels/hybrid/. Shapes come from the
 // architecture description; weight names follow transformers.
 
 /// Weight-name root: "model.language_model." (published multimodal
@@ -15,7 +15,6 @@ func weightRoot(_ w: ModelWeights) -> String {
 // MARK: - Kernel wrappers
 
 extension Ops {
-    static let hybridFile = "qwen4_ref"
 
     struct NormRowsParams { var rows, dim, groups, inStride, outStride: UInt32; var eps, offset: Float }
     struct HyperParams { var tokens, hidden, streams: UInt32 }
@@ -31,7 +30,7 @@ extension Ops {
         var attnFactor: Float
     }
 
-    func hybridPipeline(_ name: String) throws -> MTLComputePipelineState { try pipeline(name, file: Self.hybridFile) }
+    func hybridPipeline(_ name: String) throws -> MTLComputePipelineState { try pipeline(name) }
 
     func grid(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ width: Int, _ height: Int = 1) {
         let w = min(p.threadExecutionWidth, max(width, 1))
@@ -51,7 +50,7 @@ extension Ops {
                          rows: Int, dim: Int, eps: Float, offset: Float,
                          inStride: Int? = nil, outStride: Int? = nil) throws {
         precondition(w.elementCount % dim == 0, "norm weight is not a whole number of rows")
-        let p = try weightPipeline("norm_rows", w, file: Self.hybridFile)
+        let p = try weightPipeline("norm_rows", w)
         enc.setComputePipelineState(p)
         bind(enc, x, 0); enc.setBuffer(w.buffer, offset: w.offset, index: 1); bind(enc, out, 2)
         set(enc, NormRowsParams(rows: UInt32(rows), dim: UInt32(dim), groups: UInt32(w.elementCount / dim),
@@ -103,7 +102,7 @@ extension Ops {
     /// Rotates the first `dim` dims of each head (half-split) in place or into `out`.
     public func ropeHalf(_ enc: MTLComputeCommandEncoder, x: BufferSlice, out: BufferSlice? = nil, positions: BufferSlice,
                          invFreq: MTLBuffer, rows: Int, heads: Int, headStride: Int, dim: Int, rowStride: Int) throws {
-        let p = try pipeline("rope", file: "attention_ref")
+        let p = try pipeline("rope")
         enc.setComputePipelineState(p)
         bind(enc, x, 0); bind(enc, out ?? x, 1); bind(enc, positions, 2); enc.setBuffer(invFreq, offset: 0, index: 3)
         set(enc, RopeParams(rows: UInt32(rows), heads: UInt32(heads), dim: UInt32(dim), inStride: UInt32(rowStride),
@@ -121,7 +120,7 @@ extension Ops {
                            dilation: Int) throws {
         let cp = ConvParams(tokens: UInt32(tokens), channels: UInt32(channels), taps: UInt32(kernel),
                             dilation: UInt32(dilation), stateRows: UInt32((kernel - 1) * dilation))
-        let p = try weightPipeline("causal_conv_silu", w, file: Self.hybridFile)
+        let p = try weightPipeline("causal_conv_silu", w)
         enc.setComputePipelineState(p)
         bind(enc, x, 0); bind(enc, stateIn, 1); enc.setBuffer(w.buffer, offset: w.offset, index: 2); bind(enc, out, 3)
         set(enc, cp, index: 4)
@@ -264,7 +263,7 @@ extension Ops {
                        tokens: n, channels: d.convDim, kernel: d.convKernel, dilation: 1)
         let dp = DeltaParams(tokens: UInt32(n), kHeads: UInt32(d.numKeyHeads), vHeads: UInt32(d.numValueHeads),
                              kDim: UInt32(d.keyHeadDim), vDim: UInt32(d.valueHeadDim), convDim: UInt32(d.convDim))
-        let pg = try weightPipeline("deltanet_gates", w.aLog, file: Self.hybridFile)
+        let pg = try weightPipeline("deltanet_gates", w.aLog)
         enc.setComputePipelineState(pg)
         bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
         enc.setBuffer(w.aLog.buffer, offset: w.aLog.offset, index: 2)
@@ -402,7 +401,7 @@ extension Ops {
             // Groups completed by this chunk.
             let first = start / ratio
             if groups > first {
-                let pc = try weightPipeline("qsa_compress", ikn, file: Self.hybridFile)
+                let pc = try weightPipeline("qsa_compress", ikn)
                 enc.setComputePipelineState(pc)
                 bind(enc, BufferSlice(raw), 0); enc.setBuffer(ikn.buffer, offset: ikn.offset, index: 1)
                 enc.setBuffer(invFreq, offset: 0, index: 2); bind(enc, BufferSlice(keys), 3)
