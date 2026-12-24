@@ -433,7 +433,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (`Session.mtpAcceptance`): its draft for t + 2 equals the main model's
   greedy prediction 78.6% over three prompts (code 90.5%; ungrouped hidden
   norm 75.1%). The head is always loaded (+0.56 GB locked).
-  `generateSpeculative` (`chicken generate --speculative`): each step runs
+  `generateSpeculative` (default in `chicken generate` for models with an
+  MTP head; `--no-speculative`): each step runs
   [next, draft] (per-row decode kernels: the greedy tokens exactly, tested),
   then the head for both outcomes in the same command buffer; a rejected
   draft rolls back to the state after the first token (DeltaNet kernels
@@ -442,6 +443,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   in flight). Qwen4, 128 tokens: 21.6 -> 27.5 tok/s prose (54 of 73
   drafts), 28.8 code (60 of 68). Per step: 1-token 39.7 ms GPU, 2-token
   50.2, head 8.1 (mostly the 1 GB lm_head), ~5 ms CPU gap.
+  Break-even is ~50% of drafts accepted; measured 64-88% (prose, code,
+  French translation, random hex, a surreal story: CLI 150 tokens
+  17.9 -> 19.5 tok/s at 64%, 18.2 -> 21.4 at 81%).
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 
