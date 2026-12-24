@@ -5,8 +5,11 @@ import Metal
 /// block scratch, attention caches, and the recurrent state in `slots`
 /// copies (step k reads slot k % slots and writes slot (k + 1) % slots, so
 /// decode steps queued past a stop can be dropped without corrupting it).
+/// Two more copies (`midSlots`) hold the state after the first token of a
+/// speculative 2-token step, for rolling back a rejected draft.
 final class HybridResources: @unchecked Sendable {
     let slots: Int
+    var midSlots: [Int] { [slots, slots + 1] }
     let streams, mixed, blockOut: MTLBuffer
     let hyper: HyperScratch
     let delta: DeltaNetScratch?
@@ -37,7 +40,7 @@ final class HybridResources: @unchecked Sendable {
             case .gatedDeltaNet(let d):
                 guard deltaSpec == nil || deltaSpec == d else { throw ConfigError.unsupported("DeltaNet layers of different shapes") }
                 deltaSpec = d
-                states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: slots)
+                states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: slots + 2)
             case .indexedAttention(let s):
                 guard attnSpec == nil || attnSpec == s else { throw ConfigError.unsupported("attention layers of different shapes") }
                 attnSpec = s
@@ -52,7 +55,7 @@ final class HybridResources: @unchecked Sendable {
         attnCaches = caches
         if let g = a.ngram {
             ngram = try NGramScratch(context: ctx, spec: g, maxTokens: t, hidden: h, streams: n)
-            ngramConv = try (0..<slots).map { _ in try ctx.floatBuffer(count: (g.convKernel - 1) * g.convDilation * n * h) }
+            ngramConv = try (0..<(slots + 2)).map { _ in try ctx.floatBuffer(count: (g.convKernel - 1) * g.convDilation * n * h) }
         } else {
             ngram = nil
             ngramConv = []
@@ -89,7 +92,7 @@ extension Session {
     /// before their layer and the rest (a host action at a sync point).
     /// Recurrent state goes from slot `from` to slot `to`.
     func buildHybridSegments(tokens n: Int, slot: Int, startPosition start: Int, headRows: Int,
-                             sample: SampleTarget?, from: Int, to: Int) -> [Segment] {
+                             sample: SampleTarget?, from: Int, to: Int, mid: Int? = nil) -> [Segment] {
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, r = hybrid!, sN = a.residual.streams
         let eps = a.rmsNormEps
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
@@ -120,7 +123,7 @@ extension Session {
             case .gatedDeltaNet(let w):
                 cur.add("DeltaNet", bytes: w.byteCount) { enc in
                     try ops.deltaNet(enc, w: w, x: mixed, out: y, tokens: n, state: r.deltaStates[layer.index]!,
-                                     from: from, to: to, eps: eps, scratch: r.delta!)
+                                     from: from, to: to, eps: eps, scratch: r.delta!, mid: mid)
                 }
             case .indexedAttention(let w):
                 cur.add("attention", bytes: w.byteCount) { enc in

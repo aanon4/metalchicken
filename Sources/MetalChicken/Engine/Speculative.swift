@@ -1,0 +1,165 @@
+import Foundation
+import Metal
+
+extension Session {
+    /// Counts from the last `generateSpeculative` call.
+    public struct SpeculativeStats: Sendable, Equatable {
+        /// Two-token verify steps run, and drafts accepted among them.
+        public var cycles = 0, accepted = 0
+    }
+
+    /// Greedy decoding with one drafted token per step (hyper-connection
+    /// models): each step runs the main model on [next token, draft] and
+    /// keeps the draft if it equals the model's own prediction, so it yields
+    /// 1 or 2 tokens. The tokens are exactly those of `generateGreedy`: the
+    /// two rows use the same per-row decode kernels as single-token steps,
+    /// and a rejected draft is rolled back to the state after the first
+    /// token (DeltaNet recurrent state written by the kernel, convolution
+    /// histories rebuilt by copying rows; attention caches are positional).
+    ///
+    /// Drafts come from the model's MTP head (run in the same command buffer
+    /// for both outcomes: its row 0 input is the model's first prediction
+    /// either way), or from `draft` (given the tokens generated so far, it
+    /// guesses the one after the last; tests use it on models without a
+    /// head). One step at a time: the CPU reads each step's result before
+    /// encoding the next.
+    public func generateSpeculative(prompt: [Int], maxNewTokens: Int, stopAtEOS: Bool = true,
+                                    stopTokens: Set<Int> = [], draft: (([Int]) -> Int)? = nil,
+                                    onToken: ((Int) -> Void)? = nil) throws -> [Int] {
+        guard let r = hybrid else { throw ConfigError.unsupported("speculative decoding needs a hyper-connection model") }
+        let useHead = draft == nil
+        if useHead && (model.mtp == nil || r.mtp == nil) { throw ConfigError.unsupported("model without MTP head") }
+        guard maxNewTokens > 0 else { return [] }
+        precondition(!prompt.isEmpty, "empty prompt")
+        // A verify step may write one position past the last token kept.
+        guard position + prompt.count + maxNewTokens <= maxContext else {
+            throw EngineError.contextFull(position + prompt.count + maxNewTokens, maxContext)
+        }
+        let v = model.arch.vocabSize, ops = model.ops
+        let stops = stopTokens.union(stopAtEOS ? Set(model.arch.eosTokenIDs) : [])
+        guard let results = model.context.device.makeBuffer(length: 8 * 4, options: .storageModeShared) else {
+            throw EngineError.bufferCreationFailed("speculative results")
+        }
+        let res = BufferSlice(results), dummy = BufferSlice(results, offset: 7 * 4)
+        func result(_ i: Int) -> Int { Int(results.contents().load(fromByteOffset: i * 4, as: Int32.self)) }
+        func logitsRow(_ i: Int) -> BufferSlice { BufferSlice(logits, offset: i * v * 4) }
+        var stats = SpeculativeStats()
+        var out: [Int] = []
+        var stopped = false
+        func emit(_ t: Int) {
+            out.append(t)
+            onToken?(t)
+            if stops.contains(t) { stopped = true }
+        }
+
+        // Prefill. With the head, each chunk also runs it over the chunk's
+        // positions (next tokens known, but the last chunk's last one is the
+        // model's first token, sampled on the GPU into the head's input).
+        var start = 0
+        while start < prompt.count {
+            let n = min(maxChunk, prompt.count - start)
+            let isLast = start + n == prompt.count
+            let p0 = position
+            writeInputs(slot: 0, tokens: Array(prompt[start..<(start + n)]), startPosition: p0)
+            var extra: [Work] = []
+            if isLast {
+                extra.append(Work(label: "sample", bytes: 0) { enc in
+                    try ops.argmaxSample(enc, logits: logitsRow(0), vocab: v,
+                                         nextID: BufferSlice(self.ids, offset: self.idsSlot(1).offset + (n - 1) * 4),
+                                         generated: res, outIndex: 0)
+                })
+            }
+            if useHead {
+                let next = Array(prompt[(start + 1)..<min(start + n + 1, prompt.count)])
+                writeInputs(slot: 1, tokens: next, startPosition: p0)
+                if isLast { writeInputs(slot: 1, tokens: nil, startPosition: p0, count: n) }
+                extra += try buildMTPWork(tokens: n, hidden: BufferSlice(r.streams), slot: 1, start: p0,
+                                          headRows: isLast ? 1 : 0).work
+                if isLast {
+                    extra.append(Work(label: "sample draft", bytes: 0) { enc in
+                        try ops.argmaxSample(enc, logits: logitsRow(0), vocab: v, nextID: dummy, generated: res, outIndex: 1)
+                    })
+                }
+            }
+            try finish(try encodeStep(tokens: n, slot: 0, headRows: isLast ? 1 : 0, sample: nil, extra: extra))
+            start += n
+        }
+        var next = result(0)                                  // first token: emitted, not yet in the cache
+        emit(next)
+        var guess = useHead ? result(1) : draft!(out)
+
+        // Verify steps: the cache holds everything before `next`.
+        var verifies = 0
+        while out.count < maxNewTokens && !stopped {
+            let p0 = position
+            let from = stateFromOverride ?? stateIndex % r.slots, to = (stateIndex + 1) % r.slots
+            let mid = r.midSlots[verifies % 2]
+            verifies += 1
+            writeInputs(slot: 0, tokens: [next, guess], startPosition: p0)
+            writeInputs(slot: 1, tokens: nil, startPosition: p0, count: 2)
+            var extra = [Work(label: "sample", bytes: 0) { enc in
+                for i in 0..<2 {
+                    try ops.argmaxSample(enc, logits: logitsRow(i), vocab: v,
+                                         nextID: BufferSlice(self.ids, offset: self.idsSlot(1).offset + i * 4),
+                                         generated: res, outIndex: i)
+                }
+            }]
+            if useHead {
+                extra += try buildMTPWork(tokens: 2, hidden: BufferSlice(r.streams), slot: 1, start: p0, headRows: 2).work
+                extra.append(Work(label: "sample draft", bytes: 0) { enc in
+                    for i in 0..<2 {
+                        try ops.argmaxSample(enc, logits: logitsRow(i), vocab: v, nextID: dummy, generated: res,
+                                             outIndex: 2 + i)
+                    }
+                })
+            }
+            try finish(try encodeStep(tokens: 2, slot: 0, headRows: 2, sample: nil, mid: mid, extra: extra))
+            stats.cycles += 1
+            let g0 = result(0), g1 = result(1)
+            emit(g0)
+            var keepSecond = g0 == guess
+            if keepSecond {
+                stats.accepted += 1
+                if out.count < maxNewTokens && !stopped { emit(g1) } else { keepSecond = false }
+            }
+            if keepSecond {
+                // The cache holds next and the draft (= g0); g1 comes next.
+                next = g1
+                guess = useHead ? result(3) : draft!(out)
+            } else {
+                // Keep only `next`: roll the draft's position back.
+                rollBack(from: from, to: to, mid: mid)
+                next = g0
+                guess = useHead ? result(2) : draft!(out)
+            }
+        }
+        lastSpeculativeStats = stats
+        stepCount += 1
+        return out
+    }
+
+    /// Undoes the second token of the 2-token step that read state slot
+    /// `from` and wrote `to`: the state after its first token goes to `mid`
+    /// (the DeltaNet kernels wrote the recurrent part there; convolution
+    /// histories are the last R inputs, so mid = from[1...] + to[R - 2]) and
+    /// the next step reads it. The step must have finished.
+    func rollBack(from: Int, to: Int, mid: Int) {
+        guard let r = hybrid else { return }
+        func shift(_ f: MTLBuffer, _ t: MTLBuffer, _ m: MTLBuffer, rows: Int) {
+            let row = f.length / rows
+            precondition(rows >= 2 && row * rows == f.length, "convolution history layout")
+            let fp = f.contents(), tp = t.contents(), mp = m.contents()
+            mp.copyMemory(from: fp + row, byteCount: (rows - 1) * row)
+            (mp + (rows - 1) * row).copyMemory(from: tp + (rows - 2) * row, byteCount: row)
+        }
+        for (index, s) in r.deltaStates {
+            guard case .gatedDeltaNet(let w) = model.layers.first(where: { $0.index == index })?.mixer else { continue }
+            shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
+        }
+        if let g = model.ngram, !r.ngramConv.isEmpty {
+            shift(r.ngramConv[from], r.ngramConv[to], r.ngramConv[mid], rows: (g.spec.convKernel - 1) * g.spec.convDilation)
+        }
+        position -= 1
+        stateFromOverride = mid
+    }
+}

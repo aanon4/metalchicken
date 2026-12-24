@@ -338,7 +338,8 @@ extension Ops {
     /// Gated DeltaNet on x [tokens, hidden] -> out [tokens, hidden], reading
     /// state slot `from` and writing slot `to`.
     func deltaNet(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, x: BufferSlice, out: BufferSlice, tokens n: Int,
-                  state: DeltaNetState, from: Int, to: Int, eps: Float, scratch s: DeltaNetScratch) throws {
+                  state: DeltaNetState, from: Int, to: Int, eps: Float, scratch s: DeltaNetScratch,
+                  mid: Int? = nil) throws {
         let d = w.spec
         let dp = DeltaParams(tokens: UInt32(n), kHeads: UInt32(d.numKeyHeads), vHeads: UInt32(d.numValueHeads),
                              kDim: UInt32(d.keyHeadDim), vDim: UInt32(d.valueHeadDim), convDim: UInt32(d.convDim))
@@ -393,7 +394,7 @@ extension Ops {
         }
         try deltaNetRecurrence(enc, qn: s.qn, kn: s.kn, conv: s.conv, beta: s.beta, decay: s.decay,
                                stateIn: state.recurrent[from], stateOut: state.recurrent[to], core: s.core, params: dp,
-                               chunkScratch: s.chunk)
+                               chunkScratch: s.chunk, stateMid: mid.map { state.recurrent[$0] }, midToken: 0)
         if fusedDecode {
             try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
                          rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0,
@@ -422,8 +423,9 @@ extension Ops {
     /// `deltaNetKernels`.
     func deltaNetRecurrence(_ enc: MTLComputeCommandEncoder, qn: MTLBuffer, kn: MTLBuffer, conv: MTLBuffer,
                             beta: MTLBuffer, decay: MTLBuffer, stateIn: MTLBuffer, stateOut: MTLBuffer,
-                            core: MTLBuffer, params dp: DeltaParams, chunkScratch: MTLBuffer? = nil) throws {
-        if let scratch = chunkScratch, usesChunkedDeltaNet(dp),
+                            core: MTLBuffer, params dp: DeltaParams, chunkScratch: MTLBuffer? = nil,
+                            stateMid: MTLBuffer? = nil, midToken: Int = 0) throws {
+        if stateMid == nil, let scratch = chunkScratch, usesChunkedDeltaNet(dp),
            scratch.length >= 4 * Self.deltaNetChunkScratchFloats(kDim: Int(dp.kDim), vDim: Int(dp.vDim),
                                                                   vHeads: Int(dp.vHeads), tokens: Int(dp.tokens)) {
             let groups = (Int(dp.tokens) + Self.deltaNetChunk - 1) / Self.deltaNetChunk
@@ -453,6 +455,9 @@ extension Ops {
             bind(enc, BufferSlice(b), i)
         }
         set(enc, dp, index: 8)
+        // The state after token midToken also goes to stateMid (if given).
+        bind(enc, BufferSlice(stateMid ?? stateOut), 9)
+        set(enc, stateMid == nil ? UInt32.max : UInt32(midToken), index: 10)
         if fastRecurrent {
             let cols = Self.deltaNetColumnsPerGroup
             enc.dispatchThreadgroups(MTLSize(width: (Int(dp.vDim) + cols - 1) / cols, height: Int(dp.vHeads), depth: 1),

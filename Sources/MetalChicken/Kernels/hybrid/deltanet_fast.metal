@@ -32,6 +32,8 @@ kernel void deltanet_recurrent_fast(device const float *qn       [[buffer(0)]],
                                     device float *stateOut       [[buffer(6)]],
                                     device float *core           [[buffer(7)]],
                                     constant DeltaParams &p      [[buffer(8)]],
+                                    device float *stateMid       [[buffer(9)]],
+                                    constant uint &midToken      [[buffer(10)]],
                                     uint2 tg  [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg   [[simdgroup_index_in_threadgroup]])
@@ -64,6 +66,11 @@ kernel void deltanet_recurrent_fast(device const float *qn       [[buffer(0)]],
         for (uint m = 0; m < R; ++m) { s[m] = fma(kv[m], delta, s[m]); o = fma(s[m], qv[m], o); }
         o = simd_sum(o);
         if (lane == 0) core[(t * p.vHeads + h) * p.vDim + j] = o;
+        if (t == midToken)   // state after this token (as deltanet_recurrent)
+            for (uint m = 0; m < R; ++m) {
+                uint i = lane + 32 * m;
+                if (i < p.kDim) stateMid[base + j * p.kDim + i] = s[m];
+            }
     }
     for (uint m = 0; m < R; ++m) {
         uint i = lane + 32 * m;
@@ -74,7 +81,8 @@ kernel void deltanet_recurrent_fast(device const float *qn       [[buffer(0)]],
 #define INSTANTIATE_DN_FAST(SUFFIX, R)                                                                          \
 template [[host_name("deltanet_recurrent_fast_" SUFFIX)]] kernel void deltanet_recurrent_fast<R>(             \
     device const float *, device const float *, device const float *, device const float *, device const float *, \
-    device const float *, device float *, device float *, constant DeltaParams &, uint2, uint, uint);
+    device const float *, device float *, device float *, constant DeltaParams &, device float *, constant uint &, \
+    uint2, uint, uint);
 
 INSTANTIATE_DN_FAST("r1", 1)
 INSTANTIATE_DN_FAST("r2", 2)

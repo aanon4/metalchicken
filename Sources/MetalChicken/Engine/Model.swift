@@ -183,9 +183,9 @@ public final class Session: @unchecked Sendable {
     /// Most decode steps `generateGreedy` may keep in flight.
     public let maxWindow: Int
     /// Number of tokens already in the cache.
-    public private(set) var position = 0
+    public internal(set) var position = 0
     /// Steps run so far (manifest step numbers are informational for now).
-    public private(set) var stepCount = 0
+    public internal(set) var stepCount = 0
 
     /// How the last step was executed (diagnostics and tests).
     public struct ExecutionStats: Sendable, Equatable {
@@ -197,6 +197,8 @@ public final class Session: @unchecked Sendable {
     /// Largest number of steps that were in flight at once during the last
     /// `generateGreedy` (diagnostics and tests).
     public private(set) var lastMaxInFlight = 0
+    /// Verify steps and accepted drafts of the last `generateSpeculative`.
+    public internal(set) var lastSpeculativeStats = SpeculativeStats()
 
     // Event-gated segment chain (multi-node). Values only ever increase.
     let event: MTLSharedEvent
@@ -211,7 +213,10 @@ public final class Session: @unchecked Sendable {
     let hybrid: HybridResources?
     /// Recurrent-state transitions so far (one per encoded chunk): a chunk
     /// reads slot stateIndex % slots and writes the next one.
-    private(set) var stateIndex = 0
+    internal(set) var stateIndex = 0
+    /// If set, the next chunk reads its recurrent state from this slot
+    /// instead of stateIndex % slots (a rolled-back speculative step).
+    var stateFromOverride: Int? = nil
     let mlpScratch: SwiGLUScratch?
     let moeScratch: MoEScratch?
     let x, normed, attnOut, ffnOut, logits: MTLBuffer
@@ -269,6 +274,7 @@ public final class Session: @unchecked Sendable {
     public func reset() {
         position = 0
         stateIndex = 0
+        stateFromOverride = nil
         hybrid?.clear(slot: 0)
     }
 
@@ -375,11 +381,14 @@ public final class Session: @unchecked Sendable {
     /// -> all-reduce (Layout A: 2 syncs per layer). Residual adds, norms,
     /// routers, embedding, head and sampler are replicated on every node.
     func buildSegments(tokens n: Int, slot: Int, startPosition start: Int, headRows: Int,
-                       sample: SampleTarget?) -> [Segment] {
+                       sample: SampleTarget?, mid: Int? = nil) -> [Segment] {
         if let r = hybrid {
+            let from = stateFromOverride ?? stateIndex % r.slots
+            stateFromOverride = nil
             return buildHybridSegments(tokens: n, slot: slot, startPosition: start, headRows: headRows, sample: sample,
-                                       from: stateIndex % r.slots, to: (stateIndex + 1) % r.slots)
+                                       from: from, to: (stateIndex + 1) % r.slots, mid: mid)
         }
+        precondition(mid == nil, "mid states are for hybrid models")
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, plan = m.plan
         let heads = plan.heads(m.mla.numHeads)
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
@@ -453,10 +462,12 @@ public final class Session: @unchecked Sendable {
     /// Encodes and commits one chunk of `tokens` positions starting at the
     /// session position, reading ids/positions from `slot`. Advances
     /// `position` immediately; does not wait for the GPU.
-    func encodeStep(tokens n: Int, slot: Int, headRows: Int, sample: SampleTarget?) throws -> InFlight {
+    func encodeStep(tokens n: Int, slot: Int, headRows: Int, sample: SampleTarget?,
+                    mid: Int? = nil, extra: [Work] = []) throws -> InFlight {
         precondition(sample == nil || headRows > 0, "sampling needs logits")
-        let segments = buildSegments(tokens: n, slot: slot, startPosition: position, headRows: headRows,
-                                     sample: sample)
+        var segments = buildSegments(tokens: n, slot: slot, startPosition: position, headRows: headRows,
+                                     sample: sample, mid: mid)
+        segments[segments.count - 1].work += extra
         let ctx = model.context
         let state = GatedRunState()
         var buffers: [MTLCommandBuffer] = []

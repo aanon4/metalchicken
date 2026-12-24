@@ -1,0 +1,83 @@
+import Foundation
+import Metal
+import Testing
+@testable import MetalChicken
+
+/// Speculative greedy decoding (`Session.generateSpeculative`) on the
+/// synthetic Qwen4 models, which have no MTP head: drafts come from a
+/// stand-in guesser, so both outcomes of a verify step (and the rollback of
+/// a rejected draft) are exercised. The tokens must be those of
+/// `generateGreedy`, and the session must end in the same state.
+@Suite struct SpeculativeTests {
+    static let models = ["synthetic-qwen4", "synthetic-qwen4-int4"]
+
+    static func load(_ name: String) throws -> MetalChicken.Model {
+        try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"), context: MetalContext())
+    }
+
+    enum Guesser: String, CaseIterable, Sendable { case right, wrong, mixed }
+
+    /// Tokens equal greedy's; the next forward gives the same logits bits
+    /// (positions, attention caches and recurrent state all agree).
+    @Test(arguments: models, Guesser.allCases)
+    func matchesGreedy(_ name: String, guesser: Guesser) throws {
+        let model = try Self.load(name)
+        let prompt = try ReferenceFixture(name).inputIDs
+        let n = 21
+        let g = try model.makeSession(maxContext: 128, maxChunk: 64)
+        let greedy = try g.generateGreedy(prompt: prompt, maxNewTokens: n, stopAtEOS: false)
+        let v = model.arch.vocabSize
+        let s = try model.makeSession(maxContext: 128, maxChunk: 64)
+        let spec = try s.generateSpeculative(prompt: prompt, maxNewTokens: n, stopAtEOS: false, draft: { out in
+            let truth = out.count < greedy.count ? greedy[out.count] : 0
+            switch guesser {
+            case .right: return truth
+            case .wrong: return (truth + 1) % v
+            case .mixed: return out.count % 3 == 0 ? (truth + 1) % v : truth
+            }
+        })
+        #expect(spec == greedy, "\(name) \(guesser)")
+        let st = s.lastSpeculativeStats
+        switch guesser {
+        case .right: #expect(st.accepted == st.cycles && st.cycles == n / 2, "\(st)")
+        case .wrong: #expect(st.accepted == 0 && st.cycles == n - 1, "\(st)")
+        case .mixed: #expect(st.accepted > 0 && st.accepted < st.cycles, "\(st)")
+        }
+        #expect(s.position == g.position)
+        // Continue both sessions with the last token: identical logits.
+        let a = try g.forward([greedy.last!], logits: .last), b = try s.forward([spec.last!], logits: .last)
+        #expect(a == b, "\(name) \(guesser): state after speculative decoding differs")
+    }
+
+    /// The DeltaNet kernels' mid state (after token 0 of a 2-token chunk)
+    /// equals the state a 1-token chunk writes, for both kernel families.
+    @Test(arguments: [false, true])
+    func midStateIsBitIdentical(fast: Bool) throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        ops.deltaNetKernels = fast ? .fast : .reference
+        let kH = 2, vH = 4, kD = 40, vD = 16, convDim = 2 * kH * kD + vH * vD
+        var rng = SplitMix(seed: 8)
+        func rnd(_ c: Int, _ f: (Float) -> Float = { $0 }) throws -> MTLBuffer {
+            try ctx.floatBuffer((0..<c).map { _ in f(Float(rng.normal())) })
+        }
+        let qn = try rnd(2 * kH * kD) { $0 / 6 }, kn = try rnd(2 * kH * kD) { $0 / 6 }, conv = try rnd(2 * convDim)
+        let beta = try rnd(2 * vH) { 1 / (1 + exp(-$0)) }, decay = try rnd(2 * vH) { exp(-0.3 * abs($0)) }
+        let count = vH * kD * vD
+        let s0 = try rnd(count), one = try ctx.floatBuffer(count: count), two = try ctx.floatBuffer(count: count)
+        let mid = try ctx.floatBuffer(count: count), core = try ctx.floatBuffer(count: 2 * vH * vD)
+        func params(_ t: Int) -> Ops.DeltaParams {
+            Ops.DeltaParams(tokens: UInt32(t), kHeads: UInt32(kH), vHeads: UInt32(vH), kDim: UInt32(kD), vDim: UInt32(vD),
+                            convDim: UInt32(convDim))
+        }
+        try ctx.run { enc in
+            try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: beta, decay: decay, stateIn: s0,
+                                       stateOut: one, core: core, params: params(1))
+        }
+        try ctx.run { enc in
+            try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: beta, decay: decay, stateIn: s0,
+                                       stateOut: two, core: core, params: params(2), stateMid: mid, midToken: 0)
+        }
+        #expect(mid.floats(count: count) == one.floats(count: count))
+        #expect(two.floats(count: count) != one.floats(count: count))
+    }
+}

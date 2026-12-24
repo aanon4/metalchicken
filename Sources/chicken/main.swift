@@ -13,9 +13,11 @@ func usage() -> Never {
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir>        parse config.json and summarise the weights
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
-      generate <model-dir> TEXT [-n N] [--no-lock]
+      generate <model-dir> TEXT [-n N] [--no-lock] [--speculative]
                                  greedy continuation of TEXT (default 64 tokens);
-                                 weights are locked in memory unless --no-lock
+                                 weights are locked in memory unless --no-lock;
+                                 --speculative drafts with the model's MTP head
+                                 (same tokens, fewer steps)
       profile <model-dir> [context]   GPU time per block of one decode step
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
@@ -125,6 +127,11 @@ do {
             lockWeights = false
             rest.remove(at: i)
         }
+        var speculative = false
+        if let i = rest.firstIndex(of: "--speculative") {
+            speculative = true
+            rest.remove(at: i)
+        }
         if let i = rest.firstIndex(of: "-n"), i + 1 < rest.count, let n = Int(rest[i + 1]) {
             maxTokens = n
             rest.removeSubrange(i...(i + 1))
@@ -136,14 +143,14 @@ do {
         if lockWeights { lockInMemory(model) }
         let tok = try loadTokenizer(directory: dir)
         let prompt = try tok.encode(text, addBOS: true)
-        let session = try model.makeSession(maxContext: prompt.count + maxTokens)
+        let session = try model.makeSession(maxContext: prompt.count + maxTokens + 1)
         // Stream: re-decode the generated ids and print only the new suffix,
         // so multi-byte characters split across tokens print correctly.
         var generated: [Int] = []
         var printed = ""
         print(text, terminator: "")
         let start = Date()
-        _ = try session.generateGreedy(prompt: prompt, maxNewTokens: maxTokens) { id in
+        let onToken: (Int) -> Void = { id in
             generated.append(id)
             let s = tok.decode(generated, skipSpecialTokens: true)
             if s.hasPrefix(printed), !s.hasSuffix("\u{FFFD}") {
@@ -152,9 +159,19 @@ do {
                 printed = s
             }
         }
+        if speculative {
+            _ = try session.generateSpeculative(prompt: prompt, maxNewTokens: maxTokens, onToken: onToken)
+        } else {
+            _ = try session.generateGreedy(prompt: prompt, maxNewTokens: maxTokens, onToken: onToken)
+        }
         let secs = Date().timeIntervalSince(start)
+        var note = ""
+        if speculative {
+            let st = session.lastSpeculativeStats
+            note = ", \(st.accepted) of \(st.cycles) drafts accepted"
+        }
         print("\n[\(prompt.count) prompt + \(generated.count) generated tokens in "
-              + String(format: "%.2f s, %.1f tok/s", secs, Double(generated.count) / secs) + "]")
+              + String(format: "%.2f s, %.1f tok/s", secs, Double(generated.count) / secs) + note + "]")
     default:
         usage()
     }
