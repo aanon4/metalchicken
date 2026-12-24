@@ -29,6 +29,9 @@ public final class Ops: @unchecked Sendable {
     /// (`deltanet_recurrent_fast`) where the shapes allow; `.reference`
     /// runs `deltanet_recurrent`.
     public var deltaNetKernels: KernelFamily
+    /// Chunks of at least this many tokens use the chunked DeltaNet
+    /// recurrence (`deltanet_chunk_*`) where shapes allow; 0: never.
+    public var deltaNetChunkFrom: Int
     /// Matrix linears whose 64 x 64 tiles number at least this many use
     /// `linear_mm64` (bit-identical to `linear_mm`); fewer underfill the
     /// GPU. `Int.max`: never.
@@ -43,6 +46,7 @@ public final class Ops: @unchecked Sendable {
         linearWideRatio = t.numerics.linearWideRatio
         matmulWideMaxOutputs = t.numerics.matmulWideMaxOutputs
         deltaNetKernels = t.numerics.deltaNetKernels
+        deltaNetChunkFrom = t.numerics.deltaNetChunkFrom
         linearLargeTileFrom = t.performance.linearLargeTileFrom
     }
 

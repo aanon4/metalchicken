@@ -42,6 +42,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var attentionKernels: KernelFamily = .fast
         /// Gated DeltaNet recurrence: `Ops.deltaNet`.
         public var deltaNetKernels: KernelFamily = .fast
+        /// Chunks of at least this many tokens run the fast DeltaNet
+        /// recurrence in groups of 32 tokens on matrix units
+        /// (hybrid/deltanet_chunked) where shapes allow; 0: never.
+        public var deltaNetChunkFrom = 16
         /// Routed experts: `MoEFFN`.
         public var expertKernels: KernelFamily = .fast
         /// Tokens from which routed experts run batched by expert.
@@ -124,6 +128,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.batchedExpertMinTokens >= 1, "batchedExpertMinTokens must be >= 1")
         try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")
         try require(n.matmulWideMaxOutputs >= 0, "matmulWideMaxOutputs must be >= 0")
+        try require(n.deltaNetChunkFrom >= 0, "deltaNetChunkFrom must be >= 0")
         try require(p.attentionTokensPerGroup >= 1, "attentionTokensPerGroup must be >= 1")
         try require(p.attentionPairedFrom >= 1 && p.attentionNarrowFrom >= 1, "attention thresholds must be >= 1")
         for (name, threads) in [("attentionWideThreads", p.attentionWideThreads),

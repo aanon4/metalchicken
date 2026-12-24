@@ -40,6 +40,25 @@ extension Ops {
     static let deltaNetColumnsPerGroup = 4
     /// Largest key head dim the fast recurrence takes (32 lanes x 8 rows).
     static let deltaNetMaxKeyDim = 256
+    /// Chunked recurrence: tokens per group and state columns per
+    /// threadgroup (kDNChunk, kDNChunkCols in hybrid/deltanet_chunked.metal).
+    static let deltaNetChunk = 32, deltaNetChunkCols = 16
+
+    /// Whether `deltaNetRecurrence` runs the chunked kernels for these params.
+    func usesChunkedDeltaNet(_ dp: DeltaParams) -> Bool {
+        guard case .fast = deltaNetKernels, deltaNetChunkFrom > 0, Int(dp.tokens) >= deltaNetChunkFrom else { return false }
+        return dp.kDim % 8 == 0 && dp.kDim <= 128 && dp.vDim % UInt32(Self.deltaNetChunkCols) == 0
+    }
+
+    /// Floats of chunk scratch for `tokens` tokens (DNChunkLayout).
+    static func deltaNetChunkScratchFloats(kDim: Int, vDim: Int, vHeads: Int, tokens: Int) -> Int {
+        let c = deltaNetChunk
+        let block = (c * (5 * kDim + 2 * vDim) + c * c + 4) & ~3
+        return max(1, (tokens + c - 1) / c) * vHeads * block
+    }
+    static func deltaNetChunkScratchFloats(spec d: GatedDeltaNetSpec, tokens: Int) -> Int {
+        deltaNetChunkScratchFloats(kDim: d.keyHeadDim, vDim: d.valueHeadDim, vHeads: d.numValueHeads, tokens: tokens)
+    }
 
     func grid(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ width: Int, _ height: Int = 1) {
         let w = min(p.threadExecutionWidth, max(width, 1))
@@ -282,6 +301,7 @@ public struct DeltaNetWeights: Sendable {
 
 final class DeltaNetScratch: @unchecked Sendable {
     let qkv, conv, z, a, b, beta, decay, qn, kn, core, normed: MTLBuffer
+    let chunk: MTLBuffer   // deltanet_chunk_prep tiles
     init(context c: MetalContext, spec d: GatedDeltaNetSpec, maxTokens t: Int) throws {
         qkv = try c.floatBuffer(count: t * d.convDim)
         conv = try c.floatBuffer(count: t * d.convDim)
@@ -294,6 +314,7 @@ final class DeltaNetScratch: @unchecked Sendable {
         kn = try c.floatBuffer(count: t * d.keyDim)
         core = try c.floatBuffer(count: t * d.valueDim)
         normed = try c.floatBuffer(count: t * d.valueDim)
+        chunk = try c.floatBuffer(count: Ops.deltaNetChunkScratchFloats(spec: d, tokens: t))
     }
 }
 
@@ -371,7 +392,8 @@ extension Ops {
             simdgroups(enc, d.numKeyHeads, n)
         }
         try deltaNetRecurrence(enc, qn: s.qn, kn: s.kn, conv: s.conv, beta: s.beta, decay: s.decay,
-                               stateIn: state.recurrent[from], stateOut: state.recurrent[to], core: s.core, params: dp)
+                               stateIn: state.recurrent[from], stateOut: state.recurrent[to], core: s.core, params: dp,
+                               chunkScratch: s.chunk)
         if fusedDecode {
             try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
                          rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0,
@@ -400,7 +422,25 @@ extension Ops {
     /// `deltaNetKernels`.
     func deltaNetRecurrence(_ enc: MTLComputeCommandEncoder, qn: MTLBuffer, kn: MTLBuffer, conv: MTLBuffer,
                             beta: MTLBuffer, decay: MTLBuffer, stateIn: MTLBuffer, stateOut: MTLBuffer,
-                            core: MTLBuffer, params dp: DeltaParams) throws {
+                            core: MTLBuffer, params dp: DeltaParams, chunkScratch: MTLBuffer? = nil) throws {
+        if let scratch = chunkScratch, usesChunkedDeltaNet(dp),
+           scratch.length >= 4 * Self.deltaNetChunkScratchFloats(kDim: Int(dp.kDim), vDim: Int(dp.vDim),
+                                                                  vHeads: Int(dp.vHeads), tokens: Int(dp.tokens)) {
+            let groups = (Int(dp.tokens) + Self.deltaNetChunk - 1) / Self.deltaNetChunk
+            let pp = try hybridPipeline("deltanet_chunk_prep")
+            enc.setComputePipelineState(pp)
+            for (i, b) in [qn, kn, conv, beta, decay, scratch].enumerated() { bind(enc, BufferSlice(b), i) }
+            set(enc, dp, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: groups, height: Int(dp.vHeads), depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            let ps = try hybridPipeline("deltanet_chunk_state")
+            enc.setComputePipelineState(ps)
+            for (i, b) in [scratch, stateIn, stateOut, core].enumerated() { bind(enc, BufferSlice(b), i) }
+            set(enc, dp, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: Int(dp.vDim) / Self.deltaNetChunkCols, height: Int(dp.vHeads), depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            return
+        }
         let fastRecurrent: Bool = switch deltaNetKernels {
         case .reference: false
         case .fast: Int(dp.kDim) <= Self.deltaNetMaxKeyDim

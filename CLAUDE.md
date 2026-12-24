@@ -381,6 +381,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   q/k norm) and `norm_rows_gate` (norm + output gate, every chunk size)
   take a layer from 12 dispatches to 7, bit-identical (tested), but gain
   only ~0.2 ms per token: the small dispatches were not the cost.
+  Chunked recurrence (2026-12-24, `hybrid/deltanet_chunked`,
+  `numerics.deltaNetChunkFrom` (16) tokens and up; kDim % 8, kDim <=
+  128, vDim % 16): groups of 32 tokens per value head as matrix
+  products (T = (I + A)^-1 by forward substitution, the WY form of the
+  delta rule): `deltanet_chunk_prep` (all groups and heads in parallel,
+  tiles to `DeltaNetScratch.chunk`) then `deltanet_chunk_state` (groups
+  in order, 16 state columns per threadgroup in threadgroup memory).
+  Close to the reference (tested with strong decay too; Qwen4 logits
+  pass); groups start at the chunk's first token. 512 tokens at the
+  Qwen4 shape: 3.65 -> 1.9 ms (prep 0.72 with full groups read in
+  place, state 1.19: it re-reads each group's tiles per column block,
+  ~200 MB at ~180 GB/s; 8 or 32 columns are slower). DeltaNet prefill
+  16.5 -> 14.85 ms per layer. Its test's Qwen4-shape oracle is the
+  per-token fast kernel: the reference takes ~140 ms there and several
+  at once trip the GPU watchdog.
 - Hybrid state: DeltaNet recurrent + conv state and the n-gram conv state
   live in `maxWindow + 1` slots; chunk k reads slot k and writes k + 1
   (`Session.stateIndex`), so decode steps queued past a stop are dropped
