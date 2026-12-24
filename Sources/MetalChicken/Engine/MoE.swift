@@ -51,6 +51,7 @@ extension Ops {
         }
         let gate = w.gate.rows(r), up = w.up.rows(r)
         if fusedDecode && fastLinear && rows < matmulMinRows && fastLinearSupported(gate) && fastLinearSupported(up)
+            && !usesWideLinear(gate)
             && gate.dtype == up.dtype && gate.rowStride == up.rowStride {
             try linearSwiGLU(enc, x: x, gate: gate, up: up, out: BufferSlice(s.act), rows: rows)
         } else {

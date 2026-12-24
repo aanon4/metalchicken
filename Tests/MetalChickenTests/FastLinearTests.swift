@@ -3,7 +3,8 @@ import Metal
 import Testing
 @testable import MetalChicken
 
-/// `linear_fast` against the reference `linear` kernel.
+/// `linear_fast` and `linear_wide` against the reference `linear` kernel.
+/// Wide ratio 0: always linear_fast; 1: linear_wide when out <= in.
 @Suite struct FastLinearTests {
     struct Shape: Sendable, CustomTestStringConvertible {
         let dtype: DType, out: Int, inDim: Int, rows: Int
@@ -18,15 +19,18 @@ import Testing
         .init(dtype: .bf16, out: 33, inDim: 72, rows: 20),
         .init(dtype: .f32, out: 50, inDim: 96, rows: 13),
         .init(dtype: .f32, out: 5, inDim: 1000, rows: 1),
+        .init(dtype: .bf16, out: 4, inDim: 8192, rows: 3),     // long rows: every wide simdgroup has words
+        .init(dtype: .f32, out: 3, inDim: 4104, rows: 9),      // two row blocks, ragged last words
         .init(dtype: .bf16, out: 20, inDim: 128, rows: 3, columns: 32..<96),   // partition column view
         .init(dtype: .bf16, out: 20, inDim: 128, rows: 3, columns: 6..<70),    // 4-byte aligned view
         .init(dtype: .bf16, out: 20, inDim: 128, rows: 3, columns: 5..<69),    // misaligned: falls back
         .init(dtype: .bf16, out: 9, inDim: 30, rows: 2),                       // not whole words: falls back
     ]
 
-    @Test(arguments: shapes)
-    func fastMatchesReference(_ s: Shape) throws {
+    @Test(arguments: shapes, [0, 1])
+    func fastMatchesReference(_ s: Shape, wideRatio: Int) throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
+        ops.linearWideRatio = wideRatio
         var rng = SplitMix(seed: UInt64(s.out * 1000 + s.inDim + s.rows))
         let wValues = (0..<(s.out * s.inDim)).map { _ in Float(rng.normal()) / Float(s.inDim).squareRoot() }
         let wb: MTLBuffer
@@ -55,16 +59,17 @@ import Testing
     }
 
     /// Strided input and output rows (x rows padded, y rows interleaved).
-    @Test(arguments: [false, true])
-    func stridedRows(fast: Bool) throws {
+    @Test(arguments: [false, true], [0, 1])
+    func stridedRows(fast: Bool, wideRatio: Int) throws {
         for rows in [10, 40] {   // 40: tiled matrix kernel when fast
-            try stridedRows(fast: fast, rows: rows)
+            try stridedRows(fast: fast, rows: rows, wideRatio: wideRatio)
         }
     }
 
-    func stridedRows(fast: Bool, rows: Int) throws {
+    func stridedRows(fast: Bool, rows: Int, wideRatio: Int) throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         ops.linearKernels = fast ? .fast : .reference
+        ops.linearWideRatio = wideRatio
         var rng = SplitMix(seed: 9)
         let out = 12, inDim = 64, inStride = 80, outStride = 20
         let wv = (0..<(out * inDim)).map { _ in Float(rng.normal()) }
@@ -84,11 +89,14 @@ import Testing
         }
     }
 
-    /// Per-row results of `linear_fast` do not depend on how many rows share a
-    /// block (all row counts here stay below the matrix-kernel threshold).
-    @Test func rowBlockingIsBitExact() throws {
+    /// Per-row results of `linear_fast` and `linear_wide` do not depend on how
+    /// many rows share a block (all row counts here stay below the
+    /// matrix-kernel threshold).
+    @Test(arguments: [0, 1])
+    func rowBlockingIsBitExact(wideRatio: Int) throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         ops.matmulMinRows = Int.max
+        ops.linearWideRatio = wideRatio
         var rng = SplitMix(seed: 5)
         let out = 40, inDim = 256, rows = 19
         let raw = (0..<(out * inDim)).map { _ in UInt16(Float(rng.normal()).bitPattern >> 16) }

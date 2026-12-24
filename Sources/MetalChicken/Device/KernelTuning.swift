@@ -30,6 +30,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var linearKernels: KernelFamily = .fast
         /// Rows from which `linear` uses the tiled matrix kernel (`linear_mm`).
         public var matmulMinRows = 16
+        /// Decode linears with outputs x ratio <= inputs use `linear_wide`
+        /// (0: never).
+        public var linearWideRatio = 8
         /// Attention: `MLAAttention`, and indexed attention (`Ops.indexedAttention`).
         public var attentionKernels: KernelFamily = .fast
         /// Gated DeltaNet recurrence: `Ops.deltaNet`.
@@ -108,6 +111,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         func require(_ ok: Bool, _ what: String) throws { if !ok { throw TuningError.invalid(what) } }
         try require(n.matmulMinRows >= 1, "matmulMinRows must be >= 1")
         try require(n.batchedExpertMinTokens >= 1, "batchedExpertMinTokens must be >= 1")
+        try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")
         try require(p.attentionTokensPerGroup >= 1, "attentionTokensPerGroup must be >= 1")
         try require(p.attentionPairedFrom >= 1 && p.attentionNarrowFrom >= 1, "attention thresholds must be >= 1")
         for (name, threads) in [("attentionWideThreads", p.attentionWideThreads),

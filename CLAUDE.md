@@ -228,6 +228,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   paired x 256 when many; identical bits for every shape, tested). It is
   latency-bound (one block = one threadgroup at short context); at 8k
   context it reads the fp32 cache at ~65 GB/s.
+  Decode linears with few outputs for their row length (outputs x
+  `numerics.linearWideRatio` (8) <= inputs) use `linear_wide`: one
+  threadgroup per output, fixed-order sum (linear_fast leaves the GPU
+  idle there: 4 x 8192 43 -> 7 us); fused SwiGLU steps aside for those
+  shapes so it stays bit-identical to what it replaces. Qwen4 hyper reads
+  8.0 -> 6.1 ms per token (decode 47.7 -> 44.0), Moonlight 22.8 -> 22.3.
   Metal shader validation doubles threadgroup memory, so kernels keep it
   at or below half the device limit (`KernelLimitsTests`).
   Tried 2026-12-23 and dropped: half staging in the prefill matrix kernels

@@ -19,6 +19,9 @@ public final class Ops: @unchecked Sendable {
     /// apply; `false` runs the separate dispatches they replace (tests
     /// compare the two: results are bit-identical).
     public var fusedDecode: Bool
+    /// Decode linears with outputs x ratio <= inputs use `linear_wide` (one
+    /// threadgroup per output) instead of `linear_fast`; 0 disables it.
+    public var linearWideRatio: Int
     /// Gated DeltaNet recurrence: `.fast` keeps the state in registers
     /// (`deltanet_recurrent_fast`) where the shapes allow; `.reference`
     /// runs `deltanet_recurrent`.
@@ -30,6 +33,7 @@ public final class Ops: @unchecked Sendable {
         linearKernels = t.numerics.linearKernels
         matmulMinRows = t.numerics.matmulMinRows
         fusedDecode = t.performance.fusedDecode
+        linearWideRatio = t.numerics.linearWideRatio
         deltaNetKernels = t.numerics.deltaNetKernels
     }
 
@@ -215,7 +219,8 @@ public final class Ops: @unchecked Sendable {
         let outDim = w.shape[0], inDim = w.shape[1]
         let mm = fastLinear && rows >= matmulMinRows && fastLinearSupported(w)
         let fast = !mm && fastLinear && fastLinearSupported(w)
-        let p = try weightPipeline(mm ? "linear_mm" : fast ? "linear_fast" : "linear", w)
+        let wide = fast && usesWideLinear(w)
+        let p = try weightPipeline(mm ? "linear_mm" : wide ? "linear_wide" : fast ? "linear_fast" : "linear", w)
         enc.setComputePipelineState(p)
         bind(enc, x, 0)
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
@@ -227,6 +232,10 @@ public final class Ops: @unchecked Sendable {
             let tile = 32   // kMMRows = kMMOuts in core/linear_mm.metal
             enc.dispatchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        } else if wide {
+            let rowsPer = 8   // kLinRows in core/linear.metal
+            enc.dispatchThreadgroups(MTLSize(width: outDim, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else if fast {
             let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in core/linear.metal
             enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
@@ -234,6 +243,14 @@ public final class Ops: @unchecked Sendable {
         } else {
             dispatch2D(enc, p, width: outDim, height: rows)
         }
+    }
+
+    /// Whether a decode `linear` (fast family, below `matmulMinRows`) on this
+    /// weight runs `linear_wide`: few outputs for the row length (measured on
+    /// M1 Pro: 4 x 8192 43 -> 7 us, 256 x 8192 30 -> 25 us; from 512 x 2048
+    /// linear_fast is faster).
+    func usesWideLinear(_ w: GPUTensor) -> Bool {
+        linearWideRatio > 0 && w.shape[0] * linearWideRatio <= w.shape[1]
     }
 
     /// out = silu(x @ gate^T) * (x @ up^T) in one dispatch (decode rows):

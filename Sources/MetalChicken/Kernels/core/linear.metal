@@ -119,3 +119,66 @@ template [[host_name("linear_swiglu_fast_f32")]] kernel void linear_swiglu_fast<
 template [[host_name("linear_swiglu_fast_bf16")]] kernel void linear_swiglu_fast<Load8BF16>(
     device const float *, device const ushort *, device const ushort *, device float *, constant LinearParams &,
     uint2, uint, uint);
+
+// ---- wide linear (decode, few outputs) ------------------------------------------
+//
+// For layers with few outputs, where linear_fast's one simdgroup per output
+// leaves the GPU mostly idle and each simdgroup walks the whole row alone:
+// one threadgroup of kLinWideThreads per output o and block of up to
+// kLinRows rows. Thread i takes words i, i + kLinWideThreads, ... of w[o]
+// (contiguous across the threadgroup), each read once and applied to every
+// row; per row the lanes' partials go through simd_sum, then simdgroup 0
+// adds the simdgroups' sums in index order. Fixed order, so deterministic,
+// and each row's result does not depend on its block. Not bit-identical to
+// linear_fast (different summation order). Host requirements as linear_fast.
+
+constant uint kLinWideThreads = 256;
+constant uint kLinWideSimdgroups = kLinWideThreads / 32;
+
+// Threadgroups: (outDim, ceil(rows / kLinRows)) x kLinWideThreads.
+template <typename L>
+kernel void linear_wide(device const float *x                   [[buffer(0)]],
+                        device const typename L::storage *w     [[buffer(1)]],
+                        device float *y                         [[buffer(2)]],
+                        constant LinearParams &p                [[buffer(3)]],
+                        uint2 tg   [[threadgroup_position_in_grid]],
+                        uint tid   [[thread_index_in_threadgroup]],
+                        uint sg    [[simdgroup_index_in_threadgroup]],
+                        uint lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float partial[kLinRows][kLinWideSimdgroups];
+    uint o = tg.x;
+    if (o >= p.outDim) return;
+    uint r0 = tg.y * kLinRows;
+    uint nr = min(kLinRows, p.rows - r0);
+    uint words = p.inDim / 8, base = o * p.wStride;
+    float acc[kLinRows];
+    for (uint r = 0; r < kLinRows; ++r) acc[r] = 0.0f;
+    float wv[8];
+    for (uint k = tid; k < words; k += kLinWideThreads) {
+        L::load8(w, base + 8 * k, wv);
+        for (uint r = 0; r < kLinRows; ++r) {
+            if (r >= nr) break;
+            device const float *xr = x + (r0 + r) * p.inStride + 8 * k;
+            float a = acc[r];
+            for (uint j = 0; j < 8; ++j) a = fma(wv[j], xr[j], a);
+            acc[r] = a;
+        }
+    }
+    for (uint r = 0; r < kLinRows; ++r) {
+        if (r >= nr) break;
+        float s = simd_sum(acc[r]);
+        if (lane == 0) partial[r][sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < nr) {
+        float s = 0.0f;
+        for (uint g = 0; g < kLinWideSimdgroups; ++g) s += partial[lane][g];
+        y[(r0 + lane) * p.outStride + o] = s;
+    }
+}
+
+template [[host_name("linear_wide_f32")]] kernel void linear_wide<Load8F32>(
+    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint, uint);
+template [[host_name("linear_wide_bf16")]] kernel void linear_wide<Load8BF16>(
+    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint, uint);
