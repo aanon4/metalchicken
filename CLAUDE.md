@@ -404,6 +404,17 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   position for the EOS-reset hashes) in a segment host action: the step is
   split into command buffers at the layer before it and the GPU waits on a
   shared event while the CPU reads the (possibly GPU-sampled) ids.
+  The table is not resident, so a token's 16 rows (plus their int8
+  scales) are mostly cold pages: read in order they cost ~4.5 ms per token
+  on M1 Pro (SSD faults one at a time), all while the GPU waits; copied
+  concurrently (32 lanes) 2 tokens take ~2 ms instead of ~9. Decode 21.6
+  -> 23.3 tok/s. Tried 2026-12-24 and dropped: starting the lookup at
+  commit when the CPU already knows the ids (speculative steps), to
+  overlap layers 0-1 (~1.1 ms): ~0.5-1 ms less waiting, within the step's
+  run-to-run noise. A verify step's CPU-side overhead is now ~3 ms of
+  ~52 (encode 0.75, lookup wait ~1.6, commit and wake ~0.4), so deciding
+  acceptance on the GPU to queue steps would save ~1 ms: not worth moving
+  positions and attention lengths to the GPU.
 - Decision 2026-12-23: indexer group ties go to the lowest index.
   Scores are sums of ReLUs, so exact ties (0) are common; transformers'
   default torch.topk order among ties is unspecified, so fixtures are made

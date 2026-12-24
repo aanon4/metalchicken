@@ -83,7 +83,7 @@ extension Session {
         let ids = (self.ids.contents() + idsSlot(slot).offset).bindMemory(to: Int32.self, capacity: n)
         for i in 0..<n { r.history[start + i] = ids[i] }
         let emb = scratch.embedding.contents().bindMemory(to: Float.self, capacity: n * g.spec.embedDim)
-        for i in 0..<n { g.table.embed(history: r.history, pos: start + i, out: emb + i * g.spec.embedDim) }
+        g.table.embed(history: r.history, positions: start..<(start + n), out: emb)
     }
 
     /// One chunk of a hyper-connection model. Per layer: [n-gram injection],

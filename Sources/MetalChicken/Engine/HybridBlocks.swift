@@ -818,14 +818,42 @@ public final class NGramTable: @unchecked Sendable {
         return out
     }
 
+    /// Writes the [embedDim] embeddings of the tokens at `positions` of
+    /// `history` to `out` (one row of embedDim per token). The table is not
+    /// resident (20 GB on Qwen4): a decode token's 16 rows (and their int8
+    /// scales) are cold pages, read from the SSD one fault at a time if
+    /// done in order (measured ~9 ms for 2 tokens on M1 Pro), so the rows
+    /// are copied concurrently, letting the SSD serve the faults together.
+    func embed(history: UnsafePointer<Int32>, positions: Range<Int>, out: UnsafeMutablePointer<Float>) {
+        let heads = spec.heads, hd = spec.headDim
+        var work: [(dst: Int, row: Int)] = []
+        work.reserveCapacity(positions.count * heads)
+        for (i, pos) in positions.enumerated() {
+            for (h, r) in rows(history: history, pos: pos).enumerated() { work.append((i * spec.embedDim + h * hd, r)) }
+        }
+        let items = work
+        DispatchQueue.concurrentPerform(iterations: min(items.count, 32)) { lane in
+            var k = lane
+            while k < items.count {
+                self.copyRow(items[k].row, to: out + items[k].dst)
+                k += 32
+            }
+        }
+    }
+
     /// Writes the [embedDim] embedding of the token at `pos` to `out`.
     func embed(history: UnsafePointer<Int32>, pos: Int, out: UnsafeMutablePointer<Float>) {
         let hd = spec.headDim
-        for (h, r) in rows(history: history, pos: pos).enumerated() {
+        for (h, r) in rows(history: history, pos: pos).enumerated() { copyRow(r, to: out + h * hd) }
+    }
+
+    /// Copies table row `r` ([headDim], dequantised) to `dst`.
+    func copyRow(_ r: Int, to dst: UnsafeMutablePointer<Float>) {
+        let hd = spec.headDim
+        do {
             // Shards are few: a linear scan from the end is fine.
-            guard let sh = shards.last(where: { $0.firstRow <= r }) else { continue }
+            guard let sh = shards.last(where: { $0.firstRow <= r }) else { return }
             let local = r - sh.firstRow
-            let dst = out + h * hd
             switch sh.dtype {
             case .bf16:
                 let src = sh.base.assumingMemoryBound(to: UInt16.self) + local * hd
