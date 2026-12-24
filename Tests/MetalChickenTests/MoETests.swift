@@ -170,9 +170,19 @@ import Testing
     struct Config: Sendable, CustomTestStringConvertible {
         let experts, topK, groups, topKGroups: Int
         let bias: Bool, ties: Bool
-        var testDescription: String { "E\(experts) top\(topK) G\(groups)/\(topKGroups)" + (bias ? " bias" : "") + (ties ? " ties" : "") }
+        var softmax = false
+        var normalize = true
+        var testDescription: String {
+            "E\(experts) top\(topK) G\(groups)/\(topKGroups)" + (bias ? " bias" : "") + (ties ? " ties" : "")
+                + (softmax ? " softmax" : "") + (normalize ? "" : " unnormalised")
+        }
     }
     static let configs: [Config] = [
+        .init(experts: 256, topK: 8, groups: 1, topKGroups: 1, bias: false, ties: false, softmax: true),
+        .init(experts: 256, topK: 8, groups: 1, topKGroups: 1, bias: false, ties: true, softmax: true),
+        .init(experts: 128, topK: 8, groups: 1, topKGroups: 1, bias: false, ties: false, softmax: true, normalize: false),
+        .init(experts: 1024, topK: 16, groups: 1, topKGroups: 1, bias: false, ties: true, softmax: true),
+        .init(experts: 8, topK: 2, groups: 1, topKGroups: 1, bias: false, ties: true, softmax: true),
         .init(experts: 4, topK: 1, groups: 1, topKGroups: 1, bias: true, ties: false),
         .init(experts: 8, topK: 2, groups: 2, topKGroups: 1, bias: true, ties: false),
         .init(experts: 64, topK: 6, groups: 1, topKGroups: 1, bias: true, ties: false),
@@ -189,8 +199,9 @@ import Testing
     func fastMatchesReferenceExactly(_ c: Config) throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         let spec = MoESpec(numRoutedExperts: c.experts, numSharedExperts: 0, topK: c.topK, expertIntermediateSize: 1,
-                           router: RouterSpec(scoring: .sigmoid, usesCorrectionBias: c.bias, normalizeTopK: true,
-                                              routedScalingFactor: 2.5, numGroups: c.groups, topKGroups: c.topKGroups))
+                           router: RouterSpec(scoring: c.softmax ? .softmax : .sigmoid, usesCorrectionBias: c.bias,
+                                              normalizeTopK: c.normalize, routedScalingFactor: c.softmax ? 1 : 2.5,
+                                              numGroups: c.groups, topKGroups: c.topKGroups))
         let moe = try MoEFFN(spec: spec, hidden: 1)
         var rng = SplitMix(seed: UInt64(c.experts * 31 + c.topK))
         let t = 9

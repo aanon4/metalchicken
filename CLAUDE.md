@@ -180,7 +180,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   default wherever shapes allow, each with a switch back to the reference
   (`KernelFamily`: `Ops.linearKernels`, `MoEFFN.expertKernels/routerKernels`,
   `MLAAttention.kernels`) and tests against the reference kernels. The
-  fast router is bit-identical to the reference; the others are close.
+  fast router (sigmoid and softmax) is bit-identical to the reference; the others are close.
   Attention is split-key (64-key blocks at absolute positions, fixed-order
   merge, partials capped at 64 MB); with heads % 8 == 0 one threadgroup
   per block computes all heads of up to 64 / heads tokens on simdgroup
@@ -255,9 +255,11 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   step (`Segment.add(label, bytes:)`; replays are harmless: state goes slot
   to slot, caches are positional) and sums by label. Qwen4 on M1 Pro
   (2026-12-23, weights locked): decode 77.6 ms GPU at context 32, of
-  which MoE 35.7 (24 GB/s: reference softmax router), DeltaNet 18.3,
-  hyper reads 8.2, attention 6.5, head 5.6; ~5.1 GB of weights read per
-  token (floor ~30-35 ms). Prefill 109 tok/s: reference DeltaNet and
+  which MoE 35.7 (24 GB/s: the reference softmax router took 0.72 of
+  each layer's 1.0 ms). The fast router now covers softmax (bit-identical:
+  exps in parallel, summed in index order by one lane): decode 49.4 ms
+  (MoE 8.9, DeltaNet 18.5, hyper reads 8.1, attention 6.6, head 5.6);
+  ~5.1 GB of weights read per token (floor ~30-35 ms). Prefill 109 tok/s: reference DeltaNet and
   attention kernels are sequential over tokens (62 / 43 ms per layer for
   512 tokens).
 - Hybrid state: DeltaNet recurrent + conv state and the n-gram conv state

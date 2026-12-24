@@ -175,6 +175,7 @@ struct RouterParams {
     uint hasBias;
     uint normalize;
     float scaling;
+    uint softmax;    // 1: softmax over all experts (Qwen), 0: sigmoid (DeepSeek)
 };
 
 constant uint kRouterMaxExperts = 1024;
@@ -212,8 +213,22 @@ kernel void router_select_fast(device const float *logits              [[buffer(
     device const float *lg = logits + t * p.experts;
     uint perGroup = p.experts / p.groups;
 
-    for (uint e = lane; e < p.experts; e += 32)
-        choice[e] = sigmoid_f(lg[e]) + (p.hasBias ? L::load(bias, e) : 0.0f);
+    // Softmax (no groups, no bias): select by logit. The max is exact in any
+    // order; the exps are computed in parallel and summed in index order by
+    // one lane, as the reference does, so weights are bit-identical.
+    threadgroup float expv[kRouterMaxExperts];
+    float softMax = -INFINITY;
+    if (p.softmax) {
+        for (uint e = lane; e < p.experts; e += 32) softMax = max(softMax, lg[e]);
+        softMax = simd_max(softMax);
+        for (uint e = lane; e < p.experts; e += 32) {
+            choice[e] = lg[e];
+            expv[e] = exp(lg[e] - softMax);
+        }
+    } else {
+        for (uint e = lane; e < p.experts; e += 32)
+            choice[e] = sigmoid_f(lg[e]) + (p.hasBias ? L::load(bias, e) : 0.0f);
+    }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     // Group mask: topKGroups groups by top-2 sum, lowest index on ties.
@@ -276,8 +291,16 @@ kernel void router_select_fast(device const float *logits              [[buffer(
         }
         float w[kRouterMaxTopK];
         float sum = 0.0f;
-        for (uint k = 0; k < p.topK; ++k) { w[k] = sigmoid_f(lg[chosen[k]]); sum += w[k]; }
-        float denom = p.normalize ? (sum + 1e-20f) : 1.0f;
+        float denom;
+        if (p.softmax) {
+            float total = 0.0f;
+            for (uint e = 0; e < p.experts; ++e) total += expv[e];
+            for (uint k = 0; k < p.topK; ++k) { w[k] = expv[chosen[k]] / total; sum += w[k]; }
+            denom = p.normalize ? sum : 1.0f;
+        } else {
+            for (uint k = 0; k < p.topK; ++k) { w[k] = sigmoid_f(lg[chosen[k]]); sum += w[k]; }
+            denom = p.normalize ? (sum + 1e-20f) : 1.0f;
+        }
         for (uint k = 0; k < p.topK; ++k) {
             outIndices[t * p.topK + k] = int(chosen[k]);
             outWeights[t * p.topK + k] = (w[k] / denom) * p.scaling;

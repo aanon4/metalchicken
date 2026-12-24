@@ -419,8 +419,7 @@ public final class MoEFFN: @unchecked Sendable {
         let fast: Bool
         switch routerKernels {
         case .reference: fast = false
-        // The fast router is sigmoid-only so far: softmax uses the reference.
-        case .fast: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts && r.scoring == .sigmoid
+        case .fast: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts
         }
         let (name, file) = fast ? ("router_select_fast_", Self.fastFile) : ("router_select_", Self.file)
         let p: MTLComputePipelineState
