@@ -140,6 +140,90 @@ import Testing
         #expect(running.server.scheduler.counts == (0, 0))
     }
 
+    /// Tool names in front, each call as name:arguments (arguments as the
+    /// template gets them: objects).
+    static let toolSource = """
+        {%- if tools %}[{{ tools | map(attribute='function') | map(attribute='name') | join(',') }}]{% endif -%}
+        {%- for m in messages -%}<{{ m.role }}>{{ m.content | data }}
+        {%- for tc in (m.tool_calls or []) %}<function={{ tc.function.name }}:{{ tc.function.arguments | tojson }}>{% endfor %}
+        {% endfor -%}<bot>
+        """
+
+    @Test(arguments: ReferenceHarnessTests.endToEndModels)
+    func toolRequests(_ m: ReferenceHarnessTests.Model) async throws {
+        let model = try SchedulerTests.model(m)
+        let template = try ChatTemplate(source: Self.toolSource)
+        let tools: [[String: Any]] = [["type": "function", "function": ["name": "now"]],
+                                      ["type": "function", "function": ["name": "add", "parameters": ["type": "object"]]]]
+        let messages: [[String: Any]] = [["role": "user", "content": "1+2?"]]
+        let plainTok = Server.ByteTokenizer()
+        let prompt = try template.encode(messages: messages, tools: tools, tokenizer: plainTok)
+        #expect(String(decoding: prompt.map(UInt8.init), as: UTF8.self) == "[now,add]<user>1+2?<bot>", "trim_blocks takes the newline")
+        let maxNew = 8
+        let solo = try SchedulerTests.solo(model, prompt, maxNew)
+        // The model's first token opens a call that never closes.
+        let close = try #require((0..<256).first { !solo.contains($0) && !prompt.contains($0) })
+        let tok = Server.ByteTokenizer(specials: ["<tool_call>": solo[0], "</tool_call>": close])
+        #expect(ToolCallFormat(tokenizer: tok, template: template) == ToolCallFormat(open: solo[0], close: close))
+        let running = try Server.Running(model, context: SchedulerTests.context, chunk: SchedulerTests.chunk,
+                                         sessions: 2, tokenizer: tok, chatTemplate: template)
+        defer { running.stop() }
+        let base = running.base
+        let stop = Set(model.arch.eosTokenIDs).contains(solo.last!)
+        let raw = tok.decode(stop ? Array(solo.dropLast()) : solo, skipSpecialTokens: false)
+        for stream in [false, true] {
+            let (status, data) = try await Server.post(
+                base, ["messages": messages, "tools": tools, "max_tokens": maxNew, "temperature": 0, "stream": stream],
+                path: "/v1/chat/completions")
+            #expect(status == 200)
+            if stream {
+                let deltas = Self.events(data).map { Server.choice($0)["delta"] as? [String: Any] ?? [:] }
+                #expect(deltas.compactMap { $0["content"] as? String }.joined() == raw)
+                #expect(deltas.allSatisfy { $0["tool_calls"] == nil })
+            } else {
+                let o = Server.object(data)
+                let message = Server.choice(o)["message"] as? [String: Any] ?? [:]
+                #expect(message["content"] as? String == raw, "unterminated call: the text as it came")
+                #expect(message["tool_calls"] == nil)
+                #expect(Server.choice(o)["finish_reason"] as? String == (stop ? "stop" : "length"))
+                #expect((o["usage"] as? [String: Int])?["prompt_tokens"] == prompt.count)
+            }
+        }
+        // Without tools (or with tool_choice none) the call token is just a
+        // special token: skipped in the content.
+        let plain = try template.encode(messages: messages, tokenizer: plainTok)
+        let plainSolo = try SchedulerTests.solo(model, plain, maxNew)
+        for extra: [String: Any] in [[:], ["tools": tools, "tool_choice": "none"]] {
+            var body: [String: Any] = ["messages": messages, "max_tokens": maxNew, "temperature": 0]
+            body.merge(extra) { a, _ in a }
+            let (_, data) = try await Server.post(base, body, path: "/v1/chat/completions")
+            let o = Server.object(data)
+            #expect(Server.choice(o)["message"].flatMap { ($0 as? [String: Any])?["content"] as? String }
+                == tok.decode(plainSolo, skipSpecialTokens: true))
+            #expect((o["usage"] as? [String: Int])?["prompt_tokens"] == plain.count)
+        }
+        // History: arguments as JSON text reach the template as objects.
+        let history: [[String: Any]] = messages + [
+            ["role": "assistant", "content": NSNull(), "tool_calls": [
+                ["id": "c1", "type": "function", "function": ["name": "add", "arguments": #"{"b": 2, "a": 1}"#]],
+                ["id": "c2", "type": "function", "function": ["name": "now", "arguments": ""]]]],
+            ["role": "tool", "tool_call_id": "c1", "content": "3"]]
+        let objects: [[String: Any]] = messages + [
+            ["role": "assistant", "content": NSNull(), "tool_calls": [
+                ["id": "c1", "type": "function", "function": ["name": "add", "arguments": JinjaObject([("b", 2), ("a", 1)])]],
+                ["id": "c2", "type": "function", "function": ["name": "now", "arguments": ""]]]],
+            ["role": "tool", "tool_call_id": "c1", "content": "3"]]
+        let want = try template.encode(messages: objects, tools: tools, tokenizer: plainTok)
+        #expect(String(decoding: want.map(UInt8.init), as: UTF8.self).contains(#"<function=add:{"b": 2, "a": 1}><function=now:"">"#))
+        let roomy = try Server.Running(model, context: 256, chunk: 32, sessions: 1, tokenizer: tok, chatTemplate: template)
+        defer { roomy.stop() }
+        let (status, data) = try await Server.post(roomy.base, ["messages": history, "tools": tools, "max_tokens": 1],
+                                                   path: "/v1/chat/completions")
+        #expect(status == 200, "\(String(decoding: data, as: UTF8.self))")
+        #expect((Server.object(data)["usage"] as? [String: Int])?["prompt_tokens"] == want.count)
+        #expect(running.server.scheduler.counts == (0, 0))
+    }
+
     @Test func refusesBadChats() async throws {
         let m = ReferenceHarnessTests.endToEndModels[0]
         let model = try SchedulerTests.model(m)
@@ -159,9 +243,12 @@ import Testing
         }
         try await refused(["messages": []], "messages")
         try await refused(["messages": [["content": "x"]]], "role")
-        try await refused(["messages": [user], "tools": [["type": "function"]]], "tools")
-        try await refused(["messages": [user, ["role": "tool", "content": "42"]]], "tool")
-        try await refused(["messages": [["role": "assistant", "tool_calls": [["id": "1"]]]]], "tool")
+        // This template writes no calls: no tools.
+        try await refused(["messages": [user], "tools": [["type": "function", "function": ["name": "f"]]]], "does not take tools")
+        try await refused(["messages": [user, ["role": "tool", "content": "42"]]], "does not take tools")
+        try await refused(["messages": [["role": "assistant", "tool_calls": [["id": "1"]]]]], "does not take tools")
+        try await refused(["messages": [user], "functions": [["name": "f"]]], "use tools")
+        try await refused(["messages": [["role": "function", "content": "x"]]], "use tools")
         try await refused(["messages": [["role": "user", "content": [["type": "image_url", "image_url": "x"]]]]], "text")
         try await refused(["messages": [["role": "user", "content": 5]]], "content")
         try await refused(["messages": [user], "reasoning_effort": "bad"], "effort is bad")
@@ -182,6 +269,35 @@ import Testing
         let repr = "[{'type': 'text', 'text': 'hi'}]"
         #expect(usage == ["prompt_tokens": repr.utf8.count, "completion_tokens": 1, "total_tokens": repr.utf8.count + 1])
         #expect(Server.choice(Server.object(data))["finish_reason"] as? String == "length")
+
+        // With a template that takes tools.
+        let tok = Server.ByteTokenizer(specials: ["<tool_call>": 300, "</tool_call>": 301])
+        let tooled = try Server.Running(model, context: 64, chunk: 8, sessions: 1, tokenizer: tok,
+                                        chatTemplate: try ChatTemplate(source: Self.toolSource))
+        defer { tooled.stop() }
+        func refusedTools(_ body: [String: Any], _ fragment: String) async throws {
+            let (status, data) = try await Server.post(tooled.base, body, path: "/v1/chat/completions")
+            #expect(status == 400, "\(body)")
+            let message = (Server.object(data)["error"] as? [String: Any])?["message"] as? String ?? ""
+            #expect(message.contains(fragment), "\(body): \(message)")
+        }
+        let f: [String: Any] = ["type": "function", "function": ["name": "f"]]
+        try await refusedTools(["messages": [user], "tools": [["type": "function"]]], "tools[0]")
+        try await refusedTools(["messages": [user], "tools": [["type": "retrieval", "function": ["name": "f"]]]], "tools[0]")
+        try await refusedTools(["messages": [user], "tools": f], "tools must be an array")
+        try await refusedTools(["messages": [user], "tools": [f], "tool_choice": "required"], "tool_choice")
+        try await refusedTools(["messages": [user], "tools": [f], "tool_choice": ["type": "function", "function": ["name": "f"]]],
+                               "tool_choice")
+        try await refusedTools(["messages": [["role": "assistant", "tool_calls": [["id": "1"]]]]], "tool_calls[0]")
+        try await refusedTools(["messages": [["role": "assistant", "tool_calls": ["x"]]]], "tool_calls[0]")
+        try await refusedTools(["messages": [["role": "assistant", "tool_calls": [["function": ["name": "f", "arguments": "{bad"]]]]]],
+                               "arguments must be a JSON object")
+        try await refusedTools(["messages": [["role": "assistant", "tool_calls": [["function": ["name": "f", "arguments": "[1]"]]]]]],
+                               "arguments must be a JSON object")
+        try await refusedTools(["messages": [["role": "assistant", "tool_calls": "x"]]], "must be an array")
+        let (auto, _) = try await Server.post(tooled.base, ["messages": [user], "tools": [f], "tool_choice": "auto", "max_tokens": 1],
+                                              path: "/v1/chat/completions")
+        #expect(auto == 200)
 
         // A server without a template has no chat endpoint.
         let plain = try Server.Running(model, context: 32, chunk: 8, sessions: 1)

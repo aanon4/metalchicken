@@ -241,7 +241,9 @@ import Testing
         let w = try MoEWeights(weights: mw,
                                layer: layer.index, spec: spec, hidden: arch.hiddenSize, quantization: arch.quantization)
         #expect(!w.halfExactScalesOrStartCheck())
-        let deadline = Date().addingTimeInterval(10)
+        // The scan runs at utility QoS: alone it takes ~20 ms, but under the
+        // whole parallel suite it waited 7-13 s for a thread (measured).
+        let deadline = Date().addingTimeInterval(60)
         while !w.halfExactScales && Date() < deadline { usleep(1000) }
         #expect(w.halfExactScales && w.halfExactScalesOrStartCheck())
     }

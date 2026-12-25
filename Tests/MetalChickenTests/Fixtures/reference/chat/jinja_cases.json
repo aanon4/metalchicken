@@ -1561,6 +1561,58 @@
  },
  {
   "name": "feature",
+  "template": "{{ [{'k': 2, 'n': 'a'}, {'k': 1, 'n': 'b'}, {'k': 2, 'n': 'c'}, {'k': 1, 'n': 'd'}] | sort(attribute='k') | map(attribute='n') | join }} {{ [{'k': 2, 'n': 'a'}, {'k': 1, 'n': 'b'}, {'k': 2, 'n': 'c'}] | sort(attribute='k', reverse=true) | map(attribute='n') | join }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "bdac acb"
+ },
+ {
+  "name": "feature",
   "template": "{{ [3, 1, 2] | sort }} {{ [3, 1, 2] | sort(reverse=true) }} {{ [1, 2, 1] | unique | list }} {{ items | reverse | list }}",
   "context": {
    "messages": [

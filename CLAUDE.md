@@ -692,24 +692,42 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (read, never run): effort system turn, developer -> system, reasoning
   stripped / dropped before the last user turn unless preserved,
   assistant content trimmed, `<think>` / `<think></think>` generation
-  prompt; tools, tool messages and media raise. quantize_int4.py
+  prompt, tools block appended to the effort turn, calls after the
+  content (`<tool_call>` + data `<function=..>` body + `</tool_call>`),
+  tool turns, result runs reordered to their calls' ids (stable sort, as
+  Python's); media raise. Call arguments must be objects (Jinja cannot
+  parse JSON: the server parses OpenAI's strings first). quantize_int4.py
   `--finish` installs it as `chat_template.jinja` for qwen4 model types
   without a template. `ChatTemplate.load`: chat_template.jinja, else
   tokenizer_config's chat_template (string or named list). Fixtures
-  (`tools/reference/chat_fixtures.py`): 49 feature templates + Moonlight's
-  rendered by transformers' environment (and Moonlight's ids), and 14
-  Qwen4 cases whose segments were written by hand from the encoder's
+  (`tools/reference/chat_fixtures.py`): 50 feature templates + Moonlight's
+  rendered by transformers' environment (and Moonlight's ids), and 22
+  Qwen4 cases (8 with tools) whose segments were written by hand from the encoder's
   source and whose ids come from tiktoken per segment.
   `POST /v1/chat/completions`: messages (text or text parts), the
   completions' sampling and stop fields, max_completion_tokens /
   max_tokens (default: rest of the context), reasoning_effort,
-  enable_thinking, chat_template_kwargs; tools / tool messages /
-  logprobs / response_format refused. Reasoning is split by the
+  enable_thinking, chat_template_kwargs, tools (tool_choice auto or none;
+  required / named refused: needs constrained decoding), tool messages
+  and assistant tool_calls (arguments parsed to objects, 400 if not a
+  JSON object); logprobs / response_format refused, and tools for a model
+  without a `ToolCallFormat`. Tool calls (2026-12-25, `ToolCalls.swift`):
+  the encoder's parser (read, not run): from the first `<tool_call>` id
+  the response is a tool section, parsed when it ends with its regexes
+  (values JSON if they parse, else strings; repeated keys as a Python
+  dict); content is the text before it; calls come back as `tool_calls`
+  (ids `call_` + 24 random characters, arguments a JSON string) with
+  finish_reason tool_calls, streamed as one delta when the response ends
+  (Qwen4's XML parameters are not JSON until parsed); unterminated or
+  malformed calls return the section as content text, special tokens
+  kept. Without tools in the request, call tokens stay special tokens. Reasoning is split by the
   tokenizer's `<think>` / `</think>` ids (`ReasoningMarkers`): from a
   prompt ending in `<think>` or a leading generated `<think>` to the
   first `</think>`; streamed as `reasoning_content` deltas before the
   content ones (role in the first chunk); stop strings apply to content.
-  Qwen4 answers with its reasoning split out (effort off: content only).
+  Qwen4 answers with its reasoning split out (effort off: content only);
+  asked for the weather in two cities it makes two parallel calls, and
+  given the results (sent back out of order) answers with each in place.
   Our Moonlight is the base model (not Instruct): its template renders
   and tokenizes as transformers, but it does not chat.
 - Sampling (2026-12-25, `Engine/Sampling.swift`, `core/sample.metal`

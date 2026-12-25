@@ -176,6 +176,13 @@ public struct JinjaObject: @unchecked Sendable {
     /// The value for `key` (the last, if repeated: parse keeps one).
     public subscript(_ key: String) -> Any? { pairs.last { $0.0 == key }?.1 }
 
+    /// A copy with `key` set (in place if present, else appended).
+    public func setting(_ key: String, _ value: Any) -> JinjaObject {
+        var o = self
+        if let i = o.pairs.firstIndex(where: { $0.0 == key }) { o.pairs[i].1 = value } else { o.pairs.append((key, value)) }
+        return o
+    }
+
     /// Parses JSON keeping object key order.
     public static func parse(_ data: Data) throws -> Any {
         var p = OrderedJSON(Array(data))
@@ -804,8 +811,13 @@ final class JRenderer {
             let keys = try items.map { x in try attr.map { a in try attribute(x, a) } ?? x }
             var order = Array(items.indices)
             var failure: Error? = nil
+            // Stable, as Python's sorted: ties keep their order.
             order.sort { i, j in
-                do { return try compare(reverse ? ">" : "<", keys[i], keys[j]) } catch { failure = error; return false }
+                do {
+                    if try compare(reverse ? ">" : "<", keys[i], keys[j]) { return true }
+                    let after = try compare(reverse ? ">" : "<", keys[j], keys[i])
+                    return !after && i < j
+                } catch { failure = error; return false }
             }
             if let failure { throw failure }
             return .list(order.map { items[$0] })

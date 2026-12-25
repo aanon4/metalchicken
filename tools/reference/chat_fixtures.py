@@ -78,6 +78,8 @@ FEATURES = [
     "{{ '  pad  ' | trim }}|{{ 'ABC' | lower }}|{{ 'abc' | upper }}|{{ 'hello world' | title }}|{{ 'hELLO' | capitalize }}",
     "{{ items | length }} {{ 'héllo' | length }} {{ obj | length }} {{ items | join(', ') }} {{ items | first }} {{ items | last }}",
     "{{ missing | default('d') }} {{ '' | default('e', true) }} {{ none | default('f') }} {{ missing | d('g') }}",
+    "{{ [{'k': 2, 'n': 'a'}, {'k': 1, 'n': 'b'}, {'k': 2, 'n': 'c'}, {'k': 1, 'n': 'd'}] | sort(attribute='k') | map(attribute='n') | join }}"
+    " {{ [{'k': 2, 'n': 'a'}, {'k': 1, 'n': 'b'}, {'k': 2, 'n': 'c'}] | sort(attribute='k', reverse=true) | map(attribute='n') | join }}",
     "{{ [3, 1, 2] | sort }} {{ [3, 1, 2] | sort(reverse=true) }} {{ [1, 2, 1] | unique | list }} {{ items | reverse | list }}",
     "{{ messages | map(attribute='role') | join(',') }} {{ messages | selectattr('role', 'equalto', 'user') | list | length }}",
     "{{ messages | rejectattr('role', 'equalto', 'user') | map(attribute='content') | list }}",
@@ -162,9 +164,43 @@ def user(*parts):
     return [sp("<|im_start|>user\n"), *[dt(p) for p in parts if p], sp("<|im_end|>\n")]
 
 
-def assistant(reasoning, *content):
+def assistant(reasoning, *content, calls=()):
     return [sp("<|im_start|>assistant\n"), sp("<think>"), *([dt(reasoning)] if reasoning else []), sp("</think>"),
-            *[dt(c) for c in content if c], sp("<|im_end|>"), sp("\n")]
+            *[dt(c) for c in content if c], *[x for c in calls for x in c], sp("<|im_end|>"), sp("\n")]
+
+
+def as_text(v):
+    return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+
+
+def call(name, pairs):
+    body = f"<function={name}>\n" + "".join(
+        f"<parameter={as_text(k)}>\n{as_text(v)}\n</parameter>\n" for k, v in pairs) + "</function>\n"
+    return [sp("<tool_call>\n"), dt(body), sp("</tool_call>")]
+
+
+def tool(*parts):
+    return [sp("<|im_start|>tool\n"), *[dt(p) for p in parts if p], sp("\n<|im_end|>\n")]
+
+
+def effort_with_tools(level, tools):
+    segs = [sp("<|im_start|>system\n"), dt(f"Reasoning effort is set to {level}."), sp("\n\n"),
+            sp("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+               "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")]
+    for t in tools:
+        segs += [dt(json.dumps(t, ensure_ascii=False)), sp("\n")]
+    segs += [sp("</tools>\n\nIf you choose to call a function, use exactly this format:\n"), sp("<tool_call>\n"),
+             dt("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n"
+                "</function>\n"),
+             sp("</tool_call>"), sp("<|im_end|>\n")]
+    return segs
+
+
+WEATHER = {"name": "get_weather", "description": "Current weather for a city.",
+           "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                          "required": ["city"]}}
+TIME = {"name": "get_time", "parameters": {"type": "object", "properties": {"zone": {"type": "string"}}}}
+TOOLS = [{"type": "function", "function": WEATHER}, {"type": "function", "function": TIME}]
 
 
 GEN = [sp("<|im_start|>assistant\n"), sp("<think>")]
@@ -208,6 +244,57 @@ QWEN4 = [
     ({"messages": [{"role": "user", "content": "Hi"}], "enable_thinking": True, "reasoning_effort": "off"}, None),
     ({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "medium"}, None),
     ({"messages": [{"role": "narrator", "content": "Hi"}]}, None),
+    # tools: OpenAI form, {function} without a type, a bare schema
+    ({"messages": [{"role": "user", "content": "Weather in Paris?"}], "add_generation_prompt": True,
+      "tools": [TOOLS[0], {"function": TIME}, {"name": "noop"}]},
+     effort_with_tools("high", [TOOLS[0], TOOLS[1], {"type": "function", "function": {"name": "noop"}}])
+     + user("Weather in Paris?") + GEN),
+    # a full round: calls after the content, results put in call order
+    ({"messages": [
+        {"role": "user", "content": "Weather in Paris and the time in Tokyo?"},
+        {"role": "assistant", "reasoning_content": "Two calls.", "content": "Let me check. ",
+         "tool_calls": [
+             {"id": "call_a", "type": "function",
+              "function": {"name": "get_weather", "arguments": {"city": "Paris", "days": 2, "opts": {"unit": "°C"}}}},
+             {"id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": {"zone": "Asia/Tokyo"}}}]},
+        {"role": "tool", "tool_call_id": "call_b", "content": "10:42"},
+        {"role": "tool", "tool_call_id": "call_a", "content": "{\"temp\": 18}"}],
+      "add_generation_prompt": True, "tools": TOOLS},
+     effort_with_tools("high", TOOLS) + user("Weather in Paris and the time in Tokyo?")
+     + assistant("Two calls.", "Let me check.", calls=[
+         call("get_weather", [("city", "Paris"), ("days", 2), ("opts", {"unit": "°C"})]),
+         call("get_time", [("zone", "Asia/Tokyo")])])
+     + tool("{\"temp\": 18}") + tool("10:42") + GEN),
+    # an unmatched id leaves the run as it is; "id" stands for tool_call_id
+    ({"messages": [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "x", "function": {"name": "f", "arguments": None}},
+            {"id": "y", "function": {"name": "g", "arguments": ""}}]},
+        {"role": "tool", "id": "y", "content": "second"},
+        {"role": "tool", "tool_call_id": "zzz", "content": "first"}]},
+     effort("high") + user("go") + assistant("", calls=[call("f", []), call("g", [])]) + tool("second") + tool("first")),
+    # positions count every call; id-less and repeated ids are skipped; ids as strings
+    ({"messages": [
+        {"role": "assistant", "tool_calls": [
+            {"function": {"name": "a", "arguments": [{"k": 1}, {"k": "two", "z": [True, None]}]}},
+            {"id": 7, "name": "b", "arguments": {"q": "x"}},
+            {"id": "c3", "function": {"name": "c", "arguments": {}}},
+            {"id": 7, "function": {"name": "d", "arguments": {}}}]},
+        {"role": "tool", "tool_call_id": "c3", "content": [{"type": "text", "text": "C"}, {"type": "text", "text": "!"}]},
+        {"role": "tool", "tool_call_id": "7", "content": {"ok": True}},
+        {"role": "user", "content": "next"},
+        {"role": "tool", "tool_call_id": "7", "content": "late"}]},
+     effort("high") + assistant("", calls=[call("a", [("k", 1), ("k", "two"), ("z", [True, None])]),
+                                           call("b", [("q", "x")]), call("c", []), call("d", [])])
+     + tool(json.dumps({"ok": True})) + tool("C", "!") + user("next") + tool("late")),
+    # tools join the effort turn, the system message stays its own turn
+    ({"messages": [{"role": "system", "content": "Be terse."}, {"role": "user", "content": "hi"}],
+      "add_generation_prompt": True, "reasoning_effort": "off", "tools": [TOOLS[1]]},
+     effort_with_tools("off", [TOOLS[1]]) + system("Be terse.") + user("hi") + GEN_OFF),
+    ({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "not json"}}]}]}, None),
+    ({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": [1]}}]}]}, None),
+    ({"messages": [{"role": "user", "content": "hi"}], "tools": ["get_weather"]}, None),
 ]
 
 

@@ -1,11 +1,13 @@
 {#- Qwen4 chat format for MetalChicken, translated from encoding_qwen4.py
     (Qwen/Qwen4-35B-A3B, revision c93e56b8: Qwen4ChatEncoder.encode; read,
-    never run). Text messages only for now: tools, tool calls, tool messages
-    and media raise. `| data` (a MetalChicken filter) marks what the encoder
-    tokenizes as data, with special tokens off; everything else is
-    scaffolding. Variables as its apply_chat_template: messages,
+    never run). Text, tools, tool calls and tool messages; media raise.
+    `| data` (a MetalChicken filter) marks what the encoder tokenizes as
+    data, with special tokens off; everything else is scaffolding.
+    Variables as its apply_chat_template: messages, tools,
     add_generation_prompt, enable_thinking, reasoning_effort (xhigh / high /
-    low / off), preserve_thinking. -#}
+    low / off), preserve_thinking. Tool call arguments are objects (or lists
+    of objects), as transformers passes them: a JSON string must be parsed
+    first (Jinja cannot), so a non-empty string raises. -#}
 {%- set efforts = ['xhigh', 'high', 'low', 'off'] -%}
 {%- set thinking = enable_thinking if enable_thinking is defined else none -%}
 {%- set requested = reasoning_effort if reasoning_effort is defined else none -%}
@@ -36,17 +38,83 @@
 {%- for m in messages -%}
     {%- if m.role == 'user' -%}{%- set state.last_user = loop.index0 -%}{%- endif -%}
 {%- endfor -%}
-{#- The reasoning effort instruction is the first system turn. -#}
+{#- Tools as {type: function, function: schema}. -#}
+{%- set tl = namespace(items=[]) -%}
+{%- if tools is defined and tools -%}
+    {%- for t in tools -%}
+        {%- if t is mapping and t.type == 'function' and 'function' in t -%}
+            {%- set tl.items = tl.items + [t] -%}
+        {%- elif t is mapping and 'function' in t -%}
+            {%- set tl.items = tl.items + [{'type': 'function', 'function': t.function}] -%}
+        {%- elif t is mapping -%}
+            {%- set tl.items = tl.items + [{'type': 'function', 'function': t}] -%}
+        {%- else -%}
+            {{- raise_exception('unsupported tool spec: ' ~ t) -}}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{#- Each run of tool messages follows its assistant's tool_calls order
+    (matched by tool_call_id = tool_calls[].id; a run with any unmatched
+    id is left as it is). -#}
+{%- set ro = namespace(out=[], keys=[], positions=[], run=[], unresolved=false) -%}
+{%- for m in messages + [none] -%}
+    {%- if m is not none and m.role == 'tool' -%}
+        {%- set cid = m.tool_call_id if 'tool_call_id' in m else (m.id if 'id' in m else none) -%}
+        {%- set found = namespace(pos=none) -%}
+        {%- if cid is not none -%}
+            {%- for k in ro.keys -%}
+                {%- if found.pos is none and k == cid | string -%}{%- set found.pos = ro.positions[loop.index0] -%}{%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- if found.pos is none -%}{%- set ro.unresolved = true -%}{%- endif -%}
+        {%- set ro.run = ro.run + [{'pos': found.pos, 'm': m}] -%}
+    {%- else -%}
+        {%- if ro.run -%}
+            {%- if ro.unresolved -%}
+                {%- set ro.out = ro.out + (ro.run | map(attribute='m') | list) -%}
+            {%- else -%}
+                {%- set ro.out = ro.out + (ro.run | sort(attribute='pos') | map(attribute='m') | list) -%}
+            {%- endif -%}
+            {%- set ro.run = [] -%}
+            {%- set ro.unresolved = false -%}
+        {%- endif -%}
+        {%- if m is not none -%}
+            {%- if m.role == 'assistant' -%}
+                {%- set ro.keys = [] -%}
+                {%- set ro.positions = [] -%}
+                {%- if m.tool_calls is sequence and m.tool_calls is not string and m.tool_calls is not mapping -%}
+                    {%- for tc in m.tool_calls -%}
+                        {%- if tc is mapping and 'id' in tc and tc.id is not none and (tc.id | string) not in ro.keys -%}
+                            {%- set ro.keys = ro.keys + [tc.id | string] -%}
+                            {%- set ro.positions = ro.positions + [loop.index] -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- endif -%}
+            {%- endif -%}
+            {%- set ro.out = ro.out + [m] -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{#- The reasoning effort instruction is the first system turn; tools go
+    in it. -#}
 {{- '<|im_start|>system\n' -}}
 {{- ('Reasoning effort is set to ' ~ effort ~ '.') | data -}}
+{%- if tl.items -%}
+    {{- '\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n' -}}
+    {{- 'You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for t in tl.items -%}
+        {{- t | tojson | data -}}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n' -}}
+    {{- '<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n' | data -}}
+    {{- '</tool_call>' -}}
+{%- endif -%}
 {{- '<|im_end|>\n' -}}
-{%- for m in messages -%}
+{%- for m in ro.out -%}
     {%- set role = 'system' if m.role == 'developer' else m.role -%}
     {%- if role not in ['system', 'user', 'assistant', 'tool'] -%}
         {{- raise_exception('unsupported message role: ' ~ role ~ ", expected ('system', 'user', 'assistant', 'tool')") -}}
-    {%- endif -%}
-    {%- if role == 'tool' or m.tool_calls -%}
-        {{- raise_exception('tool messages and tool calls are not supported yet') -}}
     {%- endif -%}
     {#- Content as data parts: a string, or text parts of a list. -#}
     {%- set parts = namespace(items=[]) -%}
@@ -114,7 +182,47 @@
         {{- reasoning_text.strip() | data -}}
         {{- '</think>' -}}
         {%- for t in back.out -%}{{- t | data -}}{%- endfor -%}
+        {%- for tc in (m.tool_calls if m.tool_calls else []) -%}
+            {%- if 'function' in tc and tc.function is mapping -%}
+                {%- set fname = tc.function.name if 'name' in tc.function else '' -%}
+                {%- set args = tc.function.arguments if 'arguments' in tc.function else none -%}
+            {%- else -%}
+                {%- set fname = tc.name if 'name' in tc else '' -%}
+                {%- set args = tc.arguments if 'arguments' in tc else none -%}
+            {%- endif -%}
+            {%- set pairs = namespace(items=[]) -%}
+            {%- if args is none -%}
+            {%- elif args is string -%}
+                {%- if args.strip() != '' -%}
+                    {{- raise_exception('tool arguments must be parsed from JSON first: ' ~ args) -}}
+                {%- endif -%}
+            {%- elif args is mapping -%}
+                {%- set pairs.items = args | items | list -%}
+            {%- elif args is sequence -%}
+                {%- for item in args -%}
+                    {%- if item is mapping -%}
+                        {%- set pairs.items = pairs.items + (item | items | list) -%}
+                    {%- else -%}
+                        {{- raise_exception('list argument element must be dict, got ' ~ item) -}}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- else -%}
+                {{- raise_exception('unsupported arguments type') -}}
+            {%- endif -%}
+            {%- set body = namespace(text='<function=' ~ fname ~ '>\n') -%}
+            {%- for k, v in pairs.items -%}
+                {%- set body.text = body.text ~ '<parameter=' ~ (k if k is string else k | tojson) ~ '>\n'
+                    ~ (v if v is string else v | tojson) ~ '\n</parameter>\n' -%}
+            {%- endfor -%}
+            {{- '<tool_call>\n' -}}
+            {{- (body.text ~ '</function>\n') | data -}}
+            {{- '</tool_call>' -}}
+        {%- endfor -%}
         {{- '<|im_end|>\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' -}}
+        {%- for t in parts.items -%}{{- t | data -}}{%- endfor -%}
+        {{- '\n<|im_end|>\n' -}}
     {%- else -%}
         {{- '<|im_start|>' ~ role ~ '\n' -}}
         {%- for t in parts.items -%}{{- t | data -}}{%- endfor -%}

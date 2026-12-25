@@ -51,6 +51,7 @@ public final class CompletionServer: @unchecked Sendable {
     /// nil: /v1/chat/completions answers 404.
     public let chatTemplate: ChatTemplate?
     let reasoning: ReasoningMarkers?
+    let toolFormat: ToolCallFormat?
     /// The port listened on, once `start()` returns.
     public private(set) var port: UInt16 = 0
     /// One line per finished request, and server errors.
@@ -73,6 +74,7 @@ public final class CompletionServer: @unchecked Sendable {
         self.tokenizer = tokenizer
         self.chatTemplate = chatTemplate
         reasoning = ReasoningMarkers(tokenizer: tokenizer)
+        toolFormat = chatTemplate.flatMap { ToolCallFormat(tokenizer: tokenizer, template: $0) }
         let router = Router()
         self.router = router
         scheduler = try Scheduler(model: model, config: config.scheduler, onEvent: router.deliver)
@@ -161,6 +163,8 @@ public final class CompletionServer: @unchecked Sendable {
         /// Chat: generation starts inside reasoning (the prompt ends in <think>).
         var chat = false
         var startsInReasoning = false
+        /// Chat with tools: the model's calls become tool_calls.
+        var tools = false
     }
 
     public static let maxStopStrings = 16
@@ -255,17 +259,44 @@ public final class CompletionServer: @unchecked Sendable {
             return .failure(.badRequest("body must be a JSON object"))
         }
         func absent(_ k: String) -> Bool { o[k] == nil || o[k] is NSNull }
-        guard let messages = ordered["messages"] as? [Any], !messages.isEmpty else {
+        guard let given = ordered["messages"] as? [Any], !given.isEmpty else {
             return .failure(.badRequest("messages must be a non-empty array"))
         }
-        for (i, m) in messages.enumerated() {
+        func present(_ v: Any?) -> Bool { v != nil && !(v is NSNull) }
+        let noTools = "this model's chat template does not take tools"
+        var messages: [Any] = []
+        for (i, m) in given.enumerated() {
             guard let m = m as? JinjaObject, let role = m["role"] as? String else {
                 return .failure(.badRequest("messages[\(i)] must be an object with a role"))
             }
-            if role == "tool" || role == "function" || (m["tool_calls"].map { !($0 is NSNull) } ?? false)
-                || (m["function_call"].map { !($0 is NSNull) } ?? false) {
-                return .failure(.badRequest("tool messages and tool calls are not supported yet"))
+            if role == "function" || present(m["function_call"]) {
+                return .failure(.badRequest("messages[\(i)]: function messages are not supported (use tools)"))
             }
+            if (role == "tool" || present(m["tool_calls"])) && toolFormat == nil {
+                return .failure(.badRequest(noTools))
+            }
+            // Arguments come as JSON text (OpenAI); the template takes objects.
+            var message = m
+            if present(m["tool_calls"]) {
+                guard let calls = m["tool_calls"] as? [Any] else {
+                    return .failure(.badRequest("messages[\(i)].tool_calls must be an array"))
+                }
+                var parsed: [Any] = []
+                for (j, c) in calls.enumerated() {
+                    guard let c = c as? JinjaObject, var fn = c["function"] as? JinjaObject, fn["name"] is String else {
+                        return .failure(.badRequest("messages[\(i)].tool_calls[\(j)] needs a function with a name"))
+                    }
+                    if let text = fn["arguments"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        guard let args = try? JinjaObject.parse(Data(text.utf8)), args is JinjaObject else {
+                            return .failure(.badRequest("messages[\(i)].tool_calls[\(j)].function.arguments must be a JSON object"))
+                        }
+                        fn = fn.setting("arguments", args)
+                    }
+                    parsed.append(c.setting("function", fn))
+                }
+                message = message.setting("tool_calls", parsed)
+            }
+            messages.append(message)
             let content = m["content"]
             if let parts = content as? [Any] {
                 for p in parts {
@@ -277,13 +308,28 @@ public final class CompletionServer: @unchecked Sendable {
                 return .failure(.badRequest("messages[\(i)].content must be a string or an array of text parts"))
             }
         }
-        for k in ["tools", "functions"] where !absent(k) {
-            guard let list = o[k] as? [Any], list.isEmpty else {
-                return .failure(.badRequest("\(k) are not supported yet"))
+        if !absent("functions") { return .failure(.badRequest("functions are not supported (use tools)")) }
+        var tools: [Any]? = nil
+        if !absent("tools") {
+            guard let list = ordered["tools"] as? [Any] else { return .failure(.badRequest("tools must be an array")) }
+            if !list.isEmpty {
+                guard toolFormat != nil else { return .failure(.badRequest(noTools)) }
+                for (i, t) in list.enumerated() {
+                    guard let t = t as? JinjaObject, (t["type"] as? String ?? "function") == "function",
+                          let fn = t["function"] as? JinjaObject, fn["name"] is String else {
+                        return .failure(.badRequest("tools[\(i)] must be {\"type\": \"function\", \"function\": {\"name\": ...}}"))
+                    }
+                }
+                tools = list
             }
         }
-        if let choice = o["tool_choice"] as? String, choice != "none", choice != "auto" {
-            return .failure(.badRequest("tool_choice is not supported yet"))
+        if !absent("tool_choice") {
+            switch o["tool_choice"] as? String {
+            case "auto": break
+            case "none": tools = nil
+            default:
+                return .failure(.badRequest("tool_choice must be \"auto\" or \"none\" (required and named functions are not supported yet)"))
+            }
         }
         for k in ["logprobs", "top_logprobs"] where !absent(k) && (o[k] as? Bool) != false {
             return .failure(.badRequest("\(k) is not supported"))
@@ -310,7 +356,7 @@ public final class CompletionServer: @unchecked Sendable {
         }
         let prompt: [Int]
         do {
-            prompt = try template.encode(messages: messages, tokenizer: tokenizer, options: options)
+            prompt = try template.encode(messages: messages, tools: tools, tokenizer: tokenizer, options: options)
         } catch let e as JinjaError {
             return .failure(.badRequest("chat template: \(e)"))
         } catch {
@@ -325,6 +371,7 @@ public final class CompletionServer: @unchecked Sendable {
                             defaultMaxTokens: room).map { r in
             var r = r
             r.chat = true
+            r.tools = tools != nil
             r.startsInReasoning = reasoning.map { prompt.last == $0.open } ?? false
             return r
         }
@@ -419,6 +466,8 @@ final class Completion: @unchecked Sendable {
     /// Chat responses (chat.completion objects); `reasoning` splits the text.
     let chat: Bool
     let reasoning: ReasoningMarkers?
+    /// nil: no tools in the request (calls, if any, stay text).
+    let toolFormat: ToolCallFormat?
     let promptTokens: Int
     let seed: UInt64?
     let created = Int(Date().timeIntervalSince1970)
@@ -435,6 +484,8 @@ final class Completion: @unchecked Sendable {
     /// `sentScalars` refer to content).
     private var reasoningTokens: [Int] = []
     private var contentTokens: [Int] = []
+    /// From the first <tool_call> on: parsed when the response ends.
+    private var toolTokens: [Int] = []
     private var inReasoning: Bool
     private var reasoningEnded = false
     private var sentReasoning = 0
@@ -445,10 +496,12 @@ final class Completion: @unchecked Sendable {
 
     init(id: String, conn: NWConnection, queue: DispatchQueue, stream: Bool, tokenizer: any Tokenizer,
          modelName: String, chat: Bool = false, reasoning: ReasoningMarkers? = nil, startsInReasoning: Bool = false,
+         toolFormat: ToolCallFormat? = nil,
          promptTokens: Int, seed: UInt64?, stops: [String], log: (@Sendable (String) -> Void)?) {
         self.id = id
         self.chat = chat
         self.reasoning = chat ? reasoning : nil
+        self.toolFormat = chat ? toolFormat : nil
         inReasoning = chat && reasoning != nil && startsInReasoning
         self.conn = conn
         self.queue = queue
@@ -484,6 +537,10 @@ final class Completion: @unchecked Sendable {
                     return
                 }
             }
+            if let tf = toolFormat, !toolTokens.isEmpty || t == tf.open {
+                toolTokens.append(t)
+                return
+            }
             contentTokens.append(t)
             let text = visible()
             if let cut = stopMatch(text) {
@@ -506,7 +563,7 @@ final class Completion: @unchecked Sendable {
             guard !done else { return }
             done = true
             switch reason {
-            case .stop: respond(visible()[...], finish: "stop")
+            case .stop: respond(visible()[...], finish: "stop", stopToken: true)
             case .length: respond(visible()[...], finish: "length")
             case .cancelled:
                 log?("\(id): cancelled after \(tokens.count) tokens")
@@ -579,8 +636,25 @@ final class Completion: @unchecked Sendable {
         return max(sentScalars, end - hold)
     }
 
+    /// The tool calls (OpenAI form) and any text that did not parse as calls.
+    private func toolCalls(stopToken: Bool) -> (calls: [[String: Any]]?, rest: String) {
+        guard let format = toolFormat, !toolTokens.isEmpty else { return (nil, "") }
+        let (parsed, text) = format.finish(toolTokens, endsWithStop: stopToken, tokenizer: tokenizer)
+        guard let calls = parsed else { return (nil, text) }
+        return (calls.map { c in
+            ["id": "call_" + Self.randomID(), "type": "function", "function": ["name": c.name, "arguments": c.arguments]]
+        }, "")
+    }
+
+    private static func randomID() -> String {
+        let chars = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        return String((0..<24).map { _ in chars.randomElement()! })
+    }
+
     /// Sends the response's end: the rest of `text` (a stream) or all of it.
-    private func respond(_ text: ArraySlice<Unicode.Scalar>, finish why: String) {
+    private func respond(_ text: ArraySlice<Unicode.Scalar>, finish reason: String, stopToken: Bool = false) {
+        let (calls, unparsed) = toolCalls(stopToken: stopToken)
+        let why = calls != nil && reason == "stop" ? "tool_calls" : reason
         let secs = Date().timeIntervalSince(start)
         let ttft = firstToken.map { $0.timeIntervalSince(start) } ?? secs
         log?("\(id): \(promptTokens) prompt + \(tokens.count) tokens, \(why), first token "
@@ -590,7 +664,12 @@ final class Completion: @unchecked Sendable {
             var d = Data()
             if chat {
                 if inReasoning { sendReasoning(final: true) }
-                if !rest.isEmpty { d.append(HTTPResponse.event(chatChunk(["content": rest], finish: nil))) }
+                let content = rest + unparsed
+                if !content.isEmpty { d.append(HTTPResponse.event(chatChunk(["content": content], finish: nil))) }
+                if let calls {
+                    let indexed = calls.enumerated().map { i, c in c.merging(["index": i]) { a, _ in a } }
+                    d.append(HTTPResponse.event(chatChunk(["tool_calls": indexed], finish: nil)))
+                }
                 d.append(HTTPResponse.event(chatChunk([:], finish: why)))
             } else {
                 d.append(HTTPResponse.event(chunk(rest, finish: why)))
@@ -598,7 +677,10 @@ final class Completion: @unchecked Sendable {
             d.append(Data("data: [DONE]\n\n".utf8))
             close(with: d)
         } else if chat {
-            var message: [String: Any] = ["role": "assistant", "content": Self.string(text)]
+            let content = Self.string(text) + unparsed
+            var message: [String: Any] = ["role": "assistant",
+                                          "content": calls != nil && content.isEmpty ? NSNull() : content]
+            if let calls { message["tool_calls"] = calls }
             message["reasoning_content"] = reasoning == nil || (reasoningTokens.isEmpty && !reasoningEnded && !inReasoning)
                 ? NSNull() : Self.string(reasoningText()[...])
             var body: [String: Any] = [
@@ -741,7 +823,8 @@ final class Connection: @unchecked Sendable {
                     let c = try server.submit(req) { id in
                         Completion(id: id, conn: conn, queue: queue, stream: req.stream, tokenizer: server.tokenizer,
                                    modelName: server.config.modelName, chat: req.chat, reasoning: server.reasoning,
-                                   startsInReasoning: req.startsInReasoning, promptTokens: req.prompt.count,
+                                   startsInReasoning: req.startsInReasoning,
+                                   toolFormat: req.tools ? server.toolFormat : nil, promptTokens: req.prompt.count,
                                    seed: req.sampling?.seed, stops: req.stops, log: server.log)
                     }
                     let server = self.server

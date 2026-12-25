@@ -13,11 +13,13 @@ import Foundation
 /// tokenized as transformers does it.
 public struct ChatTemplate: Sendable {
     public let template: JinjaTemplate
+    public let source: String
     public let bosToken: String?
     public let eosToken: String?
 
     public init(source: String, bosToken: String? = nil, eosToken: String? = nil) throws {
         template = try JinjaTemplate(source)
+        self.source = source
         self.bosToken = bosToken
         self.eosToken = eosToken
     }
@@ -54,12 +56,13 @@ public struct ChatTemplate: Sendable {
         }
     }
 
-    /// Renders `messages` (JSON-like: dictionaries or `JinjaObject`s).
-    public func render(messages: [Any], addGenerationPrompt: Bool = true,
+    /// Renders `messages` (JSON-like: dictionaries or `JinjaObject`s) and
+    /// `tools` (nil: None, as transformers without tools).
+    public func render(messages: [Any], tools: [Any]? = nil, addGenerationPrompt: Bool = true,
                        options: [String: Any] = [:]) throws -> [JinjaTemplate.Segment] {
         var context: [String: Any] = [
             "messages": messages, "add_generation_prompt": addGenerationPrompt,
-            "tools": NSNull(), "documents": NSNull(),
+            "tools": tools.map { $0 as Any } ?? NSNull(), "documents": NSNull(),
             "bos_token": bosToken.map { $0 as Any } ?? NSNull(), "eos_token": eosToken.map { $0 as Any } ?? NSNull(),
         ]
         for (k, v) in options { context[k] = v }
@@ -67,9 +70,9 @@ public struct ChatTemplate: Sendable {
     }
 
     /// The prompt's token ids.
-    public func encode(messages: [Any], tokenizer: any Tokenizer, addGenerationPrompt: Bool = true,
+    public func encode(messages: [Any], tools: [Any]? = nil, tokenizer: any Tokenizer, addGenerationPrompt: Bool = true,
                        options: [String: Any] = [:]) throws -> [Int] {
-        try render(messages: messages, addGenerationPrompt: addGenerationPrompt, options: options).flatMap {
+        try render(messages: messages, tools: tools, addGenerationPrompt: addGenerationPrompt, options: options).flatMap {
             try tokenizer.encode($0.text, addBOS: false, allowSpecial: $0.allowSpecial)
         }
     }
@@ -99,12 +102,7 @@ public struct ReasoningMarkers: Sendable, Equatable {
     }
 
     public init?(tokenizer: any Tokenizer) {
-        func special(_ s: String) -> Int? {
-            guard let ids = try? tokenizer.encode(s, addBOS: false, allowSpecial: true), ids.count == 1,
-                  let plain = try? tokenizer.encode(s, addBOS: false, allowSpecial: false), plain != ids else { return nil }
-            return ids[0]
-        }
-        guard let open = special("<think>"), let close = special("</think>") else { return nil }
+        guard let open = tokenizer.specialID("<think>"), let close = tokenizer.specialID("</think>") else { return nil }
         self.init(open: open, close: close)
     }
 }

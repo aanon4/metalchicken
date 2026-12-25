@@ -927,5 +927,1632 @@
    ]
   },
   "error": "TemplateError: unsupported message role: narrator, expected ('system', 'user', 'assistant', 'tool')"
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "function": {
+      "name": "get_time",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zone": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "noop"
+    }
+   ]
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}",
+    false
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"get_time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"zone\": {\"type\": \"string\"}}}}}",
+    false
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"noop\"}}",
+    false
+   ],
+   [
+    "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n",
+    true
+   ],
+   [
+    "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "Weather in Paris?",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   271,
+   2,
+   13455,
+   271,
+   2523,
+   1189,
+   1562,
+   799,
+   466,
+   777,
+   5568,
+   310,
+   7543,
+   440,
+   279,
+   1156,
+   3134,
+   13,
+   271,
+   2523,
+   513,
+   3766,
+   440,
+   709,
+   31548,
+   2785,
+   361,
+   15449,
+   1419,
+   15449,
+   29,
+   11535,
+   9212,
+   25,
+   198,
+   27,
+   15449,
+   29,
+   198,
+   4754,
+   1267,
+   763,
+   328,
+   1628,
+   487,
+   328,
+   1628,
+   763,
+   5046,
+   591,
+   763,
+   328,
+   447,
+   67017,
+   487,
+   328,
+   4532,
+   763,
+   328,
+   5237,
+   8831,
+   364,
+   264,
+   3177,
+   10152,
+   328,
+   13390,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   1640,
+   487,
+   328,
+   12811,
+   763,
+   5046,
+   8656,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   889,
+   13933,
+   328,
+   13382,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   11326,
+   8934,
+   2069,
+   328,
+   6081,
+   763,
+   4241,
+   8656,
+   1293,
+   72964,
+   198,
+   4754,
+   1267,
+   763,
+   328,
+   1628,
+   487,
+   328,
+   1628,
+   763,
+   5046,
+   591,
+   763,
+   328,
+   447,
+   2914,
+   487,
+   328,
+   13390,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   1640,
+   487,
+   328,
+   12811,
+   763,
+   5046,
+   8419,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   889,
+   29958,
+   72964,
+   198,
+   4754,
+   1267,
+   763,
+   328,
+   1628,
+   487,
+   328,
+   1628,
+   763,
+   5046,
+   591,
+   763,
+   328,
+   38830,
+   29958,
+   198,
+   510,
+   15449,
+   29,
+   271,
+   2592,
+   488,
+   4992,
+   310,
+   1562,
+   264,
+   709,
+   11,
+   958,
+   6681,
+   411,
+   3443,
+   25,
+   198,
+   248058,
+   198,
+   27,
+   1628,
+   1126,
+   1628,
+   11163,
+   13118,
+   198,
+   27,
+   15704,
+   1126,
+   15704,
+   11163,
+   13118,
+   198,
+   90,
+   15704,
+   18509,
+   92,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   28034,
+   303,
+   11751,
+   30,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris and the time in Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Two calls.",
+     "content": "Let me check. ",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris",
+         "days": 2,
+         "opts": {
+          "unit": "°C"
+         }
+        }
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "get_time",
+        "arguments": {
+         "zone": "Asia/Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "10:42"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "{\"temp\": 18}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zone": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}",
+    false
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"get_time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"zone\": {\"type\": \"string\"}}}}}",
+    false
+   ],
+   [
+    "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n",
+    true
+   ],
+   [
+    "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "Weather in Paris and the time in Tokyo?",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ],
+   [
+    "Two calls.",
+    false
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "Let me check.",
+    false
+   ],
+   [
+    "<tool_call>\n",
+    true
+   ],
+   [
+    "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n2\n</parameter>\n<parameter=opts>\n{\"unit\": \"°C\"}\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><tool_call>\n",
+    true
+   ],
+   [
+    "<function=get_time>\n<parameter=zone>\nAsia/Tokyo\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><|im_end|>\n<|im_start|>tool\n",
+    true
+   ],
+   [
+    "{\"temp\": 18}",
+    false
+   ],
+   [
+    "\n<|im_end|>\n<|im_start|>tool\n",
+    true
+   ],
+   [
+    "10:42",
+    false
+   ],
+   [
+    "\n<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   271,
+   2,
+   13455,
+   271,
+   2523,
+   1189,
+   1562,
+   799,
+   466,
+   777,
+   5568,
+   310,
+   7543,
+   440,
+   279,
+   1156,
+   3134,
+   13,
+   271,
+   2523,
+   513,
+   3766,
+   440,
+   709,
+   31548,
+   2785,
+   361,
+   15449,
+   1419,
+   15449,
+   29,
+   11535,
+   9212,
+   25,
+   198,
+   27,
+   15449,
+   29,
+   198,
+   4754,
+   1267,
+   763,
+   328,
+   1628,
+   487,
+   328,
+   1628,
+   763,
+   5046,
+   591,
+   763,
+   328,
+   447,
+   67017,
+   487,
+   328,
+   4532,
+   763,
+   328,
+   5237,
+   8831,
+   364,
+   264,
+   3177,
+   10152,
+   328,
+   13390,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   1640,
+   487,
+   328,
+   12811,
+   763,
+   5046,
+   8656,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   889,
+   13933,
+   328,
+   13382,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   11326,
+   8934,
+   2069,
+   328,
+   6081,
+   763,
+   4241,
+   8656,
+   1293,
+   72964,
+   198,
+   4754,
+   1267,
+   763,
+   328,
+   1628,
+   487,
+   328,
+   1628,
+   763,
+   5046,
+   591,
+   763,
+   328,
+   447,
+   2914,
+   487,
+   328,
+   13390,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   1640,
+   487,
+   328,
+   12811,
+   763,
+   5046,
+   8419,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   889,
+   29958,
+   72964,
+   198,
+   510,
+   15449,
+   29,
+   271,
+   2592,
+   488,
+   4992,
+   310,
+   1562,
+   264,
+   709,
+   11,
+   958,
+   6681,
+   411,
+   3443,
+   25,
+   198,
+   248058,
+   198,
+   27,
+   1628,
+   1126,
+   1628,
+   11163,
+   13118,
+   198,
+   27,
+   15704,
+   1126,
+   15704,
+   11163,
+   13118,
+   198,
+   90,
+   15704,
+   18509,
+   92,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   28034,
+   303,
+   11751,
+   321,
+   279,
+   854,
+   303,
+   25358,
+   30,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   11280,
+   6526,
+   13,
+   248069,
+   9764,
+   728,
+   1716,
+   13,
+   248058,
+   198,
+   27,
+   1628,
+   27362,
+   67017,
+   29,
+   198,
+   27,
+   15704,
+   28,
+   8656,
+   29,
+   198,
+   57590,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   27,
+   15704,
+   28,
+   13382,
+   29,
+   198,
+   17,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   27,
+   15704,
+   28,
+   10205,
+   29,
+   198,
+   4754,
+   3715,
+   763,
+   328,
+   11283,
+   34,
+   8934,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248058,
+   198,
+   27,
+   1628,
+   27362,
+   2914,
+   29,
+   198,
+   27,
+   15704,
+   28,
+   8419,
+   29,
+   198,
+   37186,
+   16240,
+   547,
+   15560,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248046,
+   198,
+   248045,
+   13766,
+   198,
+   4754,
+   3757,
+   763,
+   220,
+   16,
+   23,
+   92,
+   198,
+   248046,
+   198,
+   248045,
+   13766,
+   198,
+   16,
+   15,
+   25,
+   19,
+   17,
+   198,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "x",
+       "function": {
+        "name": "f",
+        "arguments": null
+       }
+      },
+      {
+       "id": "y",
+       "function": {
+        "name": "g",
+        "arguments": ""
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "id": "y",
+     "content": "second"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "zzz",
+     "content": "first"
+    }
+   ]
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "go",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n",
+    true
+   ],
+   [
+    "<function=f>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><tool_call>\n",
+    true
+   ],
+   [
+    "<function=g>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><|im_end|>\n<|im_start|>tool\n",
+    true
+   ],
+   [
+    "second",
+    false
+   ],
+   [
+    "\n<|im_end|>\n<|im_start|>tool\n",
+    true
+   ],
+   [
+    "first",
+    false
+   ],
+   [
+    "\n<|im_end|>\n",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   3237,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   248069,
+   248058,
+   198,
+   27,
+   1628,
+   17572,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248058,
+   198,
+   27,
+   1628,
+   35931,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248046,
+   198,
+   248045,
+   13766,
+   198,
+   5394,
+   198,
+   248046,
+   198,
+   248045,
+   13766,
+   198,
+   3765,
+   198,
+   248046,
+   198
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "a",
+        "arguments": [
+         {
+          "k": 1
+         },
+         {
+          "k": "two",
+          "z": [
+           true,
+           null
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "id": 7,
+       "name": "b",
+       "arguments": {
+        "q": "x"
+       }
+      },
+      {
+       "id": "c3",
+       "function": {
+        "name": "c",
+        "arguments": {}
+       }
+      },
+      {
+       "id": 7,
+       "function": {
+        "name": "d",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c3",
+     "content": [
+      {
+       "type": "text",
+       "text": "C"
+      },
+      {
+       "type": "text",
+       "text": "!"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "7",
+     "content": {
+      "ok": true
+     }
+    },
+    {
+     "role": "user",
+     "content": "next"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "7",
+     "content": "late"
+    }
+   ]
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n",
+    true
+   ],
+   [
+    "<function=a>\n<parameter=k>\n1\n</parameter>\n<parameter=k>\ntwo\n</parameter>\n<parameter=z>\n[true, null]\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><tool_call>\n",
+    true
+   ],
+   [
+    "<function=b>\n<parameter=q>\nx\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><tool_call>\n",
+    true
+   ],
+   [
+    "<function=c>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><tool_call>\n",
+    true
+   ],
+   [
+    "<function=d>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><|im_end|>\n<|im_start|>tool\n",
+    true
+   ],
+   [
+    "{\"ok\": true}",
+    false
+   ],
+   [
+    "\n<|im_end|>\n<|im_start|>tool\n",
+    true
+   ],
+   [
+    "C",
+    false
+   ],
+   [
+    "!",
+    false
+   ],
+   [
+    "\n<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "next",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>tool\n",
+    true
+   ],
+   [
+    "late",
+    false
+   ],
+   [
+    "\n<|im_end|>\n",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   248069,
+   248058,
+   198,
+   27,
+   1628,
+   23478,
+   29,
+   198,
+   27,
+   15704,
+   43650,
+   29,
+   198,
+   16,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   27,
+   15704,
+   43650,
+   29,
+   198,
+   19186,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   27,
+   15704,
+   79724,
+   29,
+   198,
+   58,
+   1802,
+   11,
+   819,
+   60,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248058,
+   198,
+   27,
+   1628,
+   21402,
+   29,
+   198,
+   27,
+   15704,
+   60922,
+   29,
+   198,
+   87,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248058,
+   198,
+   27,
+   1628,
+   18941,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248058,
+   198,
+   27,
+   1628,
+   24600,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248046,
+   198,
+   248045,
+   13766,
+   198,
+   4754,
+   547,
+   763,
+   804,
+   92,
+   198,
+   248046,
+   198,
+   248045,
+   13766,
+   198,
+   34,
+   0,
+   198,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   3480,
+   248046,
+   198,
+   248045,
+   13766,
+   198,
+   4913,
+   198,
+   248046,
+   198
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be terse."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "reasoning_effort": "off",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zone": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to off.",
+    false
+   ],
+   [
+    "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"get_time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"zone\": {\"type\": \"string\"}}}}}",
+    false
+   ],
+   [
+    "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n",
+    true
+   ],
+   [
+    "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call><|im_end|>\n<|im_start|>system\n",
+    true
+   ],
+   [
+    "Be terse.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "hi",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   974,
+   13,
+   271,
+   2,
+   13455,
+   271,
+   2523,
+   1189,
+   1562,
+   799,
+   466,
+   777,
+   5568,
+   310,
+   7543,
+   440,
+   279,
+   1156,
+   3134,
+   13,
+   271,
+   2523,
+   513,
+   3766,
+   440,
+   709,
+   31548,
+   2785,
+   361,
+   15449,
+   1419,
+   15449,
+   29,
+   11535,
+   9212,
+   25,
+   198,
+   27,
+   15449,
+   29,
+   198,
+   4754,
+   1267,
+   763,
+   328,
+   1628,
+   487,
+   328,
+   1628,
+   763,
+   5046,
+   591,
+   763,
+   328,
+   447,
+   2914,
+   487,
+   328,
+   13390,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   1640,
+   487,
+   328,
+   12811,
+   763,
+   5046,
+   8419,
+   763,
+   5046,
+   1267,
+   763,
+   328,
+   889,
+   29958,
+   72964,
+   198,
+   510,
+   15449,
+   29,
+   271,
+   2592,
+   488,
+   4992,
+   310,
+   1562,
+   264,
+   709,
+   11,
+   958,
+   6681,
+   411,
+   3443,
+   25,
+   198,
+   248058,
+   198,
+   27,
+   1628,
+   1126,
+   1628,
+   11163,
+   13118,
+   198,
+   27,
+   15704,
+   1126,
+   15704,
+   11163,
+   13118,
+   198,
+   90,
+   15704,
+   18509,
+   92,
+   198,
+   510,
+   15704,
+   29,
+   198,
+   510,
+   1628,
+   29,
+   198,
+   248059,
+   248046,
+   198,
+   248045,
+   8678,
+   198,
+   3320,
+   48834,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   5834,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   248069
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "f",
+        "arguments": "not json"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": "TemplateError: tool arguments must be parsed from JSON first: not json"
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "f",
+        "arguments": [
+         1
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": "TemplateError: list argument element must be dict, got 1"
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": [
+    "get_weather"
+   ]
+  },
+  "error": "TemplateError: unsupported tool spec: get_weather"
  }
 ]
