@@ -20,6 +20,15 @@ func usage() -> Never {
                                  tokens, fewer steps) unless --no-speculative,
                                  from the first K token ids (default 65536,
                                  0: all)
+      serve <model-dir> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
+            [--name NAME] [--no-lock]
+                                 HTTP completions server (OpenAI-style
+                                 POST /v1/completions, GET /v1/models; greedy)
+                                 on 127.0.0.1:8080 by default; requests share
+                                 batched steps; up to N tokens per request
+                                 (default 4096), prompts in N-token chunks
+                                 (default 256); sessions as fit in memory
+                                 unless --sessions
       profile <model-dir> [context]   GPU time per block of one decode step
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
@@ -120,6 +129,44 @@ do {
         lockInMemory(model)
         let n = args.count > 2 ? Int(args[2]) ?? 32 : 32
         print(try model.profileDecode(context: n))
+    case "serve":
+        let dir = modelDir(1)
+        var rest = Array(args.dropFirst(2))
+        func option(_ name: String) -> String? {
+            guard let i = rest.firstIndex(of: name) else { return nil }
+            guard i + 1 < rest.count else { usage() }
+            defer { rest.removeSubrange(i...(i + 1)) }
+            return rest[i + 1]
+        }
+        func number(_ name: String) -> Int? {
+            guard let v = option(name) else { return nil }
+            guard let n = Int(v), n >= 0 else { usage() }
+            return n
+        }
+        let host = option("--host") ?? "127.0.0.1"
+        let port = number("--port") ?? 8080
+        let context = number("--context") ?? 4096
+        let chunk = number("--chunk") ?? 256
+        let sessions = number("--sessions")
+        let name = option("--name") ?? dir.lastPathComponent
+        var lockWeights = true
+        if let i = rest.firstIndex(of: "--no-lock") {
+            lockWeights = false
+            rest.remove(at: i)
+        }
+        guard rest.isEmpty, port <= Int(UInt16.max), context >= 1, chunk >= 1, (sessions ?? 1) >= 1 else { usage() }
+        let model = try Model(directory: dir, context: MetalContext())
+        if lockWeights { lockInMemory(model) }
+        let server = try CompletionServer(
+            model: model, tokenizer: try loadTokenizer(directory: dir),
+            config: .init(host: host, port: UInt16(port), modelName: name,
+                          scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions)))
+        server.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
+        try server.start()
+        let limit = sessions.map(String.init) ?? "as fit in memory, up to \(server.scheduler.sessionLimit)"
+        FileHandle.standardError.write(Data(("serving \(name) on http://\(host):\(server.port)/v1 "
+            + "(context \(context), chunks of \(chunk), sessions: \(limit))\n").utf8))
+        try server.run()
     case "generate":
         let dir = modelDir(1)
         var rest = Array(args.dropFirst(2))

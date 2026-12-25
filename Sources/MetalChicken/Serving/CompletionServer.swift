@@ -1,0 +1,473 @@
+import Foundation
+import Network
+
+/// A local HTTP server for text completions, OpenAI-style, in front of a
+/// `Scheduler`:
+///
+/// - `POST /v1/completions` with `prompt` (text, or an array of token ids),
+///   `max_tokens` (default 16), `stream` (server-sent events, ending with
+///   `data: [DONE]`) and `ignore_eos`. Greedy only: a non-zero
+///   `temperature`, `n` or `best_of` above 1, `stop`, `logprobs`, `echo`
+///   and `suffix` are refused rather than ignored. Text prompts get the
+///   model's BOS token, as `chicken generate`.
+/// - `GET /v1/models` lists the one model.
+///
+/// One request per connection (`Connection: close`). A client that
+/// disconnects cancels its request. `run()` drives the scheduler on the
+/// calling thread.
+public final class CompletionServer: @unchecked Sendable {
+    public struct Config: Sendable {
+        /// Address to listen on; the default accepts local connections only.
+        public var host: String
+        /// 0: any free port (see `port` after `start()`).
+        public var port: UInt16
+        /// The model's name in responses.
+        public var modelName: String
+        public var scheduler: Scheduler.Config
+
+        public init(host: String = "127.0.0.1", port: UInt16 = 8080, modelName: String, scheduler: Scheduler.Config) {
+            self.host = host
+            self.port = port
+            self.modelName = modelName
+            self.scheduler = scheduler
+        }
+    }
+
+    public let config: Config
+    public let scheduler: Scheduler
+    public let tokenizer: any Tokenizer
+    /// The port listened on, once `start()` returns.
+    public private(set) var port: UInt16 = 0
+    /// One line per finished request, and server errors.
+    public var log: (@Sendable (String) -> Void)?
+
+    private let router: Router
+    private var listener: NWListener?
+    private let wakeup = NSCondition()
+    private var stopping = false              // guarded by wakeup
+    private var nextCompletion = 0            // guarded by router.lock
+
+    /// Requests finished so far, by reason.
+    public var finishedCounts: [Scheduler.FinishReason: Int] {
+        router.lock.lock(); defer { router.lock.unlock() }
+        return router.finished
+    }
+
+    public init(model: Model, tokenizer: any Tokenizer, config: Config) throws {
+        self.config = config
+        self.tokenizer = tokenizer
+        let router = Router()
+        self.router = router
+        scheduler = try Scheduler(model: model, config: config.scheduler, onEvent: router.deliver)
+    }
+
+    /// Starts listening (returns once the port is open).
+    public func start() throws {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        guard let port = NWEndpoint.Port(rawValue: config.port) else { throw ServerError.badAddress(config.host) }
+        params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(config.host), port: port)
+        let listener = try NWListener(using: params)
+        let ready = DispatchSemaphore(value: 0)
+        let failure = Locked<Error?>(nil)
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready: ready.signal()
+            case .failed(let e), .waiting(let e):
+                failure.set(e)
+                ready.signal()
+            default: break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] conn in
+            guard let self else { conn.cancel(); return }
+            Connection(conn, server: self).start()
+        }
+        listener.start(queue: DispatchQueue(label: "chicken.listener"))
+        guard ready.wait(timeout: .now() + 10) == .success else {
+            listener.cancel()
+            throw ServerError.listenFailed("timed out")
+        }
+        if let e = failure.get() {
+            listener.cancel()
+            throw ServerError.listenFailed("\(e)")
+        }
+        self.port = listener.port?.rawValue ?? config.port
+        self.listener = listener
+    }
+
+    /// Runs scheduler steps until `stop()`, sleeping while there is no work.
+    /// If a step throws, every open request gets an error, the listener
+    /// stops and the error is rethrown.
+    public func run() throws {
+        while true {
+            wakeup.lock()
+            while !stopping && scheduler.counts == (0, 0) { wakeup.wait() }
+            let stop = stopping
+            wakeup.unlock()
+            if stop { return }
+            do {
+                try scheduler.step()
+            } catch {
+                log?("error: step failed: \(error)")
+                listener?.cancel()
+                router.failAll("generation failed: \(error)")
+                throw error
+            }
+        }
+    }
+
+    /// Stops listening and makes `run()` return after the current step.
+    public func stop() {
+        listener?.cancel()
+        wakeup.lock()
+        stopping = true
+        wakeup.signal()
+        wakeup.unlock()
+    }
+
+    func wake() {
+        wakeup.lock()
+        wakeup.signal()
+        wakeup.unlock()
+    }
+
+    // MARK: - Requests
+
+    struct CompletionRequest {
+        var prompt: [Int]
+        var maxTokens: Int
+        var stream: Bool
+        var ignoreEOS: Bool
+    }
+
+    /// Validates a /v1/completions body.
+    func parseCompletion(_ body: Data) -> Swift.Result<CompletionRequest, ServerError> {
+        guard let any = try? JSONSerialization.jsonObject(with: body), let o = any as? [String: Any] else {
+            return .failure(.badRequest("body must be a JSON object"))
+        }
+        func absent(_ k: String) -> Bool { o[k] == nil || o[k] is NSNull }
+        var prompt: [Int]
+        if let text = o["prompt"] as? String {
+            do { prompt = try tokenizer.encode(text, addBOS: true) } catch {
+                return .failure(.badRequest("could not tokenize prompt: \(error)"))
+            }
+        } else if let ids = o["prompt"] as? [Int] {
+            let vocab = scheduler.model.arch.vocabSize
+            guard ids.allSatisfy({ $0 >= 0 && $0 < vocab }) else {
+                return .failure(.badRequest("prompt token ids must be in 0..<\(vocab)"))
+            }
+            prompt = ids
+        } else {
+            return .failure(.badRequest("prompt must be a string or an array of token ids"))
+        }
+        guard !prompt.isEmpty else { return .failure(.badRequest("prompt is empty")) }
+        var maxTokens = 16
+        if !absent("max_tokens") {
+            guard let n = o["max_tokens"] as? Int, n >= 1 else {
+                return .failure(.badRequest("max_tokens must be a positive integer"))
+            }
+            maxTokens = n
+        }
+        if !absent("temperature") {
+            guard let t = o["temperature"] as? Double, t == 0 else {
+                return .failure(.badRequest("only greedy decoding is supported for now (temperature 0)"))
+            }
+        }
+        for k in ["n", "best_of"] where !absent(k) {
+            guard (o[k] as? Int) == 1 else { return .failure(.badRequest("\(k) must be 1")) }
+        }
+        if !absent("stop") {
+            let empty = (o["stop"] as? [Any])?.isEmpty ?? false
+            guard empty else { return .failure(.badRequest("stop strings are not supported yet")) }
+        }
+        if !absent("echo"), (o["echo"] as? Bool) != false { return .failure(.badRequest("echo is not supported")) }
+        for k in ["logprobs", "suffix"] where !absent(k) {
+            return .failure(.badRequest("\(k) is not supported"))
+        }
+        return .success(CompletionRequest(prompt: prompt, maxTokens: maxTokens, stream: (o["stream"] as? Bool) ?? false,
+                                          ignoreEOS: (o["ignore_eos"] as? Bool) ?? false))
+    }
+
+    /// Submits a completion and registers its handler before any event for
+    /// it can arrive.
+    func submit(_ r: CompletionRequest, handler: (String) -> Completion) throws -> Completion {
+        router.lock.lock()
+        defer { router.lock.unlock() }
+        let c = handler("cmpl-\(nextCompletion)")
+        nextCompletion += 1
+        let id = try scheduler.submit(prompt: r.prompt, maxNewTokens: r.maxTokens, stopAtEOS: !r.ignoreEOS)
+        c.requestID = id
+        router.handlers[id] = c
+        defer { wake() }
+        return c
+    }
+
+    func modelsBody() -> Data {
+        json(["object": "list", "data": [["id": config.modelName, "object": "model", "owned_by": "metalchicken"]]])
+    }
+}
+
+public enum ServerError: Error, CustomStringConvertible {
+    case badAddress(String)
+    case listenFailed(String)
+    case badRequest(String)
+
+    public var description: String {
+        switch self {
+        case .badAddress(let a): "bad address \(a)"
+        case .listenFailed(let why): "could not listen: \(why)"
+        case .badRequest(let why): why
+        }
+    }
+}
+
+func json(_ o: Any) -> Data {
+    (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+}
+
+final class Locked<T>: @unchecked Sendable {
+    private var value: T
+    private let lock = NSLock()
+    init(_ v: T) { value = v }
+    func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
+    func set(_ v: T) { lock.lock(); value = v; lock.unlock() }
+}
+
+/// Routes scheduler events (on the stepping thread) to request handlers.
+final class Router: @unchecked Sendable {
+    let lock = NSLock()
+    var handlers: [Int: Completion] = [:]                 // guarded by lock
+    var finished: [Scheduler.FinishReason: Int] = [:]     // guarded by lock
+
+    func deliver(_ e: Scheduler.Event) {
+        switch e {
+        case .token(let id, let token):
+            lock.lock()
+            let c = handlers[id]
+            lock.unlock()
+            c?.token(token)
+        case .finished(let id, let reason):
+            lock.lock()
+            let c = handlers.removeValue(forKey: id)
+            finished[reason, default: 0] += 1
+            lock.unlock()
+            c?.finished(reason)
+        }
+    }
+
+    func failAll(_ message: String) {
+        lock.lock()
+        let all = handlers.values
+        handlers = [:]
+        lock.unlock()
+        for c in all { c.fail(message) }
+    }
+}
+
+/// One completion's response: streamed events or one JSON body. All state
+/// lives on its connection's queue.
+final class Completion: @unchecked Sendable {
+    let id: String
+    let conn: NWConnection
+    let queue: DispatchQueue
+    let stream: Bool
+    let tokenizer: any Tokenizer
+    let modelName: String
+    let promptTokens: Int
+    let created = Int(Date().timeIntervalSince1970)
+    let log: (@Sendable (String) -> Void)?
+    var requestID: Int?
+    private let start = Date()
+    private var firstToken: Date?
+    private var tokens: [Int] = []
+    private var sentScalars = 0
+    private(set) var done = false
+
+    init(id: String, conn: NWConnection, queue: DispatchQueue, stream: Bool, tokenizer: any Tokenizer,
+         modelName: String, promptTokens: Int, log: (@Sendable (String) -> Void)?) {
+        self.id = id
+        self.conn = conn
+        self.queue = queue
+        self.stream = stream
+        self.tokenizer = tokenizer
+        self.modelName = modelName
+        self.promptTokens = promptTokens
+        self.log = log
+    }
+
+    func token(_ t: Int) {
+        queue.async { [self] in
+            guard !done else { return }
+            if firstToken == nil { firstToken = Date() }
+            tokens.append(t)
+            if stream, let d = delta(final: false), !d.isEmpty { send(chunk(d, finish: nil)) }
+        }
+    }
+
+    func finished(_ reason: Scheduler.FinishReason) {
+        queue.async { [self] in
+            guard !done else { return }
+            done = true
+            let why: String
+            switch reason {
+            case .stop: why = "stop"
+            case .length: why = "length"
+            case .cancelled:
+                log?("\(id): cancelled after \(tokens.count) tokens")
+                conn.cancel()
+                return
+            }
+            let secs = Date().timeIntervalSince(start)
+            let ttft = firstToken.map { $0.timeIntervalSince(start) } ?? secs
+            log?("\(id): \(promptTokens) prompt + \(tokens.count) tokens, \(why), first token "
+                 + String(format: "%.2f s, total %.2f s", ttft, secs))
+            if stream {
+                var d = HTTPResponse.event(chunk(delta(final: true) ?? "", finish: why))
+                d.append(Data("data: [DONE]\n\n".utf8))
+                close(with: d)
+            } else {
+                let body = json(["id": id, "object": "text_completion", "created": created, "model": modelName,
+                                 "choices": [["index": 0, "text": tokenizer.decode(tokens, skipSpecialTokens: true),
+                                              "logprobs": NSNull(), "finish_reason": why]],
+                                 "usage": ["prompt_tokens": promptTokens, "completion_tokens": tokens.count,
+                                           "total_tokens": promptTokens + tokens.count]])
+                close(with: HTTPResponse.full(200, body: body))
+            }
+        }
+    }
+
+    func fail(_ message: String) {
+        queue.async { [self] in
+            guard !done else { return }
+            done = true
+            if stream {
+                close(with: HTTPResponse.event(json(["error": ["message": message, "type": "server_error"]])))
+            } else {
+                close(with: HTTPResponse.error(500, message))
+            }
+        }
+    }
+
+    /// New text since the last call: the generated tokens decoded, minus
+    /// what was sent. Held back while it ends in a partial character
+    /// (U+FFFD), unless final.
+    private func delta(final: Bool) -> String? {
+        let s = tokenizer.decode(tokens, skipSpecialTokens: true).unicodeScalars
+        guard s.count >= sentScalars else { return nil }
+        if !final && s.last == "\u{FFFD}" { return nil }
+        let d = String(String.UnicodeScalarView(s.dropFirst(sentScalars)))
+        sentScalars = s.count
+        return d
+    }
+
+    private func chunk(_ text: String, finish: String?) -> Data {
+        json(["id": id, "object": "text_completion", "created": created, "model": modelName,
+              "choices": [["index": 0, "text": text, "logprobs": NSNull(), "finish_reason": finish.map { $0 as Any } ?? NSNull()]]])
+    }
+
+    private func send(_ json: Data) {
+        conn.send(content: HTTPResponse.event(json), completion: .contentProcessed { _ in })
+    }
+
+    private func close(with data: Data) {
+        let conn = self.conn
+        conn.send(content: data, completion: .contentProcessed { _ in conn.cancel() })
+    }
+}
+
+/// One client connection: reads a request, answers it, watches for the
+/// client going away.
+final class Connection: @unchecked Sendable {
+    let conn: NWConnection
+    let queue = DispatchQueue(label: "chicken.connection")
+    unowned let server: CompletionServer
+    private var parser = HTTPRequestParser()
+    private var continued = false
+    private var completion: Completion?
+
+    init(_ conn: NWConnection, server: CompletionServer) {
+        self.conn = conn
+        self.server = server
+    }
+
+    func start() {
+        conn.stateUpdateHandler = { [self] state in
+            switch state {
+            case .failed, .cancelled: gone()
+            default: break
+            }
+        }
+        conn.start(queue: queue)
+        readRequest()
+    }
+
+    private func readRequest() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [self] data, _, complete, error in
+            if let data, !data.isEmpty {
+                switch parser.feed(data) {
+                case .needMore:
+                    if parser.expectsContinue && !continued {
+                        continued = true
+                        conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+                    }
+                case .request(let r):
+                    handle(r)
+                    return
+                case .error(let status, let message):
+                    respond(HTTPResponse.error(status, message))
+                    return
+                }
+            }
+            if complete || error != nil { conn.cancel(); return }
+            readRequest()
+        }
+    }
+
+    /// After the request: any end of input means the client went away.
+    private func watch() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [self] _, _, complete, error in
+            if complete || error != nil { gone(); return }
+            watch()
+        }
+    }
+
+    private func gone() {
+        guard let c = completion, !c.done, let id = c.requestID else { return }
+        completion = nil
+        server.scheduler.cancel(id)
+        server.wake()
+    }
+
+    private func respond(_ data: Data) {
+        conn.send(content: data, completion: .contentProcessed { [conn] _ in conn.cancel() })
+    }
+
+    private func handle(_ r: HTTPRequest) {
+        switch (r.method, r.path) {
+        case ("GET", "/v1/models"):
+            respond(HTTPResponse.full(200, body: server.modelsBody()))
+        case ("POST", "/v1/completions"):
+            switch server.parseCompletion(r.body) {
+            case .failure(let e):
+                respond(HTTPResponse.error(400, e.description))
+            case .success(let req):
+                do {
+                    let c = try server.submit(req) { id in
+                        Completion(id: id, conn: conn, queue: queue, stream: req.stream, tokenizer: server.tokenizer,
+                                   modelName: server.config.modelName, promptTokens: req.prompt.count, log: server.log)
+                    }
+                    completion = c
+                    if req.stream { conn.send(content: HTTPResponse.eventStreamHead(), completion: .contentProcessed { _ in }) }
+                    watch()
+                } catch {
+                    respond(HTTPResponse.error(400, "\(error)"))
+                }
+            }
+        case (_, "/v1/models"), (_, "/v1/completions"):
+            respond(HTTPResponse.error(405, "method not allowed"))
+        default:
+            respond(HTTPResponse.error(404, "no such endpoint: \(r.path)"))
+        }
+    }
+}

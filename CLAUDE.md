@@ -41,7 +41,8 @@ read it before making structural decisions.
   the shared headers (each helper name is defined once; MoE decode's
   `Dot8*` are dot products, distinct from `Load8*`), both with logits
   byte-identical on every model and kernel setting.
-- `Sources/MetalChicken/Serving/` — request scheduler (`Scheduler`)
+- `Sources/MetalChicken/Serving/` — request scheduler (`Scheduler`) and
+  the HTTP completions front end (`CompletionServer`, `HTTP.swift`)
 - `Sources/chicken/` — CLI executable
 - `Tests/MetalChickenTests/` — correctness tests against reference outputs
 - Build/test via `swift build`, `swift test`, `xcodebuild`; Xcode is the
@@ -653,7 +654,24 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   arriving every 4 steps, 64 tokens each): 256-token chunks 26.9 s,
   first token median 1.35 s; 64-token chunks 33.2 s, 4.26 s (each mixed
   step reads the weights for the decode and the prompt rows).
-  Not yet: priorities, preemption, prefix caching, a front end.
+  `chicken serve <model-dir>` (2026-12-25, `CompletionServer`, Network
+  framework, no dependencies): local HTTP on 127.0.0.1:8080, OpenAI-style
+  `POST /v1/completions` (text or token-id prompt with BOS as generate,
+  `max_tokens` default 16, `stream` as server-sent events ending `data:
+  [DONE]`, `ignore_eos`) and `GET /v1/models`; one request per
+  connection; a client that disconnects cancels its request. Greedy only:
+  non-zero temperature, n / best_of > 1, stop strings, logprobs, echo and
+  suffix are refused (400), not ignored. No chat endpoint (needs chat
+  templates). Defaults: context 4096, 256-token chunks, sessions as fit.
+  Streamed text holds back a trailing partial character (U+FFFD); the
+  deltas join to the whole body's text (tested; mutations caught). Tests
+  use a byte tokenizer on the fixture models. Qwen4, 8 requests at once
+  (6 sessions fit at context 4096; the other 2 wait): ~46 tok/s total,
+  one warm short request 86 ms to its first token. Six 7-13-token prompts
+  arriving together take one 0.8 s step (53 rows): prompts under
+  matmulMinRows run per-row linears and per-token experts (solo bits),
+  slower than the six run one after another (~0.5 s).
+  Not yet: priorities, preemption, prefix caching.
 - Not yet: non-greedy sampling, speculative steps in a batch, steps queued
   ahead in batched generation, int4 outside routed experts,
   `language_model.` name prefix (K2.6).

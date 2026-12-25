@@ -41,7 +41,7 @@ public final class Scheduler: @unchecked Sendable {
         }
     }
 
-    public enum FinishReason: Sendable, Equatable {
+    public enum FinishReason: Sendable, Hashable {
         /// Generated a stop token (the last token delivered).
         case stop
         /// Generated maxNewTokens tokens.
@@ -199,7 +199,7 @@ public final class Scheduler: @unchecked Sendable {
     }
 
     private func takeCancellations() -> Set<Int> {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         let c = cancelled
         cancelled = []
         // Waiting requests finish at once; running ones in step().
@@ -209,6 +209,8 @@ public final class Scheduler: @unchecked Sendable {
             gone.append(r.id)
             return true
         }
+        lock.unlock()
+        // Events go out without the lock held: a handler may call submit.
         for id in gone { onEvent(.finished(request: id, reason: .cancelled)) }
         return c
     }
