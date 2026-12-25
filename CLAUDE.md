@@ -520,8 +520,31 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   serial sync queue before commit, so the sanitizer sees the order (the
   real one goes through the GPU's shared event); that run found a real
   race in `InProcessGroup` (ranks writing elements of one array).
-- Not yet: non-greedy sampling, batching across requests, int4 outside routed
-  experts, `language_model.` name prefix (K2.6).
+- Batching (2026-12-24, `Batch.swift`, `BatchStep.swift`,
+  `BatchGenerate.swift`): a `Batch` owns a step's scratch, input slots,
+  logits, event chain and collective; a `Session` owns its sequence
+  (caches, recurrent state, n-gram history, MTP cache, position).
+  `makeSession(batch:)` shares one; without it each session has its own
+  (unchanged behaviour). A step's entries are sessions' rows side by
+  side: embedding, norms, hyper reads / writes, FFN / MoE and the head
+  projection run once over all rows; attention, DeltaNet and the n-gram
+  injection (with their projections, for now) run per entry with that
+  session's state; head rows are gathered first. A one-entry step
+  encodes the same dispatches as before (snapshots identical).
+  `Batch.run(manifest, sessions:)` takes multi-request manifests;
+  `Batch.generateGreedy` schedules decode rows first, then prompt
+  chunks, one step at a time (not queued ahead). Below the matrix-kernel
+  threshold batched steps give each session its solo bits (tested,
+  mutations caught); above it within tolerance. Qwen4 decode, total
+  tok/s: solo 23.8, 2 seqs 28.4, 4 30.8, 8 21.1; Moonlight 44.0 / 54.9 /
+  61.8 / 66.0. Qwen4 step at 1 / 4 / 8 seqs (ms): DeltaNet 13.6 / 53.9
+  / 108 and attention 5.9 / 23.4 / 46.7 (projections repeated per
+  sequence), MoE 8.4 / 21.6 / 38.9, head 5.6 / 12.1 / 23.0 and hyper
+  reads 5.2 / 11.3 / 19.4 (per-row decode kernels do not share weight
+  reads across rows).
+- Not yet: non-greedy sampling, speculative steps in a batch, steps queued
+  ahead in batched generation, int4 outside routed experts,
+  `language_model.` name prefix (K2.6).
 
 ## Cluster-readiness rules (apply from day one)
 

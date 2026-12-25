@@ -16,6 +16,8 @@ public final class Batch: @unchecked Sendable {
     public let maxContext: Int
     /// Most decode steps that may be in flight at once.
     public let maxWindow: Int
+    /// Reduces the partial results of every step (one node: a no-op).
+    public let collective: Collective
     /// Tokens x layers per command buffer, at most (at least one layer
     /// each; 0: one buffer per step). From `performance`; results do not
     /// depend on it.
@@ -46,8 +48,11 @@ public final class Batch: @unchecked Sendable {
     let ids, positions: MTLBuffer
     let slotCount: Int
 
-    init(model: Model, maxRows: Int, maxContext: Int, maxWindow: Int) throws {
+    init(model: Model, maxRows: Int, maxContext: Int, maxWindow: Int, collective: Collective) throws {
         precondition(maxWindow >= 1, "window must be at least 1")
+        precondition(collective.rank == model.plan.rank && collective.worldSize == model.plan.worldSize,
+                     "collective \(collective.rank)/\(collective.worldSize) does not match plan \(model.plan)")
+        self.collective = collective
         let maxRows = max(2, maxRows)
         self.model = model
         self.maxRows = maxRows
@@ -99,7 +104,9 @@ public final class Batch: @unchecked Sendable {
 extension Model {
     /// A batch for sessions of this model: steps of up to `maxRows` rows,
     /// sequences of up to `maxContext` positions.
-    public func makeBatch(maxRows: Int = 1024, maxContext: Int, maxWindow: Int = 3) throws -> Batch {
-        try Batch(model: self, maxRows: min(maxRows, max(maxContext, 2)), maxContext: maxContext, maxWindow: maxWindow)
+    public func makeBatch(maxRows: Int = 1024, maxContext: Int, maxWindow: Int = 3,
+                          collective: Collective = LocalCollective()) throws -> Batch {
+        try Batch(model: self, maxRows: min(maxRows, max(maxContext, 2)), maxContext: maxContext, maxWindow: maxWindow,
+                  collective: collective)
     }
 }

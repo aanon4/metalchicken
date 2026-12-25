@@ -904,12 +904,14 @@ extension Ops {
     /// streams += n-gram injection, from the CPU-written embedding rows.
     func ngramInject(_ enc: MTLComputeCommandEncoder, w: NGramWeights, spec g: NGramSpec, streams x: BufferSlice,
                      tokens n: Int, hidden: Int, count: Int, eps: Float, convIn: BufferSlice, convOut: BufferSlice,
-                     scratch s: NGramScratch) throws {
+                     scratch s: NGramScratch, embeddingRow: Int = 0) throws {
         let width = count * hidden
-        try linear(enc, x: BufferSlice(s.embedding), weight: w.keyProj, out: BufferSlice(s.gated), rows: n)
+        // The CPU lookup fills the rows of every sequence of a step at once.
+        let emb = BufferSlice(s.embedding, offset: embeddingRow * g.embedDim * 4)
+        try linear(enc, x: emb, weight: w.keyProj, out: BufferSlice(s.gated), rows: n)
         try normRows(enc, x: BufferSlice(s.gated), weight: w.normKey, out: BufferSlice(s.key), rows: n * count,
                      dim: hidden, eps: eps, offset: 1)
-        try linear(enc, x: BufferSlice(s.embedding), weight: w.valueProj, out: BufferSlice(s.value), rows: n)
+        try linear(enc, x: emb, weight: w.valueProj, out: BufferSlice(s.value), rows: n)
         try normRows(enc, x: x, weight: w.normQuery, out: BufferSlice(s.query), rows: n * count, dim: hidden,
                      eps: eps, offset: 1)
         let p = try hybridPipeline("ple_gate")

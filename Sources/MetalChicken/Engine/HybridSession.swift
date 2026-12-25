@@ -111,44 +111,56 @@ final class HybridResources: @unchecked Sendable {
 extension Session {
     /// Looks up the n-gram rows of a chunk on the CPU, once its token ids
     /// are final (they may come from the GPU sampler of the previous step).
-    func lookupNGrams(slot: Int, start: Int, count n: Int) {
+    func lookupNGrams(slot: Int, row: Int = 0, start: Int, count n: Int) {
         guard let g = model.ngram, let r = hybrid, let scratch = r.ngram else { return }
-        let ids = (self.ids.contents() + idsSlot(slot).offset).bindMemory(to: Int32.self, capacity: n)
+        let ids = (self.ids.contents() + idsSlot(slot).offset + row * 4).bindMemory(to: Int32.self, capacity: n)
         for i in 0..<n { r.history[start + i] = ids[i] }
-        let emb = scratch.embedding.contents().bindMemory(to: Float.self, capacity: n * g.spec.embedDim)
-        g.table.embed(history: r.history, positions: start..<(start + n), out: emb)
+        let emb = scratch.embedding.contents().bindMemory(to: Float.self, capacity: (row + n) * g.spec.embedDim)
+        g.table.embed(history: r.history, positions: start..<(start + n), out: emb + row * g.spec.embedDim)
     }
+}
 
+extension Batch {
     /// One chunk of a hyper-connection model. Per layer: [n-gram injection],
     /// streams -> mixed -> mixer -> streams, streams -> mixed -> MoE ->
     /// streams. The n-gram rows are looked up on the CPU between the segment
     /// before their layer and the rest (a host action at a sync point).
     /// Recurrent state goes from slot `from` to slot `to`.
-    func buildHybridSegments(tokens n: Int, slot: Int, startPosition start: Int, headRows: Int,
-                             sample: SampleTarget?, from: Int, to: Int, mid: Int? = nil) -> [Segment] {
+    /// Each entry's recurrent state goes from its slot `from` to `to`.
+    func buildHybridSegments(_ es: [Entry], slot: Int) -> [Session.Segment] {
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, r = hybrid!, sN = a.residual.streams
         let eps = a.rmsNormEps
+        let n = es.reduce(0) { $0 + $1.tokens }
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
         let streams = BufferSlice(r.streams), mixed = BufferSlice(r.mixed), y = BufferSlice(r.blockOut)
-        var segs: [Segment] = []
-        var cur = Segment(label: "embed", startsLayer: true)
+        func streamRows(_ row: Int) -> BufferSlice { BufferSlice(r.streams, offset: row * sN * h * 4) }
+        func rows(_ b: BufferSlice, _ row: Int) -> BufferSlice { b.advanced(byBytes: row * h * 4) }
+        var segs: [Session.Segment] = []
+        var cur = Session.Segment(label: "embed", startsLayer: true)
         cur.add("embed") { enc in
             try ops.embedding(enc, table: m.embedding, ids: idsIn, out: BufferSlice(self.x), tokens: n)
             try ops.hyperExpand(enc, x: BufferSlice(self.x), streams: streams, tokens: n, hidden: h, count: sN)
         }
         for layer in m.layers {
             if let g = m.ngram, g.spec.layer == layer.index {
-                cur.host = { [unowned self] in self.lookupNGrams(slot: slot, start: start, count: n) }
+                cur.host = {
+                    for e in es { e.session.lookupNGrams(slot: slot, row: e.row, start: e.start, count: e.tokens) }
+                }
                 segs.append(cur)
-                cur = Segment(label: "layer \(layer.index) n-gram", startsLayer: layer.index != m.layers.first!.index)
-                cur.add("n-gram inject", bytes: g.weights.byteCount) { enc in
-                    try ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streams, tokens: n, hidden: h, count: sN,
-                                        eps: eps, convIn: BufferSlice(r.ngramConv[from]),
-                                        convOut: BufferSlice(r.ngramConv[to]), scratch: r.ngram!)
+                cur = Session.Segment(label: "layer \(layer.index) n-gram",
+                                      startsLayer: layer.index != m.layers.first!.index)
+                cur.add("n-gram inject", bytes: g.weights.byteCount * es.count) { enc in
+                    for e in es {
+                        let s = e.session.hybrid!
+                        try ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streamRows(e.row), tokens: e.tokens,
+                                            hidden: h, count: sN, eps: eps, convIn: BufferSlice(s.ngramConv[e.from]),
+                                            convOut: BufferSlice(s.ngramConv[e.to]), scratch: r.ngram!,
+                                            embeddingRow: e.row)
+                    }
                 }
             } else if layer.index != m.layers.first!.index {
                 segs.append(cur)
-                cur = Segment(label: "layer \(layer.index)", startsLayer: true)
+                cur = Session.Segment(label: "layer \(layer.index)", startsLayer: true)
             }
             let hp = layer.hyper!
             cur.add("hyper read", bytes: hp.attn.byteCount) { enc in
@@ -157,15 +169,22 @@ extension Session {
             }
             switch layer.mixer {
             case .gatedDeltaNet(let w):
-                cur.add("DeltaNet", bytes: w.byteCount) { enc in
-                    try ops.deltaNet(enc, w: w, x: mixed, out: y, tokens: n, state: r.deltaStates[layer.index]!,
-                                     from: from, to: to, eps: eps, scratch: r.delta!, mid: mid)
+                cur.add("DeltaNet", bytes: w.byteCount * es.count) { enc in
+                    for e in es {
+                        try ops.deltaNet(enc, w: w, x: rows(mixed, e.row), out: rows(y, e.row), tokens: e.tokens,
+                                         state: e.session.hybrid!.deltaStates[layer.index]!, from: e.from, to: e.to,
+                                         eps: eps, scratch: r.delta!, mid: e.mid)
+                    }
                 }
             case .indexedAttention(let w):
-                cur.add("attention", bytes: w.byteCount) { enc in
-                    try ops.indexedAttention(enc, w: w, x: mixed, out: y, tokens: n, start: start, positions: posIn,
-                                             invFreq: m.invFreq!, ropeDim: a.rope.dim, cache: r.attnCaches[layer.index]!,
-                                             eps: eps, scratch: r.attn!)
+                cur.add("attention", bytes: w.byteCount * es.count) { enc in
+                    for e in es {
+                        try ops.indexedAttention(enc, w: w, x: rows(mixed, e.row), out: rows(y, e.row), tokens: e.tokens,
+                                                 start: e.start, positions: posIn.advanced(byBytes: e.row * 4),
+                                                 invFreq: m.invFreq!, ropeDim: a.rope.dim,
+                                                 cache: e.session.hybrid!.attnCaches[layer.index]!, eps: eps,
+                                                 scratch: r.attn!)
+                    }
                 }
             case .mla:
                 cur.add("unsupported") { _ in throw ConfigError.unsupported("MLA layer in a hyper-connection model") }
@@ -188,18 +207,17 @@ extension Session {
                 try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper)
             }
         }
+        let headRows = es.reduce(0) { $0 + $1.headRows }
         if headRows > 0 {
-            let first = n - headRows, v = a.vocabSize
             cur.add("head", bytes: m.head.byteCount + m.finalMixer!.byteCount) { enc in
-                try ops.hyperRead(enc, w: m.finalMixer!, streams: BufferSlice(r.streams, offset: first * sN * h * 4),
-                                  mixed: BufferSlice(self.normed), tokens: headRows, hidden: h, count: sN, eps: eps,
-                                  scratch: r.hyper)
-                try ops.linear(enc, x: BufferSlice(self.normed), weight: m.head, out: BufferSlice(self.logits), rows: headRows)
-                if let sample {
-                    try ops.argmaxSample(enc, logits: BufferSlice(self.logits, offset: (headRows - 1) * v * 4),
-                                         vocab: v, nextID: self.idsSlot(sample.nextSlot),
-                                         generated: BufferSlice(self.generated), outIndex: sample.outIndex)
+                // Each entry's head rows, reduced into consecutive rows of normed.
+                for e in es where e.headRows > 0 {
+                    try ops.hyperRead(enc, w: m.finalMixer!, streams: streamRows(e.row + e.tokens - e.headRows),
+                                      mixed: rows(BufferSlice(self.normed), e.logitRow), tokens: e.headRows, hidden: h,
+                                      count: sN, eps: eps, scratch: r.hyper)
                 }
+                try ops.linear(enc, x: BufferSlice(self.normed), weight: m.head, out: BufferSlice(self.logits), rows: headRows)
+                try self.encodeSamples(enc, es)
             }
         }
         segs.append(cur)
