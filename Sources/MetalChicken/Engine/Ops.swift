@@ -289,7 +289,8 @@ public final class Ops: @unchecked Sendable {
         precondition(gate.shape == up.shape && gate.dtype == up.dtype && gate.rowStride == up.rowStride
                      && fastLinearSupported(gate) && fastLinearSupported(up), "unsupported fused SwiGLU")
         let outDim = gate.shape[0], inDim = gate.shape[1]
-        let p = try weightPipeline("linear_swiglu_fast", gate)
+        let r = Ops.linearFastBlockRows(rows)
+        let p = try weightPipeline("linear_swiglu_fast_r\(r)", gate)
         enc.setComputePipelineState(p)
         bind(enc, x, 0)
         enc.setBuffer(gate.buffer, offset: gate.offset, index: 1)
@@ -297,9 +298,9 @@ public final class Ops: @unchecked Sendable {
         bind(enc, out, 3)
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim), inStride: UInt32(inDim),
                               outStride: UInt32(outDim), wStride: UInt32(gate.rowStride)), index: 4)
-        let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in include/linear.h
-        enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32 * outs, height: 1, depth: 1))
+        let simdgroups = 4, outs = simdgroups * 4   // kLinOutsPerGroup, x kLinFastOuts in include/linear.h
+        enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + r - 1) / r, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
     }
 
     /// out = silu(gate) * up, element-wise over `count` floats.

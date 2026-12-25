@@ -123,6 +123,43 @@ import Testing
     }
 }
 
+/// The fused SwiGLU's row blocks (1, 2, 4, 8 rows) give every row its
+/// single-row bits.
+@Suite struct FusedSwiGLURowTests {
+    @Test(arguments: [DType.bf16, .f32])
+    func rowBlockingIsBitExact(dtype: DType) throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        var rng = SplitMix(seed: 11)
+        let out = 40, inDim = 256, rows = 13
+        func weight() throws -> GPUTensor {
+            let v = (0..<(out * inDim)).map { _ in Float(rng.normal()) / 16 }
+            if dtype == .f32 { return GPUTensor(name: "w", dtype: .f32, shape: [out, inDim], slice: BufferSlice(try ctx.floatBuffer(v))) }
+            let raw = v.map { UInt16($0.bitPattern >> 16) }
+            let b = ctx.device.makeBuffer(bytes: raw, length: raw.count * 2, options: .storageModeShared)!
+            return GPUTensor(name: "w", dtype: .bf16, shape: [out, inDim], slice: BufferSlice(b))
+        }
+        let gate = try weight(), up = try weight()
+        let x = try ctx.floatBuffer((0..<(rows * inDim)).map { _ in Float(rng.normal()) })
+        var single: [[Float]] = []
+        for r in 0..<rows {
+            let one = try ctx.floatBuffer(count: out)
+            try ctx.run { enc in
+                try ops.linearSwiGLU(enc, x: BufferSlice(x, offset: r * inDim * 4), gate: gate, up: up,
+                                     out: BufferSlice(one), rows: 1)
+            }
+            single.append(one.floats(count: out))
+        }
+        #expect(single.joined().contains { $0 != 0 })
+        for n in [2, 3, 4, 5, rows] {
+            let all = try ctx.floatBuffer(count: n * out)
+            try ctx.run { enc in
+                try ops.linearSwiGLU(enc, x: BufferSlice(x), gate: gate, up: up, out: BufferSlice(all), rows: n)
+            }
+            for r in 0..<n { #expect(single[r] == all.floats(count: out, offset: r * out * 4), "rows \(n) row \(r)") }
+        }
+    }
+}
+
 /// `linear_mm` (tiled matrix kernel for prefill chunks).
 @Suite struct MatmulLinearTests {
     static func weights(_ ctx: MetalContext, out: Int, inDim: Int, dtype: DType, seed: UInt64) throws -> GPUTensor {

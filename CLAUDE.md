@@ -569,9 +569,24 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   seqs 30.8, Moonlight 8 66.0. Qwen4 step at 1 / 4 / 8 seqs (ms):
   DeltaNet 13.1 / 18.1 / 29.9, attention 5.6 / 12.7 / 23.1, MoE 7.9 /
   21.4 / 38.2, head 5.6 / 5.9 / 9.6, hyper reads 4.9 / 10.9 / 19.1 (were
-  DeltaNet 45.5, attention 26.8, head 23.0 at 8): `linear_wide`, the
-  fused decode kernels (`linear_swiglu_fast`, hyper reads, DeltaNet
-  gates) and the expert kernels still use the per-row loop.
+  DeltaNet 45.5, attention 26.8, head 23.0 at 8). The same row blocks
+  in `linear_swiglu_fast` (4 outputs per simdgroup) and `hc_up_mix` (1
+  output: 4 was slower, 213 vs 194 us per hyper read at 8 rows; the
+  old loop 237), bit-identical (row-blocking tests; all snapshots
+  unchanged): SwiGLU 1408 x 2048 at 1 / 8 rows 106 / 147 -> 44 / 143 us
+  (512 x 2048 at 8 rows 57 -> 77: 32 threadgroups). The wide kernels
+  (`linear_wide`, `hc_down_inject`, `deltanet_ba_gates`) keep the
+  runtime row loop: compile-time blocks of 8 doubled them (256 x 8192
+  at 8 rows 101 -> 213 us). Row-block variants hold more registers
+  (linear_swiglu_fast with 8 rows allows only 384 threads per
+  threadgroup; dispatching 512 gave wrong results without an error:
+  KernelLimitsTests checks each variant allows its dispatch). Decode
+  then (total tok/s, 1 / 4 / 8 / 12 sequences): Qwen4 24.4 / 55.7 / 62.7
+  / 58.0 (solo pipelined 24.8), Moonlight 4 / 8 87.1 / 96.4; Qwen4 step
+  at 8 seqs: hyper reads 19.1 -> 15.6 ms (1 seq 4.9 -> 3.9), MoE 38.6,
+  DeltaNet 29.8, attention 23.0, head 9.5. Routed experts gain little
+  from sharing reads: 8 tokens x top-8 of 256 touch ~57 distinct
+  experts of 64 slots.
 - Not yet: non-greedy sampling, speculative steps in a batch, steps queued
   ahead in batched generation, int4 outside routed experts,
   `language_model.` name prefix (K2.6).

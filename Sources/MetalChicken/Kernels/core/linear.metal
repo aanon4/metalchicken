@@ -65,8 +65,8 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
 // SwiGLU input half in one dispatch: y[r, o] = silu(gate[o] . x[r]) * (up[o] . x[r]),
 // each dot product computed exactly as linear_fast does, and silu as `swiglu`,
 // so the result is bit-identical to linear_fast (gate), linear_fast (up),
-// swiglu. Gate and up share wStride. Grid as linear_fast.
-template <typename L>
+// swiglu. Gate and up share wStride. Grid as linear_fast (R rows per block).
+template <typename L, uint R>
 kernel void linear_swiglu_fast(device const float *x                   [[buffer(0)]],
                                device const typename L::storage *wg    [[buffer(1)]],
                                device const typename L::storage *wu    [[buffer(2)]],
@@ -76,27 +76,20 @@ kernel void linear_swiglu_fast(device const float *x                   [[buffer(
                                uint sg    [[simdgroup_index_in_threadgroup]],
                                uint lane  [[thread_index_in_simdgroup]])
 {
-    uint o = tg.x * kLinOutsPerGroup + sg;
-    if (o >= p.outDim) return;
-    uint r0 = tg.y * kLinRows;
-    uint nr = min(kLinRows, p.rows - r0);
-    uint words = p.inDim / 8, base = o * p.wStride;
-    float accG[kLinRows], accU[kLinRows];
-    for (uint r = 0; r < kLinRows; ++r) { accG[r] = 0.0f; accU[r] = 0.0f; }
-    float gv[8], uv[8];
-    for (uint k = lane; k < words; k += 32) {
-        L::load8(wg, base + 8 * k, gv);
-        L::load8(wu, base + 8 * k, uv);
-        for (uint r = 0; r < nr; ++r) {
-            device const float *xr = x + (r0 + r) * p.inStride + 8 * k;
-            float a = accG[r], b = accU[r];
-            for (uint j = 0; j < 8; ++j) { a = fma(gv[j], xr[j], a); b = fma(uv[j], xr[j], b); }
-            accG[r] = a; accU[r] = b;
+    uint o0 = (tg.x * kLinOutsPerGroup + sg) * kLinFastOuts;
+    if (o0 >= p.outDim) return;
+    uint outs = min(kLinFastOuts, p.outDim - o0);
+    uint r0 = tg.y * R;
+    uint nr = min(R, p.rows - r0);
+    uint words = p.inDim / 8;
+    float accG[kLinFastOuts][R], accU[kLinFastOuts][R];
+    lin_partials_outs<L, kLinFastOuts, R>(x, wg, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accG);
+    lin_partials_outs<L, kLinFastOuts, R>(x, wu, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accU);
+    for (uint c = 0; c < kLinFastOuts; ++c) {
+        for (uint r = 0; r < R; ++r) {
+            float g = simd_sum(accG[c][r]), u = simd_sum(accU[c][r]);
+            if (lane == 0 && c < outs && r < nr) y[(r0 + r) * p.outStride + o0 + c] = (g / (1.0f + exp(-g))) * u;
         }
-    }
-    for (uint r = 0; r < nr; ++r) {
-        float g = simd_sum(accG[r]), u = simd_sum(accU[r]);
-        if (lane == 0) y[(r0 + r) * p.outStride + o] = (g / (1.0f + exp(-g))) * u;
     }
 }
 
@@ -116,12 +109,18 @@ template [[host_name("linear_fast_r8_f32")]] kernel void linear_fast<Load8F32, 8
     device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
 template [[host_name("linear_fast_r8_bf16")]] kernel void linear_fast<Load8BF16, 8>(
     device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_swiglu_fast_f32")]] kernel void linear_swiglu_fast<Load8F32>(
-    device const float *, device const float *, device const float *, device float *, constant LinearParams &,
+#define INSTANTIATE_SWIGLU(SUFFIX, RS, L, T, R)                                                           \
+template [[host_name("linear_swiglu_fast_r" RS "_" SUFFIX)]] kernel void linear_swiglu_fast<L, R>(          \
+    device const float *, device const T *, device const T *, device float *, constant LinearParams &,      \
     uint2, uint, uint);
-template [[host_name("linear_swiglu_fast_bf16")]] kernel void linear_swiglu_fast<Load8BF16>(
-    device const float *, device const ushort *, device const ushort *, device float *, constant LinearParams &,
-    uint2, uint, uint);
+INSTANTIATE_SWIGLU("f32", "1", Load8F32, float, 1)
+INSTANTIATE_SWIGLU("bf16", "1", Load8BF16, ushort, 1)
+INSTANTIATE_SWIGLU("f32", "2", Load8F32, float, 2)
+INSTANTIATE_SWIGLU("bf16", "2", Load8BF16, ushort, 2)
+INSTANTIATE_SWIGLU("f32", "4", Load8F32, float, 4)
+INSTANTIATE_SWIGLU("bf16", "4", Load8BF16, ushort, 4)
+INSTANTIATE_SWIGLU("f32", "8", Load8F32, float, 8)
+INSTANTIATE_SWIGLU("bf16", "8", Load8BF16, ushort, 8)
 
 // ---- wide linear (decode, few outputs) ------------------------------------------
 //

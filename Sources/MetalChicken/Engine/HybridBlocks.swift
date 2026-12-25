@@ -217,7 +217,8 @@ extension Ops {
             set(enc, UInt32(injectOuts), index: 6); set(enc, 1 / Float(n), index: 7)
             enc.dispatchThreadgroups(MTLSize(width: rank + injectOuts, height: (tokens + rowsPer - 1) / rowsPer, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            let pu = try weightPipeline("hc_up_mix", w.up)
+            let upRows = Ops.linearFastBlockRows(tokens)
+            let pu = try weightPipeline("hc_up_mix_r\(upRows)", w.up)
             enc.setComputePipelineState(pu)
             bind(enc, BufferSlice(s.down), 0)
             enc.setBuffer(w.up.buffer, offset: w.up.offset, index: 1)
@@ -225,9 +226,9 @@ extension Ops {
             set(enc, LinearParams(rows: UInt32(tokens), inDim: UInt32(rank), outDim: UInt32(width), inStride: UInt32(rank),
                                   outStride: UInt32(width), wStride: UInt32(w.up.rowStride)), index: 4)
             set(enc, hyperParams(tokens, hidden, n), index: 5)
-            let outs = 4   // kLinOutsPerGroup
-            enc.dispatchThreadgroups(MTLSize(width: (hidden + outs - 1) / outs, height: (tokens + rowsPer - 1) / rowsPer, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32 * outs, height: 1, depth: 1))
+            let simdgroups = 4, outs = simdgroups * 1   // kLinOutsPerGroup, x kHcUpOuts in hybrid/hyper.metal
+            enc.dispatchThreadgroups(MTLSize(width: (hidden + outs - 1) / outs, height: (tokens + upRows - 1) / upRows, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
             return
         }
         try linear(enc, x: BufferSlice(s.xn), weight: w.down, out: BufferSlice(s.down), rows: tokens)

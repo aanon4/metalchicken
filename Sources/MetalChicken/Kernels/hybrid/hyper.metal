@@ -88,9 +88,14 @@ kernel void hc_down_inject(device const float *xn                 [[buffer(0)]],
 
 // mixed[r, j] = mean over s of sigmoid(wu[s*h + j] . down[r]) * xn[r, s*h + j]
 // (linear_fast for the up projection, then hc_mix). One simdgroup per
-// hidden index j and block of rows; p.outDim = streams * hidden.
-// Threadgroups: (ceil(hidden / kLinOutsPerGroup), ceil(rows / kLinRows)) x (32 * kLinOutsPerGroup).
-template <typename L>
+// kHcUpOuts consecutive hidden indices j (for each stream s, outputs
+// s*h + j are consecutive: lin_partials_outs) and block of R rows (fixed
+// at compile time, as linear_fast's); p.outDim = streams * hidden.
+// Measured (M1 Pro, Qwen4 hyper read at 8 rows): 4 outputs per simdgroup
+// (as linear_fast) 213 us, 1 output 194 (the old runtime row count: 237).
+// Threadgroups: (ceil(hidden / (kLinOutsPerGroup * kHcUpOuts)), ceil(rows / R)) x (32 * kLinOutsPerGroup).
+constant uint kHcUpOuts = 1;
+template <typename L, uint R>
 kernel void hc_up_mix(device const float *down                 [[buffer(0)]],
                       device const typename L::storage *wu     [[buffer(1)]],
                       device const float *xn                   [[buffer(2)]],
@@ -101,34 +106,48 @@ kernel void hc_up_mix(device const float *down                 [[buffer(0)]],
                       uint sg    [[simdgroup_index_in_threadgroup]],
                       uint lane  [[thread_index_in_simdgroup]])
 {
-    uint j = tg.x * kLinOutsPerGroup + sg;
-    if (j >= hp.hidden) return;
-    uint r0 = tg.y * kLinRows;
-    uint nr = min(kLinRows, p.rows - r0);
+    uint j0 = (tg.x * kLinOutsPerGroup + sg) * kHcUpOuts;
+    if (j0 >= hp.hidden) return;
+    uint outs = min(kHcUpOuts, hp.hidden - j0);
+    uint r0 = tg.y * R;
+    uint nr = min(R, p.rows - r0);
     uint w = hp.streams * hp.hidden;
-    float mix[kLinRows];
-    for (uint r = 0; r < kLinRows; ++r) mix[r] = 0.0f;
+    float mix[kHcUpOuts][R];
+    for (uint c = 0; c < kHcUpOuts; ++c) for (uint r = 0; r < R; ++r) mix[c][r] = 0.0f;
     for (uint s = 0; s < hp.streams; ++s) {
-        uint o = s * hp.hidden + j;
-        float acc[kLinRows];
-        lin_partials<L>(down, wu, o * p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, 32, acc);
-        for (uint r = 0; r < nr; ++r) {
-            float u = simd_sum(acc[r]);
-            mix[r] += sigmoid_f(u) * xn[(r0 + r) * w + o];
+        uint o0 = s * hp.hidden + j0;
+        float acc[kHcUpOuts][R];
+        lin_partials_outs<L, kHcUpOuts, R>(down, wu, o0, outs, p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, acc);
+        for (uint c = 0; c < kHcUpOuts; ++c) {
+            for (uint r = 0; r < R; ++r) {
+                float u = simd_sum(acc[c][r]);
+                mix[c][r] += sigmoid_f(u) * xn[(r0 + min(r, nr - 1)) * w + o0 + min(c, outs - 1)];
+            }
         }
     }
     if (lane == 0) {
-        for (uint r = 0; r < nr; ++r) mixed[(r0 + r) * hp.hidden + j] = mix[r] / float(hp.streams);
+        for (uint c = 0; c < outs; ++c)
+            for (uint r = 0; r < nr; ++r) mixed[(r0 + r) * hp.hidden + j0 + c] = mix[c][r] / float(hp.streams);
     }
 }
 
-#define INSTANTIATE_HC_FUSED(SUFFIX, L, T)                                                                   \
-template [[host_name("hc_down_inject_" SUFFIX)]] kernel void hc_down_inject<L>(                            \
-    device const float *, device const T *, device const T *, device float *, device float *,                \
-    constant LinearParams &, constant uint &, constant float &, uint2, uint, uint, uint);                    \
-template [[host_name("hc_up_mix_" SUFFIX)]] kernel void hc_up_mix<L>(                                      \
+template [[host_name("hc_down_inject_f32")]] kernel void hc_down_inject<Load8F32>(
+    device const float *, device const float *, device const float *, device float *, device float *,
+    constant LinearParams &, constant uint &, constant float &, uint2, uint, uint, uint);
+template [[host_name("hc_down_inject_bf16")]] kernel void hc_down_inject<Load8BF16>(
+    device const float *, device const ushort *, device const ushort *, device float *, device float *,
+    constant LinearParams &, constant uint &, constant float &, uint2, uint, uint, uint);
+
+#define INSTANTIATE_HC_UP(SUFFIX, RS, L, T, R)                                                               \
+template [[host_name("hc_up_mix_r" RS "_" SUFFIX)]] kernel void hc_up_mix<L, R>(                           \
     device const float *, device const T *, device const float *, device float *, constant LinearParams &,   \
     constant HyperParams &, uint2, uint, uint);
 
-INSTANTIATE_HC_FUSED("f32", Load8F32, float)
-INSTANTIATE_HC_FUSED("bf16", Load8BF16, ushort)
+INSTANTIATE_HC_UP("f32", "1", Load8F32, float, 1)
+INSTANTIATE_HC_UP("bf16", "1", Load8BF16, ushort, 1)
+INSTANTIATE_HC_UP("f32", "2", Load8F32, float, 2)
+INSTANTIATE_HC_UP("bf16", "2", Load8BF16, ushort, 2)
+INSTANTIATE_HC_UP("f32", "4", Load8F32, float, 4)
+INSTANTIATE_HC_UP("bf16", "4", Load8BF16, ushort, 4)
+INSTANTIATE_HC_UP("f32", "8", Load8F32, float, 8)
+INSTANTIATE_HC_UP("bf16", "8", Load8BF16, ushort, 8)

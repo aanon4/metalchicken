@@ -21,6 +21,21 @@ import Testing
 }
 
 extension KernelLimitsTests {
+    /// The decode kernels with compile-time row blocks hold more registers
+    /// as the block grows (linear_swiglu_fast with 8 rows allows only 384
+    /// threads per threadgroup): each allows the threads its dispatch uses.
+    @Test func rowBlockKernelsAllowTheirThreadgroups() throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        for r in [1, 2, 4, 8] {
+            for d in ["f32", "bf16"] {
+                for base in ["linear_fast", "linear_swiglu_fast", "hc_up_mix"] {
+                    let p = try ops.pipeline("\(base)_r\(r)_\(d)")
+                    #expect(p.maxTotalThreadsPerThreadgroup >= 128, "\(base)_r\(r)_\(d)")
+                }
+            }
+        }
+    }
+
     /// Every expert tile shape `KernelTuning.validate` accepts compiles and
     /// fits the same half-limit (moe/experts_mm.metal is compiled with its macros).
     @Test func everyAllowedExpertTileFits() throws {

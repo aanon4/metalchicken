@@ -94,6 +94,7 @@ import Testing
     /// linear (fast) up, hc_mix and linear (wide) inject.
     @Test(arguments: [HyperCase(dtype: .bf16, hidden: 2048, streams: 4, rank: 256, inject: true, tokens: 1),
                       HyperCase(dtype: .bf16, hidden: 256, streams: 3, rank: 32, inject: true, tokens: 13),
+                      HyperCase(dtype: .bf16, hidden: 256, streams: 4, rank: 64, inject: true, tokens: 2),
                       HyperCase(dtype: .f32, hidden: 200, streams: 3, rank: 40, inject: false, tokens: 5)])
     func hyperReadIsBitIdentical(_ c: HyperCase) throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
