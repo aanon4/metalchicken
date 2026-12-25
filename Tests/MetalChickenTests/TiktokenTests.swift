@@ -80,6 +80,10 @@ struct TiktokenTests {
         #expect(try tok.encode(c.text) == c.ids)
         #expect(tok.decode(c.ids) == c.decoded)
         #expect(tok.decode(c.ids, skipSpecialTokens: true) == c.decoded_skip_special)
+        let ordinary = try #require(c.ids_ordinary)
+        let got = try tok.encode(c.text, addBOS: false, allowSpecial: false)
+        #expect(got == ordinary)
+        #expect(!got.contains { tok.isSpecial($0) })
     }
 
     @Test(arguments: TiktokenFixtures.names)

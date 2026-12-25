@@ -8,16 +8,22 @@ public protocol Tokenizer: AnyObject, Sendable {
     var eosTokenID: Int? { get }
     /// One past the largest token ID this tokenizer can produce.
     var vocabSize: Int { get }
-    /// Encodes text. Special tokens written literally in the text are emitted
-    /// as their IDs (matching the reference tokenizers' default behaviour).
-    func encode(_ text: String, addBOS: Bool) throws -> [Int]
+    /// Encodes text. With `allowSpecial`, special tokens written literally
+    /// in the text are emitted as their IDs (the reference tokenizers'
+    /// default); without, they are encoded as ordinary text (tiktoken's
+    /// `encode(text, disallowed_special=())`: data that must not inject
+    /// control tokens).
+    func encode(_ text: String, addBOS: Bool, allowSpecial: Bool) throws -> [Int]
     /// Decodes IDs to text; invalid UTF-8 sequences become U+FFFD.
     func decode(_ ids: [Int], skipSpecialTokens: Bool) -> String
     func isSpecial(_ id: Int) -> Bool
 }
 
 extension Tokenizer {
-    public func encode(_ text: String) throws -> [Int] { try encode(text, addBOS: false) }
+    public func encode(_ text: String) throws -> [Int] { try encode(text, addBOS: false, allowSpecial: true) }
+    public func encode(_ text: String, addBOS: Bool) throws -> [Int] {
+        try encode(text, addBOS: addBOS, allowSpecial: true)
+    }
     public func decode(_ ids: [Int]) -> String { decode(ids, skipSpecialTokens: false) }
 }
 

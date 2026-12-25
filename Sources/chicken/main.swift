@@ -26,7 +26,9 @@ func usage() -> Never {
       serve <model-dir> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
             [--name NAME] [--no-lock]
                                  HTTP completions server (OpenAI-style
-                                 POST /v1/completions, GET /v1/models)
+                                 POST /v1/completions, /v1/chat/completions
+                                 if the model has a chat template,
+                                 GET /v1/models)
                                  on 127.0.0.1:8080 by default; requests share
                                  batched steps; up to N tokens per request
                                  (default 4096), prompts in N-token chunks
@@ -160,15 +162,17 @@ do {
         guard rest.isEmpty, port <= Int(UInt16.max), context >= 1, chunk >= 1, (sessions ?? 1) >= 1 else { usage() }
         let model = try Model(directory: dir, context: MetalContext())
         if lockWeights { lockInMemory(model) }
+        let chat = try ChatTemplate.load(directory: dir)
         let server = try CompletionServer(
-            model: model, tokenizer: try loadTokenizer(directory: dir),
+            model: model, tokenizer: try loadTokenizer(directory: dir), chatTemplate: chat,
             config: .init(host: host, port: UInt16(port), modelName: name,
                           scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions)))
         server.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         try server.start()
         let limit = sessions.map(String.init) ?? "as fit in memory, up to \(server.scheduler.sessionLimit)"
         FileHandle.standardError.write(Data(("serving \(name) on http://\(host):\(server.port)/v1 "
-            + "(context \(context), chunks of \(chunk), sessions: \(limit))\n").utf8))
+            + "(context \(context), chunks of \(chunk), sessions: \(limit)"
+            + (chat == nil ? "; no chat template" : "") + ")\n").utf8))
         try server.run()
     case "generate":
         let dir = modelDir(1)

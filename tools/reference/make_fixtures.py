@@ -696,16 +696,20 @@ def split_whitespaces_or_nonwhitespaces(s, max_len):
     yield s[start:]
 
 
-def kimi_encode(enc, text):
-    """Moonshot's TikTokenTokenizer.encode with default arguments."""
+def kimi_encode(enc, text, allow_special=True):
+    """Moonshot's TikTokenTokenizer.encode with default arguments; without
+    allow_special, special-token text is ordinary (disallowed_special=())."""
     ids = []
     for i in range(0, len(text), 400_000):
         for sub in split_whitespaces_or_nonwhitespaces(text[i:i + 400_000], 25_000):
-            ids.extend(enc.encode(sub, allowed_special="all"))
+            ids.extend(enc.encode(sub, allowed_special="all") if allow_special
+                       else enc.encode(sub, disallowed_special=()))
     return ids
 
 
-def tiktoken_tokenizer(name, num_reserved=256):
+def kimi_encoding(name, num_reserved=256):
+    """tiktoken.Encoding as Moonshot's tokenization_kimi.py builds it.
+    Returns (encoding, tokenizer config, base vocabulary size, specials)."""
     import tiktoken
     from tiktoken.load import load_tiktoken_bpe
 
@@ -718,6 +722,13 @@ def tiktoken_tokenizer(name, num_reserved=256):
     n = len(ranks)
     special = {names.get(i, f"<|reserved_token_{i}|>"): i for i in range(n, n + num_reserved)}
     enc = tiktoken.Encoding(name=name, pat_str=KIMI_PATTERN, mergeable_ranks=ranks, special_tokens=special)
+    return enc, cfg, n, special
+
+
+def tiktoken_tokenizer(name, num_reserved=256):
+    import tiktoken
+
+    enc, cfg, n, special = kimi_encoding(name, num_reserved)
 
     cases = []
     for text in TOKENIZER_CASES + TIKTOKEN_EXTRA_CASES:
@@ -725,6 +736,7 @@ def tiktoken_tokenizer(name, num_reserved=256):
         cases.append({
             "text": text,
             "ids": ids,
+            "ids_ordinary": kimi_encode(enc, text, allow_special=False),
             "decoded": enc.decode(ids),
             "decoded_skip_special": enc.decode([i for i in ids if i < n]),
         })
@@ -786,6 +798,7 @@ def qwen4_tokenizer(name="qwen4-35b-a3b"):
         cases.append({
             "text": text,
             "ids": ids,
+            "ids_ordinary": enc.encode(text, disallowed_special=()),
             "decoded": enc.decode(ids),
             "decoded_skip_special": enc.decode([i for i in ids if i < n]),
         })

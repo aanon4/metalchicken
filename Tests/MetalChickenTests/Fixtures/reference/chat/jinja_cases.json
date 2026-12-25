@@ -1,0 +1,2934 @@
+[
+ {
+  "name": "feature",
+  "template": "{% if true %}\nyes\n{% endif %}\nafter",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "yes\nafter"
+ },
+ {
+  "name": "feature",
+  "template": "  {% if true %}x{% endif %}  \n  {%- if true %}y{% endif %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "xy"
+ },
+ {
+  "name": "feature",
+  "template": "a  {{- 'b' -}}  c\n  {%+ if true %}d{% endif +%}\ne",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "abc\n  d\ne"
+ },
+ {
+  "name": "feature",
+  "template": "{# comment #}\nx {#- trimmed -#} y\n  {# indented comment #}\nz",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "xy\nz"
+ },
+ {
+  "name": "feature",
+  "template": "{% for i in [1, 2, 3] %}\n  {{ i }}\n{% endfor %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "  1\n  2\n  3\n"
+ },
+ {
+  "name": "feature",
+  "template": "{% raw %}{{ not rendered }}{% endraw %} done",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "{{ not rendered }} done"
+ },
+ {
+  "name": "feature",
+  "template": "line\n    {% if true %}\n    inner\n    {% endif %}\nend",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "line\n    inner\nend"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 1 + 2 * 3 }} {{ (1 + 2) * 3 }} {{ 7 // 2 }} {{ 7 % 3 }} {{ 2 ** 10 }} {{ 7 / 2 }} {{ -3 + 1 }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "7 9 3 1 1024 3.5 -2"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 'a' ~ 1 ~ none ~ true }} {{ 'x' * 3 }} {{ [1] + [2, 3] }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "a1NoneTrue xxx [1, 2, 3]"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 1 < 2 < 3 }} {{ 1 < 3 < 2 }} {{ 'b' > 'a' }} {{ 1 == 1.0 }} {{ 'a' in 'cat' }} {{ 3 not in [1, 2] }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "True False True True True True"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 'yes' if x else 'no' }} {{ 'y' if not x }} {{ x and 'a' or 'b' }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "yes  a"
+ },
+ {
+  "name": "feature",
+  "template": "{{ none }} {{ true }} {{ 1.5 }} {{ 2.0 }} {{ [1, 'a', none, true] }} {{ {'k': 'v', 'n': 1} }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "None True 1.5 2.0 [1, 'a', None, True] {'k': 'v', 'n': 1}"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 'it''s' }} {{ \"tab\\there\" }} {{ 'nl\\nhere' }} {{ '\\u00e9' }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "its tab\there nl\nhere é"
+ },
+ {
+  "name": "feature",
+  "template": "{{ items[0] }} {{ items[-1] }} {{ items[1:] }} {{ items[::-1] }} {{ items[5] }}|{{ 'hello'[1:3] }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "a c ['b', 'c'] ['c', 'b', 'a'] |el"
+ },
+ {
+  "name": "feature",
+  "template": "{{ obj.name }} {{ obj['name'] }} {{ obj.missing }}|{{ obj.get('missing', 'dflt') }} {{ obj.get('name') }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "n n |dflt n"
+ },
+ {
+  "name": "feature",
+  "template": "{% set x = 1 %}{% for i in [1, 2] %}{% set x = x + i %}{{ x }}{% endfor %} {{ x }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "23 1"
+ },
+ {
+  "name": "feature",
+  "template": "{% set ns = namespace(total=0) %}{% for i in [1, 2, 3] %}{% set ns.total = ns.total + i %}{% endfor %}{{ ns.total }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "6"
+ },
+ {
+  "name": "feature",
+  "template": "{% for m in messages %}{{ loop.index }}/{{ loop.length }}{{ ',' if not loop.last }}{% endfor %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "1/4,2/4,3/4,4/4"
+ },
+ {
+  "name": "feature",
+  "template": "{% for m in messages %}{{ loop.index0 }}{{ loop.first }}{{ loop.revindex }}{% else %}empty{% endfor %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "0True41False32False23False1"
+ },
+ {
+  "name": "feature",
+  "template": "{% for m in [] %}x{% else %}empty{% endfor %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "empty"
+ },
+ {
+  "name": "feature",
+  "template": "{% for i in range(5) %}{% if i == 3 %}{% break %}{% endif %}{% if i == 1 %}{% continue %}{% endif %}{{ i }}{% endfor %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "02"
+ },
+ {
+  "name": "feature",
+  "template": "{% for k, v in obj.items() %}{{ k }}={{ v }};{% endfor %} {% for k in obj %}{{ k }}{% endfor %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "name=n;zeta=1;alpha=[1, 2];é=ü; namezetaalphaé"
+ },
+ {
+  "name": "feature",
+  "template": "{% for m in messages if m.role == 'user' %}{{ m.content }}|{% endfor %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "U1|U2|"
+ },
+ {
+  "name": "feature",
+  "template": "{% set a, b = 1, 2 %}{{ a }}{{ b }} {% set block %}in {{ 'block' }}{% endset %}{{ block }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "12 in block"
+ },
+ {
+  "name": "feature",
+  "template": "{% macro greet(name, punct='!') %}Hi {{ name }}{{ punct }}{% endmacro %}{{ greet('A') }} {{ greet('B', punct='?') }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "Hi A! Hi B?"
+ },
+ {
+  "name": "feature",
+  "template": "{% if x %}x{% elif y %}y{% else %}z{% endif %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "x"
+ },
+ {
+  "name": "feature",
+  "template": "{% generation %}gen{% endgeneration %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "gen"
+ },
+ {
+  "name": "feature",
+  "template": "{{ '  pad  ' | trim }}|{{ 'ABC' | lower }}|{{ 'abc' | upper }}|{{ 'hello world' | title }}|{{ 'hELLO' | capitalize }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "pad|abc|ABC|Hello World|Hello"
+ },
+ {
+  "name": "feature",
+  "template": "{{ items | length }} {{ 'héllo' | length }} {{ obj | length }} {{ items | join(', ') }} {{ items | first }} {{ items | last }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "3 5 4 a, b, c a c"
+ },
+ {
+  "name": "feature",
+  "template": "{{ missing | default('d') }} {{ '' | default('e', true) }} {{ none | default('f') }} {{ missing | d('g') }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "d e None g"
+ },
+ {
+  "name": "feature",
+  "template": "{{ [3, 1, 2] | sort }} {{ [3, 1, 2] | sort(reverse=true) }} {{ [1, 2, 1] | unique | list }} {{ items | reverse | list }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "[1, 2, 3] [3, 2, 1] [1, 2] ['c', 'b', 'a']"
+ },
+ {
+  "name": "feature",
+  "template": "{{ messages | map(attribute='role') | join(',') }} {{ messages | selectattr('role', 'equalto', 'user') | list | length }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "system,user,assistant,user 2"
+ },
+ {
+  "name": "feature",
+  "template": "{{ messages | rejectattr('role', 'equalto', 'user') | map(attribute='content') | list }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "['S', 'A1']"
+ },
+ {
+  "name": "feature",
+  "template": "{{ [0, 1, 2, '', none] | select | list }} {{ [1, 2, 3, 4] | reject('odd') | list }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "[1, 2] [2, 4]"
+ },
+ {
+  "name": "feature",
+  "template": "{{ obj | tojson }}|{{ messages | tojson }}|{{ 'é\"\\\\\\n' | tojson }}|{{ [1.5, none, true] | tojson }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "{\"name\": \"n\", \"zeta\": 1, \"alpha\": [1, 2], \"é\": \"ü\"}|[{\"role\": \"system\", \"content\": \"S\"}, {\"role\": \"user\", \"content\": \"U1\"}, {\"role\": \"assistant\", \"content\": \"A1\"}, {\"role\": \"user\", \"content\": \"U2\"}]|\"é\\\"\\\\\\n\"|[1.5, null, true]"
+ },
+ {
+  "name": "feature",
+  "template": "{{ obj | tojson(indent=2) }}|{{ nested | tojson(indent=4) }}|{{ nested | tojson(sort_keys=true) }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "{\n  \"name\": \"n\",\n  \"zeta\": 1,\n  \"alpha\": [\n    1,\n    2\n  ],\n  \"é\": \"ü\"\n}|{\n    \"b\": [\n        1,\n        {\n            \"c\": null,\n            \"a\": \"x\"\n        }\n    ],\n    \"a\": {},\n    \"list\": []\n}|{\"a\": {}, \"b\": [1, {\"a\": \"x\", \"c\": null}], \"list\": []}"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 'a\\nb' | indent(2) }}|{{ 'a\\nb' | indent(2, true) }}|{{ '3' | int + 1 }} {{ '2.5' | float }} {{ -4 | abs }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "a\n  b|  a\n  b|4 2.5 4"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 'a-b-c' | replace('-', '+') }} {{ 'x' | string }} {{ 5 | string }} {{ obj | items | list }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "a+b+c x 5 [('name', 'n'), ('zeta', 1), ('alpha', [1, 2]), ('é', 'ü')]"
+ },
+ {
+  "name": "feature",
+  "template": "{{ x is defined }} {{ missing is defined }} {{ missing is undefined }} {{ none is none }} {{ 'a' is string }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "True False True True True"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 1 is number }} {{ 1 is integer }} {{ 1.0 is float }} {{ obj is mapping }} {{ items is iterable }} {{ true is boolean }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "True True True True True True"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 2 is even }} {{ 3 is odd }} {{ 6 is divisibleby 3 }} {{ 'a' is equalto 'a' }} {{ 1 is not none }} {{ x is true }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "True True True True True True"
+ },
+ {
+  "name": "feature",
+  "template": "{{ '  s  '.strip() }}|{{ 'xxsxx'.strip('x') }}|{{ '  s'.lstrip() }}|{{ 's  '.rstrip() }}|{{ 'abc'.startswith('ab') }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "s|s|s|s|True"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 'abc'.endswith(('x', 'c')) }} {{ 'a,b,c'.split(',') }} {{ ' a  b '.split() }} {{ 'a,b,c'.split(',', 1) }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "True ['a', 'b', 'c'] ['a', 'b'] ['a', 'b,c']"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 'Hello'.upper() }} {{ 'Hello'.lower() }} {{ 'aXa'.replace('a', 'b') }} {{ 'abcabc'.find('c') }} {{ '-'.join(['a', 'b']) }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "HELLO hello bXb 2 a-b"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 'a\\u3000b\\u00a0c'.split() }} {{ '\\u2003x\\u2003'.strip() }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "output": "['a', 'b', 'c'] x"
+ },
+ {
+  "name": "feature",
+  "template": "{{ raise_exception('stop here') }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "error": "TemplateError: stop here"
+ },
+ {
+  "name": "feature",
+  "template": "{{ missing.attr }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "error": "UndefinedError: 'missing' is undefined"
+ },
+ {
+  "name": "feature",
+  "template": "{% for x in 5 %}{% endfor %}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "error": "TypeError: 'int' object is not iterable"
+ },
+ {
+  "name": "feature",
+  "template": "{{ 1 / 0 }}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "x": true,
+   "y": false,
+   "items": [
+    "a",
+    "b",
+    "c"
+   ],
+   "obj": {
+    "name": "n",
+    "zeta": 1,
+    "alpha": [
+     1,
+     2
+    ],
+    "é": "ü"
+   },
+   "nested": {
+    "b": [
+     1,
+     {
+      "c": null,
+      "a": "x"
+     }
+    ],
+    "a": {},
+    "list": []
+   }
+  },
+  "error": "ZeroDivisionError: division by zero"
+ },
+ {
+  "name": "moonlight",
+  "template": "{%- for message in messages -%}{%- if loop.first and messages[0]['role'] != 'system' -%}<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>{%- endif -%}{%- if message['role'] == 'system' -%}<|im_system|>{%- endif -%}{%- if message['role'] == 'user' -%}<|im_user|>{%- endif -%}{%- if message['role'] == 'assistant' -%}<|im_assistant|>{%- endif -%}{{ message['role'] }}<|im_middle|>{{message['content']}}<|im_end|>{%- endfor -%}{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- endif -%}",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello!"
+    }
+   ],
+   "add_generation_prompt": false,
+   "tools": null,
+   "documents": null,
+   "bos_token": "[BOS]",
+   "eos_token": "[EOS]"
+  },
+  "output": "<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|><|im_user|>user<|im_middle|>Hello!<|im_end|>",
+  "ids": [
+   163594,
+   14062,
+   163601,
+   3900,
+   554,
+   261,
+   13205,
+   26626,
+   163586,
+   163587,
+   2482,
+   163601,
+   19180,
+   0,
+   163586
+  ]
+ },
+ {
+  "name": "moonlight",
+  "template": "{%- for message in messages -%}{%- if loop.first and messages[0]['role'] != 'system' -%}<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>{%- endif -%}{%- if message['role'] == 'system' -%}<|im_system|>{%- endif -%}{%- if message['role'] == 'user' -%}<|im_user|>{%- endif -%}{%- if message['role'] == 'assistant' -%}<|im_assistant|>{%- endif -%}{{ message['role'] }}<|im_middle|>{{message['content']}}<|im_end|>{%- endfor -%}{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- endif -%}",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello!"
+    }
+   ],
+   "add_generation_prompt": true,
+   "tools": null,
+   "documents": null,
+   "bos_token": "[BOS]",
+   "eos_token": "[EOS]"
+  },
+  "output": "<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|><|im_user|>user<|im_middle|>Hello!<|im_end|><|im_assistant|>assistant<|im_middle|>",
+  "ids": [
+   163594,
+   14062,
+   163601,
+   3900,
+   554,
+   261,
+   13205,
+   26626,
+   163586,
+   163587,
+   2482,
+   163601,
+   19180,
+   0,
+   163586,
+   163588,
+   69702,
+   163601
+  ]
+ },
+ {
+  "name": "moonlight",
+  "template": "{%- for message in messages -%}{%- if loop.first and messages[0]['role'] != 'system' -%}<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>{%- endif -%}{%- if message['role'] == 'system' -%}<|im_system|>{%- endif -%}{%- if message['role'] == 'user' -%}<|im_user|>{%- endif -%}{%- if message['role'] == 'assistant' -%}<|im_assistant|>{%- endif -%}{{ message['role'] }}<|im_middle|>{{message['content']}}<|im_end|>{%- endfor -%}{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- endif -%}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello."
+    },
+    {
+     "role": "user",
+     "content": "Again?"
+    }
+   ],
+   "add_generation_prompt": false,
+   "tools": null,
+   "documents": null,
+   "bos_token": "[BOS]",
+   "eos_token": "[EOS]"
+  },
+  "output": "<|im_system|>system<|im_middle|>You are terse.<|im_end|><|im_user|>user<|im_middle|>Hi<|im_end|><|im_assistant|>assistant<|im_middle|>Hello.<|im_end|><|im_user|>user<|im_middle|>Again?<|im_end|>",
+  "ids": [
+   163594,
+   14062,
+   163601,
+   3900,
+   554,
+   93330,
+   13,
+   163586,
+   163587,
+   2482,
+   163601,
+   18699,
+   163586,
+   163588,
+   69702,
+   163601,
+   19180,
+   13,
+   163586,
+   163587,
+   2482,
+   163601,
+   43604,
+   30,
+   163586
+  ]
+ },
+ {
+  "name": "moonlight",
+  "template": "{%- for message in messages -%}{%- if loop.first and messages[0]['role'] != 'system' -%}<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>{%- endif -%}{%- if message['role'] == 'system' -%}<|im_system|>{%- endif -%}{%- if message['role'] == 'user' -%}<|im_user|>{%- endif -%}{%- if message['role'] == 'assistant' -%}<|im_assistant|>{%- endif -%}{{ message['role'] }}<|im_middle|>{{message['content']}}<|im_end|>{%- endfor -%}{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- endif -%}",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello."
+    },
+    {
+     "role": "user",
+     "content": "Again?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "tools": null,
+   "documents": null,
+   "bos_token": "[BOS]",
+   "eos_token": "[EOS]"
+  },
+  "output": "<|im_system|>system<|im_middle|>You are terse.<|im_end|><|im_user|>user<|im_middle|>Hi<|im_end|><|im_assistant|>assistant<|im_middle|>Hello.<|im_end|><|im_user|>user<|im_middle|>Again?<|im_end|><|im_assistant|>assistant<|im_middle|>",
+  "ids": [
+   163594,
+   14062,
+   163601,
+   3900,
+   554,
+   93330,
+   13,
+   163586,
+   163587,
+   2482,
+   163601,
+   18699,
+   163586,
+   163588,
+   69702,
+   163601,
+   19180,
+   13,
+   163586,
+   163587,
+   2482,
+   163601,
+   43604,
+   30,
+   163586,
+   163588,
+   69702,
+   163601
+  ]
+ },
+ {
+  "name": "moonlight",
+  "template": "{%- for message in messages -%}{%- if loop.first and messages[0]['role'] != 'system' -%}<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>{%- endif -%}{%- if message['role'] == 'system' -%}<|im_system|>{%- endif -%}{%- if message['role'] == 'user' -%}<|im_user|>{%- endif -%}{%- if message['role'] == 'assistant' -%}<|im_assistant|>{%- endif -%}{{ message['role'] }}<|im_middle|>{{message['content']}}<|im_end|>{%- endfor -%}{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- endif -%}",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Ünïcödé ✓ 🐔 and \"quotes\" and 'single'"
+    }
+   ],
+   "add_generation_prompt": false,
+   "tools": null,
+   "documents": null,
+   "bos_token": "[BOS]",
+   "eos_token": "[EOS]"
+  },
+  "output": "<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|><|im_user|>user<|im_middle|>Ünïcödé ✓ 🐔 and \"quotes\" and 'single'<|im_end|>",
+  "ids": [
+   163594,
+   14062,
+   163601,
+   3900,
+   554,
+   261,
+   13205,
+   26626,
+   163586,
+   163587,
+   2482,
+   163601,
+   89743,
+   77,
+   44187,
+   66,
+   5954,
+   67,
+   1941,
+   66700,
+   241,
+   17137,
+   238,
+   242,
+   316,
+   414,
+   136300,
+   1,
+   316,
+   542,
+   33173,
+   6,
+   163586
+  ]
+ },
+ {
+  "name": "moonlight",
+  "template": "{%- for message in messages -%}{%- if loop.first and messages[0]['role'] != 'system' -%}<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>{%- endif -%}{%- if message['role'] == 'system' -%}<|im_system|>{%- endif -%}{%- if message['role'] == 'user' -%}<|im_user|>{%- endif -%}{%- if message['role'] == 'assistant' -%}<|im_assistant|>{%- endif -%}{{ message['role'] }}<|im_middle|>{{message['content']}}<|im_end|>{%- endfor -%}{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- endif -%}",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Ünïcödé ✓ 🐔 and \"quotes\" and 'single'"
+    }
+   ],
+   "add_generation_prompt": true,
+   "tools": null,
+   "documents": null,
+   "bos_token": "[BOS]",
+   "eos_token": "[EOS]"
+  },
+  "output": "<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|><|im_user|>user<|im_middle|>Ünïcödé ✓ 🐔 and \"quotes\" and 'single'<|im_end|><|im_assistant|>assistant<|im_middle|>",
+  "ids": [
+   163594,
+   14062,
+   163601,
+   3900,
+   554,
+   261,
+   13205,
+   26626,
+   163586,
+   163587,
+   2482,
+   163601,
+   89743,
+   77,
+   44187,
+   66,
+   5954,
+   67,
+   1941,
+   66700,
+   241,
+   17137,
+   238,
+   242,
+   316,
+   414,
+   136300,
+   1,
+   316,
+   542,
+   33173,
+   6,
+   163586,
+   163588,
+   69702,
+   163601
+  ]
+ },
+ {
+  "name": "moonlight",
+  "template": "{%- for message in messages -%}{%- if loop.first and messages[0]['role'] != 'system' -%}<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>{%- endif -%}{%- if message['role'] == 'system' -%}<|im_system|>{%- endif -%}{%- if message['role'] == 'user' -%}<|im_user|>{%- endif -%}{%- if message['role'] == 'assistant' -%}<|im_assistant|>{%- endif -%}{{ message['role'] }}<|im_middle|>{{message['content']}}<|im_end|>{%- endfor -%}{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- endif -%}",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "line one\nline two\n\n  indented"
+    }
+   ],
+   "add_generation_prompt": false,
+   "tools": null,
+   "documents": null,
+   "bos_token": "[BOS]",
+   "eos_token": "[EOS]"
+  },
+  "output": "<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|><|im_user|>user<|im_middle|>line one\nline two\n\n  indented<|im_end|>",
+  "ids": [
+   163594,
+   14062,
+   163601,
+   3900,
+   554,
+   261,
+   13205,
+   26626,
+   163586,
+   163587,
+   2482,
+   163601,
+   1611,
+   1101,
+   198,
+   1611,
+   2069,
+   382,
+   220,
+   155238,
+   163586
+  ]
+ },
+ {
+  "name": "moonlight",
+  "template": "{%- for message in messages -%}{%- if loop.first and messages[0]['role'] != 'system' -%}<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>{%- endif -%}{%- if message['role'] == 'system' -%}<|im_system|>{%- endif -%}{%- if message['role'] == 'user' -%}<|im_user|>{%- endif -%}{%- if message['role'] == 'assistant' -%}<|im_assistant|>{%- endif -%}{{ message['role'] }}<|im_middle|>{{message['content']}}<|im_end|>{%- endfor -%}{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- endif -%}",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "line one\nline two\n\n  indented"
+    }
+   ],
+   "add_generation_prompt": true,
+   "tools": null,
+   "documents": null,
+   "bos_token": "[BOS]",
+   "eos_token": "[EOS]"
+  },
+  "output": "<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|><|im_user|>user<|im_middle|>line one\nline two\n\n  indented<|im_end|><|im_assistant|>assistant<|im_middle|>",
+  "ids": [
+   163594,
+   14062,
+   163601,
+   3900,
+   554,
+   261,
+   13205,
+   26626,
+   163586,
+   163587,
+   2482,
+   163601,
+   1611,
+   1101,
+   198,
+   1611,
+   2069,
+   382,
+   220,
+   155238,
+   163586,
+   163588,
+   69702,
+   163601
+  ]
+ }
+]

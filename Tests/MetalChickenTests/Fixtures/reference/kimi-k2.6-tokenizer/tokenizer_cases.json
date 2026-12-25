@@ -21,6 +21,21 @@
     79363,
     13
    ],
+   "ids_ordinary": [
+    13426,
+    7625,
+    261,
+    1169,
+    11,
+    1459,
+    743,
+    261,
+    3572,
+    14677,
+    10513,
+    79363,
+    13
+   ],
    "decoded": "Once upon a time, there was a little girl named Lily.",
    "decoded_skip_special": "Once upon a time, there was a little girl named Lily."
   },
@@ -30,12 +45,20 @@
     19180,
     2695
    ],
+   "ids_ordinary": [
+    19180,
+    2695
+   ],
    "decoded": "Hello world",
    "decoded_skip_special": "Hello world"
   },
   {
    "text": " leading space",
    "ids": [
+    8134,
+    4418
+   ],
+   "ids_ordinary": [
     8134,
     4418
    ],
@@ -50,12 +73,26 @@
     4418,
     220
    ],
+   "ids_ordinary": [
+    523,
+    16627,
+    4418,
+    220
+   ],
    "decoded": "trailing space ",
    "decoded_skip_special": "trailing space "
   },
   {
    "text": "double  space and   triple",
    "ids": [
+    10481,
+    220,
+    4418,
+    316,
+    256,
+    35006
+   ],
+   "ids_ordinary": [
     10481,
     220,
     4418,
@@ -78,12 +115,30 @@
     1611,
     4771
    ],
+   "ids_ordinary": [
+    1611,
+    1101,
+    198,
+    1611,
+    2069,
+    382,
+    1611,
+    4771
+   ],
    "decoded": "line one\nline two\n\nline four",
    "decoded_skip_special": "line one\nline two\n\nline four"
   },
   {
    "text": "tabs\tand\r\nwindows newlines",
    "ids": [
+    58308,
+    58443,
+    462,
+    14772,
+    814,
+    11541
+   ],
+   "ids_ordinary": [
     58308,
     58443,
     462,
@@ -105,12 +160,49 @@
     84053,
     4643
    ],
+   "ids_ordinary": [
+    88709,
+    13556,
+    13810,
+    6806,
+    51329,
+    84053,
+    4643
+   ],
    "decoded": "don't you'll we're I'm they've he'd it's",
    "decoded_skip_special": "don't you'll we're I'm they've he'd it's"
   },
   {
    "text": "Numbers: 0 7 42 3.14159 1,000,000 2026-12-22",
    "ids": [
+    38587,
+    25,
+    220,
+    15,
+    220,
+    22,
+    220,
+    5512,
+    220,
+    18,
+    13,
+    18702,
+    6276,
+    220,
+    16,
+    11,
+    1476,
+    11,
+    1476,
+    220,
+    2975,
+    21,
+    12,
+    1042,
+    12,
+    2270
+   ],
+   "ids_ordinary": [
     38587,
     25,
     220,
@@ -166,12 +258,47 @@
     136300,
     1
    ],
+   "ids_ordinary": [
+    47,
+    114695,
+    20118,
+    72002,
+    6118,
+    20996,
+    347,
+    5592,
+    2807,
+    8,
+    793,
+    2180,
+    22428,
+    60,
+    384,
+    2180,
+    3485,
+    92,
+    414,
+    136300,
+    1
+   ],
    "decoded": "Punctuation!!! ??? ... --- (parens) [brackets] {braces} \"quotes\"",
    "decoded_skip_special": "Punctuation!!! ??? ... --- (parens) [brackets] {braces} \"quotes\""
   },
   {
    "text": "Café naïve über señor",
    "ids": [
+    34,
+    2680,
+    1941,
+    7915,
+    44187,
+    367,
+    41513,
+    647,
+    13740,
+    268
+   ],
+   "ids_ordinary": [
     34,
     2680,
     1941,
@@ -199,12 +326,34 @@
     220,
     16717
    ],
+   "ids_ordinary": [
+    4546,
+    63011,
+    4663,
+    25875,
+    32045,
+    33360,
+    316,
+    220,
+    16717
+   ],
    "decoded": "日本語のテキスト and 中文",
    "decoded_skip_special": "日本語のテキスト and 中文"
   },
   {
    "text": "emoji 😀🚀 and ❤️",
    "ids": [
+    33120,
+    70005,
+    222,
+    5885,
+    40101,
+    316,
+    104137,
+    97,
+    31615
+   ],
+   "ids_ordinary": [
     33120,
     70005,
     222,
@@ -237,6 +386,23 @@
     29,
     2482
    ],
+   "ids_ordinary": [
+    69319,
+    29,
+    33203,
+    18524,
+    993,
+    82,
+    29,
+    9334,
+    27,
+    91,
+    348,
+    9485,
+    91,
+    29,
+    2482
+   ],
    "decoded": "<s>special tokens</s> inline<|im_start|>user",
    "decoded_skip_special": "<s>special tokens</s> inline<|im_start|>user"
   },
@@ -250,18 +416,30 @@
     82,
     29
    ],
+   "ids_ordinary": [
+    69319,
+    3318,
+    82,
+    4192,
+    82,
+    29
+   ],
    "decoded": "<s><s></s>",
    "decoded_skip_special": "<s><s></s>"
   },
   {
    "text": "",
    "ids": [],
+   "ids_ordinary": [],
    "decoded": "",
    "decoded_skip_special": ""
   },
   {
    "text": "   ",
    "ids": [
+    274
+   ],
+   "ids_ordinary": [
     274
    ],
    "decoded": "   ",
@@ -272,6 +450,9 @@
    "ids": [
     198
    ],
+   "ids_ordinary": [
+    198
+   ],
    "decoded": "\n",
    "decoded_skip_special": "\n"
   },
@@ -280,12 +461,48 @@
    "ids": [
     64
    ],
+   "ids_ordinary": [
+    64
+   ],
    "decoded": "a",
    "decoded_skip_special": "a"
   },
   {
    "text": "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. ",
    "ids": [
+    1008,
+    5072,
+    16331,
+    69275,
+    60062,
+    1312,
+    276,
+    29292,
+    7751,
+    13,
+    646,
+    5072,
+    16331,
+    69275,
+    60062,
+    1312,
+    276,
+    29292,
+    7751,
+    13,
+    646,
+    5072,
+    16331,
+    69275,
+    60062,
+    1312,
+    276,
+    29292,
+    7751,
+    13,
+    220
+   ],
+   "ids_ordinary": [
     1008,
     5072,
     16331,
@@ -343,6 +560,26 @@
     102,
     517
    ],
+   "ids_ordinary": [
+    13498,
+    199,
+    649,
+    200,
+    17422,
+    126,
+    227,
+    13504,
+    5406,
+    3529,
+    14224,
+    4925,
+    390,
+    101,
+    900,
+    390,
+    102,
+    517
+   ],
    "decoded": "vt\u000bff\fnelnbsp ideo　ls ps end",
    "decoded_skip_special": "vt\u000bff\fnelnbsp ideo　ls ps end"
   },
@@ -355,12 +592,28 @@
     1288,
     256
    ],
+   "ids_ordinary": [
+    4170,
+    23118,
+    256,
+    1288,
+    256
+   ],
    "decoded": "  \n  \n\n   x  ",
    "decoded_skip_special": "  \n  \n\n   x  "
   },
   {
    "text": "é combining and é precomposed",
    "ids": [
+    68,
+    37484,
+    38001,
+    316,
+    9627,
+    1200,
+    136252
+   ],
+   "ids_ordinary": [
     68,
     37484,
     38001,
@@ -385,12 +638,41 @@
     84837,
     10722
    ],
+   "ids_ordinary": [
+    17079,
+    54078,
+    28763,
+    120413,
+    12441,
+    25042,
+    48190,
+    84837,
+    10722
+   ],
    "decoded": "한국어 العربية हिन्दी",
    "decoded_skip_special": "한국어 العربية हिन्दी"
   },
   {
    "text": "汉字和English混合, かなと漢字カタカナ",
    "ids": [
+    38325,
+    488,
+    44372,
+    13935,
+    11,
+    220,
+    15593,
+    11839,
+    9219,
+    1435,
+    95,
+    1855,
+    26121,
+    21449,
+    26121,
+    42125
+   ],
+   "ids_ordinary": [
     38325,
     488,
     44372,
@@ -426,12 +708,46 @@
     6,
     4571
    ],
+   "ids_ordinary": [
+    35,
+    1034,
+    64833,
+    10245,
+    5618,
+    4154,
+    5847,
+    53977,
+    1501,
+    6,
+    4571
+   ],
    "decoded": "DON'T SHOUT I'LL Can't We'VE",
    "decoded_skip_special": "DON'T SHOUT I'LL Can't We'VE"
   },
   {
    "text": "1234567 12 123 1234 3.14 ١٢٣",
    "ids": [
+    6694,
+    12972,
+    22,
+    220,
+    1042,
+    220,
+    6694,
+    220,
+    6694,
+    19,
+    220,
+    18,
+    13,
+    1626,
+    220,
+    111991,
+    161592,
+    149,
+    96
+   ],
+   "ids_ordinary": [
     6694,
     12972,
     22,
@@ -478,12 +794,46 @@
     25,
     2710
    ],
+   "ids_ordinary": [
+    1166,
+    285,
+    3940,
+    2360,
+    274,
+    745,
+    1288,
+    381,
+    17,
+    220,
+    1214,
+    8018,
+    198,
+    1281,
+    261,
+    1865,
+    291,
+    25,
+    2710
+   ],
    "decoded": "def f(x):\n    return x**2  # comment\n\tif a != b: pass",
    "decoded_skip_special": "def f(x):\n    return x**2  # comment\n\tif a != b: pass"
   },
   {
    "text": "👨‍👩‍👧 zero​width",
    "ids": [
+    64390,
+    101,
+    67963,
+    64390,
+    102,
+    67963,
+    64390,
+    100,
+    10113,
+    19400,
+    7071
+   ],
+   "ids_ordinary": [
     64390,
     101,
     67963,
@@ -506,6 +856,15 @@
     22931,
     163585
    ],
+   "ids_ordinary": [
+    72706,
+    4110,
+    60,
+    22931,
+    58,
+    85521,
+    60
+   ],
    "decoded": "[BOS]hello[EOS]",
    "decoded_skip_special": "hello"
   },
@@ -527,6 +886,51 @@
     9663,
     163586
    ],
+   "ids_ordinary": [
+    27,
+    91,
+    348,
+    26024,
+    91,
+    29,
+    14062,
+    27,
+    91,
+    348,
+    129458,
+    91,
+    29,
+    3900,
+    554,
+    261,
+    13205,
+    26626,
+    27,
+    91,
+    348,
+    11129,
+    91,
+    3318,
+    91,
+    348,
+    8948,
+    91,
+    29,
+    2482,
+    27,
+    91,
+    348,
+    129458,
+    91,
+    29,
+    9663,
+    27,
+    91,
+    348,
+    11129,
+    91,
+    29
+   ],
    "decoded": "<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|><|im_user|>user<|im_middle|>hi<|im_end|>",
    "decoded_skip_special": "systemYou are a helpful assistantuserhi"
   },
@@ -534,6 +938,25 @@
    "text": "<|reserved_token_163700|> and <|reserved_token_9|>",
    "ids": [
     163700,
+    316,
+    22652,
+    64345,
+    14147,
+    62,
+    24,
+    91,
+    29
+   ],
+   "ids_ordinary": [
+    27,
+    91,
+    64345,
+    14147,
+    62,
+    18752,
+    9758,
+    91,
+    29,
     316,
     22652,
     64345,
@@ -553,6 +976,17 @@
     34876,
     288,
     163607,
+    26921
+   ],
+   "ids_ordinary": [
+    27,
+    39964,
+    29,
+    34876,
+    288,
+    993,
+    39964,
+    29,
     26921
    ],
    "decoded": "<think>reasoning</think>answer",

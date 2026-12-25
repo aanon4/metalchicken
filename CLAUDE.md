@@ -43,6 +43,8 @@ read it before making structural decisions.
   byte-identical on every model and kernel setting.
 - `Sources/MetalChicken/Serving/` — request scheduler (`Scheduler`) and
   the HTTP completions front end (`CompletionServer`, `HTTP.swift`)
+- `Sources/MetalChicken/Chat/` — Jinja renderer (`Jinja.swift` lexer /
+  parser, `JinjaRuntime.swift` values, filters, tests) and `ChatTemplate`
 - `Sources/chicken/` — CLI executable
 - `Tests/MetalChickenTests/` — correctness tests against reference outputs
 - Build/test via `swift build`, `swift test`, `xcodebuild`; Xcode is the
@@ -665,7 +667,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (up to 16) are matched on the decoded text (Unicode scalars), cut from
   it, and cancel the scheduler's request; streams hold back an ending
   that may start one. n / best_of > 1, logprobs, echo and suffix are
-  refused (400), not ignored. No chat endpoint (needs chat templates). Defaults: context 4096, 256-token chunks, sessions as fit.
+  refused (400), not ignored. Defaults: context 4096, 256-token chunks, sessions as fit.
   Streamed text holds back a trailing partial character (U+FFFD); the
   deltas join to the whole body's text (tested; mutations caught). Tests
   use a byte tokenizer on the fixture models. Qwen4, 8 requests at once
@@ -675,6 +677,41 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   matmulMinRows run per-row linears and per-token experts (solo bits),
   slower than the six run one after another (~0.5 s).
   Not yet: priorities, preemption, prefix caching.
+- Chat (2026-12-25, `Chat/`, decisions: our own Jinja renderer; Qwen4's
+  Python encoder translated to a template; reasoning as
+  `reasoning_content`; text only). `JinjaTemplate` renders as
+  transformers' apply_chat_template environment (jinja2 sandbox,
+  trim_blocks, lstrip_blocks, loopcontrols, its tojson / raise_exception
+  / strftime_now, namespace, Python str / repr / truthiness, dict order
+  kept: `JinjaObject.parse` keeps JSON key order) plus one filter of ours,
+  `| data`: the value is its own segment, tokenized with special tokens
+  off (Tokenizer `encode(_:addBOS:allowSpecial:)`); other text merges
+  into scaffolding segments (special tokens on). A template without
+  `data` is one segment, as transformers tokenizes it (no BOS added).
+  `tools/chat_templates/qwen4.jinja` is encoding_qwen4.py's text path
+  (read, never run): effort system turn, developer -> system, reasoning
+  stripped / dropped before the last user turn unless preserved,
+  assistant content trimmed, `<think>` / `<think></think>` generation
+  prompt; tools, tool messages and media raise. quantize_int4.py
+  `--finish` installs it as `chat_template.jinja` for qwen4 model types
+  without a template. `ChatTemplate.load`: chat_template.jinja, else
+  tokenizer_config's chat_template (string or named list). Fixtures
+  (`tools/reference/chat_fixtures.py`): 49 feature templates + Moonlight's
+  rendered by transformers' environment (and Moonlight's ids), and 14
+  Qwen4 cases whose segments were written by hand from the encoder's
+  source and whose ids come from tiktoken per segment.
+  `POST /v1/chat/completions`: messages (text or text parts), the
+  completions' sampling and stop fields, max_completion_tokens /
+  max_tokens (default: rest of the context), reasoning_effort,
+  enable_thinking, chat_template_kwargs; tools / tool messages /
+  logprobs / response_format refused. Reasoning is split by the
+  tokenizer's `<think>` / `</think>` ids (`ReasoningMarkers`): from a
+  prompt ending in `<think>` or a leading generated `<think>` to the
+  first `</think>`; streamed as `reasoning_content` deltas before the
+  content ones (role in the first chunk); stop strings apply to content.
+  Qwen4 answers with its reasoning split out (effort off: content only).
+  Our Moonlight is the base model (not Instruct): its template renders
+  and tokenizes as transformers, but it does not chat.
 - Sampling (2026-12-25, `Engine/Sampling.swift`, `core/sample.metal`
   `sample_tokens`; decisions: on the GPU, draws keyed by seed and
   position): `SamplingParams` (temperature > 0, topK, topP, seed; nil is

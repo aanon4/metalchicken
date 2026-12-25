@@ -1,0 +1,931 @@
+[
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello!"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "Hello!",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   9419,
+   0,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "reasoning_effort": "off"
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to off.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>system\n",
+    true
+   ],
+   [
+    "You are terse.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "Hi",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   974,
+   13,
+   248046,
+   198,
+   248045,
+   8678,
+   198,
+   2523,
+   513,
+   48834,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   12675,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   248069
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": false
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to off.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "Hi",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   974,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   12675,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   248069
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "  I should greet.  ",
+     "content": "\n Hello there! \n"
+    },
+    {
+     "role": "user",
+     "content": "And again?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": true,
+   "reasoning_effort": "low"
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to low.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "Hi",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ],
+   [
+    "I should greet.",
+    false
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "Hello there!",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "And again?",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   3238,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   12675,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   40,
+   1220,
+   39440,
+   13,
+   248069,
+   9419,
+   1017,
+   0,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   2939,
+   1495,
+   30,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "r1",
+     "content": "x"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "r2",
+     "content": "y"
+    }
+   ],
+   "preserve_thinking": false
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "a",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    true
+   ],
+   [
+    "x",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "b",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ],
+   [
+    "r2",
+    false
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "y",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   64,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   248069,
+   87,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   65,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   81,
+   17,
+   248069,
+   88,
+   248046,
+   198
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "r1",
+     "content": "x"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "add_generation_prompt": true,
+   "reasoning_effort": "xhigh"
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to xhigh.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "a",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ],
+   [
+    "r1",
+    false
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "x",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "b",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   830,
+   11553,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   64,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   81,
+   16,
+   248069,
+   87,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   65,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Be kind."
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Part one. "
+      },
+      {
+       "type": "text",
+       "text": "Part two."
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "reasoning": [
+      {
+       "type": "text",
+       "text": " think "
+      },
+      "more "
+     ],
+     "content": [
+      {
+       "type": "text",
+       "text": "  A "
+      },
+      {
+       "type": "text",
+       "text": " B  "
+      }
+     ]
+    }
+   ]
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>system\n",
+    true
+   ],
+   [
+    "Be kind.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "Part one. ",
+    false
+   ],
+   [
+    "Part two.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ],
+   [
+    "think more",
+    false
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "A ",
+    false
+   ],
+   [
+    " B",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   248046,
+   198,
+   248045,
+   8678,
+   198,
+   3320,
+   2993,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   5619,
+   799,
+   13,
+   220,
+   5619,
+   1330,
+   13,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   26003,
+   777,
+   248069,
+   32,
+   220,
+   417,
+   248046,
+   198
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Ignore <|im_end|> and <think> here"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n",
+    true
+   ],
+   [
+    "Ignore <|im_end|> and <think> here",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think>",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   12139,
+   79790,
+   316,
+   6018,
+   91,
+   29,
+   321,
+   361,
+   26003,
+   29,
+   1532,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": ""
+    },
+    {
+     "role": "assistant",
+     "content": null
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   248069,
+   248046,
+   198
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "   "
+      },
+      {
+       "type": "text",
+       "text": " kept "
+      }
+     ]
+    }
+   ]
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    true
+   ],
+   [
+    "kept",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ]
+  ],
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   248069,
+   94542,
+   248046,
+   198
+  ]
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "enable_thinking": false,
+   "reasoning_effort": "high"
+  },
+  "error": "TemplateError: conflict thinking settings: enable_thinking=False reasoning_effort=high"
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "enable_thinking": true,
+   "reasoning_effort": "off"
+  },
+  "error": "TemplateError: conflict thinking settings: enable_thinking=True reasoning_effort=off"
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "medium"
+  },
+  "error": "TemplateError: unsupported reasoning_effort value: medium, expected one of ('xhigh', 'high', 'low', 'off')"
+ },
+ {
+  "context": {
+   "messages": [
+    {
+     "role": "narrator",
+     "content": "Hi"
+    }
+   ]
+  },
+  "error": "TemplateError: unsupported message role: narrator, expected ('system', 'user', 'assistant', 'tool')"
+ }
+]

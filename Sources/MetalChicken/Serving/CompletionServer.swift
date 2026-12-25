@@ -13,6 +13,15 @@ import Network
 ///   `ignore_eos`. `n` or `best_of` above 1, `logprobs`, `echo` and
 ///   `suffix` are refused rather than ignored. Text prompts get the
 ///   model's BOS token, as `chicken generate`.
+/// - `POST /v1/chat/completions` (with a chat template: see
+///   `ChatTemplate`): `messages` (text content: a string or text parts;
+///   tools, tool calls and tool messages are refused for now),
+///   `max_completion_tokens` or `max_tokens` (default: the rest of the
+///   context), the sampling fields and `stop` as above (stop strings apply
+///   to the content), `reasoning_effort`, `enable_thinking` and
+///   `chat_template_kwargs` (passed to the template). Reasoning (from
+///   `<think>` to `</think>`, or from a prompt ending in `<think>`) comes
+///   back as `reasoning_content`, streamed as its own deltas.
 /// - `GET /v1/models` lists the one model.
 ///
 /// One request per connection (`Connection: close`). A client that
@@ -39,6 +48,9 @@ public final class CompletionServer: @unchecked Sendable {
     public let config: Config
     public let scheduler: Scheduler
     public let tokenizer: any Tokenizer
+    /// nil: /v1/chat/completions answers 404.
+    public let chatTemplate: ChatTemplate?
+    let reasoning: ReasoningMarkers?
     /// The port listened on, once `start()` returns.
     public private(set) var port: UInt16 = 0
     /// One line per finished request, and server errors.
@@ -56,9 +68,11 @@ public final class CompletionServer: @unchecked Sendable {
         return router.finished
     }
 
-    public init(model: Model, tokenizer: any Tokenizer, config: Config) throws {
+    public init(model: Model, tokenizer: any Tokenizer, chatTemplate: ChatTemplate? = nil, config: Config) throws {
         self.config = config
         self.tokenizer = tokenizer
+        self.chatTemplate = chatTemplate
+        reasoning = ReasoningMarkers(tokenizer: tokenizer)
         let router = Router()
         self.router = router
         scheduler = try Scheduler(model: model, config: config.scheduler, onEvent: router.deliver)
@@ -144,6 +158,9 @@ public final class CompletionServer: @unchecked Sendable {
         var ignoreEOS: Bool
         var sampling: SamplingParams?
         var stops: [String]
+        /// Chat: generation starts inside reasoning (the prompt ends in <think>).
+        var chat = false
+        var startsInReasoning = false
     }
 
     public static let maxStopStrings = 16
@@ -169,10 +186,21 @@ public final class CompletionServer: @unchecked Sendable {
             return .failure(.badRequest("prompt must be a string or an array of token ids"))
         }
         guard !prompt.isEmpty else { return .failure(.badRequest("prompt is empty")) }
-        var maxTokens = 16
-        if !absent("max_tokens") {
-            guard let n = o["max_tokens"] as? Int, n >= 1 else {
-                return .failure(.badRequest("max_tokens must be a positive integer"))
+        if !absent("echo"), (o["echo"] as? Bool) != false { return .failure(.badRequest("echo is not supported")) }
+        for k in ["logprobs", "suffix"] where !absent(k) {
+            return .failure(.badRequest("\(k) is not supported"))
+        }
+        return parseOptions(o, prompt: prompt, maxTokensKeys: ["max_tokens"], defaultMaxTokens: 16)
+    }
+
+    /// Parses the fields completions and chat share.
+    func parseOptions(_ o: [String: Any], prompt: [Int], maxTokensKeys: [String],
+                      defaultMaxTokens: Int) -> Swift.Result<CompletionRequest, ServerError> {
+        func absent(_ k: String) -> Bool { o[k] == nil || o[k] is NSNull }
+        var maxTokens = defaultMaxTokens
+        if let key = maxTokensKeys.first(where: { !absent($0) }) {
+            guard let n = o[key] as? Int, n >= 1 else {
+                return .failure(.badRequest("\(key) must be a positive integer"))
             }
             maxTokens = n
         }
@@ -212,10 +240,6 @@ public final class CompletionServer: @unchecked Sendable {
         for k in ["n", "best_of"] where !absent(k) {
             guard (o[k] as? Int) == 1 else { return .failure(.badRequest("\(k) must be 1")) }
         }
-        if !absent("echo"), (o["echo"] as? Bool) != false { return .failure(.badRequest("echo is not supported")) }
-        for k in ["logprobs", "suffix"] where !absent(k) {
-            return .failure(.badRequest("\(k) is not supported"))
-        }
         let sampling = temperature == 0 ? nil
             : SamplingParams(temperature: Float(temperature), topK: topK, topP: Float(topP), seed: seed)
         return .success(CompletionRequest(prompt: prompt, maxTokens: maxTokens, stream: (o["stream"] as? Bool) ?? false,
@@ -223,12 +247,95 @@ public final class CompletionServer: @unchecked Sendable {
                                           stops: stops))
     }
 
+    /// Validates a /v1/chat/completions body and renders its prompt.
+    func parseChat(_ body: Data) -> Swift.Result<CompletionRequest, ServerError> {
+        guard let template = chatTemplate else { return .failure(.badRequest("this model has no chat template")) }
+        guard let any = try? JSONSerialization.jsonObject(with: body), let o = any as? [String: Any],
+              let ordered = (try? JinjaObject.parse(body)) as? JinjaObject else {
+            return .failure(.badRequest("body must be a JSON object"))
+        }
+        func absent(_ k: String) -> Bool { o[k] == nil || o[k] is NSNull }
+        guard let messages = ordered["messages"] as? [Any], !messages.isEmpty else {
+            return .failure(.badRequest("messages must be a non-empty array"))
+        }
+        for (i, m) in messages.enumerated() {
+            guard let m = m as? JinjaObject, let role = m["role"] as? String else {
+                return .failure(.badRequest("messages[\(i)] must be an object with a role"))
+            }
+            if role == "tool" || role == "function" || (m["tool_calls"].map { !($0 is NSNull) } ?? false)
+                || (m["function_call"].map { !($0 is NSNull) } ?? false) {
+                return .failure(.badRequest("tool messages and tool calls are not supported yet"))
+            }
+            let content = m["content"]
+            if let parts = content as? [Any] {
+                for p in parts {
+                    guard let p = p as? JinjaObject, p["type"] as? String == "text", p["text"] is String else {
+                        return .failure(.badRequest("messages[\(i)]: only text content parts are supported"))
+                    }
+                }
+            } else if !(content == nil || content is NSNull || content is String) {
+                return .failure(.badRequest("messages[\(i)].content must be a string or an array of text parts"))
+            }
+        }
+        for k in ["tools", "functions"] where !absent(k) {
+            guard let list = o[k] as? [Any], list.isEmpty else {
+                return .failure(.badRequest("\(k) are not supported yet"))
+            }
+        }
+        if let choice = o["tool_choice"] as? String, choice != "none", choice != "auto" {
+            return .failure(.badRequest("tool_choice is not supported yet"))
+        }
+        for k in ["logprobs", "top_logprobs"] where !absent(k) && (o[k] as? Bool) != false {
+            return .failure(.badRequest("\(k) is not supported"))
+        }
+        if let format = o["response_format"] as? [String: Any], (format["type"] as? String) != "text" {
+            return .failure(.badRequest("response_format is not supported"))
+        }
+        var options: [String: Any] = [:]
+        if !absent("chat_template_kwargs") {
+            guard let kwargs = ordered["chat_template_kwargs"] as? JinjaObject else {
+                return .failure(.badRequest("chat_template_kwargs must be an object"))
+            }
+            for (k, v) in kwargs.pairs { options[k] = v }
+        }
+        if !absent("reasoning_effort") {
+            guard let e = o["reasoning_effort"] as? String else {
+                return .failure(.badRequest("reasoning_effort must be a string"))
+            }
+            options["reasoning_effort"] = e
+        }
+        if !absent("enable_thinking") {
+            guard let b = o["enable_thinking"] as? Bool else { return .failure(.badRequest("enable_thinking must be a boolean")) }
+            options["enable_thinking"] = b
+        }
+        let prompt: [Int]
+        do {
+            prompt = try template.encode(messages: messages, tokenizer: tokenizer, options: options)
+        } catch let e as JinjaError {
+            return .failure(.badRequest("chat template: \(e)"))
+        } catch {
+            return .failure(.badRequest("could not tokenize the chat: \(error)"))
+        }
+        guard !prompt.isEmpty else { return .failure(.badRequest("the chat template rendered nothing")) }
+        let room = config.scheduler.maxContext - prompt.count + 1
+        guard room >= 1 else {
+            return .failure(.badRequest("the prompt (\(prompt.count) tokens) fills the context (\(config.scheduler.maxContext))"))
+        }
+        return parseOptions(o, prompt: prompt, maxTokensKeys: ["max_completion_tokens", "max_tokens"],
+                            defaultMaxTokens: room).map { r in
+            var r = r
+            r.chat = true
+            r.startsInReasoning = reasoning.map { prompt.last == $0.open } ?? false
+            return r
+        }
+    }
+
     /// Submits a completion and registers its handler before any event for
     /// it can arrive.
     func submit(_ r: CompletionRequest, handler: (String) -> Completion) throws -> Completion {
         router.lock.lock()
         defer { router.lock.unlock() }
-        let c = handler("cmpl-\(nextCompletion)")
+        let c = handler((r.chat ? "chatcmpl-" : "cmpl-") + "\(nextCompletion)")
         nextCompletion += 1
         let id = try scheduler.submit(prompt: r.prompt, maxNewTokens: r.maxTokens, sampling: r.sampling,
                                       stopAtEOS: !r.ignoreEOS)
@@ -309,6 +416,9 @@ final class Completion: @unchecked Sendable {
     let stream: Bool
     let tokenizer: any Tokenizer
     let modelName: String
+    /// Chat responses (chat.completion objects); `reasoning` splits the text.
+    let chat: Bool
+    let reasoning: ReasoningMarkers?
     let promptTokens: Int
     let seed: UInt64?
     let created = Int(Date().timeIntervalSince1970)
@@ -321,13 +431,25 @@ final class Completion: @unchecked Sendable {
     private let start = Date()
     private var firstToken: Date?
     private var tokens: [Int] = []
+    /// Generated tokens by part: reasoning, then content (stop strings and
+    /// `sentScalars` refer to content).
+    private var reasoningTokens: [Int] = []
+    private var contentTokens: [Int] = []
+    private var inReasoning: Bool
+    private var reasoningEnded = false
+    private var sentReasoning = 0
+    private var sentRole = false
     private var sentScalars = 0
     private var checkedFrom = 0      // no stop string starts before this scalar
     private(set) var done = false
 
     init(id: String, conn: NWConnection, queue: DispatchQueue, stream: Bool, tokenizer: any Tokenizer,
-         modelName: String, promptTokens: Int, seed: UInt64?, stops: [String], log: (@Sendable (String) -> Void)?) {
+         modelName: String, chat: Bool = false, reasoning: ReasoningMarkers? = nil, startsInReasoning: Bool = false,
+         promptTokens: Int, seed: UInt64?, stops: [String], log: (@Sendable (String) -> Void)?) {
         self.id = id
+        self.chat = chat
+        self.reasoning = chat ? reasoning : nil
+        inReasoning = chat && reasoning != nil && startsInReasoning
         self.conn = conn
         self.queue = queue
         self.stream = stream
@@ -345,6 +467,24 @@ final class Completion: @unchecked Sendable {
             guard !done else { return }
             if firstToken == nil { firstToken = Date() }
             tokens.append(t)
+            if let markers = reasoning {
+                if inReasoning {
+                    if t == markers.close {
+                        inReasoning = false
+                        reasoningEnded = true
+                        if stream { sendReasoning(final: true) }
+                    } else {
+                        reasoningTokens.append(t)
+                        if stream { sendReasoning(final: false) }
+                    }
+                    return
+                }
+                if t == markers.open && !reasoningEnded && contentTokens.isEmpty {
+                    inReasoning = true
+                    return
+                }
+            }
+            contentTokens.append(t)
             let text = visible()
             if let cut = stopMatch(text) {
                 done = true
@@ -387,9 +527,24 @@ final class Completion: @unchecked Sendable {
         }
     }
 
-    /// The generated text so far (special tokens skipped).
+    /// The generated text (content, for chat) so far, special tokens skipped.
     private func visible() -> [Unicode.Scalar] {
-        Array(tokenizer.decode(tokens, skipSpecialTokens: true).unicodeScalars)
+        Array(tokenizer.decode(contentTokens, skipSpecialTokens: true).unicodeScalars)
+    }
+
+    private func reasoningText() -> [Unicode.Scalar] {
+        Array(tokenizer.decode(reasoningTokens, skipSpecialTokens: true).unicodeScalars)
+    }
+
+    /// Streams new reasoning text (all of it if `final`, else not a
+    /// trailing partial character).
+    private func sendReasoning(final: Bool) {
+        let text = reasoningText()
+        var end = text.count
+        if !final { while end > sentReasoning && text[end - 1] == "\u{FFFD}" { end -= 1 } }
+        guard end > sentReasoning else { return }
+        send(chatChunk(["reasoning_content": Self.string(text[sentReasoning..<end])], finish: nil))
+        sentReasoning = end
     }
 
     /// Where the earliest stop string starts, if one is complete in `text`.
@@ -432,9 +587,27 @@ final class Completion: @unchecked Sendable {
              + String(format: "%.2f s, total %.2f s", ttft, secs) + (seed.map { ", seed \($0)" } ?? ""))
         if stream {
             let rest = text.count > sentScalars ? Self.string(text[(text.startIndex + sentScalars)...]) : ""
-            var d = HTTPResponse.event(chunk(rest, finish: why))
+            var d = Data()
+            if chat {
+                if inReasoning { sendReasoning(final: true) }
+                if !rest.isEmpty { d.append(HTTPResponse.event(chatChunk(["content": rest], finish: nil))) }
+                d.append(HTTPResponse.event(chatChunk([:], finish: why)))
+            } else {
+                d.append(HTTPResponse.event(chunk(rest, finish: why)))
+            }
             d.append(Data("data: [DONE]\n\n".utf8))
             close(with: d)
+        } else if chat {
+            var message: [String: Any] = ["role": "assistant", "content": Self.string(text)]
+            message["reasoning_content"] = reasoning == nil || (reasoningTokens.isEmpty && !reasoningEnded && !inReasoning)
+                ? NSNull() : Self.string(reasoningText()[...])
+            var body: [String: Any] = [
+                "id": id, "object": "chat.completion", "created": created, "model": modelName,
+                "choices": [["index": 0, "message": message, "logprobs": NSNull(), "finish_reason": why]],
+                "usage": ["prompt_tokens": promptTokens, "completion_tokens": tokens.count,
+                          "total_tokens": promptTokens + tokens.count]]
+            if let seed { body["seed"] = seed }
+            close(with: HTTPResponse.full(200, body: json(body)))
         } else {
             var body: [String: Any] = [
                 "id": id, "object": "text_completion", "created": created, "model": modelName,
@@ -453,9 +626,25 @@ final class Completion: @unchecked Sendable {
     }
 
     private func chunk(_ text: String, finish: String?) -> Data {
+        if chat { return chatChunk(["content": text], finish: finish) }
         var o: [String: Any] = [
             "id": id, "object": "text_completion", "created": created, "model": modelName,
             "choices": [["index": 0, "text": text, "logprobs": NSNull(), "finish_reason": finish.map { $0 as Any } ?? NSNull()]]]
+        if finish != nil, let seed { o["seed"] = seed }
+        return json(o)
+    }
+
+    /// A chat.completion.chunk; the first one also carries the role.
+    private func chatChunk(_ delta: [String: Any], finish: String?) -> Data {
+        var delta = delta
+        if !sentRole {
+            delta["role"] = "assistant"
+            sentRole = true
+        }
+        var o: [String: Any] = [
+            "id": id, "object": "chat.completion.chunk", "created": created, "model": modelName,
+            "choices": [["index": 0, "delta": delta, "logprobs": NSNull(),
+                         "finish_reason": finish.map { $0 as Any } ?? NSNull()]]]
         if finish != nil, let seed { o["seed"] = seed }
         return json(o)
     }
@@ -541,15 +730,18 @@ final class Connection: @unchecked Sendable {
         switch (r.method, r.path) {
         case ("GET", "/v1/models"):
             respond(HTTPResponse.full(200, body: server.modelsBody()))
-        case ("POST", "/v1/completions"):
-            switch server.parseCompletion(r.body) {
+        case ("POST", "/v1/chat/completions") where server.chatTemplate == nil:
+            respond(HTTPResponse.error(404, "this model has no chat template"))
+        case ("POST", "/v1/completions"), ("POST", "/v1/chat/completions"):
+            switch r.path == "/v1/completions" ? server.parseCompletion(r.body) : server.parseChat(r.body) {
             case .failure(let e):
                 respond(HTTPResponse.error(400, e.description))
             case .success(let req):
                 do {
                     let c = try server.submit(req) { id in
                         Completion(id: id, conn: conn, queue: queue, stream: req.stream, tokenizer: server.tokenizer,
-                                   modelName: server.config.modelName, promptTokens: req.prompt.count,
+                                   modelName: server.config.modelName, chat: req.chat, reasoning: server.reasoning,
+                                   startsInReasoning: req.startsInReasoning, promptTokens: req.prompt.count,
                                    seed: req.sampling?.seed, stops: req.stops, log: server.log)
                     }
                     let server = self.server
@@ -564,7 +756,7 @@ final class Connection: @unchecked Sendable {
                     respond(HTTPResponse.error(400, "\(error)"))
                 }
             }
-        case (_, "/v1/models"), (_, "/v1/completions"):
+        case (_, "/v1/models"), (_, "/v1/completions"), (_, "/v1/chat/completions"):
             respond(HTTPResponse.error(405, "method not allowed"))
         default:
             respond(HTTPResponse.error(404, "no such endpoint: \(r.path)"))

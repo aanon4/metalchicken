@@ -7,6 +7,8 @@ struct TokenizerCase: Decodable, Sendable, CustomTestStringConvertible {
     let ids: [Int]
     let decoded: String
     let decoded_skip_special: String
+    /// Special-token text encoded as ordinary text (tiktoken tokenizers).
+    var ids_ordinary: [Int]? = nil
     var testDescription: String { text.debugDescription.prefix(40).description }
 }
 

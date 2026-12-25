@@ -179,13 +179,19 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     public func isSpecial(_ id: Int) -> Bool { addedIDs[id]?.special ?? false }
 
     /// Encodes text. Added/special tokens that appear literally in the text are
-    /// emitted as their IDs. Does not prepend BOS; use `addBOS` for that.
-    public func encode(_ text: String, addBOS: Bool = false) throws -> [Int] {
+    /// emitted as their IDs unless `allowSpecial` is false. Does not prepend
+    /// BOS; use `addBOS` for that.
+    public func encode(_ text: String, addBOS: Bool = false, allowSpecial: Bool = true) throws -> [Int] {
         var out: [Int] = []
         if addBOS, let bos = bosTokenID { out.append(bos) }
-        try addedSplitter.split(text, ordinary: { part in
-            try regexPieces(preTokenizer, part) { try encodeWord($0, into: &out) }
-        }, special: { out.append($0) })
+        let ordinary = { (part: String) throws in
+            try regexPieces(self.preTokenizer, part) { try self.encodeWord($0, into: &out) }
+        }
+        if allowSpecial {
+            try addedSplitter.split(text, ordinary: ordinary, special: { out.append($0) })
+        } else {
+            try ordinary(text)
+        }
         return out
     }
 

@@ -139,16 +139,20 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
 
     public func isSpecial(_ id: Int) -> Bool { specialByID[id] != nil }
 
-    public func encode(_ text: String, addBOS: Bool = false) throws -> [Int] {
+    public func encode(_ text: String, addBOS: Bool = false, allowSpecial: Bool = true) throws -> [Int] {
         var out: [Int] = []
         if addBOS, let bos = bosTokenID { out.append(bos) }
         // As in Moonshot's encode: chunk at 400k code points, then split runs
         // of more than 25k consecutive whitespace / non-whitespace characters.
-        // Each chunk is encoded independently (special tokens included).
+        // Each chunk is encoded independently (special tokens included unless
+        // allowSpecial is false: then their text is ordinary).
         for chunk in splitLongRuns ? Self.chunks(text, maxChars: 400_000, maxRun: 25_000) : [text] {
-            splitter.split(chunk, ordinary: { part in
-                regexPieces(pattern, part) { encodePiece($0, into: &out) }
-            }, special: { out.append($0) })
+            let ordinary = { (part: String) in regexPieces(self.pattern, part) { self.encodePiece($0, into: &out) } }
+            if allowSpecial {
+                splitter.split(chunk, ordinary: ordinary, special: { out.append($0) })
+            } else {
+                ordinary(chunk)
+            }
         }
         return out
     }

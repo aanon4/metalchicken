@@ -1,0 +1,127 @@
+{#- Qwen4 chat format for MetalChicken, translated from encoding_qwen4.py
+    (Qwen/Qwen4-35B-A3B, revision c93e56b8: Qwen4ChatEncoder.encode; read,
+    never run). Text messages only for now: tools, tool calls, tool messages
+    and media raise. `| data` (a MetalChicken filter) marks what the encoder
+    tokenizes as data, with special tokens off; everything else is
+    scaffolding. Variables as its apply_chat_template: messages,
+    add_generation_prompt, enable_thinking, reasoning_effort (xhigh / high /
+    low / off), preserve_thinking. -#}
+{%- set efforts = ['xhigh', 'high', 'low', 'off'] -%}
+{%- set thinking = enable_thinking if enable_thinking is defined else none -%}
+{%- set requested = reasoning_effort if reasoning_effort is defined else none -%}
+{%- if thinking is not none and thinking is not boolean -%}
+    {{- raise_exception('unsupported enable_thinking value: ' ~ thinking ~ ', expected True, False, or None') -}}
+{%- endif -%}
+{%- if requested is not none and requested not in efforts -%}
+    {{- raise_exception('unsupported reasoning_effort value: ' ~ requested ~ ", expected one of ('xhigh', 'high', 'low', 'off')") -}}
+{%- endif -%}
+{%- if thinking is none -%}
+    {%- set effort = requested if requested is not none else 'high' -%}
+{%- elif thinking -%}
+    {%- if requested == 'off' -%}
+        {{- raise_exception('conflict thinking settings: enable_thinking=True reasoning_effort=off') -}}
+    {%- endif -%}
+    {%- set effort = requested if requested is not none else 'high' -%}
+{%- else -%}
+    {%- if requested is not none and requested != 'off' -%}
+        {{- raise_exception('conflict thinking settings: enable_thinking=False reasoning_effort=' ~ requested) -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set preserve = preserve_thinking if preserve_thinking is defined and preserve_thinking is not none else true -%}
+{%- if preserve is not boolean -%}
+    {{- raise_exception('unsupported preserve_thinking value: ' ~ preserve ~ ', expected True, False, or None') -}}
+{%- endif -%}
+{%- set state = namespace(last_user=-1) -%}
+{%- for m in messages -%}
+    {%- if m.role == 'user' -%}{%- set state.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{#- The reasoning effort instruction is the first system turn. -#}
+{{- '<|im_start|>system\n' -}}
+{{- ('Reasoning effort is set to ' ~ effort ~ '.') | data -}}
+{{- '<|im_end|>\n' -}}
+{%- for m in messages -%}
+    {%- set role = 'system' if m.role == 'developer' else m.role -%}
+    {%- if role not in ['system', 'user', 'assistant', 'tool'] -%}
+        {{- raise_exception('unsupported message role: ' ~ role ~ ", expected ('system', 'user', 'assistant', 'tool')") -}}
+    {%- endif -%}
+    {%- if role == 'tool' or m.tool_calls -%}
+        {{- raise_exception('tool messages and tool calls are not supported yet') -}}
+    {%- endif -%}
+    {#- Content as data parts: a string, or text parts of a list. -#}
+    {%- set parts = namespace(items=[]) -%}
+    {%- if m.content is string -%}
+        {%- set parts.items = [m.content] -%}
+    {%- elif m.content is iterable and m.content is not mapping -%}
+        {%- for p in m.content -%}
+            {%- if p is string -%}
+                {%- set parts.items = parts.items + [p] -%}
+            {%- elif p.type == 'text' -%}
+                {%- set parts.items = parts.items + [p.text if p.text is defined else ''] -%}
+            {%- else -%}
+                {{- raise_exception('unsupported content part type: ' ~ p.type) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif m.content is defined and m.content is not none -%}
+        {%- set parts.items = [m.content | tojson] -%}
+    {%- endif -%}
+    {%- set parts.items = parts.items | reject('equalto', '') | list -%}
+    {%- if role == 'assistant' -%}
+        {#- Outer whitespace of the content is trimmed: leading from the first
+            part on until a part keeps text, trailing likewise from the end. -#}
+        {%- set trim = namespace(done=false, out=[]) -%}
+        {%- for t in parts.items -%}
+            {%- set kept = t if trim.done else t.lstrip() -%}
+            {%- set trim.done = trim.done or kept != '' -%}
+            {%- set trim.out = trim.out + [kept] -%}
+        {%- endfor -%}
+        {%- set back = namespace(done=false, out=[]) -%}
+        {%- for t in trim.out | reverse -%}
+            {%- set kept = t if back.done else t.rstrip() -%}
+            {%- set back.done = back.done or kept != '' -%}
+            {%- set back.out = [kept] + back.out -%}
+        {%- endfor -%}
+        {#- Reasoning: reasoning_content (or reasoning), dropped before the
+            last user turn unless preserved. -#}
+        {%- if 'reasoning_content' in m -%}
+            {%- set reasoning = m.reasoning_content -%}
+        {%- elif 'reasoning' in m -%}
+            {%- set reasoning = m.reasoning -%}
+        {%- else -%}
+            {%- set reasoning = none -%}
+        {%- endif -%}
+        {%- if not preserve and loop.index0 < state.last_user -%}{%- set reasoning = [] -%}{%- endif -%}
+        {%- if reasoning is none -%}
+            {%- set reasoning_text = '' -%}
+        {%- elif reasoning is string -%}
+            {%- set reasoning_text = reasoning -%}
+        {%- elif reasoning is iterable and reasoning is not mapping -%}
+            {%- set joined = namespace(text='') -%}
+            {%- for p in reasoning -%}
+                {%- if p is string -%}
+                    {%- set joined.text = joined.text ~ p -%}
+                {%- elif p is mapping and (p.type is not defined or p.type is none or p.type == 'text') -%}
+                    {%- set joined.text = joined.text ~ (p.text if p.text is defined else '') -%}
+                {%- else -%}
+                    {%- set joined.text = joined.text ~ (p | tojson) -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set reasoning_text = joined.text -%}
+        {%- else -%}
+            {%- set reasoning_text = reasoning | tojson -%}
+        {%- endif -%}
+        {{- '<|im_start|>assistant\n<think>' -}}
+        {{- reasoning_text.strip() | data -}}
+        {{- '</think>' -}}
+        {%- for t in back.out -%}{{- t | data -}}{%- endfor -%}
+        {{- '<|im_end|>\n' -}}
+    {%- else -%}
+        {{- '<|im_start|>' ~ role ~ '\n' -}}
+        {%- for t in parts.items -%}{{- t | data -}}{%- endfor -%}
+        {{- '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}

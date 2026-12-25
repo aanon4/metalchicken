@@ -8,26 +8,52 @@ import Testing
 @Suite struct CompletionServerTests {
     /// One token per byte (the synthetic models have 256 ids and no
     /// tokenizer); larger ids decode as "<id>".
+    /// `specials` (text -> id) replace byte ids: matched in text when
+    /// special tokens are allowed, skipped by decode when asked.
     final class ByteTokenizer: Tokenizer {
+        let specials: [(String, Int)]
+        init(specials: [String: Int] = [:]) {
+            self.specials = specials.sorted { $0.key.utf8.count > $1.key.utf8.count }.map { ($0.key, $0.value) }
+        }
         var bosTokenID: Int? { nil }
         var eosTokenID: Int? { nil }
         var vocabSize: Int { 256 }
-        func encode(_ text: String, addBOS: Bool) throws -> [Int] { text.utf8.map(Int.init) }
+        func encode(_ text: String, addBOS: Bool, allowSpecial: Bool) throws -> [Int] {
+            var out: [Int] = []
+            var rest = Array(text.utf8)[...]
+            while let byte = rest.first {
+                if allowSpecial, let (t, id) = specials.first(where: { rest.starts(with: $0.0.utf8) }) {
+                    out.append(id)
+                    rest = rest.dropFirst(t.utf8.count)
+                } else {
+                    out.append(Int(byte))
+                    rest = rest.dropFirst()
+                }
+            }
+            return out
+        }
         func decode(_ ids: [Int], skipSpecialTokens: Bool) -> String {
             var bytes: [UInt8] = []
-            for id in ids { bytes += id < 256 ? [UInt8(id)] : Array("<\(id)>".utf8) }
+            for id in ids {
+                if let (t, _) = specials.first(where: { $0.1 == id }) {
+                    if !skipSpecialTokens { bytes += Array(t.utf8) }
+                } else {
+                    bytes += id < 256 ? [UInt8(id)] : Array("<\(id)>".utf8)
+                }
+            }
             return String(decoding: bytes, as: UTF8.self)
         }
-        func isSpecial(_ id: Int) -> Bool { false }
+        func isSpecial(_ id: Int) -> Bool { specials.contains { $0.1 == id } }
     }
 
     /// A server on a free local port, stepping on its own thread.
     final class Running: @unchecked Sendable {
         let server: CompletionServer
         let finished = DispatchSemaphore(value: 0)
-        init(_ model: MetalChicken.Model, context: Int, chunk: Int, sessions: Int) throws {
+        init(_ model: MetalChicken.Model, context: Int, chunk: Int, sessions: Int,
+             tokenizer: any Tokenizer = ByteTokenizer(), chatTemplate: ChatTemplate? = nil) throws {
             server = try CompletionServer(
-                model: model, tokenizer: ByteTokenizer(),
+                model: model, tokenizer: tokenizer, chatTemplate: chatTemplate,
                 config: .init(port: 0, modelName: "test-model",
                               scheduler: .init(maxContext: context, chunkTokens: chunk, stepTokens: chunk + 4,
                                                maxSessions: sessions)))
@@ -44,12 +70,12 @@ import Testing
         }
     }
 
-    static func post(_ base: String, _ body: [String: Any]) async throws -> (Int, Data) {
-        try await post(base, json: try JSONSerialization.data(withJSONObject: body))
+    static func post(_ base: String, _ body: [String: Any], path: String = "/v1/completions") async throws -> (Int, Data) {
+        try await post(base, json: try JSONSerialization.data(withJSONObject: body), path: path)
     }
 
-    static func post(_ base: String, json: Data) async throws -> (Int, Data) {
-        var r = URLRequest(url: URL(string: base + "/v1/completions")!)
+    static func post(_ base: String, json: Data, path: String = "/v1/completions") async throws -> (Int, Data) {
+        var r = URLRequest(url: URL(string: base + path)!)
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = json

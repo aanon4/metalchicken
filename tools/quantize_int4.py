@@ -54,7 +54,12 @@ TABLE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")
 VISION = re.compile(r"(^|\.)visual\.")
 MTP = re.compile(r"^mtp\.")
 EMBED = re.compile(r"(^|\.)embed_tokens\.weight$")
-COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer_config.json"]
+COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer_config.json", "chat_template.jinja"]
+# Chat templates we keep for models whose chat format is code, not a template
+# (Qwen4: encoding_qwen4.py, translated in tools/chat_templates/qwen4.jinja).
+# Written as chat_template.jinja when the source has no template of its own.
+CHAT_TEMPLATES = {"qwen4_moe": "qwen4.jinja", "qwen4_moe_text": "qwen4.jinja"}
+TEMPLATE_DIR = Path(__file__).resolve().parent / "chat_templates"
 INT8_ROWS_GROUP = {
     "format": "int-quantized",
     "input_activations": None,
@@ -263,7 +268,20 @@ def finish(src: Path, dst: Path):
     for f in COPY_FILES:
         if (src / f).exists():
             shutil.copy2(src / f, dst / f)
+    install_chat_template(src, dst, config)
     return total
+
+
+def install_chat_template(src: Path, dst: Path, config: dict):
+    """Writes our chat_template.jinja for a model type that has one, unless
+    the source has a template (chat_template.jinja or tokenizer_config's)."""
+    name = CHAT_TEMPLATES.get(config.get("model_type"))
+    if name is None or (src / "chat_template.jinja").exists():
+        return
+    tok = src / "tokenizer_config.json"
+    if tok.exists() and json.loads(tok.read_text()).get("chat_template"):
+        return
+    shutil.copy2(TEMPLATE_DIR / name, dst / "chat_template.jinja")
 
 
 def source_files(src: Path):

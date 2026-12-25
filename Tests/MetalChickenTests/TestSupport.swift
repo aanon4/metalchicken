@@ -16,14 +16,18 @@ enum TestPaths {
     }
     static var syntheticModel: URL { fixtures.appendingPathComponent("models/synthetic-mla") }
 
+    /// The repository (for files outside the test bundle, e.g. tools/).
+    static var root: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    }
+
     /// Downloaded models (git-ignored): $METALCHICKEN_MODELS or <repo>/Models.
     static var models: URL {
         if let env = ProcessInfo.processInfo.environment["METALCHICKEN_MODELS"] {
             return URL(fileURLWithPath: env)
         }
-        return URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Models")
+        return root.appendingPathComponent("Models")
     }
     static var tinyModel: URL { models.appendingPathComponent("tinydeepseekv3-3m/hf") }
     static var hasTinyModel: Bool {
