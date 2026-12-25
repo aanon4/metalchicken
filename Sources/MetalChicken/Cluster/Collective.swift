@@ -74,7 +74,13 @@ public final class InProcessGroup: @unchecked Sendable {
 
     func allReduceSum(rank: Int, _ slice: BufferSlice, count: Int) throws {
         let p = (slice.buffer.contents() + slice.offset).bindMemory(to: Float.self, capacity: count)
-        slots[rank] = Array(UnsafeBufferPointer(start: p, count: count))
+        let mine = Array(UnsafeBufferPointer(start: p, count: count))
+        // Ranks write their slots concurrently: under the lock (writing
+        // elements of one array from several threads is a data race, found
+        // by the thread sanitizer). The reads below follow the barrier.
+        condition.lock()
+        slots[rank] = mine
+        condition.unlock()
         try barrier(rank: rank)
         // Every rank sums in rank order: identical bits everywhere.
         var sum = slots[0]

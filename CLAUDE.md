@@ -510,6 +510,16 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   94.7%). 150 tokens, median of 4: prose 26.8 -> 29.2 tok/s, code 29.3 ->
   31.7, French 27.1 -> 28.0 (accepts fewer drafts there); 32k slower than
   64k on all three.
+- Sessions of one model are independent sequences and may run
+  concurrently from different threads (`ConcurrentSessionTests`: two
+  sessions generating at once, greedy and speculative with rollbacks, get
+  their single-session tokens). No batching: each step serves one
+  request, so concurrent streams share the weight reads' bandwidth, not
+  the reads. The whole suite runs clean under `swift test
+  --sanitize=thread`: encodeStep queues an empty block on the session's
+  serial sync queue before commit, so the sanitizer sees the order (the
+  real one goes through the GPU's shared event); that run found a real
+  race in `InProcessGroup` (ranks writing elements of one array).
 - Not yet: non-greedy sampling, batching across requests, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 

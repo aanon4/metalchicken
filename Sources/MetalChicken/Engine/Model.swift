@@ -569,7 +569,15 @@ public final class Session: @unchecked Sendable {
             }
             buffers.append(cmd)
         }
-        if chained { lastReady = waitFor }
+        if chained {
+            lastReady = waitFor
+            // The sync queue's actions read what this thread wrote (inputs,
+            // the run state) once the GPU signals; that order goes through
+            // the GPU, which the thread sanitizer cannot see. A block queued
+            // here first orders them on the serial queue as well, so its
+            // reports stay meaningful (ConcurrentSessionTests).
+            syncQueue.async {}
+        }
         // Pre-queue the whole chain; callers wait only for its end.
         for cmd in buffers { cmd.commit() }
         position += n
