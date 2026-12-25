@@ -165,8 +165,12 @@ import Testing
     }
 
     /// The 64 x 64 tile (linear_mm64) gives the same bits as the 32 x 32 one.
+    // Edge tiles, a k length that is not whole slices, whole tiles only
+    // (unchecked loop, direct stores), and both kinds in one dispatch.
     @Test(arguments: shapes + [Shape(dtype: .bf16, out: 130, inDim: 512, rows: 129),
-                               Shape(dtype: .f32, out: 64, inDim: 24, rows: 64)])
+                               Shape(dtype: .f32, out: 64, inDim: 24, rows: 64),
+                               Shape(dtype: .bf16, out: 128, inDim: 256, rows: 128),
+                               Shape(dtype: .bf16, out: 200, inDim: 272, rows: 136)])
     func largeTileIsBitIdentical(_ s: Shape) throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         ops.matmulMinRows = 1

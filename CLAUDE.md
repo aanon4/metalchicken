@@ -233,6 +233,23 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   TFLOPS and bf16 conversion costs ~2%, so staging into threadgroup
   memory (not overlapped) is the limit; MPS fp32 reaches 3.75. The same
   padding slowed the thin expert tiles (20.3 -> 22.4 ms per layer).
+  MPS measured (2026-12-24, 1024 rows; encoder calls intercepted to read
+  its launches): MPSMatrixMultiplication fp32 3.6-3.8 TFLOPS (64 x 64
+  tile, 256 threads, 2 x 4 KB threadgroup memory); MPSGraph (fp32 x,
+  bf16 weights cast to an fp32 temporary first) 3.9-4.2, its multiply
+  alone 4.1-4.5 with our tile, 128 threads and 16-wide k slices. Both
+  gave our exact bits in 28 of 30 shape / row cases (2048 x 4096 at
+  16-17 rows differed by ~2e-6: it switches algorithm), identical run
+  to run; fp16 inputs ~2e-4 off. So the gap was code, not configuration:
+  linear_mm64 rewritten (same bits, tested; all snapshots unchanged):
+  each thread stages one X word and one W word per slice (the old
+  per-thread word arrays with a runtime X / W branch: -8%), no register
+  prefetch of the next slice (now slower: 3.38 vs 3.18), whole tiles
+  (`inDim % 16`) run an unchecked loop and store results from the
+  accumulators (threadgroup memory 16 -> 11 KB). 2.91 -> 3.63 TFLOPS;
+  512-token prefill Qwen4 259 -> 295 tok/s, Moonlight 360 -> 377. No
+  help: 4-element vector loads (-8%), weights staged [k][out] (-1%),
+  unpadded lines (-2%), 32-wide k slices (-10%).
   Fused kernels (`Ops.fusedDecode`, default on; bit-identical to the
   dispatches they replace, tested): `add_rms_norm` (residual add + next
   norm), `linear_swiglu_fast` (decode gate + up + SwiGLU), `mla_prepare`

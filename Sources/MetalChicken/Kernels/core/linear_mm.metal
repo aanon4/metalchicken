@@ -78,8 +78,45 @@ kernel void linear_mm(device const float *x                   [[buffer(0)]],
 // 4 products instead of 2. The same k slices and order as linear_mm, so
 // every output is bit-identical to it (FastLinearTests); the host picks
 // the tile by shape (Ops.linear).
+// Shaped after measuring MPS (2026-12-24, M1 Pro, 1024 x 2048 x 8192 bf16:
+// 2.91 -> 3.6 TFLOPS, same bits): each thread stages one word of X and
+// one of W per slice, loaded just before it is stored (prefetching the
+// next slice into registers was slower here); whole tiles run without
+// bounds checks and store results straight from the accumulators, so
+// threadgroup memory holds only the staging (11 KB, was 16).
 constant uint kMM64 = 64;
 constant uint kMM64LD = kLMK + 4;   // staged line stride (floats)
+
+template <typename L, bool Whole>
+static inline void mm64_products(device const float *x, device const typename L::storage *w,
+                                 constant LinearParams &p, uint o0, uint r0, uint tid, uint sr, uint so,
+                                 threadgroup float *As, threadgroup float *Bs, thread simdgroup_float8x8 *acc)
+{
+    uint line = tid / 2, kw = 8 * (tid % 2);
+    bool okX = Whole || r0 + line < p.rows, okW = Whole || o0 + line < p.outDim;
+    device const float *xr = x + (okX ? r0 + line : 0) * p.inStride + kw;
+    uint wr = (okW ? o0 + line : 0) * p.wStride + kw;
+    threadgroup float *ad = As + line * kMM64LD + kw, *bd = Bs + line * kMM64LD + kw;
+    for (uint k0 = 0; k0 < p.inDim; k0 += kLMK) {
+        float vx[8], vw[8];
+        bool kin = Whole || k0 + kw < p.inDim;
+        if (okX && kin) { _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) vx[j] = xr[k0 + j]; }
+        else { _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) vx[j] = 0.0f; }
+        if (okW && kin) L::load8(w, wr + k0, vw);
+        else { _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) vw[j] = 0.0f; }
+        _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) { ad[j] = vx[j]; bd[j] = vw[j]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)") for (uint kk = 0; kk < kLMK; kk += 8) {
+            simdgroup_float8x8 a[4], b[4];
+            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], As, kMM64LD, ulong2(kk, sr + 8 * i));
+            _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) simdgroup_load(b[j], Bs, kMM64LD, ulong2(kk, so + 8 * j), true);
+            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i)
+                _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[4 * i + j], a[i], b[j], acc[4 * i + j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 
 // Threadgroups: (ceil(out / 64), ceil(rows / 64)) x 128.
 template <typename L>
@@ -89,66 +126,33 @@ kernel void linear_mm64(device const float *x                   [[buffer(0)]],
                         constant LinearParams &p                [[buffer(3)]],
                         uint2 tg   [[threadgroup_position_in_grid]],
                         uint tid   [[thread_index_in_threadgroup]],
-                        uint sg    [[simdgroup_index_in_threadgroup]])
+                        uint sg    [[simdgroup_index_in_threadgroup]],
+                        uint lane  [[thread_index_in_simdgroup]])
 {
-    // Staging (A then B, [line][k]) during the k loop; the results tile after it.
     // Staged lines are kMM64LD floats apart (padded: 16 would put a
-    // fragment's 8 rows on 2 banks; 2026-12-24, M1 Pro: ~5% faster).
-    threadgroup float shared[kMM64 * kMM64];
-    threadgroup float *As = shared, *Bs = shared + kMM64 * kMM64LD, *Cs = shared;
+    // fragment's 8 rows on 2 banks; ~5% faster). Then 64 floats per
+    // simdgroup for edge tiles' results.
+    threadgroup float As[kMM64 * kMM64LD], Bs[kMM64 * kMM64LD], edge[4 * 64];
     uint o0 = tg.x * kMM64, r0 = tg.y * kMM64;
     uint sr = (sg / 2) * 32, so = (sg % 2) * 32;
-    simdgroup_float8x8 acc[4][4];
-    _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
-
-    // Two 8-element words per thread per slice: word u = tid + 128 m of
-    // 256 (X lines 0..63 then W lines 0..63, 2 words each).
-    constexpr uint lineWords = kLMK / 8;
-    bool isX[2], lineOk[2];
-    device const float *xr[2];
-    uint wrow[2], kw[2];
-    threadgroup float *dst[2];
-    _Pragma("clang loop unroll(full)") for (uint m = 0; m < 2; ++m) {
-        uint u = tid + 128 * m;
-        isX[m] = u < kMM64 * lineWords;
-        uint v = isX[m] ? u : u - kMM64 * lineWords;
-        uint line = v / lineWords;
-        kw[m] = 8 * (v % lineWords);
-        lineOk[m] = isX[m] ? r0 + line < p.rows : o0 + line < p.outDim;
-        xr[m] = x + (isX[m] && lineOk[m] ? r0 + line : 0) * p.inStride;
-        wrow[m] = (!isX[m] && lineOk[m] ? o0 + line : 0) * p.wStride;
-        dst[m] = (isX[m] ? As : Bs) + line * kMM64LD + kw[m];
-    }
-    float v[2][8];
-    auto fetch = [&](uint k0) {
-        _Pragma("clang loop unroll(full)") for (uint m = 0; m < 2; ++m) {
-            uint k = k0 + kw[m];
-            if (!lineOk[m] || k >= p.inDim) { for (uint j = 0; j < 8; ++j) v[m][j] = 0.0f; }
-            else if (isX[m]) { for (uint j = 0; j < 8; ++j) v[m][j] = xr[m][k + j]; }
-            else L::load8(w, wrow[m] + k, v[m]);
-        }
-    };
-    fetch(0);
-    for (uint k0 = 0; k0 < p.inDim; k0 += kLMK) {
-        _Pragma("clang loop unroll(full)") for (uint m = 0; m < 2; ++m) for (uint j = 0; j < 8; ++j) dst[m][j] = v[m][j];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + kLMK < p.inDim) fetch(k0 + kLMK);
-        _Pragma("clang loop unroll(full)") for (uint kk = 0; kk < kLMK; kk += 8) {
-            simdgroup_float8x8 a[4], b[4];
-            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], As, kMM64LD, ulong2(kk, sr + 8 * i));
-            _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) simdgroup_load(b[j], Bs, kMM64LD, ulong2(kk, so + 8 * j), true);
-            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i)
-                _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    simdgroup_float8x8 acc[16];
+    _Pragma("clang loop unroll(full)") for (uint i = 0; i < 16; ++i) acc[i] = simdgroup_float8x8(0.0f);
+    bool whole = r0 + kMM64 <= p.rows && o0 + kMM64 <= p.outDim && p.inDim % kLMK == 0;
+    if (whole) mm64_products<L, true>(x, w, p, o0, r0, tid, sr, so, As, Bs, acc);
+    else mm64_products<L, false>(x, w, p, o0, r0, tid, sr, so, As, Bs, acc);
+    threadgroup float *mine = edge + 64 * sg;
     _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i)
-        _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) simdgroup_store(acc[i][j], Cs, kMM64, ulong2(so + 8 * j, sr + 8 * i));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < kMM64 * kMM64; e += 128) {
-        uint r = e / kMM64, o = e % kMM64;
-        if (r0 + r < p.rows && o0 + o < p.outDim) y[(r0 + r) * p.outStride + o0 + o] = Cs[e];
-    }
+        _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) {
+            uint r = r0 + sr + 8 * i, o = o0 + so + 8 * j;
+            if (whole) { simdgroup_store(acc[4 * i + j], y + r * p.outStride + o, p.outStride); continue; }
+            simdgroup_store(acc[4 * i + j], mine, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = lane; e < 64; e += 32) {
+                uint rr = r + e / 8, oo = o + e % 8;
+                if (rr < p.rows && oo < p.outDim) y[rr * p.outStride + oo] = mine[e];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
 }
 
 // Batched form, one matrix product per batch b (grid z), general strides:
@@ -232,6 +236,6 @@ template [[host_name("linear_mm_f32")]] kernel void linear_mm<Load8F32>(
 template [[host_name("linear_mm_bf16")]] kernel void linear_mm<Load8BF16>(
     device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
 template [[host_name("linear_mm64_f32")]] kernel void linear_mm64<Load8F32>(
-    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
+    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint, uint);
 template [[host_name("linear_mm64_bf16")]] kernel void linear_mm64<Load8BF16>(
-    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
+    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint, uint);
