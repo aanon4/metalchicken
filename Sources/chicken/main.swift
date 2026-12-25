@@ -14,7 +14,10 @@ func usage() -> Never {
       inspect <model-dir>        parse config.json and summarise the weights
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
       generate <model-dir> TEXT [-n N] [--no-lock] [--no-speculative] [--draft-vocab K]
-                                 greedy continuation of TEXT (default 64 tokens);
+               [--temperature T] [--top-k K] [--top-p P] [--seed S]
+                                 continuation of TEXT (default 64 tokens), greedy
+                                 unless T > 0 (then sampled, top-k / top-p off by
+                                 default, seed random unless given; not speculative);
                                  weights are locked in memory unless --no-lock;
                                  models with an MTP head draft with it (same
                                  tokens, fewer steps) unless --no-speculative,
@@ -23,7 +26,7 @@ func usage() -> Never {
       serve <model-dir> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
             [--name NAME] [--no-lock]
                                  HTTP completions server (OpenAI-style
-                                 POST /v1/completions, GET /v1/models; greedy)
+                                 POST /v1/completions, GET /v1/models)
                                  on 127.0.0.1:8080 by default; requests share
                                  batched steps; up to N tokens per request
                                  (default 4096), prompts in N-token chunks
@@ -190,6 +193,22 @@ do {
             maxTokens = n
             rest.removeSubrange(i...(i + 1))
         }
+        func value(_ name: String) -> String? {
+            guard let i = rest.firstIndex(of: name) else { return nil }
+            guard i + 1 < rest.count else { usage() }
+            defer { rest.removeSubrange(i...(i + 1)) }
+            return rest[i + 1]
+        }
+        let temperature = value("--temperature").map { Float($0) ?? -1 } ?? 0
+        let topK = value("--top-k").map { Int($0) ?? -1 } ?? 0
+        let topP = value("--top-p").map { Float($0) ?? -1 } ?? 1
+        let seedText = value("--seed")
+        guard temperature >= 0, topK >= 0, topP > 0, topP <= 1 else { usage() }
+        var sampling: SamplingParams? = nil
+        if temperature > 0 {
+            guard let seed = seedText.map({ UInt64($0) }) ?? SamplingParams.randomSeed() else { usage() }
+            sampling = SamplingParams(temperature: temperature, topK: topK, topP: topP, seed: seed)
+        }
         guard !rest.isEmpty else { usage() }
         let text = rest.joined(separator: " ")
         let ctx = try MetalContext()
@@ -197,7 +216,7 @@ do {
         if lockWeights { lockInMemory(model) }
         // Speculative decoding wins when over ~half the drafts are accepted
         // (measured 64-88% on Qwen4 across prose, code, translation, random hex).
-        let speculative = allowSpeculative && model.mtp != nil
+        let speculative = allowSpeculative && model.mtp != nil && sampling == nil
         let tok = try loadTokenizer(directory: dir)
         let prompt = try tok.encode(text, addBOS: true)
         let session = try model.makeSession(maxContext: prompt.count + maxTokens + 1)
@@ -220,10 +239,10 @@ do {
             _ = try session.generateSpeculative(prompt: prompt, maxNewTokens: maxTokens, draftVocabulary: draftVocab,
                                                 onToken: onToken)
         } else {
-            _ = try session.generateGreedy(prompt: prompt, maxNewTokens: maxTokens, onToken: onToken)
+            _ = try session.generate(prompt: prompt, maxNewTokens: maxTokens, sampling: sampling, onToken: onToken)
         }
         let secs = Date().timeIntervalSince(start)
-        var note = ""
+        var note = sampling.map { ", seed \($0.seed)" } ?? ""
         if speculative {
             let st = session.lastSpeculativeStats
             note = ", \(st.accepted) of \(st.cycles) drafts accepted"

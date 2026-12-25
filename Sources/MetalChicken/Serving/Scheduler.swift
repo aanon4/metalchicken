@@ -1,7 +1,7 @@
 import Foundation
 import Metal
 
-/// Serves greedy generation requests as they arrive, in shared batched
+/// Serves generation requests (greedy or sampled) as they arrive, in shared batched
 /// steps: each step it admits waiting requests while sessions are free,
 /// then runs one token of every decoding request and as many prompt chunks
 /// as fit in the step's rows.
@@ -12,8 +12,8 @@ import Metal
 /// - Prompts are cut into chunks at fixed boundaries (multiples of
 ///   `chunkTokens` from the prompt's start, whatever the load), and batched
 ///   steps give each sequence its solo bits, so a request's tokens are
-///   exactly `Session.generateGreedy`'s with `maxChunk: chunkTokens`, no
-///   matter what else runs.
+///   exactly `Session.generate`'s with `maxChunk: chunkTokens` (and the
+///   same sampling parameters and seed), no matter what else runs.
 /// - Decode rows go first, then prompt chunks in arrival order; a chunk
 ///   that does not fit waits for the next step. At most `stepTokens -
 ///   chunkTokens` requests run at once, so the oldest waiting chunk always
@@ -75,6 +75,7 @@ public final class Scheduler: @unchecked Sendable {
         let prompt: [Int]
         let maxNewTokens: Int
         let stops: Set<Int>
+        let sampling: SamplingParams?
         var session: Session? = nil
         var fed = 0                    // prompt tokens run
         var out: [Int] = []
@@ -102,8 +103,9 @@ public final class Scheduler: @unchecked Sendable {
     }
 
     /// Queues a request; returns its id. Throws if it cannot fit in a
-    /// session (prompt + maxNewTokens - 1 > maxContext).
-    public func submit(prompt: [Int], maxNewTokens: Int, stopAtEOS: Bool = true,
+    /// session (prompt + maxNewTokens - 1 > maxContext). `sampling` nil:
+    /// greedy.
+    public func submit(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
                        stopTokens: Set<Int> = []) throws -> Int {
         precondition(!prompt.isEmpty, "empty prompt")
         precondition(maxNewTokens >= 1, "maxNewTokens must be at least 1")
@@ -113,7 +115,7 @@ public final class Scheduler: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let id = nextID
         nextID += 1
-        waiting.append(Request(id: id, prompt: prompt, maxNewTokens: maxNewTokens, stops: stops))
+        waiting.append(Request(id: id, prompt: prompt, maxNewTokens: maxNewTokens, stops: stops, sampling: sampling))
         return id
     }
 
@@ -175,7 +177,8 @@ public final class Scheduler: @unchecked Sendable {
             let last = r.fed + take[i] >= r.prompt.count
             s.writeInputs(slot: slot, row: row, tokens: tokens, startPosition: s.position)
             entries.append(s.stepEntry(row: row, tokens: tokens.count, headRows: last ? 1 : 0, logitRow: sampled.count,
-                                       sample: last ? .init(nextSlot: nextSlot, outIndex: r.out.count, nextRow: row) : nil))
+                                       sample: last ? .init(nextSlot: nextSlot, outIndex: r.out.count, nextRow: row,
+                                                                   sampling: r.sampling) : nil))
             if last { sampled.append(i) }
             if r.fed < r.prompt.count { fed[i] += take[i] }
             plan.append((r.id, tokens.count))

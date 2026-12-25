@@ -658,11 +658,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   framework, no dependencies): local HTTP on 127.0.0.1:8080, OpenAI-style
   `POST /v1/completions` (text or token-id prompt with BOS as generate,
   `max_tokens` default 16, `stream` as server-sent events ending `data:
-  [DONE]`, `ignore_eos`) and `GET /v1/models`; one request per
-  connection; a client that disconnects cancels its request. Greedy only:
-  non-zero temperature, n / best_of > 1, stop strings, logprobs, echo and
-  suffix are refused (400), not ignored. No chat endpoint (needs chat
-  templates). Defaults: context 4096, 256-token chunks, sessions as fit.
+  [DONE]`, `temperature` default 1 as OpenAI (0: greedy), `top_p`,
+  `top_k`, `seed` (random if absent, reported in sampled responses),
+  `stop`, `ignore_eos`) and `GET /v1/models`; one request per
+  connection; a client that disconnects cancels its request. Stop strings
+  (up to 16) are matched on the decoded text (Unicode scalars), cut from
+  it, and cancel the scheduler's request; streams hold back an ending
+  that may start one. n / best_of > 1, logprobs, echo and suffix are
+  refused (400), not ignored. No chat endpoint (needs chat templates). Defaults: context 4096, 256-token chunks, sessions as fit.
   Streamed text holds back a trailing partial character (U+FFFD); the
   deltas join to the whole body's text (tested; mutations caught). Tests
   use a byte tokenizer on the fixture models. Qwen4, 8 requests at once
@@ -672,8 +675,30 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   matmulMinRows run per-row linears and per-token experts (solo bits),
   slower than the six run one after another (~0.5 s).
   Not yet: priorities, preemption, prefix caching.
-- Not yet: non-greedy sampling, speculative steps in a batch, steps queued
-  ahead in batched generation, int4 outside routed experts,
+- Sampling (2026-12-25, `Engine/Sampling.swift`, `core/sample.metal`
+  `sample_tokens`; decisions: on the GPU, draws keyed by seed and
+  position): `SamplingParams` (temperature > 0, topK, topP, seed; nil is
+  greedy, still `argmax_sample`, unchanged) on `Session.generate`,
+  `Scheduler.submit`, `chicken generate --temperature/--top-k/--top-p/
+  --seed` (sampling turns speculative decoding off) and the server. As
+  transformers' warpers: temperature, top-k, then top-p, ties at a
+  cut-off kept. Cut-offs are logit thresholds found 4 bits per pass (16
+  candidate thresholds bucketed per pass, 8 passes each; no sort); the
+  draw is Gumbel-max: argmax of (logit - max) / T - log(-log(u)), u from
+  SplitMix64 of (seed, position, token id), so a token depends only on
+  its row and parameters (not chunking, windows, batch mates or
+  threadgroup size: float sums over 1024 fixed lanes, a fixed shuffle
+  tree, then lane groups in order). One dispatch per step for every
+  sampled row (a table of row addresses, one threadgroup each). Tested
+  against a double-precision CPU reference that sorts (kept sets, same
+  draws except near-ties), token frequencies vs the filtered softmax,
+  thread counts, other rows, windows, scheduler vs solo; mutations
+  caught. Qwen4 vocabulary (248k), GPU time per step for 1-16 rows: T
+  only 0.2-0.3 ms, top-k 1.8, top-p 3.7, both 2.5 (one row per dispatch,
+  1 bit per pass: 4.4 ms a row, 33 ms for 8). Qwen4 generate, 120
+  tokens: sampled with top-p 19.0 tok/s, greedy (not speculative) 18.9.
+- Not yet: speculative steps in a batch (or sampled speculative
+  decoding), steps queued ahead in batched generation, int4 outside routed experts,
   `language_model.` name prefix (K2.6).
 
 ## Cluster-readiness rules (apply from day one)

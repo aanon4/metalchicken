@@ -287,14 +287,24 @@ extension Batch {
         return segs
     }
 
-    /// Greedy samples of each entry's last logits row.
+    /// Samples of each entry's last logits row: greedy (argmax), or with the
+    /// entry's sampling parameters for the token after its rows (all such
+    /// rows in one dispatch).
     func encodeSamples(_ enc: MTLComputeCommandEncoder, _ es: [Entry]) throws {
         let v = model.arch.vocabSize
+        var sampled: [SampleRow] = []
         for e in es {
             guard let s = e.sample else { continue }
-            try model.ops.argmaxSample(enc, logits: BufferSlice(logits, offset: (e.logitRow + e.headRows - 1) * v * 4),
-                                       vocab: v, nextID: idsSlot(s.nextSlot).advanced(byBytes: s.nextRow * 4),
-                                       generated: BufferSlice(e.session.generated), outIndex: s.outIndex)
+            let row = e.logitRow + e.headRows - 1
+            let next = idsSlot(s.nextSlot).advanced(byBytes: s.nextRow * 4)
+            if let params = s.sampling {
+                sampled.append(SampleRow(logitsRow: row, params: params, position: e.start + e.tokens, nextID: next,
+                                         generated: BufferSlice(e.session.generated), outIndex: s.outIndex))
+            } else {
+                try model.ops.argmaxSample(enc, logits: BufferSlice(logits, offset: row * v * 4), vocab: v, nextID: next,
+                                           generated: BufferSlice(e.session.generated), outIndex: s.outIndex)
+            }
         }
+        try model.ops.sample(enc, logits: BufferSlice(logits), vocab: v, rows: sampled)
     }
 }

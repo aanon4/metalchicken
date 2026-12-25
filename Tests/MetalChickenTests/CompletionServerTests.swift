@@ -45,10 +45,14 @@ import Testing
     }
 
     static func post(_ base: String, _ body: [String: Any]) async throws -> (Int, Data) {
+        try await post(base, json: try JSONSerialization.data(withJSONObject: body))
+    }
+
+    static func post(_ base: String, json: Data) async throws -> (Int, Data) {
         var r = URLRequest(url: URL(string: base + "/v1/completions")!)
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.httpBody = try JSONSerialization.data(withJSONObject: body)
+        r.httpBody = json
         let (data, response) = try await URLSession.shared.data(for: r)
         return ((response as! HTTPURLResponse).statusCode, data)
     }
@@ -87,7 +91,7 @@ import Testing
     }
 
     /// Concurrent requests, more than sessions, text and token-id prompts,
-    /// streamed and whole: each gets its solo tokens' text.
+    /// streamed and whole, greedy and sampled: each gets its solo tokens' text.
     @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func completionsMatchSolo(_ m: ReferenceHarnessTests.Model) async throws {
         let model = try SchedulerTests.model(m)
@@ -95,20 +99,35 @@ import Testing
         let running = try Running(model, context: SchedulerTests.context, chunk: SchedulerTests.chunk, sessions: 3)
         defer { running.stop() }
         let tok = ByteTokenizer()
-        struct Case { let prompt: Any; let ids: [Int]; let maxNew: Int; let stream: Bool }
+        struct Case { let prompt: Any; let ids: [Int]; let maxNew: Int; let stream: Bool; var sampling: SamplingParams? }
         let text = "Once upon a time, a chicken"
+        let greedy: SamplingParams? = nil
         let cases = [
-            Case(prompt: text, ids: try tok.encode(text, addBOS: true), maxNew: 7, stream: false),
-            Case(prompt: text, ids: try tok.encode(text, addBOS: true), maxNew: 7, stream: true),
-            Case(prompt: SchedulerTests.prompt(ids, 1, 45), ids: SchedulerTests.prompt(ids, 1, 45), maxNew: 9, stream: true),
-            Case(prompt: SchedulerTests.prompt(ids, 2, 12), ids: SchedulerTests.prompt(ids, 2, 12), maxNew: 5, stream: false),
-            Case(prompt: SchedulerTests.prompt(ids, 3, 3), ids: SchedulerTests.prompt(ids, 3, 3), maxNew: 8, stream: true),
+            Case(prompt: text, ids: try tok.encode(text, addBOS: true), maxNew: 7, stream: false, sampling: greedy),
+            Case(prompt: text, ids: try tok.encode(text, addBOS: true), maxNew: 7, stream: true, sampling: greedy),
+            Case(prompt: SchedulerTests.prompt(ids, 1, 45), ids: SchedulerTests.prompt(ids, 1, 45), maxNew: 9, stream: true,
+                 sampling: .init(temperature: 0.75, topP: 0.9, seed: 42)),
+            Case(prompt: SchedulerTests.prompt(ids, 2, 12), ids: SchedulerTests.prompt(ids, 2, 12), maxNew: 5, stream: false,
+                 sampling: .init(temperature: 1, topK: 5, seed: UInt64(bitPattern: -3))),
+            Case(prompt: SchedulerTests.prompt(ids, 3, 3), ids: SchedulerTests.prompt(ids, 3, 3), maxNew: 8, stream: true,
+                 sampling: greedy),
+            Case(prompt: text, ids: try tok.encode(text, addBOS: true), maxNew: 9, stream: false,
+                 sampling: .init(temperature: 1.25, topK: 9, topP: 0.5, seed: 7)),
         ]
         let base = running.base
         let results = try await withThrowingTaskGroup(of: (Int, Int, Data).self) { group in
             for (i, c) in cases.enumerated() {
-                let body: [String: Any] = ["prompt": c.prompt, "max_tokens": c.maxNew, "stream": c.stream]
-                group.addTask { let (s, d) = try await Self.post(base, body); return (i, s, d) }
+                var body: [String: Any] = ["prompt": c.prompt, "max_tokens": c.maxNew, "stream": c.stream]
+                if let p = c.sampling {
+                    body["temperature"] = Double(p.temperature)
+                    if p.topK > 0 { body["top_k"] = p.topK }
+                    if p.topP < 1 { body["top_p"] = Double(p.topP) }
+                    body["seed"] = Int64(bitPattern: p.seed)
+                } else {
+                    body["temperature"] = 0
+                }
+                let request = try JSONSerialization.data(withJSONObject: body)
+                group.addTask { let (s, d) = try await Self.post(base, json: request); return (i, s, d) }
             }
             var out: [Int: (Int, Data)] = [:]
             for try await (i, s, d) in group { out[i] = (s, d) }
@@ -116,7 +135,7 @@ import Testing
         }
         let stops = Set(model.arch.eosTokenIDs)
         for (i, c) in cases.enumerated() {
-            let solo = try SchedulerTests.solo(model, c.ids, c.maxNew)
+            let solo = try SchedulerTests.solo(model, c.ids, c.maxNew, sampling: c.sampling)
             let want = tok.decode(solo, skipSpecialTokens: true)
             let reason = stops.contains(solo.last!) ? "stop" : "length"
             let (status, data) = results[i]!
@@ -129,10 +148,12 @@ import Testing
                 #expect(chunks.map { Self.choice($0)["text"] as? String ?? "?" }.joined() == want, "case \(i)")
                 #expect(chunks.dropLast().allSatisfy { Self.choice($0)["finish_reason"] is NSNull }, "case \(i)")
                 #expect(Self.choice(chunks.last ?? [:])["finish_reason"] as? String == reason, "case \(i)")
+                #expect((chunks.last?["seed"] as? NSNumber)?.uint64Value == c.sampling?.seed, "case \(i)")
             } else {
                 let o = Self.object(data)
                 #expect(Self.choice(o)["text"] as? String == want, "case \(i)")
                 #expect(Self.choice(o)["finish_reason"] as? String == reason, "case \(i)")
+                #expect((o["seed"] as? NSNumber)?.uint64Value == c.sampling?.seed, "case \(i)")
                 let usage = o["usage"] as? [String: Int] ?? [:]
                 #expect(usage == ["prompt_tokens": c.ids.count, "completion_tokens": solo.count,
                                   "total_tokens": c.ids.count + solo.count], "case \(i)")
@@ -153,17 +174,27 @@ import Testing
             let message = (Self.object(data)["error"] as? [String: Any])?["message"] as? String ?? ""
             #expect(message.contains(fragment), "\(body): \(message)")
         }
-        try await refused(["prompt": "hi", "temperature": 0.7], "greedy")
-        try await refused(["prompt": "hi", "stop": ["\n"]], "stop")
+        try await refused(["prompt": "hi", "temperature": -1], "temperature")
+        try await refused(["prompt": "hi", "top_p": 0], "top_p")
+        try await refused(["prompt": "hi", "top_p": 1.5], "top_p")
+        try await refused(["prompt": "hi", "top_k": -2], "top_k")
+        try await refused(["prompt": "hi", "seed": "x"], "seed")
+        try await refused(["prompt": "hi", "stop": [1]], "stop")
+        try await refused(["prompt": "hi", "stop": [""]], "stop")
+        try await refused(["prompt": "hi", "stop": (0...16).map { "s\($0)" }], "stop")
         try await refused(["prompt": "hi", "n": 2], "n must be 1")
         try await refused(["prompt": "hi", "max_tokens": 0], "max_tokens")
         try await refused(["prompt": [1, 999]], "token ids")
         try await refused(["prompt": ""], "empty")
         try await refused(["prompt": String(repeating: "a", count: 30), "max_tokens": 4], "exceeds")
         try await refused(["max_tokens": 4], "prompt must be")
-        // Accepted defaults: temperature 0, empty stop list.
+        // Accepted: an empty stop list, top_k -1, no temperature (sampled at 1,
+        // with a random seed reported back).
         let (ok, _) = try await Self.post(base, ["prompt": "hi", "max_tokens": 2, "temperature": 0, "stop": []])
         #expect(ok == 200)
+        let (sampled, body) = try await Self.post(base, ["prompt": "hi", "max_tokens": 2, "top_k": -1])
+        #expect(sampled == 200)
+        #expect(Self.object(body)["seed"] is NSNumber)
 
         let (models, response) = try await URLSession.shared.data(from: URL(string: base + "/v1/models")!)
         #expect((response as! HTTPURLResponse).statusCode == 200)
@@ -172,6 +203,51 @@ import Testing
         #expect((missing as! HTTPURLResponse).statusCode == 404)
         let (_, method) = try await URLSession.shared.data(from: URL(string: base + "/v1/completions")!)
         #expect((method as! HTTPURLResponse).statusCode == 405)
+        #expect(running.server.scheduler.counts == (0, 0))
+    }
+
+    /// A stop string ends the text where it starts (cut from it, also
+    /// across tokens), the request ends at once, and streams never send a
+    /// stop string's start.
+    @Test(arguments: ReferenceHarnessTests.endToEndModels)
+    func stopStrings(_ m: ReferenceHarnessTests.Model) async throws {
+        let model = try SchedulerTests.model(m)
+        let running = try Running(model, context: SchedulerTests.context, chunk: SchedulerTests.chunk, sessions: 2)
+        defer { running.stop() }
+        let tok = ByteTokenizer()
+        let prompt = SchedulerTests.prompt(try ReferenceFixture(m.name).inputIDs, 4, 10)
+        let full = Array(tok.decode(try SchedulerTests.solo(model, prompt, 30, stopAtEOS: false),
+                                    skipSpecialTokens: true).unicodeScalars)
+        func text(_ s: ArraySlice<Unicode.Scalar>) -> String { String(String.UnicodeScalarView(s)) }
+        try #require(full.count >= 12)
+        // A stop of 3 characters from the middle, one that never occurs, one at the start.
+        let stop = text(full[6..<9])
+        let first = (0...(full.count - 3)).first { text(full[$0..<($0 + 3)]) == stop }!
+        let want = text(full[..<first])
+        for stream in [false, true] {
+            let (status, data) = try await Self.post(running.base, [
+                "prompt": prompt, "max_tokens": 30, "temperature": 0, "ignore_eos": true, "stream": stream,
+                "stop": ["never-generated-\u{1F414}", stop]])
+            #expect(status == 200)
+            if stream {
+                let events = String(decoding: data, as: UTF8.self).components(separatedBy: "\n\n").filter { !$0.isEmpty }
+                let chunks = events.dropLast().map { Self.object(Data($0.dropFirst("data: ".count).utf8)) }
+                #expect(chunks.map { Self.choice($0)["text"] as? String ?? "?" }.joined() == want, "stream")
+                #expect(Self.choice(chunks.last ?? [:])["finish_reason"] as? String == "stop")
+            } else {
+                let o = Self.object(data)
+                #expect(Self.choice(o)["text"] as? String == want)
+                #expect(Self.choice(o)["finish_reason"] as? String == "stop")
+                #expect(((o["usage"] as? [String: Int])?["completion_tokens"] ?? 99) < 30)
+            }
+        }
+        let (_, atStart) = try await Self.post(running.base, [
+            "prompt": prompt, "max_tokens": 30, "temperature": 0, "ignore_eos": true, "stop": text(full[0..<2])])
+        #expect(Self.choice(Self.object(atStart))["text"] as? String == "")
+        // The scheduler's requests end too (cancelled when the stop string appears).
+        let deadline = Date().addingTimeInterval(10)
+        while running.server.finishedCounts[.cancelled] != 3 && Date() < deadline { usleep(10_000) }
+        #expect(running.server.finishedCounts == [.cancelled: 3])
         #expect(running.server.scheduler.counts == (0, 0))
     }
 

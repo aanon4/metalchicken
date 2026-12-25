@@ -6,9 +6,12 @@ import Network
 ///
 /// - `POST /v1/completions` with `prompt` (text, or an array of token ids),
 ///   `max_tokens` (default 16), `stream` (server-sent events, ending with
-///   `data: [DONE]`) and `ignore_eos`. Greedy only: a non-zero
-///   `temperature`, `n` or `best_of` above 1, `stop`, `logprobs`, `echo`
-///   and `suffix` are refused rather than ignored. Text prompts get the
+///   `data: [DONE]`), `temperature` (default 1, as OpenAI; 0: greedy),
+///   `top_p`, `top_k` (0 or -1: off), `seed` (random if absent; sampled
+///   responses report it), `stop` (a string or up to 16, matched on the
+///   text and cut from it; streams hold back text that may start one) and
+///   `ignore_eos`. `n` or `best_of` above 1, `logprobs`, `echo` and
+///   `suffix` are refused rather than ignored. Text prompts get the
 ///   model's BOS token, as `chicken generate`.
 /// - `GET /v1/models` lists the one model.
 ///
@@ -139,7 +142,11 @@ public final class CompletionServer: @unchecked Sendable {
         var maxTokens: Int
         var stream: Bool
         var ignoreEOS: Bool
+        var sampling: SamplingParams?
+        var stops: [String]
     }
+
+    public static let maxStopStrings = 16
 
     /// Validates a /v1/completions body.
     func parseCompletion(_ body: Data) -> Swift.Result<CompletionRequest, ServerError> {
@@ -169,24 +176,51 @@ public final class CompletionServer: @unchecked Sendable {
             }
             maxTokens = n
         }
+        var temperature = 1.0, topP = 1.0, topK = 0
+        var seed = SamplingParams.randomSeed()
         if !absent("temperature") {
-            guard let t = o["temperature"] as? Double, t == 0 else {
-                return .failure(.badRequest("only greedy decoding is supported for now (temperature 0)"))
+            guard let t = o["temperature"] as? Double, t >= 0, t.isFinite else {
+                return .failure(.badRequest("temperature must be a number at least 0"))
+            }
+            temperature = t
+        }
+        if !absent("top_p") {
+            guard let p = o["top_p"] as? Double, p > 0, p <= 1 else {
+                return .failure(.badRequest("top_p must be in (0, 1]"))
+            }
+            topP = p
+        }
+        if !absent("top_k") {
+            guard let k = o["top_k"] as? Int, k >= -1 else {
+                return .failure(.badRequest("top_k must be a positive integer (0 or -1: off)"))
+            }
+            topK = max(0, k)
+        }
+        if !absent("seed") {
+            guard let n = o["seed"] as? Int else { return .failure(.badRequest("seed must be an integer")) }
+            seed = UInt64(bitPattern: Int64(n))
+        }
+        var stops: [String] = []
+        if !absent("stop") {
+            if let one = o["stop"] as? String { stops = [one] }
+            else if let many = o["stop"] as? [String] { stops = many }
+            else { return .failure(.badRequest("stop must be a string or an array of strings")) }
+            guard stops.count <= Self.maxStopStrings, stops.allSatisfy({ !$0.isEmpty }) else {
+                return .failure(.badRequest("stop takes up to \(Self.maxStopStrings) non-empty strings"))
             }
         }
         for k in ["n", "best_of"] where !absent(k) {
             guard (o[k] as? Int) == 1 else { return .failure(.badRequest("\(k) must be 1")) }
         }
-        if !absent("stop") {
-            let empty = (o["stop"] as? [Any])?.isEmpty ?? false
-            guard empty else { return .failure(.badRequest("stop strings are not supported yet")) }
-        }
         if !absent("echo"), (o["echo"] as? Bool) != false { return .failure(.badRequest("echo is not supported")) }
         for k in ["logprobs", "suffix"] where !absent(k) {
             return .failure(.badRequest("\(k) is not supported"))
         }
+        let sampling = temperature == 0 ? nil
+            : SamplingParams(temperature: Float(temperature), topK: topK, topP: Float(topP), seed: seed)
         return .success(CompletionRequest(prompt: prompt, maxTokens: maxTokens, stream: (o["stream"] as? Bool) ?? false,
-                                          ignoreEOS: (o["ignore_eos"] as? Bool) ?? false))
+                                          ignoreEOS: (o["ignore_eos"] as? Bool) ?? false, sampling: sampling,
+                                          stops: stops))
     }
 
     /// Submits a completion and registers its handler before any event for
@@ -196,7 +230,8 @@ public final class CompletionServer: @unchecked Sendable {
         defer { router.lock.unlock() }
         let c = handler("cmpl-\(nextCompletion)")
         nextCompletion += 1
-        let id = try scheduler.submit(prompt: r.prompt, maxNewTokens: r.maxTokens, stopAtEOS: !r.ignoreEOS)
+        let id = try scheduler.submit(prompt: r.prompt, maxNewTokens: r.maxTokens, sampling: r.sampling,
+                                      stopAtEOS: !r.ignoreEOS)
         c.requestID = id
         router.handlers[id] = c
         defer { wake() }
@@ -275,17 +310,23 @@ final class Completion: @unchecked Sendable {
     let tokenizer: any Tokenizer
     let modelName: String
     let promptTokens: Int
+    let seed: UInt64?
     let created = Int(Date().timeIntervalSince1970)
     let log: (@Sendable (String) -> Void)?
     var requestID: Int?
+    /// Ends the scheduler's request (a stop string was generated).
+    var cancelRequest: (() -> Void)?
+    private let stops: [[Unicode.Scalar]]
+    private let longestStop: Int
     private let start = Date()
     private var firstToken: Date?
     private var tokens: [Int] = []
     private var sentScalars = 0
+    private var checkedFrom = 0      // no stop string starts before this scalar
     private(set) var done = false
 
     init(id: String, conn: NWConnection, queue: DispatchQueue, stream: Bool, tokenizer: any Tokenizer,
-         modelName: String, promptTokens: Int, log: (@Sendable (String) -> Void)?) {
+         modelName: String, promptTokens: Int, seed: UInt64?, stops: [String], log: (@Sendable (String) -> Void)?) {
         self.id = id
         self.conn = conn
         self.queue = queue
@@ -293,6 +334,9 @@ final class Completion: @unchecked Sendable {
         self.tokenizer = tokenizer
         self.modelName = modelName
         self.promptTokens = promptTokens
+        self.seed = seed
+        self.stops = stops.map { Array($0.unicodeScalars) }
+        longestStop = self.stops.map(\.count).max() ?? 0
         self.log = log
     }
 
@@ -301,7 +345,19 @@ final class Completion: @unchecked Sendable {
             guard !done else { return }
             if firstToken == nil { firstToken = Date() }
             tokens.append(t)
-            if stream, let d = delta(final: false), !d.isEmpty { send(chunk(d, finish: nil)) }
+            let text = visible()
+            if let cut = stopMatch(text) {
+                done = true
+                cancelRequest?()
+                respond(text[..<cut], finish: "stop")
+                return
+            }
+            guard stream else { return }
+            let end = sendableEnd(text)
+            if end > sentScalars {
+                send(chunk(Self.string(text[sentScalars..<end]), finish: nil))
+                sentScalars = end
+            }
         }
     }
 
@@ -309,30 +365,12 @@ final class Completion: @unchecked Sendable {
         queue.async { [self] in
             guard !done else { return }
             done = true
-            let why: String
             switch reason {
-            case .stop: why = "stop"
-            case .length: why = "length"
+            case .stop: respond(visible()[...], finish: "stop")
+            case .length: respond(visible()[...], finish: "length")
             case .cancelled:
                 log?("\(id): cancelled after \(tokens.count) tokens")
                 conn.cancel()
-                return
-            }
-            let secs = Date().timeIntervalSince(start)
-            let ttft = firstToken.map { $0.timeIntervalSince(start) } ?? secs
-            log?("\(id): \(promptTokens) prompt + \(tokens.count) tokens, \(why), first token "
-                 + String(format: "%.2f s, total %.2f s", ttft, secs))
-            if stream {
-                var d = HTTPResponse.event(chunk(delta(final: true) ?? "", finish: why))
-                d.append(Data("data: [DONE]\n\n".utf8))
-                close(with: d)
-            } else {
-                let body = json(["id": id, "object": "text_completion", "created": created, "model": modelName,
-                                 "choices": [["index": 0, "text": tokenizer.decode(tokens, skipSpecialTokens: true),
-                                              "logprobs": NSNull(), "finish_reason": why]],
-                                 "usage": ["prompt_tokens": promptTokens, "completion_tokens": tokens.count,
-                                           "total_tokens": promptTokens + tokens.count]])
-                close(with: HTTPResponse.full(200, body: body))
             }
         }
     }
@@ -349,21 +387,77 @@ final class Completion: @unchecked Sendable {
         }
     }
 
-    /// New text since the last call: the generated tokens decoded, minus
-    /// what was sent. Held back while it ends in a partial character
-    /// (U+FFFD), unless final.
-    private func delta(final: Bool) -> String? {
-        let s = tokenizer.decode(tokens, skipSpecialTokens: true).unicodeScalars
-        guard s.count >= sentScalars else { return nil }
-        if !final && s.last == "\u{FFFD}" { return nil }
-        let d = String(String.UnicodeScalarView(s.dropFirst(sentScalars)))
-        sentScalars = s.count
-        return d
+    /// The generated text so far (special tokens skipped).
+    private func visible() -> [Unicode.Scalar] {
+        Array(tokenizer.decode(tokens, skipSpecialTokens: true).unicodeScalars)
+    }
+
+    /// Where the earliest stop string starts, if one is complete in `text`.
+    private func stopMatch(_ text: [Unicode.Scalar]) -> Int? {
+        guard longestStop > 0 else { return nil }
+        var best: Int? = nil
+        for stop in stops where stop.count <= text.count {
+            var i = max(0, checkedFrom)
+            while i + stop.count <= text.count, i < (best ?? Int.max) {
+                if text[i..<(i + stop.count)].elementsEqual(stop) { best = i; break }
+                i += 1
+            }
+        }
+        // Later text may still change a partial character at the end.
+        checkedFrom = max(0, text.count - longestStop - 4)
+        return best
+    }
+
+    /// How much of `text` can be sent: not a trailing partial character
+    /// (U+FFFD), nor an ending that may be the start of a stop string.
+    private func sendableEnd(_ text: [Unicode.Scalar]) -> Int {
+        var end = text.count
+        while end > sentScalars && text[end - 1] == "\u{FFFD}" { end -= 1 }
+        var hold = 0
+        for stop in stops {
+            for h in stride(from: min(stop.count - 1, end), to: hold, by: -1)
+            where text[(end - h)..<end].elementsEqual(stop[0..<h]) {
+                hold = h
+                break
+            }
+        }
+        return max(sentScalars, end - hold)
+    }
+
+    /// Sends the response's end: the rest of `text` (a stream) or all of it.
+    private func respond(_ text: ArraySlice<Unicode.Scalar>, finish why: String) {
+        let secs = Date().timeIntervalSince(start)
+        let ttft = firstToken.map { $0.timeIntervalSince(start) } ?? secs
+        log?("\(id): \(promptTokens) prompt + \(tokens.count) tokens, \(why), first token "
+             + String(format: "%.2f s, total %.2f s", ttft, secs) + (seed.map { ", seed \($0)" } ?? ""))
+        if stream {
+            let rest = text.count > sentScalars ? Self.string(text[(text.startIndex + sentScalars)...]) : ""
+            var d = HTTPResponse.event(chunk(rest, finish: why))
+            d.append(Data("data: [DONE]\n\n".utf8))
+            close(with: d)
+        } else {
+            var body: [String: Any] = [
+                "id": id, "object": "text_completion", "created": created, "model": modelName,
+                "choices": [["index": 0, "text": Self.string(text), "logprobs": NSNull(), "finish_reason": why]],
+                "usage": ["prompt_tokens": promptTokens, "completion_tokens": tokens.count,
+                          "total_tokens": promptTokens + tokens.count]]
+            if let seed { body["seed"] = seed }
+            close(with: HTTPResponse.full(200, body: json(body)))
+        }
+    }
+
+    private static func string(_ s: ArraySlice<Unicode.Scalar>) -> String {
+        var v = String.UnicodeScalarView()
+        v.append(contentsOf: s)
+        return String(v)
     }
 
     private func chunk(_ text: String, finish: String?) -> Data {
-        json(["id": id, "object": "text_completion", "created": created, "model": modelName,
-              "choices": [["index": 0, "text": text, "logprobs": NSNull(), "finish_reason": finish.map { $0 as Any } ?? NSNull()]]])
+        var o: [String: Any] = [
+            "id": id, "object": "text_completion", "created": created, "model": modelName,
+            "choices": [["index": 0, "text": text, "logprobs": NSNull(), "finish_reason": finish.map { $0 as Any } ?? NSNull()]]]
+        if finish != nil, let seed { o["seed"] = seed }
+        return json(o)
     }
 
     private func send(_ json: Data) {
@@ -455,7 +549,13 @@ final class Connection: @unchecked Sendable {
                 do {
                     let c = try server.submit(req) { id in
                         Completion(id: id, conn: conn, queue: queue, stream: req.stream, tokenizer: server.tokenizer,
-                                   modelName: server.config.modelName, promptTokens: req.prompt.count, log: server.log)
+                                   modelName: server.config.modelName, promptTokens: req.prompt.count,
+                                   seed: req.sampling?.seed, stops: req.stops, log: server.log)
+                    }
+                    let server = self.server
+                    c.cancelRequest = { [id = c.requestID!] in
+                        server.scheduler.cancel(id)
+                        server.wake()
                     }
                     completion = c
                     if req.stream { conn.send(content: HTTPResponse.eventStreamHead(), completion: .contentProcessed { _ in }) }

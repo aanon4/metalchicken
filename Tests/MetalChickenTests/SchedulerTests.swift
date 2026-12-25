@@ -15,11 +15,19 @@ import Testing
         (0..<length).map { ids[($0 * 7 + 3 * i) % ids.count] }
     }
 
-    /// Solo greedy generation on a fresh session cutting prompts at `chunk`.
-    static func solo(_ model: MetalChicken.Model, _ prompt: [Int], _ maxNew: Int, stopAtEOS: Bool = true,
-                     stopTokens: Set<Int> = []) throws -> [Int] {
+    /// Solo generation on a fresh session cutting prompts at `chunk`.
+    static func solo(_ model: MetalChicken.Model, _ prompt: [Int], _ maxNew: Int, sampling: SamplingParams? = nil,
+                     stopAtEOS: Bool = true, stopTokens: Set<Int> = []) throws -> [Int] {
         let s = try model.makeSession(maxContext: context, maxChunk: chunk)
-        return try s.generateGreedy(prompt: prompt, maxNewTokens: maxNew, stopAtEOS: stopAtEOS, stopTokens: stopTokens)
+        return try s.generate(prompt: prompt, maxNewTokens: maxNew, sampling: sampling, stopAtEOS: stopAtEOS,
+                              stopTokens: stopTokens)
+    }
+
+    /// Sampling settings for request i when sampling (odd requests stay greedy).
+    static func sampling(_ i: Int, _ sampled: Bool) -> SamplingParams? {
+        guard sampled, i % 2 == 0 else { return nil }
+        return [SamplingParams(temperature: 1, seed: 7), .init(temperature: 0.8, topK: 20, seed: 8),
+                .init(temperature: 1.2, topP: 0.9, seed: 9)][i / 2 % 3]
     }
 
     final class Log: @unchecked Sendable {
@@ -36,11 +44,11 @@ import Testing
     }
 
     /// Requests arriving over time, more than there are sessions, prompts
-    /// longer than a chunk: each gets its solo tokens; steps stay within
-    /// their rows, prompt chunks start at multiples of the chunk size, and
-    /// no more requests run than sessions.
-    @Test(arguments: ReferenceHarnessTests.endToEndModels)
-    func arrivalsMatchSolo(_ m: ReferenceHarnessTests.Model) throws {
+    /// longer than a chunk, greedy or sampled: each gets its solo tokens;
+    /// steps stay within their rows, prompt chunks start at multiples of the
+    /// chunk size, and no more requests run than sessions.
+    @Test(arguments: ReferenceHarnessTests.endToEndModels, [false, true])
+    func arrivalsMatchSolo(_ m: ReferenceHarnessTests.Model, sampled: Bool) throws {
         let model = try Self.model(m)
         let ids = try ReferenceFixture(m.name).inputIDs
         let lengths = [45, 7, 30, 12, 21, 3], maxNew = [6, 9, 4, 8, 5, 7]
@@ -56,7 +64,8 @@ import Testing
         var step = 0
         repeat {
             for i in prompts.indices where arrivals[i] == step {
-                requestOf[try sched.submit(prompt: prompts[i], maxNewTokens: maxNew[i])] = i
+                requestOf[try sched.submit(prompt: prompts[i], maxNewTokens: maxNew[i],
+                                           sampling: Self.sampling(i, sampled))] = i
             }
             let worked = try sched.step()
             if worked {
@@ -72,7 +81,7 @@ import Testing
             step += 1
         } while sched.counts != (0, 0) || step <= arrivals.max()!
         for (id, i) in requestOf {
-            let alone = try Self.solo(model, prompts[i], maxNew[i])
+            let alone = try Self.solo(model, prompts[i], maxNew[i], sampling: Self.sampling(i, sampled))
             #expect(log.tokens[id] == alone, "\(m.name) request \(i)")
             let stopped = alone.count < maxNew[i] || Set(model.arch.eosTokenIDs).contains(alone.last!)
             #expect(log.finished[id] == (stopped ? .stop : .length), "\(m.name) request \(i)")

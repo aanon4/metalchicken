@@ -403,12 +403,14 @@ public final class Session: @unchecked Sendable {
         var startsLayer = false
     }
 
-    /// Greedy sampling of the last logits row into the next step's slot.
+    /// Sampling of the last logits row into the next step's slot.
     struct SampleTarget {
         let nextSlot: Int
         let outIndex: Int
         /// Row of the next step's slot that receives the token.
         var nextRow = 0
+        /// nil: greedy (argmax).
+        var sampling: SamplingParams? = nil
     }
 
     /// This session's part of a step: `tokens` rows from `row` of the step,
@@ -483,6 +485,16 @@ extension Session {
     public func generateGreedy(prompt: [Int], maxNewTokens: Int, stopAtEOS: Bool = true,
                                stopTokens: Set<Int> = [], window: Int = 2,
                                onToken: ((Int) -> Void)? = nil) throws -> [Int] {
+        try generate(prompt: prompt, maxNewTokens: maxNewTokens, sampling: nil, stopAtEOS: stopAtEOS,
+                     stopTokens: stopTokens, window: window, onToken: onToken)
+    }
+
+    /// As `generateGreedy`, sampling each token with `sampling` (nil: greedy)
+    /// on the GPU; the tokens depend only on the prompt, the parameters and
+    /// the seed (see `SamplingParams`).
+    public func generate(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams?, stopAtEOS: Bool = true,
+                         stopTokens: Set<Int> = [], window: Int = 2,
+                         onToken: ((Int) -> Void)? = nil) throws -> [Int] {
         precondition(window >= 1 && window <= maxWindow, "window must be in 1...\(maxWindow)")
         guard maxNewTokens > 0 else { return [] }
         precondition(!prompt.isEmpty, "empty prompt")
@@ -513,7 +525,7 @@ extension Session {
                 let isLast = start + n == prompt.count
                 writeInputs(slot: 0, tokens: Array(prompt[start..<(start + n)]), startPosition: position)
                 let step = try encodeStep(tokens: n, slot: 0, headRows: isLast ? 1 : 0,
-                                          sample: isLast ? SampleTarget(nextSlot: 1, outIndex: 0) : nil)
+                                          sample: isLast ? SampleTarget(nextSlot: 1, outIndex: 0, sampling: sampling) : nil)
                 if isLast { inFlight.append((step, 0)) } else { try finish(step) }
                 start += n
             }
@@ -525,7 +537,7 @@ extension Session {
                 if inFlight.count >= window { try retireOldest(); if stopped { break } }
                 writeInputs(slot: k, tokens: nil, startPosition: position, count: 1)
                 let step = try encodeStep(tokens: 1, slot: k, headRows: 1,
-                                          sample: SampleTarget(nextSlot: k + 1, outIndex: k))
+                                          sample: SampleTarget(nextSlot: k + 1, outIndex: k, sampling: sampling))
                 inFlight.append((step, k))
                 lastMaxInFlight = max(lastMaxInFlight, inFlight.count)
                 k += 1
