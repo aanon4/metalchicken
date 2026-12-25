@@ -136,6 +136,7 @@ extension Batch {
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, r = hybrid!, sN = a.residual.streams
         let eps = a.rmsNormEps
         let n = es.reduce(0) { $0 + $1.tokens }
+        let runs = runs(es)
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
         let streams = BufferSlice(r.streams), mixed = BufferSlice(r.mixed), y = BufferSlice(r.blockOut)
         func streamRows(_ row: Int) -> BufferSlice { BufferSlice(r.streams, offset: row * sN * h * 4) }
@@ -156,41 +157,55 @@ extension Batch {
                 segs.append(cur)
                 cur = Session.Segment(label: "layer \(layer.index) n-gram",
                                       startsLayer: layer.index != m.layers.first!.index)
-                let ngramSequences = es.map {
-                    Ops.NGramSequence(row: $0.row, tokens: $0.tokens, convIn: BufferSlice($0.session.hybrid!.ngramConv[$0.from]),
-                                      convOut: BufferSlice($0.session.hybrid!.ngramConv[$0.to]))
-                }
-                cur.add("n-gram inject", bytes: g.weights.byteCount) { enc in
-                    try ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streams, tokens: n, hidden: h, count: sN,
-                                        eps: eps, sequences: ngramSequences, scratch: r.ngram!)
+                cur.add("n-gram inject", bytes: g.weights.byteCount * runs.count) { enc in
+                    for run in runs {
+                        let sequences = run.entries.map {
+                            Ops.NGramSequence(row: $0.row, tokens: $0.tokens,
+                                              convIn: BufferSlice($0.session.hybrid!.ngramConv[$0.from]),
+                                              convOut: BufferSlice($0.session.hybrid!.ngramConv[$0.to]))
+                        }
+                        try run.ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streamRows(run.row0),
+                                                tokens: run.tokens, hidden: h, count: sN, eps: eps, sequences: sequences,
+                                                embeddingRow: run.row0, scratch: r.ngram!)
+                    }
                 }
             } else if layer.index != m.layers.first!.index {
                 segs.append(cur)
                 cur = Session.Segment(label: "layer \(layer.index)", startsLayer: true)
             }
             let hp = layer.hyper!
-            cur.add("hyper read", bytes: hp.attn.byteCount) { enc in
-                try ops.hyperRead(enc, w: hp.attn, streams: streams, mixed: mixed, tokens: n, hidden: h, count: sN,
-                                  eps: eps, scratch: r.hyper)
+            cur.add("hyper read", bytes: hp.attn.byteCount * runs.count) { enc in
+                for run in runs {
+                    try run.ops.hyperRead(enc, w: hp.attn, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
+                                          tokens: run.tokens, hidden: h, count: sN, eps: eps, scratch: r.hyper,
+                                          injectRow: run.row0)
+                }
             }
             switch layer.mixer {
             case .gatedDeltaNet(let w):
-                let sequences = es.map {
-                    Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens, state: $0.session.hybrid!.deltaStates[layer.index]!,
-                                         from: $0.from, to: $0.to, mid: $0.mid)
-                }
-                cur.add("DeltaNet", bytes: w.byteCount) { enc in
-                    try ops.deltaNet(enc, w: w, x: mixed, out: y, tokens: n, sequences: sequences, eps: eps,
-                                     scratch: r.delta!)
+                cur.add("DeltaNet", bytes: w.byteCount * runs.count) { enc in
+                    for run in runs {
+                        let sequences = run.entries.map {
+                            Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
+                                                 state: $0.session.hybrid!.deltaStates[layer.index]!,
+                                                 from: $0.from, to: $0.to, mid: $0.mid)
+                        }
+                        try run.ops.deltaNet(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0), tokens: run.tokens,
+                                             sequences: sequences, eps: eps, scratch: r.delta!)
+                    }
                 }
             case .indexedAttention(let w):
-                let sequences = es.map {
-                    Ops.AttentionSequence(row: $0.row, tokens: $0.tokens, start: $0.start,
-                                          cache: $0.session.hybrid!.attnCaches[layer.index]!)
-                }
-                cur.add("attention", bytes: w.byteCount) { enc in
-                    try ops.indexedAttention(enc, w: w, x: mixed, out: y, tokens: n, sequences: sequences, positions: posIn,
-                                             invFreq: m.invFreq!, ropeDim: a.rope.dim, eps: eps, scratch: r.attn!)
+                cur.add("attention", bytes: w.byteCount * runs.count) { enc in
+                    for run in runs {
+                        let sequences = run.entries.map {
+                            Ops.AttentionSequence(row: $0.row, tokens: $0.tokens, start: $0.start,
+                                                  cache: $0.session.hybrid!.attnCaches[layer.index]!)
+                        }
+                        try run.ops.indexedAttention(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
+                                                     tokens: run.tokens, sequences: sequences,
+                                                     positions: posIn.advanced(byBytes: run.row0 * 4), invFreq: m.invFreq!,
+                                                     ropeDim: a.rope.dim, eps: eps, scratch: r.attn!)
+                    }
                 }
             case .mla:
                 cur.add("unsupported") { _ in throw ConfigError.unsupported("MLA layer in a hyper-connection model") }
@@ -198,13 +213,19 @@ extension Batch {
             cur.add("hyper write") { enc in
                 try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper)
             }
-            cur.add("hyper read", bytes: hp.ffn.byteCount) { enc in
-                try ops.hyperRead(enc, w: hp.ffn, streams: streams, mixed: mixed, tokens: n, hidden: h, count: sN,
-                                  eps: eps, scratch: r.hyper)
+            cur.add("hyper read", bytes: hp.ffn.byteCount * runs.count) { enc in
+                for run in runs {
+                    try run.ops.hyperRead(enc, w: hp.ffn, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
+                                          tokens: run.tokens, hidden: h, count: sN, eps: eps, scratch: r.hyper,
+                                          injectRow: run.row0)
+                }
             }
             if case .moe(let w) = layer.ffn {
-                cur.add("MoE", bytes: w.bytesRead(tokens: n)) { enc in
-                    try m.moe!.encode(enc, ops: ops, weights: w, x: mixed, out: y, tokens: n, scratch: self.moeScratch!)
+                cur.add("MoE", bytes: runs.reduce(0) { $0 + w.bytesRead(tokens: $1.tokens) }) { enc in
+                    for run in runs {
+                        try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
+                                          tokens: run.tokens, scratch: self.moeScratch!)
+                    }
                 }
             } else {
                 cur.add("unsupported") { _ in throw ConfigError.unsupported("dense FFN in a hybrid model") }
@@ -222,7 +243,7 @@ extension Batch {
                                       mixed: rows(BufferSlice(self.normed), e.logitRow), tokens: e.headRows, hidden: h,
                                       count: sN, eps: eps, scratch: r.hyper)
                 }
-                try ops.linear(enc, x: BufferSlice(self.normed), weight: m.head, out: BufferSlice(self.logits), rows: headRows)
+                try self.encodeHead(enc, es)
                 try self.encodeSamples(enc, es)
             }
         }

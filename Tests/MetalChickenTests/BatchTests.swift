@@ -66,8 +66,9 @@ import Testing
         #expect(zip(shared, solo).allSatisfy { $0.position == $1.position })
     }
 
-    /// A prompt in the same step as other sessions' decode tokens: exact
-    /// below the matrix-kernel threshold, within tolerance above it.
+    /// A prompt in the same step as other sessions' decode tokens: each
+    /// session gets its solo bits (decode rows take the per-row kernels, a
+    /// prompt of matmulMinRows tokens or more the matrix kernels, as alone).
     @Test(arguments: ReferenceHarnessTests.endToEndModels, Kernels.allCases)
     func promptBesideDecodeAgrees(_ m: ReferenceHarnessTests.Model, _ k: Kernels) throws {
         let model = try Self.load(m, k)
@@ -86,14 +87,46 @@ import Testing
         })
         let together = try batch.run(manifest, sessions: shared)
         let alone = try (0..<3).map { try solo[$0].forward(tokens[$0], logits: $0 == 1 ? .all : .last) }
-        let exact = manifest.tokenCount < model.ops.matmulMinRows
         for i in 0..<3 {
-            if exact {
-                #expect(together[i] == alone[i], "\(m.name) \(k) session \(i)")
-            } else {
-                let c = Comparison(together[i], alone[i], atol: 1e-4, rtol: 1e-3)
-                #expect(c.passed, "\(m.name) \(k) session \(i): \(c)")
-            }
+            #expect(together[i] == alone[i], "\(m.name) \(k) session \(i)")
+        }
+    }
+
+    /// More decode rows than matmulMinRows (17 sessions of one token) beside
+    /// a 20-token prompt chunk and a short one: the decode rows still take
+    /// the per-row kernels and the long prompt the matrix kernels, as alone,
+    /// so every session gets its solo bits (head rows included: the prompt
+    /// asks for all its logits).
+    @Test(arguments: ReferenceHarnessTests.endToEndModels, Kernels.allCases)
+    func manyDecodeRowsBesidePrompts(_ m: ReferenceHarnessTests.Model, _ k: Kernels) throws {
+        let model = try Self.load(m, k)
+        let ids = try ReferenceFixture(m.name).inputIDs
+        let count = 19, decoding = 17, context = 64
+        let batch = try model.makeBatch(maxContext: context)
+        let shared = try (0..<count).map {
+            try model.makeSession(maxContext: context, requestID: $0, maxWindow: 1, speculative: false, batch: batch)
+        }
+        let solo = try (0..<count).map {
+            try model.makeSession(maxContext: context, requestID: $0, maxWindow: 1, speculative: false)
+        }
+        func prompt(_ i: Int, _ length: Int) -> [Int] { (0..<length).map { ids[($0 * 5 + i) % ids.count] } }
+        var tokens: [[Int]] = []
+        for i in 0..<decoding {
+            let p = prompt(i, 3 + i % 4)
+            _ = try shared[i].forward(p)
+            tokens.append([argmax(try solo[i].forward(p))])
+        }
+        tokens.append(prompt(decoding, 20))
+        tokens.append(prompt(decoding + 1, 6))
+        #expect(tokens.reduce(0) { $0 + $1.count } >= 2 * model.ops.matmulMinRows)
+        let all = { (i: Int) in i == decoding }
+        let manifest = StepManifest(step: 0, entries: (0..<count).map {
+            .init(requestID: $0, tokens: tokens[$0], startPosition: shared[$0].position, logits: all($0) ? .all : .last)
+        })
+        let together = try batch.run(manifest, sessions: shared)
+        for i in 0..<count {
+            let alone = try solo[i].forward(tokens[i], logits: all(i) ? .all : .last)
+            #expect(together[i] == alone, "\(m.name) \(k) session \(i)")
         }
     }
 

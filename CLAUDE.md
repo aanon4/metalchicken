@@ -536,10 +536,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   encodes the same dispatches as before (snapshots identical).
   `Batch.run(manifest, sessions:)` takes multi-request manifests;
   `Batch.generateGreedy` schedules decode rows first, then prompt
-  chunks, one step at a time (not queued ahead). Below the matrix-kernel
-  threshold batched steps give each session its solo bits (tested with
-  fast, unfused and reference kernels; mutations caught); above it
-  within tolerance. The n-gram rows of all entries are looked up in
+  chunks, one step at a time (not queued ahead). Batched steps give each
+  session its solo bits at any size (tested with fast, unfused and
+  reference kernels; mutations caught): decision 2026-12-25, kernels are
+  chosen by each session's tokens, not the step's rows. A step is encoded
+  in runs of consecutive entries of one kind (`Batch.runs`: tokens below
+  matmulMinRows or not, and below batchedExpertMinTokens or not); each
+  run's row-wise blocks run on its own rows, a decode-sized run of 16+
+  rows with `Ops.perRowView()` (same settings and pipeline cache, per-row
+  linears and per-token experts for any row count), and the head in runs
+  by head rows. The matrix kernels give a row the same bits whatever rows
+  share its tile. Hybrid hyper reads keep each run's inject logits at its
+  own rows of the scratch for the hyper write over all rows. 16 sessions
+  (16 rows, which used to switch every linear to the matrix kernels):
+  Qwen4 42.5 -> 65.1 tok/s total, Moonlight 71.3 -> 107.2 (24: 109.5);
+  Qwen4 at 20 lean sessions passes the GPU working set (33.7). The n-gram rows of all entries are looked up in
   one concurrent pass. A session's `maxWindow` (default the batch's)
   sets its copies of the recurrent state (window + 1) and
   `speculative: false` drops the two rollback copies and the MTP cache:

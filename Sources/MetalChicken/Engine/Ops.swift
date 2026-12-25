@@ -5,8 +5,12 @@ import Metal
 /// float32 row-major [rows, features]; strides are in elements.
 public final class Ops: @unchecked Sendable {
     public let context: MetalContext
-    private var pipelines: [String: MTLComputePipelineState] = [:]
-    private let lock = NSLock()
+    /// Shared with `perRowView()`s of this object.
+    private final class PipelineCache: @unchecked Sendable {
+        var pipelines: [String: MTLComputePipelineState] = [:]
+        let lock = NSLock()
+    }
+    private let cache: PipelineCache
 
     // Defaults come from `context.tuning`; tests override them per object.
     /// Linear kernels: `.fast` uses `linear_fast` / `linear_mm` where the
@@ -36,9 +40,43 @@ public final class Ops: @unchecked Sendable {
     /// `linear_mm64` (bit-identical to `linear_mm`); fewer underfill the
     /// GPU. `Int.max`: never.
     public var linearLargeTileFrom: Int
+    /// Set in `perRowView()`: linears (and fused decode kernels) take the
+    /// per-row kernels for any row count, as for rows < matmulMinRows.
+    public private(set) var perRowLinears = false
+    /// Set in `perRowView(experts: true)`: MoE uses the per-token expert
+    /// kernels for any token count.
+    public private(set) var perTokenExperts = false
 
-    public init(context: MetalContext) {
+    /// Whether linears over `rows` rows run the matrix (prefill) kernels.
+    func matrixRows(_ rows: Int) -> Bool { !perRowLinears && rows >= matmulMinRows }
+
+    /// A copy of these settings (sharing the pipeline cache) whose linears
+    /// take the per-row kernels for any row count and, with `experts`, whose
+    /// MoE takes the per-token expert kernels: a batched step encodes the
+    /// rows of decode-sized sequences with it, so each gets the kernels (and
+    /// bits) it would get alone, however many rows the sequences add up to.
+    public func perRowView(linears: Bool = true, experts: Bool = true) -> Ops {
+        let v = Ops(context: context, cache: cache)
+        v.linearKernels = linearKernels
+        v.matmulMinRows = matmulMinRows
+        v.fusedDecode = fusedDecode
+        v.linearWideRatio = linearWideRatio
+        v.matmulWideMaxOutputs = matmulWideMaxOutputs
+        v.deltaNetKernels = deltaNetKernels
+        v.deltaNetChunkFrom = deltaNetChunkFrom
+        v.linearLargeTileFrom = linearLargeTileFrom
+        v.perRowLinears = perRowLinears || linears
+        v.perTokenExperts = perTokenExperts || experts
+        return v
+    }
+
+    public convenience init(context: MetalContext) {
+        self.init(context: context, cache: PipelineCache())
+    }
+
+    private init(context: MetalContext, cache: PipelineCache) {
         self.context = context
+        self.cache = cache
         let t = context.tuning
         linearKernels = t.numerics.linearKernels
         matmulMinRows = t.numerics.matmulMinRows
@@ -73,10 +111,10 @@ public final class Ops: @unchecked Sendable {
     /// The pipeline for an engine kernel, by function name (the kernel
     /// index finds its file under Kernels/).
     func pipeline(_ function: String) throws -> MTLComputePipelineState {
-        lock.lock(); defer { lock.unlock() }
-        if let p = pipelines[function] { return p }
+        cache.lock.lock(); defer { cache.lock.unlock() }
+        if let p = cache.pipelines[function] { return p }
         let p = try context.pipeline(function: function)
-        pipelines[function] = p
+        cache.pipelines[function] = p
         return p
     }
 
@@ -232,7 +270,7 @@ public final class Ops: @unchecked Sendable {
         let outDim = w.shape[0], inDim = w.shape[1]
         let supported = fastLinear && fastLinearSupported(w)
         let narrow = outDim <= matmulWideMaxOutputs && usesWideLinear(w)
-        let mm = supported && rows >= matmulMinRows && !narrow
+        let mm = supported && matrixRows(rows) && !narrow
         let fast = !mm && supported
         let wide = fast && usesWideLinear(w)
         let large = mm && ((outDim + 63) / 64) * ((rows + 63) / 64) >= linearLargeTileFrom

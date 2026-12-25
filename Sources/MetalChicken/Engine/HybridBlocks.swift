@@ -197,9 +197,13 @@ final class HyperScratch: @unchecked Sendable {
 
 extension Ops {
     /// Block input from the streams: mixed [tokens, hidden]; with injection
-    /// weights, their logits go to `s.inject` [tokens, streams].
+    /// weights, their logits go to `s.inject` [tokens, streams] from row
+    /// `injectRow` (where the matching `hyperWrite` reads them: the runs of
+    /// a batched step each keep their own rows until their writes).
     func hyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice,
-                   tokens: Int, hidden: Int, count n: Int, eps: Float, scratch s: HyperScratch) throws {
+                   tokens: Int, hidden: Int, count n: Int, eps: Float, scratch s: HyperScratch,
+                   injectRow: Int = 0) throws {
+        let injectOut = BufferSlice(s.inject, offset: injectRow * n * 4)
         try normRows(enc, x: x, weight: w.norm, out: BufferSlice(s.xn), rows: tokens * n, dim: hidden, eps: eps, offset: 1)
         if canFuseHyperRead(w, tokens: tokens) {
             // Bit-identical to the dispatches below.
@@ -211,7 +215,7 @@ extension Ops {
             enc.setBuffer(w.down.buffer, offset: w.down.offset, index: 1)
             let wi = w.inject ?? w.down
             enc.setBuffer(wi.buffer, offset: wi.offset, index: 2)
-            bind(enc, BufferSlice(s.down), 3); bind(enc, BufferSlice(s.inject), 4)
+            bind(enc, BufferSlice(s.down), 3); bind(enc, injectOut, 4)
             set(enc, LinearParams(rows: UInt32(tokens), inDim: UInt32(width), outDim: UInt32(rank), inStride: UInt32(width),
                                   outStride: UInt32(rank), wStride: UInt32(w.down.rowStride)), index: 5)
             set(enc, UInt32(injectOuts), index: 6); set(enc, 1 / Float(n), index: 7)
@@ -240,7 +244,7 @@ extension Ops {
         set(enc, hyperParams(tokens, hidden, n), index: 3)
         grid(enc, p, hidden, tokens)
         if let inj = w.inject {
-            try linear(enc, x: BufferSlice(s.xn), weight: inj, out: BufferSlice(s.inject), rows: tokens)
+            try linear(enc, x: BufferSlice(s.xn), weight: inj, out: injectOut, rows: tokens)
         }
     }
 
@@ -248,7 +252,7 @@ extension Ops {
     /// unfused path would run the down and inject projections on
     /// `linear_wide` and the up projection on `linear_fast`.
     func canFuseHyperRead(_ w: HyperWeights, tokens: Int) -> Bool {
-        guard fusedDecode, fastLinear, tokens < matmulMinRows else { return false }
+        guard fusedDecode, fastLinear, !matrixRows(tokens) else { return false }
         guard fastLinearSupported(w.down), usesWideLinear(w.down),
               fastLinearSupported(w.up), !usesWideLinear(w.up) else { return false }
         if let inj = w.inject {
@@ -260,10 +264,10 @@ extension Ops {
 
     /// streams += y * 2 sigmoid(inject / streams), per stream.
     func hyperWrite(_ enc: MTLComputeCommandEncoder, streams x: BufferSlice, y: BufferSlice, tokens: Int, hidden: Int,
-                    count n: Int, scratch s: HyperScratch) throws {
+                    count n: Int, scratch s: HyperScratch, injectRow: Int = 0) throws {
         let p = try hybridPipeline("hc_write")
         enc.setComputePipelineState(p)
-        bind(enc, x, 0); bind(enc, y, 1); bind(enc, BufferSlice(s.inject), 2)
+        bind(enc, x, 0); bind(enc, y, 1); bind(enc, BufferSlice(s.inject, offset: injectRow * n * 4), 2)
         set(enc, hyperParams(tokens, hidden, n), index: 3)
         grid(enc, p, n * hidden, tokens)
     }
@@ -439,7 +443,7 @@ extension Ops {
     /// projections in one dispatch: exactly when the unfused path would run
     /// both on `linear_wide`.
     func canFuseDeltaNetGates(_ w: DeltaNetWeights, tokens: Int) -> Bool {
-        guard fusedDecode, fastLinear, tokens < matmulMinRows else { return false }
+        guard fusedDecode, fastLinear, !matrixRows(tokens) else { return false }
         return fastLinearSupported(w.b) && usesWideLinear(w.b) && fastLinearSupported(w.a) && usesWideLinear(w.a)
             && w.a.dtype == w.b.dtype && w.a.rowStride == w.b.rowStride && w.a.shape == w.b.shape
     }
@@ -1114,10 +1118,11 @@ extension Ops {
     /// so the same bits).
     func ngramInject(_ enc: MTLComputeCommandEncoder, w: NGramWeights, spec g: NGramSpec, streams x: BufferSlice,
                      tokens n: Int, hidden: Int, count: Int, eps: Float, sequences: [NGramSequence],
-                     scratch s: NGramScratch) throws {
+                     embeddingRow: Int = 0, scratch s: NGramScratch) throws {
         let width = count * hidden
-        // The CPU lookup fills the rows of every sequence of a step at once.
-        let emb = BufferSlice(s.embedding)
+        // The CPU lookup fills the rows of every sequence of a step at once
+        // (these sequences' from `embeddingRow`).
+        let emb = BufferSlice(s.embedding, offset: embeddingRow * g.embedDim * 4)
         try linear(enc, x: emb, weight: w.keyProj, out: BufferSlice(s.gated), rows: n)
         try normRows(enc, x: BufferSlice(s.gated), weight: w.normKey, out: BufferSlice(s.key), rows: n * count,
                      dim: hidden, eps: eps, offset: 1)

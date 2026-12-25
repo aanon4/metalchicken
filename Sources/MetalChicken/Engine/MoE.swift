@@ -50,7 +50,7 @@ extension Ops {
             return
         }
         let gate = w.gate.rows(r), up = w.up.rows(r)
-        if fusedDecode && fastLinear && rows < matmulMinRows && fastLinearSupported(gate) && fastLinearSupported(up)
+        if fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
             && !usesWideLinear(gate)
             && gate.dtype == up.dtype && gate.rowStride == up.rowStride {
             try linearSwiGLU(enc, x: x, gate: gate, up: up, out: BufferSlice(s.act), rows: rows)
@@ -383,7 +383,7 @@ public final class MoEFFN: @unchecked Sendable {
         case .fast: fast = fastSupported(w.expertFormat, inter: w.localExpertIntermediate)
         }
 
-        let batched = fast && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
+        let batched = fast && !ops.perTokenExperts && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
         if batched {
             struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX, tileRows: UInt32 }
             let thin = tokens * spec.topK < thinBelow * spec.numRoutedExperts

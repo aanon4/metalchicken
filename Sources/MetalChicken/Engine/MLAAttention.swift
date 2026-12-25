@@ -264,7 +264,7 @@ public final class MLAAttention: @unchecked Sendable {
                                          yRow: h * m.vHeadDim, yBatch: m.vHeadDim,
                                          wBatch: perHead, wOut: kvB.rowStride, wK: 1)
         let vOffset = kvB.offset + m.qkNopeHeadDim * kvB.rowStride * kvB.dtype.byteSize
-        let prefill = fastKernels && ops.fastLinear && t >= ops.matmulMinRows
+        let prefill = fastKernels && ops.fastLinear && ops.matrixRows(t)
         let absorbBatched = prefill && ops.batchedLinearSupported(absorbMM, dtype: kvB.dtype, offset: kvB.offset)
         let expandBatched = prefill && ops.batchedLinearSupported(expandMM, dtype: kvB.dtype, offset: vOffset)
 

@@ -25,6 +25,63 @@ extension Batch {
         let from: Int
         let to: Int
         let mid: Int?
+
+        /// The same entry with its rows counted from `row0`.
+        func rebased(by row0: Int) -> Entry {
+            Entry(session: session, row: row - row0, tokens: tokens, start: start, headRows: headRows,
+                  logitRow: logitRow, sample: sample, from: from, to: to, mid: mid)
+        }
+    }
+
+    /// Consecutive entries of a step whose kernels are chosen alike, rows
+    /// counted from `row0`, and the Ops to encode their rows with.
+    struct Run {
+        let entries: [Entry]
+        let row0, tokens: Int
+        let ops: Ops
+    }
+
+    /// A step's entries in runs of the same kind: decode-sized (fewer tokens
+    /// than matmulMinRows: per-row linears) or not, and likewise for the MoE
+    /// expert kernels (batchedExpertMinTokens). Each run's rows are encoded
+    /// with the kernels its entries would get alone (a decode-sized run of
+    /// many rows gets a per-row view of the Ops), so every entry gets its
+    /// solo bits whatever the step holds. One run: the step's own encoding.
+    func runs(_ es: [Entry]) -> [Run] {
+        let ops = model.ops, expertsFrom = model.moe?.batchMinTokens ?? Int.max
+        func kind(_ e: Entry) -> (Bool, Bool) { (e.tokens >= ops.matmulMinRows, e.tokens >= expertsFrom) }
+        var out: [Run] = []
+        var i = 0
+        while i < es.count {
+            let k = kind(es[i])
+            var j = i + 1
+            while j < es.count && kind(es[j]) == k { j += 1 }
+            let row0 = es[i].row, tokens = es[i..<j].reduce(0) { $0 + $1.tokens }
+            let linears = !k.0 && tokens >= ops.matmulMinRows, experts = !k.1 && tokens >= expertsFrom
+            let v = linears || experts ? ops.perRowView(linears: linears, experts: experts) : ops
+            out.append(Run(entries: es[i..<j].map { $0.rebased(by: row0) }, row0: row0, tokens: tokens, ops: v))
+            i = j
+        }
+        return out
+    }
+
+    /// The head projection of the entries' rows of `normed` (gathered at
+    /// their logit rows) into logits, in runs as `runs`: entries with fewer
+    /// head rows than matmulMinRows take the per-row kernels.
+    func encodeHead(_ enc: MTLComputeCommandEncoder, _ es: [Entry]) throws {
+        let ops = model.ops, h = model.arch.hiddenSize, v = model.arch.vocabSize
+        let heads = es.filter { $0.headRows > 0 }
+        var i = 0
+        while i < heads.count {
+            let matrix = heads[i].headRows >= ops.matmulMinRows
+            var j = i + 1
+            while j < heads.count && (heads[j].headRows >= ops.matmulMinRows) == matrix { j += 1 }
+            let rows = heads[i..<j].reduce(0) { $0 + $1.headRows }, first = heads[i].logitRow
+            let o = !matrix && rows >= ops.matmulMinRows ? ops.perRowView(experts: false) : ops
+            try o.linear(enc, x: BufferSlice(normed, offset: first * h * 4), weight: model.head,
+                         out: BufferSlice(logits, offset: first * v * 4), rows: rows)
+            i = j
+        }
     }
 
     /// Encodes and commits one step of `entries` (rows side by side from
@@ -159,6 +216,7 @@ extension Batch {
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, plan = m.plan
         let heads = plan.heads(m.mla.numHeads)
         let n = es.reduce(0) { $0 + $1.tokens }
+        let runs = runs(es)
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
         func rows(_ b: MTLBuffer, _ r: Int) -> BufferSlice { BufferSlice(b, offset: r * h * 4) }
         var segs: [Session.Segment] = []
@@ -174,13 +232,16 @@ extension Batch {
             cur.add("attention") { enc in
                 try ops.residualNorm(enc, x: BufferSlice(self.x), delta: delta.map { BufferSlice($0) },
                                      weight: layer.attnNorm, out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
-                let sequences = es.map {
-                    MLAAttention.Sequence(row: $0.row, tokens: $0.tokens, start: $0.start,
-                                          cache: $0.session.cache.layers[layer.index])
+                for run in runs {
+                    let sequences = run.entries.map {
+                        MLAAttention.Sequence(row: $0.row, tokens: $0.tokens, start: $0.start,
+                                              cache: $0.session.cache.layers[layer.index])
+                    }
+                    try m.attention.encode(enc, ops: run.ops, weights: layer.attention, x: rows(self.normed, run.row0),
+                                           out: rows(self.attnOut, run.row0), tokens: run.tokens, sequences: sequences,
+                                           positions: posIn.advanced(byBytes: run.row0 * 4), scratch: self.attnScratch,
+                                           heads: heads)
                 }
-                try m.attention.encode(enc, ops: ops, weights: layer.attention, x: BufferSlice(self.normed),
-                                       out: BufferSlice(self.attnOut), tokens: n, sequences: sequences, positions: posIn,
-                                       scratch: self.attnScratch, heads: heads)
             }
             cur.allReduce = (BufferSlice(attnOut), n * h)
             segs.append(cur)
@@ -188,13 +249,16 @@ extension Batch {
             cur.add("ffn") { enc in
                 try ops.residualNorm(enc, x: BufferSlice(self.x), delta: BufferSlice(self.attnOut), weight: layer.ffnNorm,
                                      out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
-                switch layer.ffn {
-                case .dense(let w):
-                    try ops.swiGLUMLP(enc, weights: w, x: BufferSlice(self.normed), out: BufferSlice(self.ffnOut),
-                                      rows: n, scratch: self.mlpScratch!, intermediate: plan.intermediate(w.intermediate))
-                case .moe(let w):
-                    try m.moe!.encode(enc, ops: ops, weights: w, x: BufferSlice(self.normed),
-                                      out: BufferSlice(self.ffnOut), tokens: n, scratch: self.moeScratch!)
+                for run in runs {
+                    switch layer.ffn {
+                    case .dense(let w):
+                        try run.ops.swiGLUMLP(enc, weights: w, x: rows(self.normed, run.row0), out: rows(self.ffnOut, run.row0),
+                                              rows: run.tokens, scratch: self.mlpScratch!,
+                                              intermediate: plan.intermediate(w.intermediate))
+                    case .moe(let w):
+                        try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(self.normed, run.row0),
+                                          out: rows(self.ffnOut, run.row0), tokens: run.tokens, scratch: self.moeScratch!)
+                    }
                 }
             }
             cur.allReduce = (BufferSlice(ffnOut), n * h)
@@ -215,8 +279,7 @@ extension Batch {
                                          weight: m.finalNorm, out: rows(self.normed, e.logitRow), rows: e.headRows,
                                          eps: a.rmsNormEps)
                 }
-                try ops.linear(enc, x: BufferSlice(self.normed), weight: m.head, out: BufferSlice(self.logits),
-                               rows: headRows)
+                try self.encodeHead(enc, es)
                 try self.encodeSamples(enc, es)
             }
         }
