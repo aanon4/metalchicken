@@ -1,16 +1,17 @@
 import Foundation
 import Metal
 
+/// Speculative decoding counts (`Session.lastSpeculativeStats`,
+/// `Scheduler.speculativeStats`).
+public struct SpeculativeStats: Sendable, Equatable {
+    /// Two-token verify steps run, and drafts accepted among them.
+    public var cycles = 0, accepted = 0
+}
+
 extension Session {
     /// Draft vocabulary of `generateSpeculative` unless given: the first
     /// 65536 token ids.
     public static let defaultDraftVocabulary: Int? = 65536
-
-    /// Counts from the last `generateSpeculative` call.
-    public struct SpeculativeStats: Sendable, Equatable {
-        /// Two-token verify steps run, and drafts accepted among them.
-        public var cycles = 0, accepted = 0
-    }
 
     /// Greedy decoding with one drafted token per step (hyper-connection
     /// models): each step runs the main model on [next token, draft] and

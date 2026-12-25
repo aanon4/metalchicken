@@ -36,6 +36,27 @@ import Testing
         func tokenBytes(_ id: Int) -> [UInt8] { pieces[id] }
     }
 
+    /// A constraint that records any call made while another is running
+    /// (the scheduler must never use one concurrently with itself).
+    final class Exclusive: TokenConstraint, @unchecked Sendable {
+        let inner: GrammarMatcher
+        let busy = NSLock()
+        init(_ inner: GrammarMatcher) { self.inner = inner }
+        func guarded<T>(_ f: () -> T) -> T {
+            guard busy.try() else {
+                Issue.record("constraint used concurrently")
+                return f()
+            }
+            defer { busy.unlock() }
+            Thread.sleep(forTimeInterval: 0.0005)   // widen the window
+            return f()
+        }
+        func mask() -> [UInt32] { guarded { inner.mask() } }
+        func mask(after token: Int) -> [UInt32]? { guarded { inner.mask(after: token) } }
+        func allows(_ token: Int) -> Bool { guarded { inner.allows(token) } }
+        func accept(_ token: Int) -> Bool { guarded { inner.accept(token) } }
+    }
+
     static func vocabulary(_ model: MetalChicken.Model) -> TokenVocabulary {
         TokenVocabulary(tokenizer: TestTokenizer(size: model.arch.vocabSize, stops: Set(model.arch.eosTokenIDs)),
                         size: model.arch.vocabSize)
@@ -64,11 +85,15 @@ import Testing
                                                 maxSessions: requests.count, speculative: speculative,
                                                 speculativeMaxDecoding: requests.count),
                                   onEvent: { log.record($0) })
-        sched.tokenVocabulary = vocabulary(model)
+        let v = vocabulary(model)
         sched.draftOverride = draftOverride
         for r in requests {
-            _ = try sched.submit(prompt: r.prompt, maxNewTokens: r.maxNew, sampling: r.sampling,
-                                 grammar: try r.grammar.map { try schema(grammars[$0]) })
+            let constraint = try r.grammar.map {
+                Exclusive(GrammarMatcher(grammar: try schema(grammars[$0]), vocabulary: v,
+                                         stopTokens: Set(model.arch.eosTokenIDs)))
+            }
+            _ = try sched.submit(GenerationRequest(prompt: r.prompt, maxNewTokens: r.maxNew, sampling: r.sampling,
+                                                   constraint: constraint))
         }
         try sched.runUntilIdle()
         return Run(tokens: log.tokens, finished: log.finished)
@@ -151,10 +176,11 @@ import Testing
         let sched = try Scheduler(model: model, config: .init(maxContext: SchedulerTests.context,
                                                               chunkTokens: SchedulerTests.chunk, maxSessions: 2),
                                   onEvent: { log.record($0) })
-        sched.tokenVocabulary = v
         for (i, sampling) in [nil, SamplingParams(temperature: 1, seed: 2)].enumerated() {
             _ = try sched.submit(prompt: SchedulerTests.prompt(ids, i, 10), maxNewTokens: 40, sampling: sampling,
-                                 stopAtEOS: false, grammar: try Self.schema(Self.grammars[0]))
+                                 stopAtEOS: false,
+                                 constraint: GrammarMatcher(grammar: try Self.schema(Self.grammars[0]), vocabulary: v,
+                                                            stopTokens: []))
         }
         try sched.runUntilIdle()
         for i in 0..<2 {

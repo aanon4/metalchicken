@@ -2,7 +2,9 @@ import Foundation
 import Network
 
 /// A local HTTP server for text completions, OpenAI-style, in front of a
-/// `Scheduler`:
+/// `GenerationBackend` (a local `Scheduler`, or anything speaking token
+/// ids): text, templates, stop strings, reasoning, tool calls and grammars
+/// stay here.
 ///
 /// - `POST /v1/completions` with `prompt` (text, or an array of token ids),
 ///   `max_tokens` (default 16), `stream` (server-sent events, ending with
@@ -34,7 +36,7 @@ import Network
 /// - `GET /v1/models` lists the one model.
 ///
 /// One request per connection (`Connection: close`). A client that
-/// disconnects cancels its request. `run()` drives the scheduler on the
+/// disconnects cancels its request. `run()` drives the backend on the
 /// calling thread.
 public final class CompletionServer: @unchecked Sendable {
     public struct Config: Sendable {
@@ -44,18 +46,17 @@ public final class CompletionServer: @unchecked Sendable {
         public var port: UInt16
         /// The model's name in responses.
         public var modelName: String
-        public var scheduler: Scheduler.Config
 
-        public init(host: String = "127.0.0.1", port: UInt16 = 8080, modelName: String, scheduler: Scheduler.Config) {
+        public init(host: String = "127.0.0.1", port: UInt16 = 8080, modelName: String) {
             self.host = host
             self.port = port
             self.modelName = modelName
-            self.scheduler = scheduler
         }
     }
 
     public let config: Config
-    public let scheduler: Scheduler
+    /// Where requests go (token ids in, events out).
+    public let backend: any GenerationBackend
     public let tokenizer: any Tokenizer
     /// nil: /v1/chat/completions answers 404.
     public let chatTemplate: ChatTemplate?
@@ -71,14 +72,19 @@ public final class CompletionServer: @unchecked Sendable {
     private let wakeup = NSCondition()
     private var stopping = false              // guarded by wakeup
     private var nextCompletion = 0            // guarded by router.lock
+    /// The tokens as bytes, for grammars: built on the first constrained request.
+    private var vocabulary: TokenVocabulary?  // guarded by router.lock
 
     /// Requests finished so far, by reason.
-    public var finishedCounts: [Scheduler.FinishReason: Int] {
+    public var finishedCounts: [FinishReason: Int] {
         router.lock.lock(); defer { router.lock.unlock() }
         return router.finished
     }
 
-    public init(model: Model, tokenizer: any Tokenizer, chatTemplate: ChatTemplate? = nil, config: Config) throws {
+    /// A server over the backend `makeBackend` returns, given the handler
+    /// its events must go to.
+    public init(backend makeBackend: (@escaping (GenerationEvent) -> Void) throws -> any GenerationBackend,
+                tokenizer: any Tokenizer, chatTemplate: ChatTemplate? = nil, config: Config) throws {
         self.config = config
         self.tokenizer = tokenizer
         self.chatTemplate = chatTemplate
@@ -86,7 +92,14 @@ public final class CompletionServer: @unchecked Sendable {
         toolFormat = chatTemplate.flatMap { ToolCallFormat(tokenizer: tokenizer, template: $0) }
         let router = Router()
         self.router = router
-        scheduler = try Scheduler(model: model, config: config.scheduler, onEvent: router.deliver)
+        backend = try makeBackend(router.deliver)
+    }
+
+    /// A server over a local `Scheduler` for `model`.
+    public convenience init(model: Model, tokenizer: any Tokenizer, chatTemplate: ChatTemplate? = nil,
+                            config: Config, scheduler: Scheduler.Config) throws {
+        try self.init(backend: { try Scheduler(model: model, config: scheduler, onEvent: $0) },
+                      tokenizer: tokenizer, chatTemplate: chatTemplate, config: config)
     }
 
     /// Starts listening (returns once the port is open).
@@ -124,18 +137,18 @@ public final class CompletionServer: @unchecked Sendable {
         self.listener = listener
     }
 
-    /// Runs scheduler steps until `stop()`, sleeping while there is no work.
+    /// Runs backend steps until `stop()`, sleeping while there is no work.
     /// If a step throws, every open request gets an error, the listener
     /// stops and the error is rethrown.
     public func run() throws {
         while true {
             wakeup.lock()
-            while !stopping && scheduler.counts == (0, 0) { wakeup.wait() }
+            while !stopping && backend.counts == (0, 0) { wakeup.wait() }
             let stop = stopping
             wakeup.unlock()
             if stop { return }
             do {
-                try scheduler.step()
+                try backend.step()
             } catch {
                 log?("error: step failed: \(error)")
                 listener?.cancel()
@@ -194,7 +207,7 @@ public final class CompletionServer: @unchecked Sendable {
                 return .failure(.badRequest("could not tokenize prompt: \(error)"))
             }
         } else if let ids = o["prompt"] as? [Int] {
-            let vocab = scheduler.model.arch.vocabSize
+            let vocab = backend.vocabularySize
             guard ids.allSatisfy({ $0 >= 0 && $0 < vocab }) else {
                 return .failure(.badRequest("prompt token ids must be in 0..<\(vocab)"))
             }
@@ -277,7 +290,7 @@ public final class CompletionServer: @unchecked Sendable {
     func parseChat(_ body: Data) -> Swift.Result<CompletionRequest, ServerError> {
         guard let template = chatTemplate else { return .failure(.badRequest("this model has no chat template")) }
         guard let any = try? JSONSerialization.jsonObject(with: body), let o = any as? [String: Any],
-              let ordered = (try? JinjaObject.parse(body)) as? JinjaObject else {
+              let ordered = (try? JSONObject.parse(body)) as? JSONObject else {
             return .failure(.badRequest("body must be a JSON object"))
         }
         func absent(_ k: String) -> Bool { o[k] == nil || o[k] is NSNull }
@@ -288,7 +301,7 @@ public final class CompletionServer: @unchecked Sendable {
         let noTools = "this model's chat template does not take tools"
         var messages: [Any] = []
         for (i, m) in given.enumerated() {
-            guard let m = m as? JinjaObject, let role = m["role"] as? String else {
+            guard let m = m as? JSONObject, let role = m["role"] as? String else {
                 return .failure(.badRequest("messages[\(i)] must be an object with a role"))
             }
             if role == "function" || present(m["function_call"]) {
@@ -305,11 +318,11 @@ public final class CompletionServer: @unchecked Sendable {
                 }
                 var parsed: [Any] = []
                 for (j, c) in calls.enumerated() {
-                    guard let c = c as? JinjaObject, var fn = c["function"] as? JinjaObject, fn["name"] is String else {
+                    guard let c = c as? JSONObject, var fn = c["function"] as? JSONObject, fn["name"] is String else {
                         return .failure(.badRequest("messages[\(i)].tool_calls[\(j)] needs a function with a name"))
                     }
                     if let text = fn["arguments"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        guard let args = try? JinjaObject.parse(Data(text.utf8)), args is JinjaObject else {
+                        guard let args = try? JSONObject.parse(Data(text.utf8)), args is JSONObject else {
                             return .failure(.badRequest("messages[\(i)].tool_calls[\(j)].function.arguments must be a JSON object"))
                         }
                         fn = fn.setting("arguments", args)
@@ -322,7 +335,7 @@ public final class CompletionServer: @unchecked Sendable {
             let content = m["content"]
             if let parts = content as? [Any] {
                 for p in parts {
-                    guard let p = p as? JinjaObject, p["type"] as? String == "text", p["text"] is String else {
+                    guard let p = p as? JSONObject, p["type"] as? String == "text", p["text"] is String else {
                         return .failure(.badRequest("messages[\(i)]: only text content parts are supported"))
                     }
                 }
@@ -337,8 +350,8 @@ public final class CompletionServer: @unchecked Sendable {
             if !list.isEmpty {
                 guard toolFormat != nil else { return .failure(.badRequest(noTools)) }
                 for (i, t) in list.enumerated() {
-                    guard let t = t as? JinjaObject, (t["type"] as? String ?? "function") == "function",
-                          let fn = t["function"] as? JinjaObject, fn["name"] is String else {
+                    guard let t = t as? JSONObject, (t["type"] as? String ?? "function") == "function",
+                          let fn = t["function"] as? JSONObject, fn["name"] is String else {
                         return .failure(.badRequest("tools[\(i)] must be {\"type\": \"function\", \"function\": {\"name\": ...}}"))
                     }
                 }
@@ -386,14 +399,14 @@ public final class CompletionServer: @unchecked Sendable {
         }
         var format: ChatGrammar.ResponseFormat? = nil
         if !absent("response_format") {
-            guard let f = ordered["response_format"] as? JinjaObject, let type = f["type"] as? String else {
+            guard let f = ordered["response_format"] as? JSONObject, let type = f["type"] as? String else {
                 return .failure(.badRequest("response_format must be an object with a type"))
             }
             switch type {
             case "text": break
             case "json_object": format = .jsonObject
             case "json_schema":
-                guard let js = f["json_schema"] as? JinjaObject, let schema = js["schema"], !(schema is NSNull) else {
+                guard let js = f["json_schema"] as? JSONObject, let schema = js["schema"], !(schema is NSNull) else {
                     return .failure(.badRequest("response_format json_schema needs json_schema.schema"))
                 }
                 format = .jsonSchema(schema)
@@ -403,7 +416,7 @@ public final class CompletionServer: @unchecked Sendable {
         }
         var options: [String: Any] = [:]
         if !absent("chat_template_kwargs") {
-            guard let kwargs = ordered["chat_template_kwargs"] as? JinjaObject else {
+            guard let kwargs = ordered["chat_template_kwargs"] as? JSONObject else {
                 return .failure(.badRequest("chat_template_kwargs must be an object"))
             }
             for (k, v) in kwargs.pairs { options[k] = v }
@@ -427,10 +440,9 @@ public final class CompletionServer: @unchecked Sendable {
             return .failure(.badRequest("could not tokenize the chat: \(error)"))
         }
         guard !prompt.isEmpty else { return .failure(.badRequest("the chat template rendered nothing")) }
-        let room = config.scheduler.maxContext - prompt.count + 1
-        guard room >= 1 else {
-            return .failure(.badRequest("the prompt (\(prompt.count) tokens) fills the context (\(config.scheduler.maxContext))"))
-        }
+        // The default length: what the context has left (a prompt that
+        // fills it is refused by the backend's submit).
+        let room = max(1, backend.maxContext - prompt.count + 1)
         let startsInReasoning = reasoning.map { prompt.last == $0.open } ?? false
         let grammar: Grammar?
         do {
@@ -459,12 +471,16 @@ public final class CompletionServer: @unchecked Sendable {
         defer { router.lock.unlock() }
         let c = handler((r.chat ? "chatcmpl-" : "cmpl-") + "\(nextCompletion)")
         nextCompletion += 1
-        if r.grammar != nil && scheduler.tokenVocabulary == nil {
-            // Built once, on the first constrained request (under the lock).
-            scheduler.tokenVocabulary = TokenVocabulary(tokenizer: tokenizer, size: scheduler.model.arch.vocabSize)
+        var constraint: GrammarMatcher? = nil
+        if let g = r.grammar {
+            if vocabulary == nil { vocabulary = TokenVocabulary(tokenizer: tokenizer, size: backend.vocabularySize) }
+            // Stop tokens as the request's: end-of-sequence unless ignored.
+            constraint = GrammarMatcher(grammar: g, vocabulary: vocabulary!,
+                                        stopTokens: r.ignoreEOS ? [] : Set(backend.eosTokenIDs))
         }
-        let id = try scheduler.submit(prompt: r.prompt, maxNewTokens: r.maxTokens, sampling: r.sampling,
-                                      stopAtEOS: !r.ignoreEOS, logprobs: r.logprobs, grammar: r.grammar)
+        let id = try backend.submit(GenerationRequest(prompt: r.prompt, maxNewTokens: r.maxTokens, sampling: r.sampling,
+                                                      stopAtEOS: !r.ignoreEOS, logprobs: r.logprobs,
+                                                      constraint: constraint))
         c.requestID = id
         router.handlers[id] = c
         defer { wake() }
@@ -509,13 +525,13 @@ final class Locked<T>: @unchecked Sendable {
     func set(_ v: T) { lock.lock(); value = v; lock.unlock() }
 }
 
-/// Routes scheduler events (on the stepping thread) to request handlers.
+/// Routes backend events (on the stepping thread) to request handlers.
 final class Router: @unchecked Sendable {
     let lock = NSLock()
     var handlers: [Int: Completion] = [:]                 // guarded by lock
-    var finished: [Scheduler.FinishReason: Int] = [:]     // guarded by lock
+    var finished: [FinishReason: Int] = [:]               // guarded by lock
 
-    func deliver(_ e: Scheduler.Event) {
+    func deliver(_ e: GenerationEvent) {
         switch e {
         case .token(let id, let token, let lp):
             lock.lock()
@@ -559,7 +575,7 @@ final class Completion: @unchecked Sendable {
     let created = Int(Date().timeIntervalSince1970)
     let log: (@Sendable (String) -> Void)?
     var requestID: Int?
-    /// Ends the scheduler's request (a stop string was generated).
+    /// Ends the backend's request (a stop string was generated).
     var cancelRequest: (() -> Void)?
     private let stops: [[Unicode.Scalar]]
     private let longestStop: Int
@@ -654,7 +670,7 @@ final class Completion: @unchecked Sendable {
         }
     }
 
-    func finished(_ reason: Scheduler.FinishReason) {
+    func finished(_ reason: FinishReason) {
         queue.async { [self] in
             guard !done else { return }
             done = true
@@ -962,7 +978,7 @@ final class Connection: @unchecked Sendable {
     private func gone() {
         guard let c = completion, !c.done, let id = c.requestID else { return }
         completion = nil
-        server.scheduler.cancel(id)
+        server.backend.cancel(id)
         server.wake()
     }
 
@@ -992,7 +1008,7 @@ final class Connection: @unchecked Sendable {
                     }
                     let server = self.server
                     c.cancelRequest = { [id = c.requestID!] in
-                        server.scheduler.cancel(id)
+                        server.backend.cancel(id)
                         server.wake()
                     }
                     completion = c

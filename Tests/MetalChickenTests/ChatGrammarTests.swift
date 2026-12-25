@@ -271,7 +271,7 @@ import Testing
             }
         }
         #expect(stopped >= 4, "\(m.name): documents finished (the enum ones at least)")
-        #expect(s.running.server.scheduler.counts == (0, 0))
+        #expect(s.running.server.backend.counts == (0, 0))
     }
 
     @Test(arguments: ReferenceHarnessTests.endToEndModels)

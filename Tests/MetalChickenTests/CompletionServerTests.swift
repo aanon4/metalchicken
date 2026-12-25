@@ -58,9 +58,8 @@ import Testing
              tokenizer: any Tokenizer = ByteTokenizer(), chatTemplate: ChatTemplate? = nil) throws {
             server = try CompletionServer(
                 model: model, tokenizer: tokenizer, chatTemplate: chatTemplate,
-                config: .init(port: 0, modelName: "test-model",
-                              scheduler: .init(maxContext: context, chunkTokens: chunk, stepTokens: chunk + 4,
-                                               maxSessions: sessions)))
+                config: .init(port: 0, modelName: "test-model"),
+                scheduler: .init(maxContext: context, chunkTokens: chunk, stepTokens: chunk + 4, maxSessions: sessions))
             try server.start()
             Thread { [self] in
                 do { try server.run() } catch { Issue.record("server run failed: \(error)") }
@@ -190,7 +189,7 @@ import Testing
             }
         }
         #expect(running.server.finishedCounts.values.reduce(0, +) == cases.count)
-        #expect(running.server.scheduler.counts == (0, 0))
+        #expect(running.server.backend.counts == (0, 0))
     }
 
     @Test func refusesBadRequests() async throws {
@@ -233,7 +232,7 @@ import Testing
         #expect((missing as! HTTPURLResponse).statusCode == 404)
         let (_, method) = try await URLSession.shared.data(from: URL(string: base + "/v1/completions")!)
         #expect((method as! HTTPURLResponse).statusCode == 405)
-        #expect(running.server.scheduler.counts == (0, 0))
+        #expect(running.server.backend.counts == (0, 0))
     }
 
     /// A stop string ends the text where it starts (cut from it, also
@@ -278,7 +277,7 @@ import Testing
         let deadline = Date().addingTimeInterval(10)
         while running.server.finishedCounts[.cancelled] != 3 && Date() < deadline { usleep(10_000) }
         #expect(running.server.finishedCounts == [.cancelled: 3])
-        #expect(running.server.scheduler.counts == (0, 0))
+        #expect(running.server.backend.counts == (0, 0))
     }
 
     /// A streaming client that reads its first event and hangs up: the
@@ -315,6 +314,6 @@ import Testing
         let deadline = Date().addingTimeInterval(20)
         while running.server.finishedCounts[.cancelled] == nil && Date() < deadline { usleep(10_000) }
         #expect(running.server.finishedCounts == [.cancelled: 1])
-        #expect(running.server.scheduler.counts == (0, 0))
+        #expect(running.server.backend.counts == (0, 0))
     }
 }

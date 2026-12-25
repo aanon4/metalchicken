@@ -42,7 +42,21 @@ read it before making structural decisions.
   `Dot8*` are dot products, distinct from `Load8*`), both with logits
   byte-identical on every model and kernel setting.
 - `Sources/MetalChicken/Serving/` — request scheduler (`Scheduler`) and
-  the HTTP completions front end (`CompletionServer`, `HTTP.swift`)
+  the HTTP completions front end (`CompletionServer`, `HTTP.swift`).
+  Front ends and generation meet in `Generation.swift` (2026-12-25):
+  `GenerationBackend` (submit / cancel / counts / step, vocabulary size,
+  context, EOS ids; `Scheduler` conforms), `GenerationRequest` and
+  `GenerationEvent` / `FinishReason` in token ids, and `TokenConstraint`
+  (mask / mask(after:) / allows / accept; `GrammarMatcher` conforms) for
+  constrained decoding. The server is made with a backend (a factory
+  given its event handler; a convenience init builds a local Scheduler)
+  and never sees a Model: text, templates, stop strings, reasoning, tool
+  calls, grammars and the byte vocabulary stay on its side. A
+  constraint is never used concurrently with itself (one mask job per
+  request; a test wrapper checks).
+- `Sources/MetalChicken/Common/` — order-keeping JSON (`JSONObject`,
+  parser, `JSONText.quoted`) shared by chat, server and grammars
+  (`JinjaObject` is an alias)
 - `Sources/MetalChicken/Chat/` — Jinja renderer (`Jinja.swift` lexer /
   parser, `JinjaRuntime.swift` values, filters, tests) and `ChatTemplate`
 - `Sources/MetalChicken/Grammar/` — constrained decoding: grammars

@@ -243,11 +243,13 @@ public final class GrammarMatcher {
         return true
     }
 
-    /// Allowed tokens in `state` (default: the current one), one bit per id.
-    /// States are this matcher's own (from `state` or `next`): their ids
-    /// mean nothing to another matcher.
-    public func mask(_ state: [Int32]? = nil) -> [UInt32] {
-        let st = state ?? self.state
+    /// Allowed tokens now, one bit per id.
+    public func mask() -> [UInt32] { mask(in: state) }
+
+    /// Allowed tokens in `state`, one bit per id. States are this
+    /// matcher's own (from `state` or `next`): their ids mean nothing to
+    /// another matcher.
+    public func mask(in st: [Int32]) -> [UInt32] {
         let start = intern(st)
         if let m = masks[start] { return m }
         var m = [UInt32](repeating: 0, count: vocabulary.maskWords)
@@ -307,4 +309,9 @@ public final class GrammarMatcher {
 
     /// Whether the mask allows `token` (tests).
     public static func allows(_ m: [UInt32], _ token: Int) -> Bool { m[token >> 5] & (1 << UInt32(token & 31)) != 0 }
+}
+
+extension GrammarMatcher: TokenConstraint {
+    public func mask(after token: Int) -> [UInt32]? { next(state, token).map { mask(in: $0) } }
+    public func allows(_ token: Int) -> Bool { next(state, token) != nil }
 }

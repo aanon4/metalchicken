@@ -137,7 +137,7 @@ import Testing
         // The plain prompt's first token opened reasoning: the test covers
         // both ways in.
         #expect(Self.split(first, markers, startsInReasoning: false).reasoning != nil)
-        #expect(running.server.scheduler.counts == (0, 0))
+        #expect(running.server.backend.counts == (0, 0))
     }
 
     /// Tool names in front, each call as name:arguments (arguments as the
@@ -221,7 +221,7 @@ import Testing
                                                    path: "/v1/chat/completions")
         #expect(status == 200, "\(String(decoding: data, as: UTF8.self))")
         #expect((Server.object(data)["usage"] as? [String: Int])?["prompt_tokens"] == want.count)
-        #expect(running.server.scheduler.counts == (0, 0))
+        #expect(running.server.backend.counts == (0, 0))
     }
 
     @Test func refusesBadChats() async throws {
@@ -302,6 +302,6 @@ import Testing
         defer { plain.stop() }
         let (status, _) = try await Server.post(plain.base, ["messages": [user]], path: "/v1/chat/completions")
         #expect(status == 404)
-        #expect(running.server.scheduler.counts == (0, 0))
+        #expect(running.server.backend.counts == (0, 0))
     }
 }

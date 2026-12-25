@@ -33,7 +33,7 @@ public struct JSONGrammar {
     }
 
     /// The JSON values `schema` allows (an ordered JSON value:
-    /// `JinjaObject.parse`).
+    /// `JSONObject.parse`).
     public static func schema(_ schema: Any) throws -> Grammar {
         let c = Compiler(root: schema)
         let r = c.b.rule(try c.compile(schema))
@@ -153,7 +153,7 @@ public struct JSONGrammar {
                 guard flag else { throw GrammarError.unsupported("the schema false (no value matches)") }
                 return .ref(anyValue())
             }
-            guard let s = schema as? JinjaObject else { throw GrammarError.invalid("a schema must be an object or a boolean") }
+            guard let s = schema as? JSONObject else { throw GrammarError.invalid("a schema must be an object or a boolean") }
             for k in Self.refused where s[k] != nil { throw GrammarError.unsupported("JSON schema keyword \(k)") }
             if let ref = s["$ref"] {
                 guard let path = ref as? String else { throw GrammarError.invalid("$ref must be a string") }
@@ -188,13 +188,13 @@ public struct JSONGrammar {
             return .alt(try types.map { try typed($0, s) })
         }
 
-        private func int(_ s: JinjaObject, _ key: String) throws -> Int? {
+        private func int(_ s: JSONObject, _ key: String) throws -> Int? {
             guard let v = s[key] else { return nil }
             guard let n = v as? Int, n >= 0 else { throw GrammarError.invalid("\(key) must be a non-negative integer") }
             return n
         }
 
-        private func typed(_ type: String, _ s: JinjaObject) throws -> GrammarExpr {
+        private func typed(_ type: String, _ s: JSONObject) throws -> GrammarExpr {
             switch type {
             case "string":
                 let lo = try int(s, "minLength") ?? 0, hi = try int(s, "maxLength")
@@ -214,7 +214,7 @@ public struct JSONGrammar {
             }
         }
 
-        private func object(_ s: JinjaObject) throws -> GrammarExpr {
+        private func object(_ s: JSONObject) throws -> GrammarExpr {
             let extra = s["additionalProperties"]
             guard let propsAny = s["properties"] else {
                 if s["required"] != nil { throw GrammarError.unsupported("required without properties") }
@@ -222,7 +222,7 @@ public struct JSONGrammar {
                 if extra as? Bool == false { return .text("{}").withWhitespace(ws) }
                 return .ref(anyObject())
             }
-            guard let props = propsAny as? JinjaObject else { throw GrammarError.invalid("properties must be an object") }
+            guard let props = propsAny as? JSONObject else { throw GrammarError.invalid("properties must be an object") }
             if let x = extra, (x as? Bool) != false {
                 throw GrammarError.unsupported("additionalProperties other than false with properties")
             }
@@ -265,7 +265,7 @@ public struct JSONGrammar {
                     throw GrammarError.unsupported("$ref \(path) (only #, #/$defs/NAME and #/definitions/NAME)")
                 }
                 parts[2] = parts[2].replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
-                guard let defs = (rootSchema as? JinjaObject)?[parts[1]] as? JinjaObject, let t = defs[parts[2]] else {
+                guard let defs = (rootSchema as? JSONObject)?[parts[1]] as? JSONObject, let t = defs[parts[2]] else {
                     throw GrammarError.invalid("$ref \(path) not found")
                 }
                 target = t
@@ -285,9 +285,9 @@ public struct JSONGrammar {
             case let x as Double:
                 guard x.isFinite else { throw GrammarError.invalid("non-finite number") }
                 return x == x.rounded() && abs(x) < 1e15 ? String(Int(x)) : "\(x)"
-            case let x as String: return JRenderer.jsonString(x, ascii: false)
+            case let x as String: return JSONText.quoted(x, ascii: false)
             case let xs as [Any]: return "[" + (try xs.map(literal)).joined(separator: ",") + "]"
-            case let o as JinjaObject:
+            case let o as JSONObject:
                 return "{" + (try o.pairs.map { try literal($0.0) + ":" + literal($0.1) }).joined(separator: ",") + "}"
             default: throw GrammarError.invalid("unsupported JSON value")
             }

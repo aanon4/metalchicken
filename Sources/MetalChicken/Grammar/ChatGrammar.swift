@@ -65,7 +65,7 @@ public enum ChatGrammar {
 
     public enum ResponseFormat {
         case jsonObject
-        /// A JSON schema (ordered: `JinjaObject.parse`).
+        /// A JSON schema (ordered: `JSONObject.parse`).
         case jsonSchema(Any)
     }
 
@@ -82,7 +82,7 @@ public enum ChatGrammar {
             guard let toolFormat, let tools, !tools.isEmpty else { throw GrammarError.invalid("tool calls need tools") }
             var alts: [GrammarExpr] = []
             for t in tools {
-                guard let fn = (t as? JinjaObject)?["function"] as? JinjaObject, let name = fn["name"] as? String else {
+                guard let fn = (t as? JSONObject)?["function"] as? JSONObject, let name = fn["name"] as? String else {
                     throw GrammarError.invalid("a tool needs a function with a name")
                 }
                 if case .function(let only) = choice, only != name { continue }
@@ -126,12 +126,12 @@ public enum ChatGrammar {
     static func call(_ b: GrammarBuilder, name: String, parameters: Any?, format: ToolCallFormat) throws -> GrammarExpr {
         var members: [GrammarExpr] = []
         if let p = parameters, !(p is NSNull) {
-            guard let schema = p as? JinjaObject else { throw GrammarError.invalid("parameters of \(name) must be a schema object") }
+            guard let schema = p as? JSONObject else { throw GrammarError.invalid("parameters of \(name) must be a schema object") }
             let c = JSONGrammar.Compiler(root: schema, builder: b)
             if let t = schema["type"], (t as? String) != "object" {
                 throw GrammarError.unsupported("parameters of \(name) that are not an object")
             }
-            let props = schema["properties"] as? JinjaObject ?? JinjaObject([])
+            let props = schema["properties"] as? JSONObject ?? JSONObject([])
             let required = Set((schema["required"] as? [Any] ?? []).compactMap { $0 as? String })
             for name in required where props[name] == nil {
                 throw GrammarError.invalid("required names a property that is not defined")
@@ -153,7 +153,7 @@ public enum ChatGrammar {
 
     /// A string schema with nothing to enforce but the type.
     static func isPlainString(_ s: Any) -> Bool {
-        guard let o = s as? JinjaObject, o["type"] as? String == "string" else { return false }
+        guard let o = s as? JSONObject, o["type"] as? String == "string" else { return false }
         let annotations: Set<String> = ["type", "description", "title", "format", "default", "examples", "$comment"]
         return o.pairs.allSatisfy { annotations.contains($0.0) }
     }

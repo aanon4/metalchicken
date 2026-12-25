@@ -173,18 +173,24 @@ do {
         let model = try Model(directory: dir, context: MetalContext())
         if lockWeights { lockInMemory(model) }
         let chat = try ChatTemplate.load(directory: dir)
+        var scheduler: Scheduler!
         let server = try CompletionServer(
-            model: model, tokenizer: try loadTokenizer(directory: dir), chatTemplate: chat,
-            config: .init(host: host, port: UInt16(port), modelName: name,
-                          scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
-                                           speculative: speculative, speculativeMaxDecoding: speculateUpTo,
-                                           draftVocabulary: draftVocab)))
+            backend: { onEvent in
+                scheduler = try Scheduler(model: model,
+                                          config: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
+                                                        speculative: speculative, speculativeMaxDecoding: speculateUpTo,
+                                                        draftVocabulary: draftVocab),
+                                          onEvent: onEvent)
+                return scheduler
+            },
+            tokenizer: try loadTokenizer(directory: dir), chatTemplate: chat,
+            config: .init(host: host, port: UInt16(port), modelName: name))
         server.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         try server.start()
-        let limit = sessions.map(String.init) ?? "as fit in memory, up to \(server.scheduler.sessionLimit)"
+        let limit = sessions.map(String.init) ?? "as fit in memory, up to \(scheduler.sessionLimit)"
         FileHandle.standardError.write(Data(("serving \(name) on http://\(host):\(server.port)/v1 "
             + "(context \(context), chunks of \(chunk), sessions: \(limit)"
-            + (server.scheduler.speculative
+            + (scheduler.speculative
                ? ", speculative up to \(speculateUpTo ?? model.context.tuning.performance.speculativeMaxDecoding) decoding"
                : "")
             + (chat == nil ? "; no chat template" : "") + ")\n").utf8))

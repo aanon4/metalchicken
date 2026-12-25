@@ -35,7 +35,7 @@ import Testing
     /// Solo generateSpeculative (greedy, the head's drafts) on a fresh
     /// session with the scheduler's chunks: tokens, stats and drafts.
     static func soloSpeculative(_ model: MetalChicken.Model, _ prompt: [Int], _ maxNew: Int)
-        throws -> (tokens: [Int], stats: Session.SpeculativeStats, drafts: [Int: DraftRecord]) {
+        throws -> (tokens: [Int], stats: SpeculativeStats, drafts: [Int: DraftRecord]) {
         let s = try model.makeSession(maxContext: context, maxChunk: chunk)
         s.recordDrafts = true
         let t = try s.generateSpeculative(prompt: prompt, maxNewTokens: maxNew, stopAtEOS: false)
@@ -74,7 +74,7 @@ import Testing
         sched.recordDrafts = true
         #expect(sched.speculative)
         let (_, index) = try Self.run(sched, prompts, maxNew: maxNew, arrivals: [0, 0, 0, 0, 0], stopAtEOS: false)
-        var total = Session.SpeculativeStats()
+        var total = SpeculativeStats()
         for (id, i) in index {
             let alone = try Self.soloSpeculative(model, prompts[i], maxNew[i])
             #expect(alone.tokens == (try SchedulerTests.solo(model, prompts[i], maxNew[i], stopAtEOS: false)))
