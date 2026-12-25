@@ -51,6 +51,9 @@ public final class Batch: @unchecked Sendable {
     let mtp: BatchMTPBuffers?
     /// Log-probabilities of sampled tokens, one row per logits row.
     let logprobResults: MTLBuffer
+    /// Token masks of a step's sampled rows (`SampleTarget.masks`), grown
+    /// as needed.
+    var maskBuffer: MTLBuffer?
 
     init(model: Model, maxRows: Int, maxContext: Int, maxWindow: Int, collective: Collective) throws {
         precondition(maxWindow >= 1, "window must be at least 1")

@@ -45,6 +45,10 @@ read it before making structural decisions.
   the HTTP completions front end (`CompletionServer`, `HTTP.swift`)
 - `Sources/MetalChicken/Chat/` — Jinja renderer (`Jinja.swift` lexer /
   parser, `JinjaRuntime.swift` values, filters, tests) and `ChatTemplate`
+- `Sources/MetalChicken/Grammar/` — constrained decoding: grammars
+  (`Grammar.swift`), parse state and token masks (`GrammarMatcher.swift`),
+  JSON / JSON schema (`JSONGrammar.swift`), chat responses and tool
+  calls (`ChatGrammar.swift`)
 - `Sources/chicken/` — CLI executable
 - `Tests/MetalChickenTests/` — correctness tests against reference outputs
 - Build/test via `swift build`, `swift test`, `xcodebuild`; Xcode is the
@@ -707,11 +711,11 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `POST /v1/chat/completions`: messages (text or text parts), the
   completions' sampling and stop fields, max_completion_tokens /
   max_tokens (default: rest of the context), reasoning_effort,
-  enable_thinking, chat_template_kwargs, tools (tool_choice auto or none;
-  required / named refused: needs constrained decoding), tool messages
+  enable_thinking, chat_template_kwargs, tools (tool_choice auto, none,
+  required or a named function; parallel_tool_calls), tool messages
   and assistant tool_calls (arguments parsed to objects, 400 if not a
-  JSON object); response_format refused, and tools for a model
-  without a `ToolCallFormat`. Tool calls (2026-12-25, `ToolCalls.swift`):
+  JSON object), response_format (text, json_object, json_schema);
+  tools refused for a model without a `ToolCallFormat`. Tool calls (2026-12-25, `ToolCalls.swift`):
   the encoder's parser (read, not run): from the first `<tool_call>` id
   the response is a tool section, parsed when it ends with its regexes
   (values JSON if they parse, else strings; repeated keys as a Python
@@ -807,6 +811,48 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   tokens their text completes; -inf as -9999. Tested against replayed
   solo logits (same bits). Qwen4: 20 alternatives per token cost nothing
   measurable (83 tokens 2.86 vs 2.87 s).
+- Constrained decoding (2026-12-25, `Grammar/`; decision: our own
+  engine, JSON schema compiled to token masks). `GrammarBuilder` lowers
+  expressions (bytes, text, special tokens, rules, repetition) to rules;
+  left recursion is refused. `GrammarStacks` holds the parse as a set of
+  hash-consed stacks (as llama.cpp's grammar sampler, tail references
+  do not grow them), expansion and byte steps memoized. `GrammarMatcher`
+  (one per request; its states mean nothing to another matcher) builds a
+  mask by walking `TokenVocabulary`'s byte trie (specials apart: named
+  as whole tokens) over states interned as a DFA built as needed; masks
+  cached by state (256). Stop tokens only once the grammar is complete.
+  Qwen4 vocabulary (248k), release: mean 1.5 ms, worst 14 ms, cached
+  0.13 ms (nested arrays and per-byte state sets were 13.8 / 159).
+  `JSONGrammar`: RFC 8259 (valid UTF-8, paired \u surrogates), no
+  whitespace around the root (a complete document allows only a stop;
+  on a random model leading whitespace filled the budget), runs between
+  tokens at most 32 bytes; schemas: type (lists), enum, const,
+  properties / required / additionalProperties false (keys in schema
+  order, no others when properties are given), items, min/maxItems,
+  min/maxLength, anyOf, allOf of one, local $ref (recursion); annotations
+  ignored; keywords it cannot enforce (pattern, minimum, oneOf, ...)
+  refused, never ignored. Samplers (`argmax_sample`, `sample_tokens`)
+  take a per-row mask (`SampleTarget.masks`, copied into
+  `Batch.maskBuffer`): a masked id counts as a NaN logit (before
+  temperature and cut-offs, as vLLM), so a masked row equals its
+  NaN-ed row exactly; unmasked rows unchanged (snapshots identical);
+  logprobs stay raw. Scheduler (`tokenVocabulary`, `submit(grammar:)`):
+  masks of a step's constrained rows computed concurrently; a verify
+  row's second row masked as if the draft were accepted; a draft the
+  grammar refuses is not verified; drafts themselves are unconstrained;
+  a request ends (.stop) when nothing more is allowed. Greedy tokens are
+  the best allowed token of the solo logits (tested). `ChatGrammar`:
+  response_format JSON, or forced calls in Qwen4's format (required: 1+
+  calls, 1 if not parallel; named: 1), auto + response_format + tools:
+  JSON or calls; after free reasoning to `</think>` when the prompt ends
+  in `<think>`. Plain string parameters are raw text up to
+  "\n</parameter>" (`textUntil`, a KMP automaton), strings with limits
+  and other values JSON (a raw string that reads as JSON comes back as
+  JSON, as the template / parser do). Server builds the vocabulary on the
+  first constrained request (~2 s for Qwen4). Qwen4: schema answers and
+  forced calls valid, thinking then JSON; warm 26.2 vs 29.5 tok/s
+  unconstrained (masks are computed on the stepping thread before
+  encoding).
 - Not yet: steps queued ahead in batched generation, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 

@@ -257,7 +257,6 @@ import Testing
         try await refused(["messages": [user], "logprobs": 1], "logprobs must be a boolean")
         try await refused(["messages": [user], "top_logprobs": 2], "needs logprobs")
         try await refused(["messages": [user], "logprobs": true, "top_logprobs": 21], "top_logprobs")
-        try await refused(["messages": [user], "response_format": ["type": "json_object"]], "response_format")
         try await refused(["messages": [["role": "user", "content": String(repeating: "a", count: 40)]]], "context")
         try await refused(["messages": [user], "max_tokens": 40], "exceeds")
         // Accepted: text parts, empty tools; the default length.
@@ -287,9 +286,6 @@ import Testing
         try await refusedTools(["messages": [user], "tools": [["type": "function"]]], "tools[0]")
         try await refusedTools(["messages": [user], "tools": [["type": "retrieval", "function": ["name": "f"]]]], "tools[0]")
         try await refusedTools(["messages": [user], "tools": f], "tools must be an array")
-        try await refusedTools(["messages": [user], "tools": [f], "tool_choice": "required"], "tool_choice")
-        try await refusedTools(["messages": [user], "tools": [f], "tool_choice": ["type": "function", "function": ["name": "f"]]],
-                               "tool_choice")
         try await refusedTools(["messages": [["role": "assistant", "tool_calls": [["id": "1"]]]]], "tool_calls[0]")
         try await refusedTools(["messages": [["role": "assistant", "tool_calls": ["x"]]]], "tool_calls[0]")
         try await refusedTools(["messages": [["role": "assistant", "tool_calls": [["function": ["name": "f", "arguments": "{bad"]]]]]],

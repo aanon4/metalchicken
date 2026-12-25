@@ -6,18 +6,29 @@
 struct ArgmaxParams {
     uint vocab;
     uint outIndex;   // where to record the token in `generated`
+    uint masked;     // 1: `mask` holds the allowed ids
 };
 
 constant uint kMaxSimdgroups = 32;
 
+// Logit i, or NaN where `mask` (one bit per id; null: none) leaves id i
+// out: the samplers skip NaNs, so a masked id is never chosen, and rows
+// without a mask read exactly what they read before.
+static inline float masked_logit(device const float *l, device const uint *mask, uint i) {
+    float v = l[i];
+    return (mask == nullptr || ((mask[i >> 5] >> (i & 31u)) & 1u)) ? v : NAN;
+}
+
 // Deterministic argmax over one logits row (lowest index wins ties). Writes
 // the token to nextId[0] (the next step's input) and generated[outIndex].
 // One threadgroup whose size is a multiple of 32 (at most 1024); the result
-// does not depend on the size.
+// does not depend on the size. Ids `mask` leaves out (if p.masked) are
+// never chosen.
 kernel void argmax_sample(device const float *logits   [[buffer(0)]],
                           device int *nextId           [[buffer(1)]],
                           device int *generated        [[buffer(2)]],
                           constant ArgmaxParams &p     [[buffer(3)]],
+                          device const uint *maskBuf   [[buffer(4)]],
                           uint tid      [[thread_index_in_threadgroup]],
                           uint nthreads [[threads_per_threadgroup]],
                           uint lane     [[thread_index_in_simdgroup]],
@@ -26,8 +37,9 @@ kernel void argmax_sample(device const float *logits   [[buffer(0)]],
 {
     float bv = NAN;
     uint bi = 0xffffffffu;
+    device const uint *mask = p.masked ? maskBuf : nullptr;
     for (uint i = tid; i < p.vocab; i += nthreads) {
-        float v = logits[i];
+        float v = masked_logit(logits, mask, i);
         if (better_skip_nan(v, i, bv, bi)) { bv = v; bi = i; }
     }
     // Reduce within the simdgroup, then across simdgroups, in fixed order.
@@ -57,6 +69,7 @@ kernel void argmax_sample(device const float *logits   [[buffer(0)]],
 struct SampleRow {
     ulong nextId;      // device int *: the next step's input
     ulong generated;   // device int *: the session's generated tokens
+    ulong mask;        // device const uint *: allowed ids, one bit each (0: all)
     uint logitsRow;
     uint outIndex;
     float invTemperature;
@@ -103,7 +116,7 @@ static inline int sample_bucket(uint key, uint t, uint shift) {
 // of the 16 candidates, then takes the largest candidate whose suffix sum
 // reaches the target.
 template <bool Mass>
-static uint sample_threshold(device const float *logits, uint vocab, float m, float invT, uint floor,
+static uint sample_threshold(device const float *logits, device const uint *mask, uint vocab, float m, float invT, uint floor,
                              float target, bool targetIsShare, threadgroup float *tb,
                              threadgroup uint *tt, uint tid, uint nthreads, uint lane) {
     uint t = 0;
@@ -113,7 +126,7 @@ static uint sample_threshold(device const float *logits, uint vocab, float m, fl
             float acc[16];
             for (uint c = 0; c < 16; ++c) acc[c] = 0.0f;
             for (uint i = vlane; i < vocab; i += kSampleLanes) {
-                float v = logits[i];
+                float v = masked_logit(logits, mask, i);
                 if (isnan(v)) continue;
                 uint key = sample_key(v);
                 if (key < floor) continue;
@@ -163,6 +176,8 @@ static uint sample_threshold(device const float *logits, uint vocab, float m, fl
 // topP of the top-k set's mass), so nothing is sorted. A row's token
 // depends only on its logits and parameters, not on other rows. Writes it
 // to the row's nextId[0] and generated[outIndex]; all-NaN rows give 0.
+// Ids the row's mask leaves out count as NaN logits (before temperature
+// and the cut-offs, as vLLM's structured output).
 kernel void sample_tokens(device const float *logits    [[buffer(0)]],
                           constant SampleRow *rows      [[buffer(1)]],
                           constant uint &vocab          [[buffer(2)]],
@@ -180,11 +195,12 @@ kernel void sample_tokens(device const float *logits    [[buffer(0)]],
     threadgroup uint ti[kMaxSimdgroups];
     const SampleRow r = rows[row];
     device const float *l = logits + ulong(r.logitsRow) * stride;
+    device const uint *mask = (device const uint *)r.mask;
 
     // Largest logit (order-independent).
     float m = -INFINITY;
     for (uint i = tid; i < vocab; i += nthreads) {
-        float v = l[i];
+        float v = masked_logit(l, mask, i);
         if (!isnan(v)) m = max(m, v);
     }
     m = simd_max(m);
@@ -196,16 +212,16 @@ kernel void sample_tokens(device const float *logits    [[buffer(0)]],
 
     uint th = 0;
     if (r.topK > 0 && r.topK < vocab)
-        th = sample_threshold<false>(l, vocab, m, r.invTemperature, 0, float(r.topK), false, tb, tt, tid, nthreads, lane);
+        th = sample_threshold<false>(l, mask, vocab, m, r.invTemperature, 0, float(r.topK), false, tb, tt, tid, nthreads, lane);
     if (r.topP < 1.0f)
-        th = max(th, sample_threshold<true>(l, vocab, m, r.invTemperature, th, r.topP, true, tb, tt, tid, nthreads, lane));
+        th = max(th, sample_threshold<true>(l, mask, vocab, m, r.invTemperature, th, r.topP, true, tb, tt, tid, nthreads, lane));
 
     // Gumbel-max draw over the kept tokens.
     ulong rowKey = sample_mix(sample_mix((ulong(r.seedHi) << 32) | ulong(r.seedLo)) ^ ulong(r.position));
     float bv = NAN;
     uint bi = 0xffffffffu;
     for (uint i = tid; i < vocab; i += nthreads) {
-        float v = l[i];
+        float v = masked_logit(l, mask, i);
         if (isnan(v) || sample_key(v) < th) continue;
         ulong h = sample_mix(rowKey ^ ulong(i));
         float u = (float(uint(h >> 40)) + 0.5f) * (1.0f / 16777216.0f);

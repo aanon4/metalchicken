@@ -305,13 +305,30 @@ extension Batch {
         let v = model.arch.vocabSize
         var sampled: [SampleRow] = []
         var logprobRows: [LogprobRow] = []
+        // Masks: copied in order into the batch's mask buffer.
+        let words = (v + 31) / 32
+        let maskCount = es.reduce(0) { $0 + ($1.sample?.masks.reduce(0) { $0 + ($1 == nil ? 0 : 1) } ?? 0) }
+        if maskCount > 0 && (maskBuffer?.length ?? 0) < maskCount * words * 4 {
+            maskBuffer = try model.context.floatBuffer(count: max(maskCount, 4) * words)
+        }
+        var maskIndex = 0
+        func maskSlice(_ m: [UInt32]?) -> BufferSlice? {
+            guard let m, let buf = maskBuffer else { return nil }
+            precondition(m.count == words, "a mask must have \(words) words")
+            let offset = maskIndex * words * 4
+            m.withUnsafeBytes { (buf.contents() + offset).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            maskIndex += 1
+            return BufferSlice(buf, offset: offset)
+        }
         for e in es {
             guard let s = e.sample else { continue }
             precondition(s.rows >= 1 && s.rows <= e.headRows, "samples beyond the entry's logits rows")
+            precondition(s.masks.isEmpty || s.masks.count == s.rows, "one mask (or nil) per sampled row")
             let next = s.nextIDs ?? idsSlot(s.nextSlot).advanced(byBytes: s.nextRow * 4)
             for j in 0..<s.rows {
                 let row = e.logitRow + e.headRows - s.rows + j
                 let position = e.start + e.tokens - s.rows + j + 1
+                let mask = s.masks.isEmpty ? nil : maskSlice(s.masks[j])
                 if let top = s.logprobs {
                     logprobRows.append(LogprobRow(logitsRow: row,
                                                   chosen: BufferSlice(e.session.generated, offset: (s.outIndex + j) * 4),
@@ -320,11 +337,13 @@ extension Batch {
                 if let params = s.sampling {
                     sampled.append(SampleRow(logitsRow: row, params: params, position: position,
                                              nextID: next.advanced(byBytes: j * 4),
-                                             generated: BufferSlice(e.session.generated), outIndex: s.outIndex + j))
+                                             generated: BufferSlice(e.session.generated), outIndex: s.outIndex + j,
+                                             mask: mask))
                 } else {
                     try model.ops.argmaxSample(enc, logits: BufferSlice(logits, offset: row * v * 4), vocab: v,
                                                nextID: next.advanced(byBytes: j * 4),
-                                               generated: BufferSlice(e.session.generated), outIndex: s.outIndex + j)
+                                               generated: BufferSlice(e.session.generated), outIndex: s.outIndex + j,
+                                               mask: mask)
                 }
             }
         }

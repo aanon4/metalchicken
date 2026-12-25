@@ -43,9 +43,12 @@ public struct SampleRow {
     /// ... and `generated[outIndex]`.
     public var generated: BufferSlice
     public var outIndex: Int
+    /// Allowed ids, one bit each (`GrammarMatcher.mask`); nil: all.
+    public var mask: BufferSlice?
 
     public init(logitsRow: Int, params: SamplingParams, position: Int, nextID: BufferSlice,
-                generated: BufferSlice, outIndex: Int) {
+                generated: BufferSlice, outIndex: Int, mask: BufferSlice? = nil) {
+        self.mask = mask
         self.logitsRow = logitsRow
         self.params = params
         self.position = position
@@ -65,7 +68,7 @@ extension Ops {
     public func sample(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int, stride: Int? = nil,
                        rows: [SampleRow], threads: Int? = nil) throws {
         struct Row {
-            var nextID, generated: UInt64
+            var nextID, generated, mask: UInt64
             var logitsRow, outIndex: UInt32
             var invTemperature: Float
             var topK: UInt32
@@ -83,9 +86,13 @@ extension Ops {
         var buffers: [ObjectIdentifier: MTLBuffer] = [:]
         for r in rows { for b in [r.nextID.buffer, r.generated.buffer] { buffers[ObjectIdentifier(b)] = b } }
         for b in buffers.values { enc.useResource(b, usage: [.read, .write]) }
+        var masks: [ObjectIdentifier: MTLBuffer] = [:]
+        for r in rows { if let m = r.mask { masks[ObjectIdentifier(m.buffer)] = m.buffer } }
+        for b in masks.values where buffers[ObjectIdentifier(b)] == nil { enc.useResource(b, usage: .read) }
         let table = rows.map { r in
             Row(nextID: r.nextID.buffer.gpuAddress + UInt64(r.nextID.offset),
                 generated: r.generated.buffer.gpuAddress + UInt64(r.generated.offset),
+                mask: r.mask.map { $0.buffer.gpuAddress + UInt64($0.offset) } ?? 0,
                 logitsRow: UInt32(r.logitsRow), outIndex: UInt32(r.outIndex), invTemperature: 1 / r.params.temperature,
                 topK: UInt32(min(r.params.topK, Int(UInt32.max))), topP: r.params.topP,
                 seedLo: UInt32(truncatingIfNeeded: r.params.seed),

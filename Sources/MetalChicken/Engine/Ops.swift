@@ -354,13 +354,16 @@ public final class Ops: @unchecked Sendable {
     /// Greedy sampling on the GPU: argmax of `logits` (lowest index wins ties,
     /// NaN never wins) written as Int32 to `nextID` and to
     /// `generated[outIndex]`.
+    /// `mask`: allowed ids, one bit each (`GrammarMatcher.mask`); nil: all.
     public func argmaxSample(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int,
-                             nextID: BufferSlice, generated: BufferSlice, outIndex: Int) throws {
-        struct ArgmaxParams { var vocab, outIndex: UInt32 }
+                             nextID: BufferSlice, generated: BufferSlice, outIndex: Int,
+                             mask: BufferSlice? = nil) throws {
+        struct ArgmaxParams { var vocab, outIndex, masked: UInt32 }
         let p = try pipeline("argmax_sample")
         enc.setComputePipelineState(p)
         bind(enc, logits, 0); bind(enc, nextID, 1); bind(enc, generated, 2)
-        set(enc, ArgmaxParams(vocab: UInt32(vocab), outIndex: UInt32(outIndex)), index: 3)
+        bind(enc, mask ?? logits, 4)
+        set(enc, ArgmaxParams(vocab: UInt32(vocab), outIndex: UInt32(outIndex), masked: mask == nil ? 0 : 1), index: 3)
         // The pipeline limit can be below 1024 (e.g. under shader validation).
         let threads = max(32, min(1024, p.maxTotalThreadsPerThreadgroup) / 32 * 32)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),

@@ -113,6 +113,9 @@ public final class Scheduler: @unchecked Sendable {
         let stops: Set<Int>
         let sampling: SamplingParams?
         let logprobs: Int?
+        /// Constrained decoding: only tokens the grammar allows (its state
+        /// advances with each token emitted).
+        let grammar: GrammarMatcher?
         var session: Session? = nil
         var fed = 0                    // prompt tokens run
         var out: [Int] = []
@@ -127,6 +130,12 @@ public final class Scheduler: @unchecked Sendable {
     private var running = 0                    // guarded by lock: active.count
     private var active: [Request] = []         // stepping thread only
     private var steps = 0
+
+    /// The model's tokens as bytes, for requests with a grammar (set once,
+    /// before the first such request; its size must be the vocabulary's).
+    public var tokenVocabulary: TokenVocabulary? {
+        didSet { precondition(tokenVocabulary.map { $0.size == model.arch.vocabSize } ?? true, "vocabulary size") }
+    }
 
     public init(model: Model, config: Config, onEvent: @escaping (Event) -> Void) throws {
         precondition(config.chunkTokens >= 1, "chunkTokens must be at least 1")
@@ -150,20 +159,28 @@ public final class Scheduler: @unchecked Sendable {
     /// session (prompt + maxNewTokens - 1 > maxContext). `sampling` nil:
     /// greedy. `logprobs`: report each token's log-probability under the
     /// raw model distribution and this many alternatives
-    /// (0...TokenLogprobs.maxTop; nil: none).
+    /// (0...TokenLogprobs.maxTop; nil: none). `grammar`: only output the
+    /// grammar allows (needs `tokenVocabulary`); stop tokens only once it
+    /// is complete, and the request ends (.stop) when nothing more is
+    /// allowed. Its tokens are those of the unconstrained request where
+    /// the model's own choice was allowed at every step.
     public func submit(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
-                       stopTokens: Set<Int> = [], logprobs: Int? = nil) throws -> Int {
+                       stopTokens: Set<Int> = [], logprobs: Int? = nil, grammar: Grammar? = nil) throws -> Int {
         precondition(!prompt.isEmpty, "empty prompt")
         precondition((0...TokenLogprobs.maxTop).contains(logprobs ?? 0), "logprobs out of range")
         precondition(maxNewTokens >= 1, "maxNewTokens must be at least 1")
         let need = prompt.count + maxNewTokens - 1
         guard need <= config.maxContext else { throw EngineError.contextFull(need, config.maxContext) }
         let stops = stopTokens.union(stopAtEOS ? Set(model.arch.eosTokenIDs) : [])
+        let matcher = grammar.map { g -> GrammarMatcher in
+            guard let v = tokenVocabulary else { preconditionFailure("a grammar needs tokenVocabulary") }
+            return GrammarMatcher(grammar: g, vocabulary: v, stopTokens: stops)
+        }
         lock.lock(); defer { lock.unlock() }
         let id = nextID
         nextID += 1
         waiting.append(Request(id: id, prompt: prompt, maxNewTokens: maxNewTokens, stops: stops, sampling: sampling,
-                               logprobs: logprobs))
+                               logprobs: logprobs, grammar: matcher))
         return id
     }
 
@@ -207,7 +224,9 @@ public final class Scheduler: @unchecked Sendable {
         var take = [Int](repeating: 0, count: active.count)
         var rows = 0
         for (i, r) in active.enumerated() where r.fed == r.prompt.count {
-            take[i] = speculating && r.guess != nil && r.maxNewTokens - r.out.count >= 2 ? 2 : 1
+            // A guess the grammar refuses cannot be the model's token: not verified.
+            let allowed = r.guess.map { g in r.grammar.map { $0.next($0.state, g) != nil } ?? true } ?? false
+            take[i] = speculating && allowed && r.maxNewTokens - r.out.count >= 2 ? 2 : 1
             rows += take[i]
         }
         for (i, r) in active.enumerated() where r.fed < r.prompt.count {
@@ -238,6 +257,24 @@ public final class Scheduler: @unchecked Sendable {
             if drafts(i) > 0 { draftIndex[i] = draftCount; draftCount += drafts(i) }
         }
 
+        // Masks of the sampled rows of requests with a grammar (computed
+        // concurrently: matchers are independent).
+        var maskJobs: [(i: Int, row: Int, state: [Int32])] = []
+        for i in order where active[i].grammar != nil && isLast(i) {
+            let m = active[i].grammar!
+            maskJobs.append((i, 0, m.state))
+            if isVerify(i) { maskJobs.append((i, 1, m.next(m.state, active[i].guess!)!)) }
+        }
+        var masks = [[UInt32]](repeating: [], count: maskJobs.count)
+        masks.withUnsafeMutableBufferPointer { out in
+            let jobs = maskJobs, rs = active
+            DispatchQueue.concurrentPerform(iterations: jobs.count) { k in
+                out[k] = rs[jobs[k].i].grammar!.mask(jobs[k].state)
+            }
+        }
+        var rowMasks: [Int: [[UInt32]?]] = [:]
+        for (k, j) in maskJobs.enumerated() { rowMasks[j.i, default: []].append(masks[k]) }
+
         let slot = steps % 2, nextSlot = (steps + 1) % 2
         var entries: [Batch.Entry] = []
         var heads: [Int: Batch.MTPEntry] = [:]
@@ -256,7 +293,8 @@ public final class Scheduler: @unchecked Sendable {
             var target: Session.SampleTarget? = nil
             if last {
                 target = Session.SampleTarget(nextSlot: nextSlot, outIndex: r.out.count, nextRow: row,
-                                              sampling: r.sampling, rows: sampleRows, logprobs: r.logprobs)
+                                              sampling: r.sampling, rows: sampleRows, logprobs: r.logprobs,
+                                              masks: rowMasks[i] ?? [])
             }
             if let m = mtpRow[i] {
                 // Next tokens: the prompt's where known, else the samples.
@@ -297,6 +335,11 @@ public final class Scheduler: @unchecked Sendable {
                 onEvent(.token(request: r.id, token: tok, logprobs: lp))
                 if r.stops.contains(tok) { reason = .stop }
                 else if active[i].out.count == r.maxNewTokens { reason = .length }
+                else if let m = r.grammar {
+                    // The sampler only gives allowed tokens (all-NaN logits aside);
+                    // end when nothing more is allowed.
+                    if !m.accept(tok) || !m.mask().contains(where: { $0 != 0 }) { reason = .stop }
+                }
             }
             func headDraft(_ d: Int) -> Int {
                 let t = batch.draft(d)

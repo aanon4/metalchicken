@@ -176,6 +176,8 @@ public final class CompletionServer: @unchecked Sendable {
         var tools = false
         /// Log-probabilities with this many alternatives (nil: none).
         var logprobs: Int? = nil
+        /// Constrained decoding (response_format, forced tool calls).
+        var grammar: Grammar? = nil
     }
 
     public static let maxStopStrings = 16
@@ -343,13 +345,29 @@ public final class CompletionServer: @unchecked Sendable {
                 tools = list
             }
         }
+        var choice = ChatGrammar.Choice.auto
         if !absent("tool_choice") {
-            switch o["tool_choice"] as? String {
-            case "auto": break
-            case "none": tools = nil
+            switch o["tool_choice"] {
+            case let s as String where s == "auto": break
+            case let s as String where s == "none": tools = nil
+            case let s as String where s == "required": choice = .required
+            case let c as [String: Any]:
+                guard (c["type"] as? String) == "function", let fn = c["function"] as? [String: Any],
+                      let name = fn["name"] as? String else {
+                    return .failure(.badRequest("tool_choice must be {\"type\": \"function\", \"function\": {\"name\": ...}}"))
+                }
+                choice = .function(name)
             default:
-                return .failure(.badRequest("tool_choice must be \"auto\" or \"none\" (required and named functions are not supported yet)"))
+                return .failure(.badRequest("tool_choice must be \"auto\", \"none\", \"required\" or a named function"))
             }
+            if choice != .auto && tools == nil { return .failure(.badRequest("tool_choice \(choice == .required ? "required" : "with a function") needs tools")) }
+        }
+        var parallel = true
+        if !absent("parallel_tool_calls") {
+            guard isJSONBool(o["parallel_tool_calls"]), let b = o["parallel_tool_calls"] as? Bool else {
+                return .failure(.badRequest("parallel_tool_calls must be a boolean"))
+            }
+            parallel = b
         }
         var logprobs: Int? = nil
         if !absent("logprobs") {
@@ -366,8 +384,22 @@ public final class CompletionServer: @unchecked Sendable {
             guard logprobs != nil else { return .failure(.badRequest("top_logprobs needs logprobs: true")) }
             logprobs = n
         }
-        if let format = o["response_format"] as? [String: Any], (format["type"] as? String) != "text" {
-            return .failure(.badRequest("response_format is not supported"))
+        var format: ChatGrammar.ResponseFormat? = nil
+        if !absent("response_format") {
+            guard let f = ordered["response_format"] as? JinjaObject, let type = f["type"] as? String else {
+                return .failure(.badRequest("response_format must be an object with a type"))
+            }
+            switch type {
+            case "text": break
+            case "json_object": format = .jsonObject
+            case "json_schema":
+                guard let js = f["json_schema"] as? JinjaObject, let schema = js["schema"], !(schema is NSNull) else {
+                    return .failure(.badRequest("response_format json_schema needs json_schema.schema"))
+                }
+                format = .jsonSchema(schema)
+            default:
+                return .failure(.badRequest("response_format type must be text, json_object or json_schema"))
+            }
         }
         var options: [String: Any] = [:]
         if !absent("chat_template_kwargs") {
@@ -399,13 +431,23 @@ public final class CompletionServer: @unchecked Sendable {
         guard room >= 1 else {
             return .failure(.badRequest("the prompt (\(prompt.count) tokens) fills the context (\(config.scheduler.maxContext))"))
         }
+        let startsInReasoning = reasoning.map { prompt.last == $0.open } ?? false
+        let grammar: Grammar?
+        do {
+            grammar = try ChatGrammar.grammar(format: format, tools: tools, choice: choice, parallel: parallel,
+                                              toolFormat: toolFormat,
+                                              reasoningClose: startsInReasoning ? reasoning?.close : nil)
+        } catch {
+            return .failure(.badRequest(format != nil && choice == .auto ? "response_format: \(error)" : "tools: \(error)"))
+        }
         return parseOptions(o, prompt: prompt, maxTokensKeys: ["max_completion_tokens", "max_tokens"],
                             defaultMaxTokens: room).map { r in
             var r = r
             r.chat = true
             r.tools = tools != nil
             r.logprobs = logprobs
-            r.startsInReasoning = reasoning.map { prompt.last == $0.open } ?? false
+            r.startsInReasoning = startsInReasoning
+            r.grammar = grammar
             return r
         }
     }
@@ -417,8 +459,12 @@ public final class CompletionServer: @unchecked Sendable {
         defer { router.lock.unlock() }
         let c = handler((r.chat ? "chatcmpl-" : "cmpl-") + "\(nextCompletion)")
         nextCompletion += 1
+        if r.grammar != nil && scheduler.tokenVocabulary == nil {
+            // Built once, on the first constrained request (under the lock).
+            scheduler.tokenVocabulary = TokenVocabulary(tokenizer: tokenizer, size: scheduler.model.arch.vocabSize)
+        }
         let id = try scheduler.submit(prompt: r.prompt, maxNewTokens: r.maxTokens, sampling: r.sampling,
-                                      stopAtEOS: !r.ignoreEOS, logprobs: r.logprobs)
+                                      stopAtEOS: !r.ignoreEOS, logprobs: r.logprobs, grammar: r.grammar)
         c.requestID = id
         router.handlers[id] = c
         defer { wake() }

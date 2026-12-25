@@ -426,6 +426,11 @@ public final class Session: @unchecked Sendable {
         /// alternatives (nil: none), at the batch's results row of each
         /// sampled logits row (`Batch.logprobs(row:top:)`).
         var logprobs: Int? = nil
+        /// Allowed ids per sampled row (one bit each, `GrammarMatcher.mask`;
+        /// nil: all), or empty for none. Copied into the batch's mask
+        /// buffer as the step is encoded: no other step using masks may be
+        /// in flight (the scheduler runs one step at a time).
+        var masks: [[UInt32]?] = []
     }
 
     /// This session's part of a step: `tokens` rows from `row` of the step,
