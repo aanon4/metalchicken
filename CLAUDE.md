@@ -41,6 +41,7 @@ read it before making structural decisions.
   the shared headers (each helper name is defined once; MoE decode's
   `Dot8*` are dot products, distinct from `Load8*`), both with logits
   byte-identical on every model and kernel setting.
+- `Sources/MetalChicken/Serving/` — request scheduler (`Scheduler`)
 - `Sources/chicken/` — CLI executable
 - `Tests/MetalChickenTests/` — correctness tests against reference outputs
 - Build/test via `swift build`, `swift test`, `xcodebuild`; Xcode is the
@@ -633,6 +634,26 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   injection: projections, norms and gate once over all rows, the causal
   conv per session (Qwen4 8 sessions 2.5 -> 0.6 ms). The block-boundary
   test runs on every model.
+- Scheduler (2026-12-25, `Serving/Scheduler.swift`): serves greedy
+  requests as they arrive (`submit` / `cancel` from any thread, `step` /
+  `runUntilIdle` on one, events `.token` / `.finished(.stop / .length /
+  .cancelled)`). Sessions from a pool (lean, reset between requests), as
+  many as `maxSessions` or, if nil, as fit the GPU's recommended working
+  set (per-session bytes measured on the first), and at most
+  stepTokens - chunkTokens so the oldest waiting chunk always fits. Each
+  step: admit waiting requests oldest first, one row per decoding
+  request, then prompt chunks in arrival order while they fit. Decision
+  2026-12-25: chunks end at fixed boundaries (multiples of chunkTokens
+  from the prompt's start, whatever the load), so with solo-bit batched
+  steps a request's tokens are exactly `Session.generateGreedy`'s with
+  `maxChunk: chunkTokens`, whatever else runs (tested with scripted
+  arrivals, cancellation into a reused session, stop tokens, submits
+  from another thread, under the thread sanitizer; reset and boundary
+  mutations caught). Qwen4, 12 requests (200-480-token prompts, one
+  arriving every 4 steps, 64 tokens each): 256-token chunks 26.9 s,
+  first token median 1.35 s; 64-token chunks 33.2 s, 4.26 s (each mixed
+  step reads the weights for the decode and the prompt rows).
+  Not yet: priorities, preemption, prefix caching, a front end.
 - Not yet: non-greedy sampling, speculative steps in a batch, steps queued
   ahead in batched generation, int4 outside routed experts,
   `language_model.` name prefix (K2.6).
