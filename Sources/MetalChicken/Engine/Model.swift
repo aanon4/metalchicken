@@ -167,25 +167,30 @@ public final class Model: @unchecked Sendable {
     /// 2 for speculative steps). 1024 (2026-12-24, M1 Pro prefill of 2048
     /// tokens): Moonlight 274 -> 290 tok/s and Qwen4 256 -> 264 vs 512; 2048
     /// adds 2-3% more for +0.5-0.8 GB of scratch.
+    /// With `batch`, the session runs its steps through that batch (shared
+    /// with other sessions; maxChunk and maxWindow are the batch's), else
+    /// through a batch of its own.
     public func makeSession(maxContext: Int, maxChunk: Int = 1024, requestID: Int = 0, maxWindow: Int = 3,
-                            collective: Collective = LocalCollective()) throws -> Session {
+                            collective: Collective = LocalCollective(), batch: Batch? = nil) throws -> Session {
         try Session(model: self, maxContext: maxContext, maxChunk: maxChunk, requestID: requestID,
-                    collective: collective, maxWindow: maxWindow)
+                    collective: collective, maxWindow: maxWindow, batch: batch)
     }
 }
 
-/// One sequence being processed: its KV cache, position, and scratch.
+/// One sequence being processed: its caches, recurrent state, history and
+/// position. Its steps run through `batch` (scratch, step inputs, logits).
 /// Work arrives as `StepManifest`s (`run`); `forward` is a convenience that
 /// makes the manifest itself. `generateGreedy` pre-queues decode steps with
 /// GPU-side sampling.
 public final class Session: @unchecked Sendable {
     public let model: Model
+    public let batch: Batch
     public let maxContext: Int
-    public let maxChunk: Int
+    public var maxChunk: Int { batch.maxRows }
     public let collective: Collective
     public let requestID: Int
     /// Most decode steps `generateGreedy` may keep in flight.
-    public let maxWindow: Int
+    public var maxWindow: Int { batch.maxWindow }
     /// Number of tokens already in the cache.
     public internal(set) var position = 0
     /// Steps run so far (manifest step numbers are informational for now).
@@ -197,26 +202,35 @@ public final class Session: @unchecked Sendable {
         public var commandBuffers = 0
         public var syncs = 0
     }
-    public private(set) var lastStats = ExecutionStats()
+    public internal(set) var lastStats: ExecutionStats {
+        get { batch.lastStats }
+        set { batch.lastStats = newValue }
+    }
     /// Largest number of steps that were in flight at once during the last
     /// `generateGreedy` (diagnostics and tests).
     public private(set) var lastMaxInFlight = 0
     /// Verify steps and accepted drafts of the last `generateSpeculative`.
     public internal(set) var lastSpeculativeStats = SpeculativeStats()
-    /// Tokens x layers per command buffer, at most (at least one layer
-    /// each; 0: one buffer per step). From `performance`; results do not
-    /// depend on it.
-    public var commandBufferTokenLayers: Int
+    /// Tokens x layers per command buffer, at most: the batch's.
+    public var commandBufferTokenLayers: Int {
+        get { batch.commandBufferTokenLayers }
+        set { batch.commandBufferTokenLayers = newValue }
+    }
 
-    // Event-gated segment chain (multi-node). Values only ever increase.
-    let event: MTLSharedEvent
-    var eventValue: UInt64 = 0
-    /// `ready` value of the previous step's last sync; the next step waits on it.
-    var lastReady: UInt64? = nil
-    let syncQueue: DispatchQueue
+    // The batch's event chain and scratch (see Batch).
+    var event: MTLSharedEvent { batch.event }
+    var eventValue: UInt64 {
+        get { batch.eventValue }
+        set { batch.eventValue = newValue }
+    }
+    var lastReady: UInt64? {
+        get { batch.lastReady }
+        set { batch.lastReady = newValue }
+    }
+    var syncQueue: DispatchQueue { batch.syncQueue }
 
     let cache: KVCache!
-    let attnScratch: MLAScratch!
+    var attnScratch: MLAScratch! { batch.attnScratch }
     /// Hyper-connection models: streams, caches and slotted recurrent state.
     let hybrid: HybridResources?
     /// Recurrent-state transitions so far (one per encoded chunk): a chunk
@@ -225,73 +239,45 @@ public final class Session: @unchecked Sendable {
     /// If set, the next chunk reads its recurrent state from this slot
     /// instead of stateIndex % slots (a rolled-back speculative step).
     var stateFromOverride: Int? = nil
-    let mlpScratch: SwiGLUScratch?
-    let moeScratch: MoEScratch?
-    let x, normed, attnOut, ffnOut: MTLBuffer
-    /// Logits rows ([rows, vocab]): a few to start with (decode, speculative
-    /// steps, a chunk's last row), grown when a step asks for more (logits
-    /// for every row of a chunk). Sized for whole chunks it was most of a
-    /// session's memory (Qwen4: 485 MB at 512-token chunks).
-    private(set) var logits: MTLBuffer
-    static let initialLogitRows = 4
-
-    /// Makes room for `rows` logits rows. The buffer is replaced, so only
-    /// between steps whose logits have been read (steps in flight keep the
-    /// old one alive, as Metal retains it).
-    func ensureLogitRows(_ rows: Int) throws {
-        let v = model.arch.vocabSize
-        if logits.length < rows * v * 4 { logits = try model.context.floatBuffer(count: rows * v) }
-    }
-    /// Per-step input slots: `slotCount` x maxChunk Int32 ids and positions.
-    let ids, positions: MTLBuffer
-    let slotCount: Int
+    var mlpScratch: SwiGLUScratch? { batch.mlpScratch }
+    var moeScratch: MoEScratch? { batch.moeScratch }
+    var x: MTLBuffer { batch.x }
+    var normed: MTLBuffer { batch.normed }
+    var attnOut: MTLBuffer { batch.attnOut }
+    var ffnOut: MTLBuffer { batch.ffnOut }
+    var logits: MTLBuffer { batch.logits }
+    func ensureLogitRows(_ rows: Int) throws { try batch.ensureLogitRows(rows) }
+    var ids: MTLBuffer { batch.ids }
+    var positions: MTLBuffer { batch.positions }
+    var slotCount: Int { batch.slotCount }
     /// Tokens sampled on the GPU by `generateGreedy`, Int32 [maxContext].
     let generated: MTLBuffer
 
     init(model: Model, maxContext: Int, maxChunk: Int, requestID: Int, collective: Collective,
-         maxWindow: Int = 3) throws {
-        let maxChunk = max(2, min(maxChunk, maxContext))
-        commandBufferTokenLayers = model.context.tuning.performance.commandBufferTokenLayers
+         maxWindow: Int = 3, batch: Batch? = nil) throws {
         precondition(collective.rank == model.plan.rank && collective.worldSize == model.plan.worldSize,
                      "collective \(collective.rank)/\(collective.worldSize) does not match plan \(model.plan)")
         precondition(maxWindow >= 1, "window must be at least 1")
+        if let batch {
+            precondition(batch.model === model, "batch of another model")
+            precondition(maxContext <= batch.maxContext, "context \(maxContext) beyond the batch's \(batch.maxContext)")
+        }
+        let b = try batch ?? Batch(model: model, maxRows: min(maxChunk, maxContext), maxContext: maxContext,
+                                   maxWindow: maxWindow)
+        self.batch = b
         self.model = model
         self.collective = collective
         self.requestID = requestID
-        self.maxWindow = maxWindow
-        guard let ev = model.context.device.makeSharedEvent() else {
-            throw EngineError.bufferCreationFailed("shared event")
-        }
-        event = ev
-        syncQueue = DispatchQueue(label: "metalchicken.sync.rank\(collective.rank)", qos: .userInteractive)
         self.maxContext = maxContext
-        self.maxChunk = maxChunk
-        let ctx = model.context, a = model.arch, h = a.hiddenSize
+        let ctx = model.context, a = model.arch
         if model.isHybrid {
             cache = nil
-            attnScratch = nil
             // Up to maxWindow steps are dropped past a stop: keep one more copy.
-            hybrid = try HybridResources(model: model, maxContext: maxContext, maxChunk: maxChunk, slots: maxWindow + 1)
+            hybrid = try HybridResources(model: model, scratch: b.hybrid!, maxContext: maxContext, slots: b.maxWindow + 1)
         } else {
             cache = try KVCache(context: ctx, spec: model.mla, numLayers: a.numLayers, maxPositions: maxContext)
-            attnScratch = try MLAScratch(context: ctx, spec: model.mla, maxTokens: maxChunk, maxContext: maxContext)
             hybrid = nil
         }
-        let denseInter = a.layers.compactMap { l -> Int? in
-            if case .dense(let i) = l.ffn { return i } else { return nil }
-        }.max()
-        mlpScratch = try denseInter.map { try SwiGLUScratch(context: ctx, maxTokens: maxChunk, intermediate: $0) }
-        moeScratch = try model.moe.map { try MoEScratch(context: ctx, spec: $0.spec, hidden: h, maxTokens: maxChunk) }
-        x = try ctx.floatBuffer(count: maxChunk * h)
-        normed = try ctx.floatBuffer(count: maxChunk * h)
-        attnOut = try ctx.floatBuffer(count: maxChunk * h)
-        ffnOut = try ctx.floatBuffer(count: maxChunk * h)
-        logits = try ctx.floatBuffer(count: min(maxChunk, Self.initialLogitRows) * a.vocabSize)
-        // A step in flight reads slot k and its sampler writes slot k+1; with up
-        // to maxWindow in flight the CPU must be able to fill one more.
-        slotCount = maxWindow + 2
-        ids = try ctx.floatBuffer(count: slotCount * maxChunk)
-        positions = try ctx.floatBuffer(count: slotCount * maxChunk)
         generated = try ctx.floatBuffer(count: maxContext)
     }
 
@@ -302,8 +288,8 @@ public final class Session: @unchecked Sendable {
         hybrid?.clear(slot: 0)
     }
 
-    func idsSlot(_ s: Int) -> BufferSlice { BufferSlice(ids, offset: (s % slotCount) * maxChunk * 4) }
-    func positionsSlot(_ s: Int) -> BufferSlice { BufferSlice(positions, offset: (s % slotCount) * maxChunk * 4) }
+    func idsSlot(_ s: Int) -> BufferSlice { batch.idsSlot(s) }
+    func positionsSlot(_ s: Int) -> BufferSlice { batch.positionsSlot(s) }
 
     public enum LogitsMode { case last, all }
 

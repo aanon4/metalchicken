@@ -56,17 +56,17 @@ public final class MTPHead: @unchecked Sendable {
     }
 }
 
-/// Per-session MTP buffers: the head's attention cache and two stream buffers.
+/// Per-session MTP state: the head's attention cache; its two stream
+/// buffers are the batch's.
 final class MTPResources: @unchecked Sendable {
     let cache: IndexedAttentionCache
-    let a, b: MTLBuffer   // [maxChunk, streams * hidden]
+    let a, b: MTLBuffer   // [maxRows, streams * hidden]
 
-    init(model m: Model, head: MTPHead, maxContext: Int, maxChunk t: Int) throws {
+    init(model m: Model, head: MTPHead, maxContext: Int, scratch: HybridScratch) throws {
         guard case .indexedAttention(let w) = head.layer.mixer else { throw ConfigError.unsupported("MTP mixer") }
-        let width = m.arch.residual.streams * m.arch.hiddenSize
         cache = try IndexedAttentionCache(context: m.context, spec: w.spec, maxPositions: maxContext)
-        a = try m.context.floatBuffer(count: t * width)
-        b = try m.context.floatBuffer(count: t * width)
+        a = scratch.mtpA!
+        b = scratch.mtpB!
     }
 }
 

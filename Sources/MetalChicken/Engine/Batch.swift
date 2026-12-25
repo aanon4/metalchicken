@@ -1,0 +1,105 @@
+import Foundation
+import Metal
+
+/// Step execution for one or more sessions of a model: the activation
+/// scratch of a step (sized for `maxRows` rows), the step input slots (ids
+/// and positions), the logits, and the event chain of the step's command
+/// buffers. A `Session` holds only its own sequence: caches, recurrent
+/// state, token history, position. Every session runs its steps through a
+/// batch; `Model.makeSession` gives each session its own unless one is
+/// passed in.
+public final class Batch: @unchecked Sendable {
+    public let model: Model
+    /// Rows (tokens of all sequences) per step, at most.
+    public let maxRows: Int
+    /// Longest sequence a session of this batch may hold (attention scratch).
+    public let maxContext: Int
+    /// Most decode steps that may be in flight at once.
+    public let maxWindow: Int
+    /// Tokens x layers per command buffer, at most (at least one layer
+    /// each; 0: one buffer per step). From `performance`; results do not
+    /// depend on it.
+    public var commandBufferTokenLayers: Int
+
+    /// How the last step was executed (diagnostics and tests).
+    public internal(set) var lastStats = Session.ExecutionStats()
+
+    // Event-gated segment chain (multi-node, host actions). Values only increase.
+    let event: MTLSharedEvent
+    var eventValue: UInt64 = 0
+    /// `ready` value of the previous step's last sync; the next step waits on it.
+    var lastReady: UInt64? = nil
+    let syncQueue: DispatchQueue
+
+    let attnScratch: MLAScratch!
+    let hybrid: HybridScratch?
+    let mlpScratch: SwiGLUScratch?
+    let moeScratch: MoEScratch?
+    let x, normed, attnOut, ffnOut: MTLBuffer
+    /// Logits rows ([rows, vocab]): a few to start with (decode, speculative
+    /// steps, a chunk's last row), grown when a step asks for more (logits
+    /// for every row of a chunk). Sized for whole chunks it was most of a
+    /// session's memory (Qwen4: 485 MB at 512-token chunks).
+    private(set) var logits: MTLBuffer
+    static let initialLogitRows = 4
+    /// Per-step input slots: `slotCount` x maxRows Int32 ids and positions.
+    let ids, positions: MTLBuffer
+    let slotCount: Int
+
+    init(model: Model, maxRows: Int, maxContext: Int, maxWindow: Int) throws {
+        precondition(maxWindow >= 1, "window must be at least 1")
+        let maxRows = max(2, maxRows)
+        self.model = model
+        self.maxRows = maxRows
+        self.maxContext = maxContext
+        self.maxWindow = maxWindow
+        commandBufferTokenLayers = model.context.tuning.performance.commandBufferTokenLayers
+        guard let ev = model.context.device.makeSharedEvent() else {
+            throw EngineError.bufferCreationFailed("shared event")
+        }
+        event = ev
+        syncQueue = DispatchQueue(label: "metalchicken.sync.rank\(model.plan.rank)", qos: .userInteractive)
+        let ctx = model.context, a = model.arch, h = a.hiddenSize
+        if model.isHybrid {
+            attnScratch = nil
+            hybrid = try HybridScratch(model: model, maxContext: maxContext, maxRows: maxRows)
+        } else {
+            attnScratch = try MLAScratch(context: ctx, spec: model.mla, maxTokens: maxRows, maxContext: maxContext)
+            hybrid = nil
+        }
+        let denseInter = a.layers.compactMap { l -> Int? in
+            if case .dense(let i) = l.ffn { return i } else { return nil }
+        }.max()
+        mlpScratch = try denseInter.map { try SwiGLUScratch(context: ctx, maxTokens: maxRows, intermediate: $0) }
+        moeScratch = try model.moe.map { try MoEScratch(context: ctx, spec: $0.spec, hidden: h, maxTokens: maxRows) }
+        x = try ctx.floatBuffer(count: maxRows * h)
+        normed = try ctx.floatBuffer(count: maxRows * h)
+        attnOut = try ctx.floatBuffer(count: maxRows * h)
+        ffnOut = try ctx.floatBuffer(count: maxRows * h)
+        logits = try ctx.floatBuffer(count: min(maxRows, Self.initialLogitRows) * a.vocabSize)
+        // A step in flight reads slot k and its sampler writes slot k+1; with up
+        // to maxWindow in flight the CPU must be able to fill one more.
+        slotCount = maxWindow + 2
+        ids = try ctx.floatBuffer(count: slotCount * maxRows)
+        positions = try ctx.floatBuffer(count: slotCount * maxRows)
+    }
+
+    /// Makes room for `rows` logits rows. The buffer is replaced, so only
+    /// between steps whose logits have been read (steps in flight keep the
+    /// old one alive, as Metal retains it).
+    func ensureLogitRows(_ rows: Int) throws {
+        let v = model.arch.vocabSize
+        if logits.length < rows * v * 4 { logits = try model.context.floatBuffer(count: rows * v) }
+    }
+
+    func idsSlot(_ s: Int) -> BufferSlice { BufferSlice(ids, offset: (s % slotCount) * maxRows * 4) }
+    func positionsSlot(_ s: Int) -> BufferSlice { BufferSlice(positions, offset: (s % slotCount) * maxRows * 4) }
+}
+
+extension Model {
+    /// A batch for sessions of this model: steps of up to `maxRows` rows,
+    /// sequences of up to `maxContext` positions.
+    public func makeBatch(maxRows: Int = 1024, maxContext: Int, maxWindow: Int = 3) throws -> Batch {
+        try Batch(model: self, maxRows: min(maxRows, max(maxContext, 2)), maxContext: maxContext, maxWindow: maxWindow)
+    }
+}

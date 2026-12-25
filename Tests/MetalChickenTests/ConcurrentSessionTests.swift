@@ -44,4 +44,25 @@ import Testing
             #expect(together[0] == alone[0] && together[1] == alone[1], "\(m.name) round \(round)")
         }
     }
+
+    /// Sessions sharing one batch keep separate sequences: taking turns on
+    /// it (prompt and tokens on A, then B, then each continues) gives the
+    /// tokens of sessions with batches of their own.
+    @Test(arguments: ReferenceHarnessTests.endToEndModels)
+    func sessionsShareABatch(_ m: ReferenceHarnessTests.Model) throws {
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let ids = try ReferenceFixture(m.name).inputIDs
+        let prompts = [ids, Array(ids.reversed())]
+        func turns(_ sessions: [Session]) throws -> [[Int]] {
+            var out: [[Int]] = [[], []]
+            for i in 0..<2 { out[i] = try sessions[i].generateGreedy(prompt: prompts[i], maxNewTokens: 10, stopAtEOS: false) }
+            for i in 0..<2 { out[i] += try sessions[i].generateGreedy(prompt: [out[i].last!], maxNewTokens: 10, stopAtEOS: false) }
+            return out
+        }
+        let own = try turns((0..<2).map { _ in try model.makeSession(maxContext: 96) })
+        let batch = try model.makeBatch(maxContext: 96)
+        let shared = try turns((0..<2).map { _ in try model.makeSession(maxContext: 96, batch: batch) })
+        #expect(shared == own, "\(m.name)")
+        #expect(own[0] != own[1])
+    }
 }
