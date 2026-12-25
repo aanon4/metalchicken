@@ -17,6 +17,9 @@ public protocol Tokenizer: AnyObject, Sendable {
     /// Decodes IDs to text; invalid UTF-8 sequences become U+FFFD.
     func decode(_ ids: [Int], skipSpecialTokens: Bool) -> String
     func isSpecial(_ id: Int) -> Bool
+    /// The bytes one token stands for (a special token: its text's UTF-8;
+    /// a byte-level token may be part of a character).
+    func tokenBytes(_ id: Int) -> [UInt8]
 }
 
 extension Tokenizer {
@@ -25,6 +28,8 @@ extension Tokenizer {
         try encode(text, addBOS: addBOS, allowSpecial: true)
     }
     public func decode(_ ids: [Int]) -> String { decode(ids, skipSpecialTokens: false) }
+    /// Default: the token's decoded text (exact only for whole characters).
+    public func tokenBytes(_ id: Int) -> [UInt8] { Array(decode([id]).utf8) }
 }
 
 /// Picks the tokenizer for a model directory: `tokenizer.json` if present,

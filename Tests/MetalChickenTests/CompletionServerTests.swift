@@ -44,6 +44,10 @@ import Testing
             return String(decoding: bytes, as: UTF8.self)
         }
         func isSpecial(_ id: Int) -> Bool { specials.contains { $0.1 == id } }
+        func tokenBytes(_ id: Int) -> [UInt8] {
+            if let (t, _) = specials.first(where: { $0.1 == id }) { return Array(t.utf8) }
+            return id < 256 ? [UInt8(id)] : Array("<\(id)>".utf8)
+        }
     }
 
     /// A server on a free local port, stepping on its own thread.

@@ -57,6 +57,19 @@ struct TiktokenTests {
         #expect(tok.isSpecial(vocab - 1))
     }
 
+    /// Each token's bytes join to the text's UTF-8, including tokens that
+    /// hold only part of a character; a special token's are its text.
+    @Test(arguments: TiktokenFixtures.names)
+    func tokenBytes(_ name: String) throws {
+        let tok = try #require(TiktokenFixtures.tokenizers[name])
+        let text = "Größe 🐔🦆 鸡肉 ok"
+        let ids = try tok.encode(text)
+        #expect(ids.flatMap { tok.tokenBytes($0) } == Array(text.utf8))
+        #expect(ids.contains { String(validating: tok.tokenBytes($0), as: UTF8.self) == nil }, "a token splits a character")
+        let special = tok.numBaseTokens
+        #expect(tok.tokenBytes(special) == Array(tok.decode([special]).utf8))
+    }
+
     @Test func qwen4SpecialTokens() throws {
         let q = try #require(TiktokenFixtures.tokenizers["qwen4-35b-a3b"])
         #expect(q.specialTokens["<|im_start|>"] == 248045 && q.specialTokens["<|im_end|>"] == 248046)

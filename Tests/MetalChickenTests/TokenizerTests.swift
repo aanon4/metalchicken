@@ -30,6 +30,14 @@ struct TokenizerTests {
     static let tokenizer: BPETokenizer = try! BPETokenizer(
         contentsOf: TestPaths.tinyModel.appendingPathComponent("tokenizer.json"))
 
+    /// Each token's bytes join to the text's UTF-8 (byte-level tokens may
+    /// hold part of a character).
+    @Test func tokenBytes() throws {
+        let text = "Größe 🐔 鸡 ok"
+        let ids = try Self.tokenizer.encode(text)
+        #expect(ids.flatMap { Self.tokenizer.tokenBytes($0) } == Array(text.utf8))
+    }
+
     @Test func specialTokenIDs() {
         #expect(Self.tokenizer.bosTokenID == tinyTokenizerCases.bos_token_id)
         #expect(Self.tokenizer.eosTokenID == tinyTokenizerCases.eos_token_id)

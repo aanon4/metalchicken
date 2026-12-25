@@ -422,6 +422,10 @@ public final class Session: @unchecked Sendable {
         /// Where the tokens go instead of the next step's slot (e.g. the MTP
         /// head's inputs).
         var nextIDs: BufferSlice? = nil
+        /// Log-probabilities of the sampled tokens with this many
+        /// alternatives (nil: none), at the batch's results row of each
+        /// sampled logits row (`Batch.logprobs(row:top:)`).
+        var logprobs: Int? = nil
     }
 
     /// This session's part of a step: `tokens` rows from `row` of the step,

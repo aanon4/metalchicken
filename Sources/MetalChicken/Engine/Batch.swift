@@ -49,6 +49,8 @@ public final class Batch: @unchecked Sendable {
     let slotCount: Int
     /// The MTP head's inputs and drafts (models with a head).
     let mtp: BatchMTPBuffers?
+    /// Log-probabilities of sampled tokens, one row per logits row.
+    let logprobResults: MTLBuffer
 
     init(model: Model, maxRows: Int, maxContext: Int, maxWindow: Int, collective: Collective) throws {
         precondition(maxWindow >= 1, "window must be at least 1")
@@ -90,6 +92,7 @@ public final class Batch: @unchecked Sendable {
         ids = try ctx.floatBuffer(count: slotCount * maxRows)
         positions = try ctx.floatBuffer(count: slotCount * maxRows)
         mtp = try model.mtp.map { _ in try BatchMTPBuffers(context: ctx, maxRows: maxRows) }
+        logprobResults = try ctx.floatBuffer(count: maxRows * TokenLogprobs.words)
     }
 
     /// Makes room for `rows` logits rows. The buffer is replaced, so only

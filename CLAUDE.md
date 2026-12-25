@@ -666,7 +666,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   connection; a client that disconnects cancels its request. Stop strings
   (up to 16) are matched on the decoded text (Unicode scalars), cut from
   it, and cancel the scheduler's request; streams hold back an ending
-  that may start one. n / best_of > 1, logprobs, echo and suffix are
+  that may start one. n / best_of > 1, echo and suffix are
   refused (400), not ignored. Defaults: context 4096, 256-token chunks, sessions as fit.
   Streamed text holds back a trailing partial character (U+FFFD); the
   deltas join to the whole body's text (tested; mutations caught). Tests
@@ -710,7 +710,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   enable_thinking, chat_template_kwargs, tools (tool_choice auto or none;
   required / named refused: needs constrained decoding), tool messages
   and assistant tool_calls (arguments parsed to objects, 400 if not a
-  JSON object); logprobs / response_format refused, and tools for a model
+  JSON object); response_format refused, and tools for a model
   without a `ToolCallFormat`. Tool calls (2026-12-25, `ToolCalls.swift`):
   the encoder's parser (read, not run): from the first `<tool_call>` id
   the response is a tool section, parsed when it ends with its regexes
@@ -788,6 +788,25 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   measurable (4: 58.1 / 59.4). Same tokens in every case. Speculative
   sessions hold two more DeltaNet state copies and the head's cache, so
   fewer fit.
+- Logprobs (2026-12-25, decision: the raw model's, log softmax of the
+  logits before temperature / filters, as vLLM's default):
+  `token_logprobs` (core/sample.metal) after the samplers in the same
+  encoder, one threadgroup per sampled row (all in one dispatch): log-sum-
+  exp over 1024 fixed lanes, the chosen token's value, up to 20
+  alternatives by repeated argmax passes (larger first, ties to the lower
+  id, NaNs never listed); independent of threadgroup size (tested against
+  a double CPU log softmax). `SampleTarget.logprobs`, results at the
+  batch's row per logits row; `Scheduler.submit(logprobs:)`, events
+  `.token(request:token:logprobs:)` (verify rows: both). Server:
+  completions `logprobs` 0-20 (legacy tokens / token_logprobs /
+  top_logprobs / text_offset), chat `logprobs` + `top_logprobs` 0-20
+  (`logprobs.content`: token, logprob, bytes via `Tokenizer.tokenBytes`,
+  top_logprobs). They cover the tokens whose text the response holds:
+  content only (not reasoning or tool calls), not a final stop token,
+  up to the token a stop string starts in; streamed chunks carry the
+  tokens their text completes; -inf as -9999. Tested against replayed
+  solo logits (same bits). Qwen4: 20 alternatives per token cost nothing
+  measurable (83 tokens 2.86 vs 2.87 s).
 - Not yet: steps queued ahead in batched generation, int4 outside routed
   experts, `language_model.` name prefix (K2.6).
 

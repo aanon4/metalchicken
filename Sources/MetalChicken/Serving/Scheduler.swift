@@ -71,7 +71,8 @@ public final class Scheduler: @unchecked Sendable {
     }
 
     public enum Event: Sendable, Equatable {
-        case token(request: Int, token: Int)
+        /// A generated token, with its log-probabilities if the request asked.
+        case token(request: Int, token: Int, logprobs: TokenLogprobs? = nil)
         case finished(request: Int, reason: FinishReason)
     }
 
@@ -111,6 +112,7 @@ public final class Scheduler: @unchecked Sendable {
         let maxNewTokens: Int
         let stops: Set<Int>
         let sampling: SamplingParams?
+        let logprobs: Int?
         var session: Session? = nil
         var fed = 0                    // prompt tokens run
         var out: [Int] = []
@@ -146,10 +148,13 @@ public final class Scheduler: @unchecked Sendable {
 
     /// Queues a request; returns its id. Throws if it cannot fit in a
     /// session (prompt + maxNewTokens - 1 > maxContext). `sampling` nil:
-    /// greedy.
+    /// greedy. `logprobs`: report each token's log-probability under the
+    /// raw model distribution and this many alternatives
+    /// (0...TokenLogprobs.maxTop; nil: none).
     public func submit(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
-                       stopTokens: Set<Int> = []) throws -> Int {
+                       stopTokens: Set<Int> = [], logprobs: Int? = nil) throws -> Int {
         precondition(!prompt.isEmpty, "empty prompt")
+        precondition((0...TokenLogprobs.maxTop).contains(logprobs ?? 0), "logprobs out of range")
         precondition(maxNewTokens >= 1, "maxNewTokens must be at least 1")
         let need = prompt.count + maxNewTokens - 1
         guard need <= config.maxContext else { throw EngineError.contextFull(need, config.maxContext) }
@@ -157,7 +162,8 @@ public final class Scheduler: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let id = nextID
         nextID += 1
-        waiting.append(Request(id: id, prompt: prompt, maxNewTokens: maxNewTokens, stops: stops, sampling: sampling))
+        waiting.append(Request(id: id, prompt: prompt, maxNewTokens: maxNewTokens, stops: stops, sampling: sampling,
+                               logprobs: logprobs))
         return id
     }
 
@@ -250,7 +256,7 @@ public final class Scheduler: @unchecked Sendable {
             var target: Session.SampleTarget? = nil
             if last {
                 target = Session.SampleTarget(nextSlot: nextSlot, outIndex: r.out.count, nextRow: row,
-                                              sampling: r.sampling, rows: sampleRows)
+                                              sampling: r.sampling, rows: sampleRows, logprobs: r.logprobs)
             }
             if let m = mtpRow[i] {
                 // Next tokens: the prompt's where known, else the samples.
@@ -283,9 +289,12 @@ public final class Scheduler: @unchecked Sendable {
                 Int(s.generated.contents().load(fromByteOffset: (r.out.count + k) * 4, as: Int32.self))
             }
             var reason: FinishReason? = nil
+            var k = 0   // sampled row of the entry
             func emit(_ tok: Int) {
                 active[i].out.append(tok)
-                onEvent(.token(request: r.id, token: tok))
+                let lp = r.logprobs.map { batch.logprobs(row: e.logitRow + e.headRows - (e.mid != nil ? 2 : 1) + k, top: $0) }
+                k += 1
+                onEvent(.token(request: r.id, token: tok, logprobs: lp))
                 if r.stops.contains(tok) { reason = .stop }
                 else if active[i].out.count == r.maxNewTokens { reason = .length }
             }

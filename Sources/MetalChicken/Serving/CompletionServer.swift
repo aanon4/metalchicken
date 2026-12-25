@@ -10,18 +10,27 @@ import Network
 ///   `top_p`, `top_k` (0 or -1: off), `seed` (random if absent; sampled
 ///   responses report it), `stop` (a string or up to 16, matched on the
 ///   text and cut from it; streams hold back text that may start one) and
-///   `ignore_eos`. `n` or `best_of` above 1, `logprobs`, `echo` and
-///   `suffix` are refused rather than ignored. Text prompts get the
-///   model's BOS token, as `chicken generate`.
+///   `ignore_eos`, `logprobs` (0-20 alternatives: OpenAI's legacy
+///   tokens / token_logprobs / top_logprobs / text_offset). `n` or
+///   `best_of` above 1, `echo` and `suffix` are refused rather than
+///   ignored. Text prompts get the model's BOS token, as `chicken
+///   generate`.
 /// - `POST /v1/chat/completions` (with a chat template: see
 ///   `ChatTemplate`): `messages` (text content: a string or text parts;
 ///   tools, tool calls and tool messages are refused for now),
 ///   `max_completion_tokens` or `max_tokens` (default: the rest of the
 ///   context), the sampling fields and `stop` as above (stop strings apply
 ///   to the content), `reasoning_effort`, `enable_thinking` and
-///   `chat_template_kwargs` (passed to the template). Reasoning (from
-///   `<think>` to `</think>`, or from a prompt ending in `<think>`) comes
-///   back as `reasoning_content`, streamed as its own deltas.
+///   `chat_template_kwargs` (passed to the template), `logprobs` and
+///   `top_logprobs` (0-20; `logprobs.content`: the content's tokens).
+///   Reasoning (from `<think>` to `</think>`, or from a prompt ending in
+///   `<think>`) comes back as `reasoning_content`, streamed as its own
+///   deltas.
+/// - Log-probabilities are the raw model's (log softmax of the logits:
+///   no temperature or filters), for the tokens whose text the response
+///   holds (not reasoning, tool calls or a final stop token); -inf is
+///   sent as -9999. Streamed chunks carry those of the tokens their text
+///   completes.
 /// - `GET /v1/models` lists the one model.
 ///
 /// One request per connection (`Connection: close`). A client that
@@ -165,6 +174,8 @@ public final class CompletionServer: @unchecked Sendable {
         var startsInReasoning = false
         /// Chat with tools: the model's calls become tool_calls.
         var tools = false
+        /// Log-probabilities with this many alternatives (nil: none).
+        var logprobs: Int? = nil
     }
 
     public static let maxStopStrings = 16
@@ -191,10 +202,19 @@ public final class CompletionServer: @unchecked Sendable {
         }
         guard !prompt.isEmpty else { return .failure(.badRequest("prompt is empty")) }
         if !absent("echo"), (o["echo"] as? Bool) != false { return .failure(.badRequest("echo is not supported")) }
-        for k in ["logprobs", "suffix"] where !absent(k) {
-            return .failure(.badRequest("\(k) is not supported"))
+        if !absent("suffix") { return .failure(.badRequest("suffix is not supported")) }
+        var logprobs: Int? = nil
+        if !absent("logprobs") {
+            guard let n = o["logprobs"] as? Int, !isJSONBool(o["logprobs"]), (0...TokenLogprobs.maxTop).contains(n) else {
+                return .failure(.badRequest("logprobs must be an integer in 0...\(TokenLogprobs.maxTop)"))
+            }
+            logprobs = n
         }
-        return parseOptions(o, prompt: prompt, maxTokensKeys: ["max_tokens"], defaultMaxTokens: 16)
+        return parseOptions(o, prompt: prompt, maxTokensKeys: ["max_tokens"], defaultMaxTokens: 16).map {
+            var r = $0
+            r.logprobs = logprobs
+            return r
+        }
     }
 
     /// Parses the fields completions and chat share.
@@ -331,8 +351,20 @@ public final class CompletionServer: @unchecked Sendable {
                 return .failure(.badRequest("tool_choice must be \"auto\" or \"none\" (required and named functions are not supported yet)"))
             }
         }
-        for k in ["logprobs", "top_logprobs"] where !absent(k) && (o[k] as? Bool) != false {
-            return .failure(.badRequest("\(k) is not supported"))
+        var logprobs: Int? = nil
+        if !absent("logprobs") {
+            guard isJSONBool(o["logprobs"]), let on = o["logprobs"] as? Bool else {
+                return .failure(.badRequest("logprobs must be a boolean"))
+            }
+            if on { logprobs = 0 }
+        }
+        if !absent("top_logprobs") {
+            guard let n = o["top_logprobs"] as? Int, !isJSONBool(o["top_logprobs"]),
+                  (0...TokenLogprobs.maxTop).contains(n) else {
+                return .failure(.badRequest("top_logprobs must be an integer in 0...\(TokenLogprobs.maxTop)"))
+            }
+            guard logprobs != nil else { return .failure(.badRequest("top_logprobs needs logprobs: true")) }
+            logprobs = n
         }
         if let format = o["response_format"] as? [String: Any], (format["type"] as? String) != "text" {
             return .failure(.badRequest("response_format is not supported"))
@@ -372,6 +404,7 @@ public final class CompletionServer: @unchecked Sendable {
             var r = r
             r.chat = true
             r.tools = tools != nil
+            r.logprobs = logprobs
             r.startsInReasoning = reasoning.map { prompt.last == $0.open } ?? false
             return r
         }
@@ -385,7 +418,7 @@ public final class CompletionServer: @unchecked Sendable {
         let c = handler((r.chat ? "chatcmpl-" : "cmpl-") + "\(nextCompletion)")
         nextCompletion += 1
         let id = try scheduler.submit(prompt: r.prompt, maxNewTokens: r.maxTokens, sampling: r.sampling,
-                                      stopAtEOS: !r.ignoreEOS)
+                                      stopAtEOS: !r.ignoreEOS, logprobs: r.logprobs)
         c.requestID = id
         router.handlers[id] = c
         defer { wake() }
@@ -411,6 +444,13 @@ public enum ServerError: Error, CustomStringConvertible {
     }
 }
 
+/// Whether a JSONSerialization value is true / false (not a number:
+/// both come back as NSNumber, and 0 / 1 also cast to Bool).
+func isJSONBool(_ v: Any?) -> Bool {
+    guard let v else { return false }
+    return CFGetTypeID(v as CFTypeRef) == CFBooleanGetTypeID()
+}
+
 func json(_ o: Any) -> Data {
     (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
 }
@@ -431,11 +471,11 @@ final class Router: @unchecked Sendable {
 
     func deliver(_ e: Scheduler.Event) {
         switch e {
-        case .token(let id, let token):
+        case .token(let id, let token, let lp):
             lock.lock()
             let c = handlers[id]
             lock.unlock()
-            c?.token(token)
+            c?.token(token, logprobs: lp)
         case .finished(let id, let reason):
             lock.lock()
             let c = handlers.removeValue(forKey: id)
@@ -484,6 +524,12 @@ final class Completion: @unchecked Sendable {
     /// `sentScalars` refer to content).
     private var reasoningTokens: [Int] = []
     private var contentTokens: [Int] = []
+    /// Log-probabilities requested (alternatives), those of contentTokens,
+    /// and how many of them were sent.
+    private let logprobTop: Int?
+    private var contentLogprobs: [TokenLogprobs] = []
+    private var sentLogprobs = 0
+    private var textEnds: [Int] = []   // textEnd(k), once computed
     /// From the first <tool_call> on: parsed when the response ends.
     private var toolTokens: [Int] = []
     private var inReasoning: Bool
@@ -497,8 +543,10 @@ final class Completion: @unchecked Sendable {
     init(id: String, conn: NWConnection, queue: DispatchQueue, stream: Bool, tokenizer: any Tokenizer,
          modelName: String, chat: Bool = false, reasoning: ReasoningMarkers? = nil, startsInReasoning: Bool = false,
          toolFormat: ToolCallFormat? = nil,
-         promptTokens: Int, seed: UInt64?, stops: [String], log: (@Sendable (String) -> Void)?) {
+         promptTokens: Int, seed: UInt64?, stops: [String], logprobs: Int? = nil,
+         log: (@Sendable (String) -> Void)?) {
         self.id = id
+        logprobTop = logprobs
         self.chat = chat
         self.reasoning = chat ? reasoning : nil
         self.toolFormat = chat ? toolFormat : nil
@@ -515,7 +563,7 @@ final class Completion: @unchecked Sendable {
         self.log = log
     }
 
-    func token(_ t: Int) {
+    func token(_ t: Int, logprobs lp: TokenLogprobs? = nil) {
         queue.async { [self] in
             guard !done else { return }
             if firstToken == nil { firstToken = Date() }
@@ -542,6 +590,7 @@ final class Completion: @unchecked Sendable {
                 return
             }
             contentTokens.append(t)
+            if logprobTop != nil, let lp { contentLogprobs.append(lp) }
             let text = visible()
             if let cut = stopMatch(text) {
                 done = true
@@ -552,7 +601,8 @@ final class Completion: @unchecked Sendable {
             guard stream else { return }
             let end = sendableEnd(text)
             if end > sentScalars {
-                send(chunk(Self.string(text[sentScalars..<end]), finish: nil))
+                let lp = logprobsUpTo(end, final: false)
+                send(chunk(Self.string(text[sentScalars..<end]), finish: nil, logprobs: lp))
                 sentScalars = end
             }
         }
@@ -659,20 +709,26 @@ final class Completion: @unchecked Sendable {
         let ttft = firstToken.map { $0.timeIntervalSince(start) } ?? secs
         log?("\(id): \(promptTokens) prompt + \(tokens.count) tokens, \(why), first token "
              + String(format: "%.2f s, total %.2f s", ttft, secs) + (seed.map { ", seed \($0)" } ?? ""))
+        // Content tokens with log-probabilities: those whose text starts
+        // within the response's (not a final stop token).
+        let lpEnd = text.count, lpLast = contentLogprobs.count - (stopToken && !contentTokens.isEmpty ? 1 : 0)
         if stream {
             let rest = text.count > sentScalars ? Self.string(text[(text.startIndex + sentScalars)...]) : ""
             var d = Data()
+            let lp = logprobsUpTo(lpEnd, final: true, last: lpLast)
             if chat {
                 if inReasoning { sendReasoning(final: true) }
                 let content = rest + unparsed
-                if !content.isEmpty { d.append(HTTPResponse.event(chatChunk(["content": content], finish: nil))) }
+                if !content.isEmpty || lp != nil {
+                    d.append(HTTPResponse.event(chatChunk(["content": content], finish: nil, logprobs: lp)))
+                }
                 if let calls {
                     let indexed = calls.enumerated().map { i, c in c.merging(["index": i]) { a, _ in a } }
                     d.append(HTTPResponse.event(chatChunk(["tool_calls": indexed], finish: nil)))
                 }
                 d.append(HTTPResponse.event(chatChunk([:], finish: why)))
             } else {
-                d.append(HTTPResponse.event(chunk(rest, finish: why)))
+                d.append(HTTPResponse.event(chunk(rest, finish: why, logprobs: lp)))
             }
             d.append(Data("data: [DONE]\n\n".utf8))
             close(with: d)
@@ -685,7 +741,9 @@ final class Completion: @unchecked Sendable {
                 ? NSNull() : Self.string(reasoningText()[...])
             var body: [String: Any] = [
                 "id": id, "object": "chat.completion", "created": created, "model": modelName,
-                "choices": [["index": 0, "message": message, "logprobs": NSNull(), "finish_reason": why]],
+                "choices": [["index": 0, "message": message,
+                             "logprobs": logprobsUpTo(lpEnd, final: true, last: lpLast) ?? NSNull(),
+                             "finish_reason": why]],
                 "usage": ["prompt_tokens": promptTokens, "completion_tokens": tokens.count,
                           "total_tokens": promptTokens + tokens.count]]
             if let seed { body["seed"] = seed }
@@ -693,12 +751,69 @@ final class Completion: @unchecked Sendable {
         } else {
             var body: [String: Any] = [
                 "id": id, "object": "text_completion", "created": created, "model": modelName,
-                "choices": [["index": 0, "text": Self.string(text), "logprobs": NSNull(), "finish_reason": why]],
+                "choices": [["index": 0, "text": Self.string(text),
+                             "logprobs": logprobsUpTo(lpEnd, final: true, last: lpLast) ?? NSNull(),
+                             "finish_reason": why]],
                 "usage": ["prompt_tokens": promptTokens, "completion_tokens": tokens.count,
                           "total_tokens": promptTokens + tokens.count]]
             if let seed { body["seed"] = seed }
             close(with: HTTPResponse.full(200, body: json(body)))
         }
+    }
+
+    /// Where content token k's text ends in the visible text (scalars; a
+    /// trailing partial character does not count).
+    private func textEnd(_ k: Int) -> Int {
+        while textEnds.count <= k {
+            let j = textEnds.count
+            var t = Array(tokenizer.decode(Array(contentTokens[...j]), skipSpecialTokens: true).unicodeScalars)
+            while t.last == "\u{FFFD}" { t.removeLast() }
+            textEnds.append(t.count)
+        }
+        return textEnds[k]
+    }
+
+    /// The log-probabilities (response form) of the content tokens not yet
+    /// sent whose text ends by scalar `end` (final: whose text starts
+    /// before it, up to token `last`); nil if none were asked or none are due.
+    private func logprobsUpTo(_ end: Int, final: Bool, last: Int? = nil) -> Any? {
+        guard let top = logprobTop else { return nil }
+        let first = sentLogprobs
+        var k = first, start = first == 0 ? 0 : textEnd(first - 1)
+        let limit = min(last ?? contentLogprobs.count, contentLogprobs.count)
+        var offsets: [Int] = []
+        while k < limit {
+            let e = textEnd(k)
+            if final ? start >= end && e > start : e > end { break }
+            offsets.append(start)
+            start = e
+            k += 1
+        }
+        sentLogprobs = k
+        if k == first && (!final || stream) { return nil }
+        func value(_ x: Float) -> Double { x.isFinite ? Double(x) : -9999 }
+        func text(_ t: Int) -> String { String(decoding: tokenizer.tokenBytes(t), as: UTF8.self) }
+        let range = first..<k
+        if chat {
+            func entry(_ t: Int, _ lp: Float) -> [String: Any] {
+                ["token": text(t), "logprob": value(lp), "bytes": tokenizer.tokenBytes(t).map(Int.init)]
+            }
+            return ["content": range.map { i -> [String: Any] in
+                let lp = contentLogprobs[i]
+                var e = entry(contentTokens[i], lp.logprob)
+                e["top_logprobs"] = lp.top.prefix(top).map { entry($0.token, $0.logprob) }
+                return e
+            }, "refusal": NSNull()] as [String: Any]
+        }
+        return [
+            "tokens": range.map { text(contentTokens[$0]) },
+            "token_logprobs": range.map { value(contentLogprobs[$0].logprob) },
+            "top_logprobs": range.map { i in
+                Dictionary(contentLogprobs[i].top.prefix(top).map { (text($0.token), value($0.logprob)) },
+                           uniquingKeysWith: { a, _ in a })
+            },
+            "text_offset": offsets,
+        ] as [String: Any]
     }
 
     private static func string(_ s: ArraySlice<Unicode.Scalar>) -> String {
@@ -707,17 +822,18 @@ final class Completion: @unchecked Sendable {
         return String(v)
     }
 
-    private func chunk(_ text: String, finish: String?) -> Data {
-        if chat { return chatChunk(["content": text], finish: finish) }
+    private func chunk(_ text: String, finish: String?, logprobs: Any? = nil) -> Data {
+        if chat { return chatChunk(["content": text], finish: finish, logprobs: logprobs) }
         var o: [String: Any] = [
             "id": id, "object": "text_completion", "created": created, "model": modelName,
-            "choices": [["index": 0, "text": text, "logprobs": NSNull(), "finish_reason": finish.map { $0 as Any } ?? NSNull()]]]
+            "choices": [["index": 0, "text": text, "logprobs": logprobs ?? NSNull(),
+                         "finish_reason": finish.map { $0 as Any } ?? NSNull()]]]
         if finish != nil, let seed { o["seed"] = seed }
         return json(o)
     }
 
     /// A chat.completion.chunk; the first one also carries the role.
-    private func chatChunk(_ delta: [String: Any], finish: String?) -> Data {
+    private func chatChunk(_ delta: [String: Any], finish: String?, logprobs: Any? = nil) -> Data {
         var delta = delta
         if !sentRole {
             delta["role"] = "assistant"
@@ -725,7 +841,7 @@ final class Completion: @unchecked Sendable {
         }
         var o: [String: Any] = [
             "id": id, "object": "chat.completion.chunk", "created": created, "model": modelName,
-            "choices": [["index": 0, "delta": delta, "logprobs": NSNull(),
+            "choices": [["index": 0, "delta": delta, "logprobs": logprobs ?? NSNull(),
                          "finish_reason": finish.map { $0 as Any } ?? NSNull()]]]
         if finish != nil, let seed { o["seed"] = seed }
         return json(o)
@@ -825,7 +941,8 @@ final class Connection: @unchecked Sendable {
                                    modelName: server.config.modelName, chat: req.chat, reasoning: server.reasoning,
                                    startsInReasoning: req.startsInReasoning,
                                    toolFormat: req.tools ? server.toolFormat : nil, promptTokens: req.prompt.count,
-                                   seed: req.sampling?.seed, stops: req.stops, log: server.log)
+                                   seed: req.sampling?.seed, stops: req.stops, logprobs: req.logprobs,
+                                   log: server.log)
                     }
                     let server = self.server
                     c.cancelRequest = { [id = c.requestID!] in

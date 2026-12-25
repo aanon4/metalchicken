@@ -139,6 +139,11 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
 
     public func isSpecial(_ id: Int) -> Bool { specialByID[id] != nil }
 
+    public func tokenBytes(_ id: Int) -> [UInt8] {
+        if id >= 0, id < tokenBytes.count { return tokenBytes[id] }
+        return specialByID[id].map { Array($0.utf8) } ?? []
+    }
+
     public func encode(_ text: String, addBOS: Bool = false, allowSpecial: Bool = true) throws -> [Int] {
         var out: [Int] = []
         if addBOS, let bos = bosTokenID { out.append(bos) }

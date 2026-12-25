@@ -304,6 +304,7 @@ extension Batch {
     func encodeSamples(_ enc: MTLComputeCommandEncoder, _ es: [Entry]) throws {
         let v = model.arch.vocabSize
         var sampled: [SampleRow] = []
+        var logprobRows: [LogprobRow] = []
         for e in es {
             guard let s = e.sample else { continue }
             precondition(s.rows >= 1 && s.rows <= e.headRows, "samples beyond the entry's logits rows")
@@ -311,6 +312,11 @@ extension Batch {
             for j in 0..<s.rows {
                 let row = e.logitRow + e.headRows - s.rows + j
                 let position = e.start + e.tokens - s.rows + j + 1
+                if let top = s.logprobs {
+                    logprobRows.append(LogprobRow(logitsRow: row,
+                                                  chosen: BufferSlice(e.session.generated, offset: (s.outIndex + j) * 4),
+                                                  top: top, out: row))
+                }
                 if let params = s.sampling {
                     sampled.append(SampleRow(logitsRow: row, params: params, position: position,
                                              nextID: next.advanced(byBytes: j * 4),
@@ -323,5 +329,15 @@ extension Batch {
             }
         }
         try model.ops.sample(enc, logits: BufferSlice(logits), vocab: v, rows: sampled)
+        if !logprobRows.isEmpty {
+            try model.ops.tokenLogprobs(enc, logits: BufferSlice(logits), vocab: v, rows: logprobRows,
+                                        results: logprobResults)
+        }
+    }
+
+    /// Log-probabilities of the token sampled from logits row `row` in the
+    /// last finished step (its target asked for them, with `top` or more).
+    func logprobs(row: Int, top: Int) -> TokenLogprobs {
+        TokenLogprobs(results: logprobResults, row: row, top: top)
     }
 }

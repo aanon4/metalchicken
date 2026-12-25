@@ -32,10 +32,13 @@ import Testing
 
     final class Log: @unchecked Sendable {
         var tokens: [Int: [Int]] = [:]
+        var logprobs: [Int: [TokenLogprobs]] = [:]
         var finished: [Int: Scheduler.FinishReason] = [:]
         func record(_ e: Scheduler.Event) {
             switch e {
-            case .token(let r, let t): tokens[r, default: []].append(t)
+            case .token(let r, let t, let lp):
+                tokens[r, default: []].append(t)
+                if let lp { logprobs[r, default: []].append(lp) }
             case .finished(let r, let why):
                 #expect(finished[r] == nil, "request \(r) finished twice")
                 finished[r] = why

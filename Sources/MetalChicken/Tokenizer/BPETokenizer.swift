@@ -178,6 +178,12 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
 
     public func isSpecial(_ id: Int) -> Bool { addedIDs[id]?.special ?? false }
 
+    public func tokenBytes(_ id: Int) -> [UInt8] {
+        if let a = addedIDs[id] { return Array(a.content.utf8) }
+        guard let tok = idToToken[id] else { return [] }
+        return tok.compactMap { ByteLevel.charToByte[$0] }
+    }
+
     /// Encodes text. Added/special tokens that appear literally in the text are
     /// emitted as their IDs unless `allowSpecial` is false. Does not prepend
     /// BOS; use `addBOS` for that.
