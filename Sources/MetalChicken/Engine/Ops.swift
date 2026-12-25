@@ -349,6 +349,31 @@ public final class Ops: @unchecked Sendable {
         dispatch1D(enc, p, count: count)
     }
 
+    /// One destination of `scatterRows`: rows [srcRow, srcRow + rows) of
+    /// the source go to `dst` from row 0.
+    struct ScatterTarget { var dst: UInt64; var srcRow, rows: UInt32 }
+    struct ScatterParams { var width, rows, targets: UInt32 }
+    static let maxScatterTargets = 4096 / MemoryLayout<ScatterTarget>.stride   // setBytes limit
+
+    /// Copies rows of `x` ([rows, width] floats) to several buffers in one
+    /// dispatch: `targets` (source row, row count, destination) cover the
+    /// rows. The destinations are declared resident and written.
+    func scatterRows(_ enc: MTLComputeCommandEncoder, _ x: BufferSlice, width: Int, rows: Int,
+                     targets: [(srcRow: Int, rows: Int, dst: BufferSlice)]) throws {
+        guard rows > 0, !targets.isEmpty else { return }
+        precondition(targets.count <= Self.maxScatterTargets, "too many scatter targets")
+        let p = try pipeline("scatter_rows")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0)
+        var table = targets.map {
+            ScatterTarget(dst: $0.dst.buffer.gpuAddress + UInt64($0.dst.offset), srcRow: UInt32($0.srcRow), rows: UInt32($0.rows))
+        }
+        enc.setBytes(&table, length: table.count * MemoryLayout<ScatterTarget>.stride, index: 1)
+        set(enc, ScatterParams(width: UInt32(width), rows: UInt32(rows), targets: UInt32(targets.count)), index: 2)
+        for t in targets { enc.useResource(t.dst.buffer, usage: .write) }
+        dispatch2D(enc, p, width: width, height: rows)
+    }
+
     /// out = a + b, element-wise over `count` floats.
     public func add(_ enc: MTLComputeCommandEncoder, _ a: BufferSlice, _ b: BufferSlice,
                     out: BufferSlice, count: Int) throws {

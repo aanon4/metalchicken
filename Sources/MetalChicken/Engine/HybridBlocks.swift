@@ -650,25 +650,30 @@ extension Ops {
                      eps: eps, offset: 1, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
         try ropeHalf(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
                      headStride: hd, dim: ropeDim, rowStride: heads * hd)
-        // Keys: projected for all rows into s.out, normed and roped into each cache.
+        // Keys and values. One sequence: normed / roped / projected straight
+        // into its cache. Several: computed for all rows in s.out (the same
+        // per-row operations), then scattered to each cache in one dispatch.
+        func scatter(_ width: Int, _ cache: (IndexedAttentionCache) -> MTLBuffer) throws {
+            try scatterRows(enc, BufferSlice(s.out), width: width, rows: n, targets: sequences.map {
+                ($0.row, $0.tokens, BufferSlice(cache($0.cache), offset: $0.start * width * 4))
+            })
+        }
         try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
-        for q in sequences {
+        if sequences.count == 1, let q = sequences.first {
             let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
             try normRows(enc, x: BufferSlice(s.out, offset: q.row * row * 4), weight: w.kNorm, out: kSlot,
                          rows: q.tokens * kvh, dim: hd, eps: eps, offset: 1)
             try ropeHalf(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
                          rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row)
-        }
-        // Values: written straight into the cache for one sequence, else
-        // projected for all rows and copied.
-        if sequences.count == 1, let q = sequences.first {
             try linear(enc, x: x, weight: w.v, out: BufferSlice(q.cache.values, offset: q.start * row * 4), rows: n)
         } else {
+            try normRows(enc, x: BufferSlice(s.out), weight: w.kNorm, out: BufferSlice(s.out), rows: n * kvh, dim: hd,
+                         eps: eps, offset: 1)
+            try ropeHalf(enc, x: BufferSlice(s.out), positions: positions, invFreq: invFreq, rows: n, heads: kvh,
+                         headStride: hd, dim: ropeDim, rowStride: row)
+            try scatter(row) { $0.keys }
             try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n)
-            for q in sequences {
-                try copy(enc, BufferSlice(s.out, offset: q.row * row * 4),
-                         to: BufferSlice(q.cache.values, offset: q.start * row * 4), count: q.tokens * row)
-            }
+            try scatter(row) { $0.values }
         }
 
         var indexer: (ix: IndexerSpec, qn: MTLBuffer, scores: MTLBuffer, sel: MTLBuffer, ikn: GPUTensor)? = nil
@@ -686,12 +691,12 @@ extension Ops {
                 try linear(enc, x: x, weight: ik, out: BufferSlice(q.cache.rawIndexKeys!, offset: q.start * d * 4), rows: n)
             } else {
                 try linear(enc, x: x, weight: ik, out: BufferSlice(s.out), rows: n)
-                for q in sequences {
-                    try copy(enc, BufferSlice(s.out, offset: q.row * d * 4),
-                             to: BufferSlice(q.cache.rawIndexKeys!, offset: q.start * d * 4), count: q.tokens * d)
-                }
+                try scatter(d) { $0.rawIndexKeys! }
             }
         }
+        // Per sequence: its indexer groups and selection (rows of `selected`
+        // from q.row * maxGroups, so every selection is kept until attention).
+        var selections: [(ratio: Int, groups: Int)] = []
         for q in sequences {
             let c = q.cache, start = q.start, t = q.tokens
             var ratio = 1, groups = 0
@@ -723,15 +728,23 @@ extension Ops {
                     simdgroups(enc, groups, t)
                     let psel = try hybridPipeline("qsa_select")
                     enc.setComputePipelineState(psel)
-                    bind(enc, BufferSlice(scores), 0); bind(enc, BufferSlice(sel), 1)
+                    bind(enc, BufferSlice(scores), 0); bind(enc, BufferSlice(sel, offset: q.row * s.maxGroups), 1)
                     set(enc, SelectParams(tokens: UInt32(t), groups: UInt32(groups), budgetGroups: UInt32(ix.budget / ratio),
                                           startPos: UInt32(start), ratio: UInt32(ratio)), index: 2)
                     grid(enc, psel, groups, t)
                 }
             }
-            try qsaAttention(enc, q: BufferSlice(s.q, offset: q.row * heads * hd * 4), keys: c.keys, values: c.values,
-                             selected: s.selected, out: s.out, tokens: t, start: start, spec: a, ratio: ratio,
-                             groups: indexer != nil ? groups : 0, scratch: s, outRow: q.row)
+            selections.append((ratio, indexer != nil ? groups : 0))
+        }
+        if canBatchQSA(sequences, rows: n, spec: a, scratch: s) {
+            try qsaAttentionMulti(enc, sequences: sequences, selections: selections, rows: n, spec: a, scratch: s)
+        } else {
+            for (q, sel) in zip(sequences, selections) {
+                try qsaAttention(enc, q: BufferSlice(s.q, offset: q.row * heads * hd * 4), keys: q.cache.keys,
+                                 values: q.cache.values, selected: s.selected, out: s.out, tokens: q.tokens,
+                                 start: q.start, spec: a, ratio: sel.ratio, groups: sel.groups, scratch: s,
+                                 outRow: q.row, selectedOffset: q.row * s.maxGroups)
+            }
         }
         if a.outputGate {
             try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg, offset: hd * 4), rows: n * heads, cols: hd,
@@ -752,7 +765,8 @@ extension Ops {
     /// `IndexedAttentionCache` makes them). Writes from row `outRow` of `out`.
     func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                       selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: IndexedAttentionSpec,
-                      ratio: Int, groups: Int, scratch s: IndexedAttentionScratch, outRow: Int = 0) throws {
+                      ratio: Int, groups: Int, scratch s: IndexedAttentionScratch, outRow: Int = 0,
+                      selectedOffset: Int = 0) throws {
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let outBase = outRow * heads * hd * 4
         let useIndexer: UInt32 = selected != nil && groups > 0 ? 1 : 0
@@ -781,7 +795,7 @@ extension Ops {
                 enc.setComputePipelineState(ps)
                 bind(enc, q.advanced(byBytes: t0 * heads * hd * 4), 0)
                 bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(values), 2)
-                bind(enc, selected.map { BufferSlice($0, offset: t0 * max(groups, 1)) } ?? q, 3)
+                bind(enc, selected.map { BufferSlice($0, offset: selectedOffset + t0 * max(groups, 1)) } ?? q, 3)
                 bind(enc, BufferSlice(partO), 4); bind(enc, BufferSlice(partML), 5)
                 set(enc, params, index: 6)
                 if matrix {
@@ -806,12 +820,85 @@ extension Ops {
             let pa = try hybridPipeline("qsa_attention")
             enc.setComputePipelineState(pa)
             bind(enc, q, 0); bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(values), 2)
-            bind(enc, selected.map { BufferSlice($0) } ?? q, 3); bind(enc, BufferSlice(out, offset: outBase), 4)
+            bind(enc, selected.map { BufferSlice($0, offset: selectedOffset) } ?? q, 3)
+            bind(enc, BufferSlice(out, offset: outBase), 4)
             set(enc, QSAParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
                                startPos: UInt32(start), ratio: UInt32(ratio), hasIndexer: useIndexer,
                                groups: UInt32(max(groups, 1)), scale: a.softmaxScale), index: 5)
             simdgroups(enc, heads, n)
         }
+    }
+}
+
+extension Ops {
+    /// One sequence of `qsaAttentionMulti` (QSASequence in hybrid/qsa_split.metal).
+    struct QSASequence {
+        var keys, values, selected: UInt64
+        var row0, tokens, startPos, groups, hasIndexer, pad: UInt32
+    }
+    static let maxQSASequences = 4096 / MemoryLayout<QSASequence>.stride   // setBytes limit
+
+    /// Whether `qsaAttentionMulti` serves these sequences exactly as
+    /// `qsaAttention` would one by one: several of them, split-key kernels,
+    /// each below the matrix-kernel threshold, and the step's rows within
+    /// one pass of the partials.
+    func canBatchQSA(_ sequences: [AttentionSequence], rows: Int, spec: IndexedAttentionSpec,
+                     scratch s: IndexedAttentionScratch) -> Bool {
+        guard sequences.count > 1, sequences.count <= Self.maxQSASequences, s.kernels == .fast,
+              IndexedAttentionScratch.splitSupported(spec), s.partO != nil, rows <= s.splitTokens else { return false }
+        return sequences.allSatisfy { $0.tokens < matmulMinRows }
+    }
+
+    /// Split-key attention of several sequences in one dispatch (and one
+    /// merge): each token runs exactly the per-token code of `qsaAttention`
+    /// over its own sequence's caches and selection (`selections`: ratio and
+    /// groups per sequence, rows of `scratch.selected` from row * maxGroups),
+    /// so the results are bit-identical. At short context a sequence's
+    /// split fills only (KV heads x blocks) threadgroups; side by side they
+    /// fill the GPU.
+    func qsaAttentionMulti(_ enc: MTLComputeCommandEncoder, sequences: [AttentionSequence],
+                           selections: [(ratio: Int, groups: Int)], rows n: Int, spec a: IndexedAttentionSpec,
+                           scratch s: IndexedAttentionScratch) throws {
+        guard let partO = s.partO, let partML = s.partML else { return }
+        let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
+        let sel = s.selected
+        var table: [QSASequence] = []
+        var blocks = 1
+        for (q, g) in zip(sequences, selections) {
+            precondition(q.start + q.tokens <= s.maxBlocks * IndexedAttentionScratch.splitKeys, "attention scratch too small")
+            blocks = max(blocks, (q.start + q.tokens - 1) / IndexedAttentionScratch.splitKeys + 1)
+            let useIndexer = sel != nil && g.groups > 0
+            table.append(QSASequence(keys: q.cache.keys.gpuAddress, values: q.cache.values.gpuAddress,
+                                     selected: (sel ?? q.cache.keys).gpuAddress + UInt64(useIndexer ? q.row * s.maxGroups : 0),
+                                     row0: UInt32(q.row), tokens: UInt32(q.tokens), startPos: UInt32(q.start),
+                                     groups: UInt32(max(g.groups, 1)), hasIndexer: useIndexer ? 1 : 0, pad: 0))
+            enc.useResource(q.cache.keys, usage: .read)
+            enc.useResource(q.cache.values, usage: .read)
+        }
+        if let sel { enc.useResource(sel, usage: .read) }
+        var count = UInt32(table.count)
+        let params = QSASplitParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
+                                    startPos: 0, ratio: UInt32(selections.first?.ratio ?? 1), hasIndexer: 0, groups: 1,
+                                    maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale)
+        let r = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
+        let ps = try hybridPipeline("qsa_attention_split_multi_r\(r)")
+        enc.setComputePipelineState(ps)
+        bind(enc, BufferSlice(s.q), 0)
+        enc.setBytes(&table, length: table.count * MemoryLayout<QSASequence>.stride, index: 1)
+        enc.setBytes(&count, length: 4, index: 2)
+        bind(enc, BufferSlice(partO), 4); bind(enc, BufferSlice(partML), 5)
+        set(enc, params, index: 6)
+        let threads = min(32 * min(heads / kvh, s.splitSimdgroups ?? .max), ps.maxTotalThreadsPerThreadgroup / 32 * 32)
+        enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: n),
+                                 threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+        let pm = try hybridPipeline("qsa_attention_merge_multi")
+        enc.setComputePipelineState(pm)
+        bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1); bind(enc, BufferSlice(s.out), 2)
+        set(enc, params, index: 3)
+        enc.setBytes(&table, length: table.count * MemoryLayout<QSASequence>.stride, index: 4)
+        enc.setBytes(&count, length: 4, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: heads, height: n, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 }
 

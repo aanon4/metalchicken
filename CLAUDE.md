@@ -587,6 +587,28 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   DeltaNet 29.8, attention 23.0, head 9.5. Routed experts gain little
   from sharing reads: 8 tokens x top-8 of 256 touch ~57 distinct
   experts of 64 slots.
+  Multi-sequence kernels (decision 2026-12-25: one dispatch over every
+  session of a step, with a per-dispatch table of each session's rows
+  and cache GPU addresses (setBytes, up to 4 KB) and the caches declared
+  with useResource; rather than concurrent per-session dispatches).
+  Measured first (Qwen4, 8 sessions x 1 token vs 1 session x 8 tokens:
+  attention 23.1 vs 8.5 ms, DeltaNet 29.8 vs 23.8, n-gram inject 2.5 vs
+  0.5): the DeltaNet recurrence already fills the GPU per session (its
+  cost is each session's 2 MB fp32 state, read and written per layer:
+  ~960 MB per step at 8 sessions), but split-key attention at short
+  context is (KV heads x blocks) threadgroups: 2 per layer on Qwen4,
+  ~210 us each. `scatter_rows` writes keys (normed and roped over all
+  rows first), values and raw index keys into each cache (-0.7 ms);
+  `qsa_attention_split_multi` / `qsa_attention_merge_multi` run every
+  decode-sized session (tokens < matmulMinRows, rows within one pass of
+  the partials; else per session) in one dispatch each: the per-token
+  code is shared with the one-sequence kernels (`qsa_split_block`,
+  `qsa_merge_token`), so bit-identical (tested across a 64-key block
+  boundary with sparse selections; mutations caught). Each session's
+  selection lives at its own rows of `selected` (row * maxGroups).
+  Attention at 1 / 4 / 8 sessions: 6.1 / 6.5 / 9.2 ms (was 5.8 / 12.6 /
+  23.1). Qwen4 decode, total tok/s (1 / 2 / 4 / 8 / 12 / 16): 24.5 /
+  41.4 / 60.3 / 69.5 / 65.2 / 42.5 (16 rows: matrix kernels).
 - Not yet: non-greedy sampling, speculative steps in a batch, steps queued
   ahead in batched generation, int4 outside routed experts,
   `language_model.` name prefix (K2.6).

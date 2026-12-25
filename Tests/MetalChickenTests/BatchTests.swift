@@ -130,6 +130,41 @@ import Testing
         }
     }
 
+    /// Batched attention with sessions past one key block (64 positions),
+    /// a two-token step across the block boundary, and a sparse indexer
+    /// selection: each session gets its solo bits.
+    @Test(arguments: [Kernels.fast, .unfused])
+    func attentionAcrossKeyBlocks(_ k: Kernels) throws {
+        let m = ReferenceHarnessTests.endToEndModels.first { $0.name == Qwen4ReferenceTests.name }!
+        let model = try Self.load(m, k)
+        let ids = try ReferenceFixture(m.name).inputIDs
+        func prompt(_ n: Int, _ shift: Int) -> [Int] { (0..<n).map { ids[($0 * 7 + shift) % ids.count] } }
+        let prompts = [prompt(62, 0), prompt(63, 1), prompt(75, 2)]
+        let batch = try model.makeBatch(maxContext: 160)
+        let shared = try (0..<3).map {
+            try model.makeSession(maxContext: 160, requestID: $0, maxWindow: 1, speculative: false, batch: batch)
+        }
+        let solo = try (0..<3).map { try model.makeSession(maxContext: 160, requestID: $0) }
+        var last: [Int] = []
+        for i in 0..<3 {
+            #expect(try shared[i].forward(prompts[i]) == solo[i].forward(prompts[i]))
+            last.append(prompts[i].last!)
+        }
+        for step in 0..<4 {
+            // Session 1 (at 63) takes positions 63 and 64 on step 0.
+            let tokens = (0..<3).map { i in i == 1 && step == 0 ? [last[i], 5] : [last[i]] }
+            let manifest = StepManifest(step: step, entries: (0..<3).map {
+                .init(requestID: $0, tokens: tokens[$0], startPosition: shared[$0].position, logits: .all)
+            })
+            let together = try batch.run(manifest, sessions: shared)
+            for i in 0..<3 {
+                let alone = try solo[i].forward(tokens[i], logits: .all)
+                #expect(together[i] == alone, "\(k) step \(step) session \(i)")
+                last[i] = argmax(Array(alone.suffix(model.arch.vocabSize)))
+            }
+        }
+    }
+
     /// A session's window sets its copies of the recurrent state, and
     /// `speculative: false` leaves out the rollback copies and MTP cache.
     @Test func leanSessions() throws {

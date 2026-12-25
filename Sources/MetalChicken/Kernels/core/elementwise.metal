@@ -19,6 +19,33 @@ kernel void copy_floats(device const float *x [[buffer(0)]],
     if (i < count) out[i] = x[i];
 }
 
+// Rows of several sequences to their own buffers (batched steps: each
+// session's cache rows): for every target t, rows [srcRow, srcRow + rows)
+// of x go to t.dst (a GPU address; the host declares the buffers with
+// useResource) row by row. Grid: (width, total rows).
+struct ScatterTarget {
+    ulong dst;        // device float *, row 0 of the destination
+    uint srcRow, rows;
+};
+struct ScatterParams { uint width, rows, targets; };
+
+kernel void scatter_rows(device const float *x              [[buffer(0)]],
+                         constant ScatterTarget *targets    [[buffer(1)]],
+                         constant ScatterParams &p          [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.x, r = gid.y;
+    if (i >= p.width || r >= p.rows) return;
+    for (uint t = 0; t < p.targets; ++t) {
+        ScatterTarget g = targets[t];
+        if (r >= g.srcRow && r < g.srcRow + g.rows) {
+            device float *dst = (device float *)g.dst;
+            dst[(r - g.srcRow) * p.width + i] = x[r * p.width + i];
+            return;
+        }
+    }
+}
+
 // out[i] = silu(gate[i]) * up[i]
 kernel void swiglu(device const float *gate [[buffer(0)]],
                    device const float *up   [[buffer(1)]],
