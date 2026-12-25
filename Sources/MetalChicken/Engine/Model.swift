@@ -223,6 +223,11 @@ public final class Session: @unchecked Sendable {
     public private(set) var lastMaxInFlight = 0
     /// Verify steps and accepted drafts of the last `generateSpeculative`.
     public internal(set) var lastSpeculativeStats = SpeculativeStats()
+    /// Tests: the MTP head's drafts in the last `generateSpeculative`, by
+    /// the index of the token drafted: the token and a hash of the logits
+    /// row it came from (the draft vocabulary's part).
+    var lastSpeculativeDrafts: [Int: DraftRecord] = [:]
+    var recordDrafts = false
     /// Tokens x layers per command buffer, at most: the batch's.
     public var commandBufferTokenLayers: Int {
         get { batch.commandBufferTokenLayers }
@@ -403,14 +408,20 @@ public final class Session: @unchecked Sendable {
         var startsLayer = false
     }
 
-    /// Sampling of the last logits row into the next step's slot.
+    /// Sampling of the last `rows` logits rows (row j: the token at the
+    /// position after its row) into the next step's slot and
+    /// generated[outIndex + j].
     struct SampleTarget {
         let nextSlot: Int
         let outIndex: Int
-        /// Row of the next step's slot that receives the token.
+        /// Row of the next step's slot that receives the (first) token.
         var nextRow = 0
         /// nil: greedy (argmax).
         var sampling: SamplingParams? = nil
+        var rows = 1
+        /// Where the tokens go instead of the next step's slot (e.g. the MTP
+        /// head's inputs).
+        var nextIDs: BufferSlice? = nil
     }
 
     /// This session's part of a step: `tokens` rows from `row` of the step,

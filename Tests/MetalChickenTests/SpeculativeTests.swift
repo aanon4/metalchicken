@@ -4,9 +4,9 @@ import Testing
 @testable import MetalChicken
 
 /// Speculative greedy decoding (`Session.generateSpeculative`) on the
-/// synthetic Qwen4 models, which have no MTP head: drafts come from a
-/// stand-in guesser, so both outcomes of a verify step (and the rollback of
-/// a rejected draft) are exercised. The tokens must be those of
+/// synthetic Qwen4 models, whose MTP head is random (its drafts are rarely
+/// right): drafts come from a stand-in guesser, so both outcomes of a
+/// verify step (and the rollback of a rejected draft) are exercised. The tokens must be those of
 /// `generateGreedy`, and the session must end in the same state.
 @Suite struct SpeculativeTests {
     static let models = ["synthetic-qwen4", "synthetic-qwen4-int4"]
@@ -40,13 +40,27 @@ import Testing
         let st = s.lastSpeculativeStats
         switch guesser {
         case .right: #expect(st.accepted == st.cycles && st.cycles == n / 2, "\(st)")
-        case .wrong: #expect(st.accepted == 0 && st.cycles == n - 1, "\(st)")
+        // The first token comes from the prompt's step, the last from a plain one.
+        case .wrong: #expect(st.accepted == 0 && st.cycles == n - 2, "\(st)")
         case .mixed: #expect(st.accepted > 0 && st.accepted < st.cycles, "\(st)")
         }
         #expect(s.position == g.position)
         // Continue both sessions with the last token: identical logits.
         let a = try g.forward([greedy.last!], logits: .last), b = try s.forward([spec.last!], logits: .last)
         #expect(a == b, "\(name) \(guesser): state after speculative decoding differs")
+    }
+
+    /// With the (random) MTP head's drafts: greedy's tokens and state.
+    @Test(arguments: models)
+    func headDraftsMatchGreedy(_ name: String) throws {
+        let model = try Self.load(name)
+        let prompt = try ReferenceFixture(name).inputIDs
+        let g = try model.makeSession(maxContext: 128, maxChunk: 16)
+        let greedy = try g.generateGreedy(prompt: prompt, maxNewTokens: 20, stopAtEOS: false)
+        let s = try model.makeSession(maxContext: 128, maxChunk: 16)
+        #expect(try s.generateSpeculative(prompt: prompt, maxNewTokens: 20, stopAtEOS: false) == greedy)
+        #expect(s.lastSpeculativeStats.cycles > 0)
+        #expect(try g.forward([greedy.last!], logits: .last) == s.forward([greedy.last!], logits: .last))
     }
 
     /// The DeltaNet kernels' mid state (after token 0 of a 2-token chunk)

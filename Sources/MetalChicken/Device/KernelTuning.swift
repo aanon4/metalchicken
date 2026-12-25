@@ -83,6 +83,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// 4096 keeps Qwen4 512-token chunks to ~0.5 s per buffer, and
         /// decode steps whole.
         public var commandBufferTokenLayers = 4096
+        /// The scheduler drafts with the MTP head (2-token verify steps)
+        /// while at most this many requests are decoding (0: never). The
+        /// tokens are the same either way; a verify row costs about what a
+        /// decode row does, so it pays only while steps are bandwidth-bound.
+        public var speculativeMaxDecoding = 2
         public init() {}
     }
 
@@ -149,6 +154,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(p.expertThinBelow >= 0, "expertThinBelow must be >= 0")
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
         try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
+        try require(p.speculativeMaxDecoding >= 0, "speculativeMaxDecoding must be >= 0")
     }
 
     /// Built-in values, overlaid with a JSON file if one applies: the file

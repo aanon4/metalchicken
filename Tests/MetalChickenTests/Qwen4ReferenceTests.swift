@@ -385,7 +385,9 @@ import Testing
         guard case .moe(let e) = a.layers[0].ffn else { Issue.record("ffn"); return }
         #expect(e.router.scoring == .softmax && e.router.normalizeTopK && !e.router.usesCorrectionBias)
         #expect(e.sharedExpertGate && e.sharedIntermediateSize == 32 && e.numSharedExperts == 1)
-        #expect(a.mtp == nil)
+        // The fixture's random MTP head (make_fixtures.py add_mtp_head): one
+        // layer shaped as its indexed-attention layers.
+        #expect(a.mtp?.numLayers == 1 && a.mtp?.mixers == [a.layers[2].mixer])
         #expect(!a.isDeepseekShaped)
     }
 

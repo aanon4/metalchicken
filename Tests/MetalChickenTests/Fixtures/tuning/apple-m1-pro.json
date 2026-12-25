@@ -22,6 +22,7 @@
     "expertTileRows" : 32,
     "fusedDecode" : true,
     "linearLargeTileFrom" : 64,
-    "routerKernels" : "fast"
+    "routerKernels" : "fast",
+    "speculativeMaxDecoding" : 2
   }
 }

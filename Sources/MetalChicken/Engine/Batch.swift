@@ -47,6 +47,8 @@ public final class Batch: @unchecked Sendable {
     /// Per-step input slots: `slotCount` x maxRows Int32 ids and positions.
     let ids, positions: MTLBuffer
     let slotCount: Int
+    /// The MTP head's inputs and drafts (models with a head).
+    let mtp: BatchMTPBuffers?
 
     init(model: Model, maxRows: Int, maxContext: Int, maxWindow: Int, collective: Collective) throws {
         precondition(maxWindow >= 1, "window must be at least 1")
@@ -87,6 +89,7 @@ public final class Batch: @unchecked Sendable {
         slotCount = maxWindow + 2
         ids = try ctx.floatBuffer(count: slotCount * maxRows)
         positions = try ctx.floatBuffer(count: slotCount * maxRows)
+        mtp = try model.mtp.map { _ in try BatchMTPBuffers(context: ctx, maxRows: maxRows) }
     }
 
     /// Makes room for `rows` logits rows. The buffer is replaced, so only

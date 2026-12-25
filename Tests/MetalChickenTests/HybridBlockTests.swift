@@ -189,13 +189,14 @@ import Testing
         guard case .int4Grouped(_, _, let rows) = model.arch.quantization else { Issue.record("not int4"); return }
         #expect(!rows.isEmpty)
         _ = try model.makeSession(maxContext: 64).forward(try ReferenceFixture("synthetic-qwen4-int4").inputIDs)
-        #expect(model.weights.gpuFileNames == ["model.safetensors", "embed-model.safetensors"])
+        #expect(Set(model.weights.gpuFileNames) == ["model.safetensors", "embed-model.safetensors", "mtp-mtp.safetensors"])
         #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("ngram-model.safetensors").path))
         #expect(model.ngram?.table.shards.allSatisfy { $0.dtype == .i8 } == true)
     }
 
     /// Locking wires exactly the GPU files except the token embedding (not
-    /// the CPU-side n-gram table either) and changes no result.
+    /// the CPU-side n-gram table either; the MTP head's file is locked) and
+    /// changes no result.
     @Test func lockingWeightsLocksGPUFilesOnly() throws {
         let dir = TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4")
         let ids = try ReferenceFixture("synthetic-qwen4-int4").inputIDs
@@ -203,7 +204,7 @@ import Testing
         let before = try model.makeSession(maxContext: 64).forward(ids)
         let r = model.weights.lockGPUFiles()
         let page = Int(getpagesize())
-        let expected = try ["model.safetensors"].reduce(0) { acc, f in
+        let expected = try ["model.safetensors", "mtp-mtp.safetensors"].reduce(0) { acc, f in
             let size = try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(f).path)[.size] as! Int
             return acc + (size + page - 1) / page * page
         }

@@ -24,7 +24,7 @@ func usage() -> Never {
                                  from the first K token ids (default 65536,
                                  0: all)
       serve <model-dir> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
-            [--name NAME] [--no-lock]
+            [--name NAME] [--no-lock] [--no-speculative] [--speculate N] [--draft-vocab K]
                                  HTTP completions server (OpenAI-style
                                  POST /v1/completions, /v1/chat/completions
                                  if the model has a chat template,
@@ -33,7 +33,10 @@ func usage() -> Never {
                                  batched steps; up to N tokens per request
                                  (default 4096), prompts in N-token chunks
                                  (default 256); sessions as fit in memory
-                                 unless --sessions
+                                 unless --sessions; models with an MTP head
+                                 draft with it while at most N requests are
+                                 decoding (default: this Mac's tuning, see
+                                 info; same tokens) unless --no-speculative
       profile <model-dir> [context]   GPU time per block of one decode step
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
@@ -153,10 +156,17 @@ do {
         let context = number("--context") ?? 4096
         let chunk = number("--chunk") ?? 256
         let sessions = number("--sessions")
+        let speculateUpTo = number("--speculate")
+        let draftVocab = number("--draft-vocab") ?? Session.defaultDraftVocabulary
         let name = option("--name") ?? dir.lastPathComponent
         var lockWeights = true
         if let i = rest.firstIndex(of: "--no-lock") {
             lockWeights = false
+            rest.remove(at: i)
+        }
+        var speculative = true
+        if let i = rest.firstIndex(of: "--no-speculative") {
+            speculative = false
             rest.remove(at: i)
         }
         guard rest.isEmpty, port <= Int(UInt16.max), context >= 1, chunk >= 1, (sessions ?? 1) >= 1 else { usage() }
@@ -166,12 +176,17 @@ do {
         let server = try CompletionServer(
             model: model, tokenizer: try loadTokenizer(directory: dir), chatTemplate: chat,
             config: .init(host: host, port: UInt16(port), modelName: name,
-                          scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions)))
+                          scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
+                                           speculative: speculative, speculativeMaxDecoding: speculateUpTo,
+                                           draftVocabulary: draftVocab)))
         server.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         try server.start()
         let limit = sessions.map(String.init) ?? "as fit in memory, up to \(server.scheduler.sessionLimit)"
         FileHandle.standardError.write(Data(("serving \(name) on http://\(host):\(server.port)/v1 "
             + "(context \(context), chunks of \(chunk), sessions: \(limit)"
+            + (server.scheduler.speculative
+               ? ", speculative up to \(speculateUpTo ?? model.context.tuning.performance.speculativeMaxDecoding) decoding"
+               : "")
             + (chat == nil ? "; no chat template" : "") + ")\n").utf8))
         try server.run()
     case "generate":

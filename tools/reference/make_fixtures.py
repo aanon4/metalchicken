@@ -513,6 +513,43 @@ def synthetic_qwen4_model():
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     print(f"wrote {out_dir} ({len(tensors)} tensors)")
     write_greedy("synthetic-qwen4", model, ids[0, :10].tolist(), 24)
+    add_mtp_head(out, attention_layer=2, hidden=cfg.hidden_size, streams=cfg.hc_count)
+
+
+def add_mtp_head(out, attention_layer, hidden, streams):
+    """A random MTP head (transformers ignores mtp.*, so the references above
+    do not see it): one layer shaped as the main model's indexed-attention +
+    MoE layer `attention_layer`, the final mixer's shape, fc_embedding /
+    fc_hidden and their norms, as Qwen4-35B-A3B's mtp.* tensors. Written to
+    mtp.safetensors with num_mtp_layers = 1 in config.json; it tests the
+    engine's MTP head wiring and speculative decoding, not its numerics."""
+    from safetensors import safe_open
+    g = torch.Generator().manual_seed(9001)
+    def init(name, like):
+        if not like.is_floating_point():
+            return like.clone()
+        if like.dim() == 1:
+            t = 0.1 * torch.randn(like.shape, generator=g)
+        else:
+            t = torch.randn(like.shape, generator=g) / math.sqrt(like.shape[-1])
+        return t.to(torch.bfloat16)
+    head = {}
+    with safe_open(str(out / "model.safetensors"), framework="pt") as fh:
+        for n in sorted(fh.keys()):
+            if n.startswith(f"model.layers.{attention_layer}."):
+                head["mtp.layers.0." + n[len(f"model.layers.{attention_layer}."):]] = init(n, fh.get_tensor(n))
+            elif n.startswith("model.hyper_connection_mixer."):
+                head["mtp." + n[len("model."):]] = init(n, fh.get_tensor(n))
+    for n in ("fc_embedding", "fc_hidden"):
+        head[f"mtp.{n}.weight"] = init(n, torch.empty(hidden, hidden))
+    head["mtp.pre_fc_norm_embedding.weight"] = init("", torch.empty(hidden))
+    head["mtp.pre_fc_norm_hidden.weight"] = init("", torch.empty(streams * hidden))
+    save_file({k: v.contiguous() for k, v in head.items()}, str(out / "mtp.safetensors"), metadata={"format": "pt"})
+    cfg = json.loads((out / "config.json").read_text())
+    cfg["num_mtp_layers"] = 1
+    cfg["mtp_layer_types"] = ["indexed_attention"]
+    (out / "config.json").write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n")
+    print(f"wrote {out / 'mtp.safetensors'} ({len(head)} tensors)")
 
 
 def dequantize_int4(packed, scale, shape, group):
@@ -576,26 +613,29 @@ def check_fused_experts(src, converted):
     import subprocess
     import tempfile
     from safetensors.torch import load_file
-    t = load_file(str(src / "model.safetensors"))
     per = re.compile(r"^(.*\.mlp\.experts\.)(\d+)\.(gate|up|down)_proj\.weight$")
-    groups = {}
-    fused = {}
-    for n, v in t.items():
-        m = per.match(n)
-        if m:
-            groups.setdefault(m.group(1), {})[(int(m.group(2)), m.group(3))] = v
-        else:
-            fused[n] = v
-    for prefix, g in groups.items():
-        e = 1 + max(i for i, _ in g)
-        fused[prefix + "gate_up_proj"] = torch.stack([torch.cat([g[(i, "gate")], g[(i, "up")]]) for i in range(e)])
-        fused[prefix + "down_proj"] = torch.stack([g[(i, "down")] for i in range(e)])
+    files = {}   # source file -> its tensors with experts fused
+    for f in sorted(src.glob("*.safetensors")):
+        groups = {}
+        fused = {}
+        for n, v in load_file(str(f)).items():
+            m = per.match(n)
+            if m:
+                groups.setdefault(m.group(1), {})[(int(m.group(2)), m.group(3))] = v
+            else:
+                fused[n] = v
+        for prefix, g in groups.items():
+            e = 1 + max(i for i, _ in g)
+            fused[prefix + "gate_up_proj"] = torch.stack([torch.cat([g[(i, "gate")], g[(i, "up")]]) for i in range(e)])
+            fused[prefix + "down_proj"] = torch.stack([g[(i, "down")] for i in range(e)])
+        files[f.name] = fused
     with tempfile.TemporaryDirectory() as tmp:
         a, b = Path(tmp) / "fused", Path(tmp) / "fused-int4"
         a.mkdir()
         for f in ["config.json", "generation_config.json"]:
             shutil.copy2(src / f, a / f)
-        save_file({k: v.contiguous() for k, v in fused.items()}, str(a / "model.safetensors"), metadata={"format": "pt"})
+        for name, fused in files.items():
+            save_file({k: v.contiguous() for k, v in fused.items()}, str(a / name), metadata={"format": "pt"})
         ids = torch.tensor([[1, 5, 9, 200, 31, 77, 1, 3]])
         with torch.inference_mode():
             l1 = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32).eval()(input_ids=ids).logits

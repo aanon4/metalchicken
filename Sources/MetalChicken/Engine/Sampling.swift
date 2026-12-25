@@ -33,7 +33,7 @@ public struct SamplingParams: Sendable, Equatable, Hashable {
 
 /// One row for `Ops.sample`.
 public struct SampleRow {
-    /// Row of the logits buffer (of `vocab` floats each).
+    /// Row of the logits buffer (of `stride` floats each).
     public var logitsRow: Int
     public var params: SamplingParams
     /// The sampled token's position in its sequence (keys the draw).
@@ -60,8 +60,10 @@ extension Ops {
     /// row, all rows in one dispatch (several if the row table passes 4 KB).
     /// `threads` (tests): the threadgroup size, a power of two from 32,
     /// which must not change a token.
-    public func sample(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int, rows: [SampleRow],
-                       threads: Int? = nil) throws {
+    /// `stride`: floats from one logits row to the next (default `vocab`;
+    /// more when only a prefix of each row is sampled, as MTP drafts).
+    public func sample(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int, stride: Int? = nil,
+                       rows: [SampleRow], threads: Int? = nil) throws {
         struct Row {
             var nextID, generated: UInt64
             var logitsRow, outIndex: UInt32
@@ -77,6 +79,7 @@ extension Ops {
         enc.setComputePipelineState(p)
         bind(enc, logits, 0)
         set(enc, UInt32(vocab), index: 2)
+        set(enc, UInt32(stride ?? vocab), index: 3)
         var buffers: [ObjectIdentifier: MTLBuffer] = [:]
         for r in rows { for b in [r.nextID.buffer, r.generated.buffer] { buffers[ObjectIdentifier(b)] = b } }
         for b in buffers.values { enc.useResource(b, usage: [.read, .write]) }

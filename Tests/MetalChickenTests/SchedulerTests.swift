@@ -73,7 +73,7 @@ import Testing
                 #expect(sched.lastStep.count <= 3)
                 for (id, n) in sched.lastStep {
                     let i = requestOf[id]!
-                    guard fed[i] < prompts[i].count else { #expect(n == 1); continue }
+                    guard fed[i] < prompts[i].count else { #expect(n == 1 || sched.speculative && n == 2); continue }
                     #expect(fed[i] % Self.chunk == 0, "request \(i): chunk starts at \(fed[i])")
                     fed[i] += n
                 }

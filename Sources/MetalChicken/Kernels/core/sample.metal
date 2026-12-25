@@ -166,6 +166,7 @@ static uint sample_threshold(device const float *logits, uint vocab, float m, fl
 kernel void sample_tokens(device const float *logits    [[buffer(0)]],
                           constant SampleRow *rows      [[buffer(1)]],
                           constant uint &vocab          [[buffer(2)]],
+                          constant uint &stride         [[buffer(3)]],
                           uint row      [[threadgroup_position_in_grid]],
                           uint tid      [[thread_index_in_threadgroup]],
                           uint nthreads [[threads_per_threadgroup]],
@@ -178,7 +179,7 @@ kernel void sample_tokens(device const float *logits    [[buffer(0)]],
     threadgroup float tm[kMaxSimdgroups];
     threadgroup uint ti[kMaxSimdgroups];
     const SampleRow r = rows[row];
-    device const float *l = logits + ulong(r.logitsRow) * vocab;
+    device const float *l = logits + ulong(r.logitsRow) * stride;
 
     // Largest logit (order-independent).
     float m = -INFINITY;

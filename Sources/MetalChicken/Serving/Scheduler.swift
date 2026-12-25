@@ -19,6 +19,15 @@ import Metal
 ///   chunkTokens` requests run at once, so the oldest waiting chunk always
 ///   fits.
 ///
+/// - Models with an MTP head decode speculatively (`Config.speculative`):
+///   while at most `speculativeMaxDecoding` requests are decoding, each
+///   one's row is a 2-token verify entry [next, draft] (1 or 2 tokens per
+///   step), and the head runs over every speculative row of the step to
+///   draft the next ones; a rejected draft rolls its session back. The
+///   tokens are the same as without it (each row's logits and draws are
+///   its solo ones). Sessions then hold the rollback copies and the head's
+///   cache, so fewer fit.
+///
 /// `submit` and `cancel` may be called from any thread; `step` (or
 /// `runUntilIdle`) from one thread at a time, which also delivers events.
 public final class Scheduler: @unchecked Sendable {
@@ -32,12 +41,24 @@ public final class Scheduler: @unchecked Sendable {
         /// Sessions (requests running at once), at most; nil: as many as
         /// fit in the GPU's recommended working set.
         public var maxSessions: Int?
+        /// Speculative decoding with the model's MTP head, if it has one.
+        public var speculative: Bool
+        /// Speculate while at most this many requests are decoding; nil:
+        /// the device's `performance.speculativeMaxDecoding`.
+        public var speculativeMaxDecoding: Int?
+        /// The head drafts from the first this many token ids (nil or 0: all).
+        public var draftVocabulary: Int?
 
-        public init(maxContext: Int, chunkTokens: Int = 512, stepTokens: Int? = nil, maxSessions: Int? = nil) {
+        public init(maxContext: Int, chunkTokens: Int = 512, stepTokens: Int? = nil, maxSessions: Int? = nil,
+                    speculative: Bool = true, speculativeMaxDecoding: Int? = nil,
+                    draftVocabulary: Int? = Session.defaultDraftVocabulary) {
             self.maxContext = maxContext
             self.chunkTokens = chunkTokens
             self.stepTokens = stepTokens
             self.maxSessions = maxSessions
+            self.speculative = speculative
+            self.speculativeMaxDecoding = speculativeMaxDecoding
+            self.draftVocabulary = draftVocabulary
         }
     }
 
@@ -56,6 +77,20 @@ public final class Scheduler: @unchecked Sendable {
 
     /// One step's work, for diagnostics and tests: (request, tokens) in row order.
     public private(set) var lastStep: [(request: Int, tokens: Int)] = []
+    /// Verify steps and drafts accepted, over all requests so far.
+    public private(set) var speculativeStats = Session.SpeculativeStats()
+    /// Whether requests decode speculatively (model with an MTP head and
+    /// `Config.speculative`).
+    public let speculative: Bool
+    private let speculateUpTo: Int
+    private let draftVocabulary: Int
+    /// Tests: replaces the head's drafts (given the request id and its
+    /// tokens so far, the guess for the next one; the head still runs).
+    var draftOverride: ((Int, [Int]) -> Int)? = nil
+    /// Tests: each request's drafts from the head (before `draftOverride`),
+    /// by the index of the token drafted (as `Session.lastSpeculativeDrafts`).
+    private(set) var draftLog: [Int: [Int: DraftRecord]] = [:]
+    var recordDrafts = false
 
     public let model: Model
     public let config: Config
@@ -79,6 +114,9 @@ public final class Scheduler: @unchecked Sendable {
         var session: Session? = nil
         var fed = 0                    // prompt tokens run
         var out: [Int] = []
+        /// The head's draft of the token after out.last (speculative only).
+        var guess: Int? = nil
+        var verifies = 0
     }
     private let lock = NSLock()
     private var nextID = 0
@@ -99,6 +137,10 @@ public final class Scheduler: @unchecked Sendable {
         self.onEvent = onEvent
         stepTokens = rows
         sessionLimit = min(config.maxSessions ?? Int.max, rows - config.chunkTokens)
+        speculative = config.speculative && model.mtp != nil
+        speculateUpTo = config.speculativeMaxDecoding ?? model.context.tuning.performance.speculativeMaxDecoding
+        let v = model.arch.vocabSize
+        draftVocabulary = min(config.draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
         batch = try model.makeBatch(maxRows: rows, maxContext: config.maxContext, maxWindow: 1)
     }
 
@@ -149,14 +191,18 @@ public final class Scheduler: @unchecked Sendable {
         try admit()
         guard !active.isEmpty else { return false }
 
-        // Decode rows first (every decoding request), then prompt chunks in
-        // arrival order while they fit; each chunk ends at the next multiple
-        // of chunkTokens or the prompt's end.
+        // Decode rows first (every decoding request; verify rows of 2 while
+        // speculating), then prompt chunks in arrival order while they fit;
+        // each chunk ends at the next multiple of chunkTokens or the
+        // prompt's end.
+        let decoding = active.filter { $0.fed == $0.prompt.count }.count
+        let speculating = speculative && decoding <= speculateUpTo
+            && 2 * decoding <= stepTokens - config.chunkTokens
         var take = [Int](repeating: 0, count: active.count)
         var rows = 0
         for (i, r) in active.enumerated() where r.fed == r.prompt.count {
-            take[i] = 1
-            rows += 1
+            take[i] = speculating && r.guess != nil && r.maxNewTokens - r.out.count >= 2 ? 2 : 1
+            rows += take[i]
         }
         for (i, r) in active.enumerated() where r.fed < r.prompt.count {
             let n = min(config.chunkTokens - r.fed % config.chunkTokens, r.prompt.count - r.fed)
@@ -165,37 +211,111 @@ public final class Scheduler: @unchecked Sendable {
             rows += n
         }
 
+        // The MTP head's rows (speculative sessions: every entry): drafting
+        // entries first (verify rows, decode rows while speculating, a
+        // prompt's last chunk), then the rest, which only fill its cache.
+        let order = active.indices.filter { take[$0] > 0 }
+        func isLast(_ i: Int) -> Bool { active[i].fed + take[i] >= active[i].prompt.count }
+        func isVerify(_ i: Int) -> Bool { take[i] == 2 && active[i].fed == active[i].prompt.count }
+        func drafts(_ i: Int) -> Int {
+            guard speculative else { return 0 }
+            if isVerify(i) { return 2 }
+            // A draft for a verify row next step: 2 or more tokens to go after this one.
+            return speculating && isLast(i) && active[i].maxNewTokens - active[i].out.count >= 3 ? 1 : 0
+        }
+        let mtpOrder = speculative ? order.filter { drafts($0) > 0 } + order.filter { drafts($0) == 0 } : []
+        var mtpRow: [Int: Int] = [:], draftIndex: [Int: Int] = [:]
+        var mtpRows = 0, draftCount = 0
+        for i in mtpOrder {
+            mtpRow[i] = mtpRows
+            mtpRows += take[i]
+            if drafts(i) > 0 { draftIndex[i] = draftCount; draftCount += drafts(i) }
+        }
+
         let slot = steps % 2, nextSlot = (steps + 1) % 2
         var entries: [Batch.Entry] = []
-        var sampled: [Int] = []
+        var heads: [Int: Batch.MTPEntry] = [:]
+        var sampled: [(i: Int, entry: Batch.Entry)] = []
         var plan: [(request: Int, tokens: Int)] = []
-        var row = 0
+        var row = 0, logitRow = 0
         var fed = active.map(\.fed)
-        for i in active.indices where take[i] > 0 {
+        for i in order {
             let r = active[i], s = r.session!
-            let tokens = r.fed < r.prompt.count ? Array(r.prompt[r.fed..<(r.fed + take[i])]) : [r.out.last!]
-            let last = r.fed + take[i] >= r.prompt.count
+            let prompting = r.fed < r.prompt.count
+            let tokens = prompting ? Array(r.prompt[r.fed..<(r.fed + take[i])])
+                : take[i] == 2 ? [r.out.last!, r.guess!] : [r.out.last!]
+            let last = isLast(i), verify = isVerify(i)
+            let sampleRows = verify ? 2 : 1
             s.writeInputs(slot: slot, row: row, tokens: tokens, startPosition: s.position)
-            entries.append(s.stepEntry(row: row, tokens: tokens.count, headRows: last ? 1 : 0, logitRow: sampled.count,
-                                       sample: last ? .init(nextSlot: nextSlot, outIndex: r.out.count, nextRow: row,
-                                                                   sampling: r.sampling) : nil))
-            if last { sampled.append(i) }
-            if r.fed < r.prompt.count { fed[i] += take[i] }
+            var target: Session.SampleTarget? = nil
+            if last {
+                target = Session.SampleTarget(nextSlot: nextSlot, outIndex: r.out.count, nextRow: row,
+                                              sampling: r.sampling, rows: sampleRows)
+            }
+            if let m = mtpRow[i] {
+                // Next tokens: the prompt's where known, else the samples.
+                let known = prompting ? Array(r.prompt[(r.fed + 1)..<min(r.fed + take[i] + 1, r.prompt.count)]) : []
+                let p = (batch.mtp!.ids.contents() + m * 4).bindMemory(to: Int32.self, capacity: known.count)
+                for (j, t) in known.enumerated() { p[j] = Int32(t) }
+                target?.nextIDs = batch.mtpInput(row: m + take[i] - sampleRows)
+                heads[i] = Batch.MTPEntry(session: s, row: row, tokens: take[i], start: s.position,
+                                          headRows: drafts(i), draftIndex: draftIndex[i] ?? 0, sampling: r.sampling)
+            }
+            let mid = verify ? s.hybrid!.midSlots[r.verifies % 2] : nil
+            let e = s.stepEntry(row: row, tokens: tokens.count, headRows: last ? sampleRows : 0, logitRow: logitRow,
+                                sample: target, mid: mid)
+            logitRow += e.headRows
+            entries.append(e)
+            if last { sampled.append((i, e)) }
+            if prompting { fed[i] += take[i] }
             plan.append((r.id, tokens.count))
             row += tokens.count
         }
-        try batch.finish(try batch.encodeStep(entries, slot: slot))
+        try batch.finish(try batch.encodeStep(entries, slot: slot, mtp: mtpOrder.map { heads[$0]! },
+                                              draftVocabulary: config.draftVocabulary))
         steps += 1
         lastStep = plan
         for i in active.indices { active[i].fed = fed[i] }
         var ended: [(Int, FinishReason)] = []
-        for i in sampled {
-            let r = active[i]
-            let tok = Int(r.session!.generated.contents().load(fromByteOffset: r.out.count * 4, as: Int32.self))
-            active[i].out.append(tok)
-            onEvent(.token(request: r.id, token: tok))
-            if r.stops.contains(tok) { ended.append((i, .stop)) }
-            else if active[i].out.count == r.maxNewTokens { ended.append((i, .length)) }
+        for (i, e) in sampled {
+            let r = active[i], s = r.session!
+            func generated(_ k: Int) -> Int {
+                Int(s.generated.contents().load(fromByteOffset: (r.out.count + k) * 4, as: Int32.self))
+            }
+            var reason: FinishReason? = nil
+            func emit(_ tok: Int) {
+                active[i].out.append(tok)
+                onEvent(.token(request: r.id, token: tok))
+                if r.stops.contains(tok) { reason = .stop }
+                else if active[i].out.count == r.maxNewTokens { reason = .length }
+            }
+            func headDraft(_ d: Int) -> Int {
+                let t = batch.draft(d)
+                if recordDrafts {
+                    draftLog[r.id, default: [:]][active[i].out.count] =
+                        DraftRecord(token: t, logits: batch.logitsHash(row: logitRow + d, count: draftVocabulary))
+                }
+                return t
+            }
+            let g0 = generated(0)
+            emit(g0)
+            let drafted = draftIndex[i]
+            if e.mid != nil {
+                // Verify: keep the draft if it was the model's own token.
+                speculativeStats.cycles += 1
+                active[i].verifies += 1
+                var keep = g0 == r.guess
+                if keep {
+                    speculativeStats.accepted += 1
+                    if reason == nil { emit(generated(1)) } else { keep = false }
+                }
+                if !keep { s.rollBack(from: e.from, to: e.to, mid: e.mid!) }
+                active[i].guess = reason == nil ? headDraft(drafted! + (keep ? 1 : 0)) : nil
+            } else {
+                active[i].guess = drafted.map { headDraft($0) }
+            }
+            if active[i].guess != nil, let o = draftOverride { active[i].guess = o(r.id, active[i].out) }
+            if let reason { ended.append((i, reason)) }
         }
         for (i, reason) in ended.sorted(by: { $0.0 > $1.0 }) { finish(i, reason) }
         return true
@@ -254,7 +374,7 @@ public final class Scheduler: @unchecked Sendable {
         }
         let before = model.context.device.currentAllocatedSize
         let s = try model.makeSession(maxContext: config.maxContext, requestID: sessionCount, maxWindow: 1,
-                                      speculative: false, batch: batch)
+                                      speculative: speculative, batch: batch)
         if perSessionBytes == nil { perSessionBytes = max(1, model.context.device.currentAllocatedSize - before) }
         sessionCount += 1
         return s

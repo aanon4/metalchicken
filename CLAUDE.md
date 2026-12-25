@@ -752,9 +752,44 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   only 0.2-0.3 ms, top-k 1.8, top-p 3.7, both 2.5 (one row per dispatch,
   1 bit per pass: 4.4 ms a row, 33 ms for 8). Qwen4 generate, 120
   tokens: sampled with top-p 19.0 tok/s, greedy (not speculative) 18.9.
-- Not yet: speculative steps in a batch (or sampled speculative
-  decoding), steps queued ahead in batched generation, int4 outside routed experts,
-  `language_model.` name prefix (K2.6).
+- Speculative serving (2026-12-25, decisions: batched verify entries;
+  greedy and sampled): the scheduler's sessions are speculative when the
+  model has an MTP head (`Scheduler.Config.speculative`; `chicken serve
+  --no-speculative / --speculate N / --draft-vocab K`). While at most
+  `performance.speculativeMaxDecoding` (2) requests are decoding, a
+  decoding request's row is a verify entry [next, draft] (both rows
+  sampled: `SampleTarget.rows`, row j drawn at its own position, so a
+  kept draft's second token is what a plain step would give); a rejected
+  draft rolls its session back (`Session.rollBack`, mid slots
+  alternating). The head runs over the step's speculative rows after the
+  main model (`Batch.buildMTPWork(MTPEntry)`, `BatchMTP.swift`): its own
+  row space (drafting entries first), next tokens from `mtp.ids`
+  (prompt tokens written by the CPU, the rest by the main samplers via
+  `SampleTarget.nextIDs`), attention per session over its MTP cache
+  (multi-sequence kernels), MoE and the draft-vocabulary lm_head rows
+  only for drafting entries; the others (prompt chunks, decode rows while
+  not speculating) only fill the head's cache, so it holds every position.
+  Kernels by each entry's tokens (`runs(scale:)`: fc_hidden runs on
+  tokens x streams rows), so a draft's logits are bit-identical to solo
+  `generateSpeculative`'s for the same token whatever shared the step
+  (tested by logits-row hashes, also with speculation turning on and off).
+  Sampled drafts: the request's parameters and seed at the drafted
+  token's position (Gumbel noise shared with the main model's draw;
+  `Ops.sample(stride:)` for the draft vocabulary): Qwen4 70-81% accepted
+  at T 0.7 / top-p 0.95 (drawn one position off: 46-66%). Solo
+  `generateSpeculative` now takes a plain step for its last token (as the
+  scheduler). The synthetic Qwen4 fixtures carry a random MTP head
+  (`make_fixtures.py add_mtp_head`; references unchanged): drafts rarely
+  right, so accept paths are tested with a test-only draft override.
+  Qwen4, N requests of 96 tokens at once, total tok/s off / on (greedy;
+  sampled): 1: 22.8 / 35.3 (83% accepted; 22.0 / 31.2), 2: 39.4 / 54.5
+  (38.5 / 49.2), 3: 49.7 / 51.8, 4: 59.3 / 57.9, 6: 59.6 /
+  47.3; the head's cache fill when not speculating costs nothing
+  measurable (4: 58.1 / 59.4). Same tokens in every case. Speculative
+  sessions hold two more DeltaNet state copies and the head's cache, so
+  fewer fit.
+- Not yet: steps queued ahead in batched generation, int4 outside routed
+  experts, `language_model.` name prefix (K2.6).
 
 ## Cluster-readiness rules (apply from day one)
 

@@ -15,7 +15,7 @@ extension Session {
     /// Greedy decoding with one drafted token per step (hyper-connection
     /// models): each step runs the main model on [next token, draft] and
     /// keeps the draft if it equals the model's own prediction, so it yields
-    /// 1 or 2 tokens. The tokens are exactly those of `generateGreedy`: the
+    /// 1 or 2 tokens (the last token, if one is left, takes a plain step). The tokens are exactly those of `generateGreedy`: the
     /// two rows use the same per-row decode kernels as single-token steps,
     /// and a rejected draft is rolled back to the state after the first
     /// token (DeltaNet recurrent state written by the kernel, convolution
@@ -59,6 +59,8 @@ extension Session {
         func result(_ i: Int) -> Int { Int(results.contents().load(fromByteOffset: i * 4, as: Int32.self)) }
         func logitsRow(_ i: Int) -> BufferSlice { BufferSlice(logits, offset: i * v * 4) }
         var stats = SpeculativeStats()
+        var drafts: [Int: DraftRecord] = [:]
+        defer { lastSpeculativeDrafts = drafts }
         var out: [Int] = []
         var stopped = false
         func emit(_ t: Int) {
@@ -102,11 +104,28 @@ extension Session {
         var next = result(0)                                  // first token: emitted, not yet in the cache
         emit(next)
         var guess = useHead ? result(1) : draft!(out)
+        if useHead && recordDrafts { drafts[out.count] = DraftRecord(token: guess, logits: batch.logitsHash(row: 0, count: dv)) }
 
         // Verify steps: the cache holds everything before `next`.
         var verifies = 0
         while out.count < maxNewTokens && !stopped {
             let p0 = position
+            if out.count == maxNewTokens - 1 {
+                // One token to go: a plain step (the head only fills its cache).
+                writeInputs(slot: 0, tokens: [next], startPosition: p0)
+                writeInputs(slot: 1, tokens: nil, startPosition: p0, count: 1)
+                var extra = [Work(label: "sample", bytes: 0) { enc in
+                    try ops.argmaxSample(enc, logits: logitsRow(0), vocab: v, nextID: self.idsSlot(1),
+                                         generated: res, outIndex: 0)
+                }]
+                if useHead {
+                    extra += try buildMTPWork(tokens: 1, hidden: BufferSlice(r.streams), slot: 1, start: p0, headRows: 0,
+                                              vocabulary: dv).work
+                }
+                try finish(try encodeStep(tokens: 1, slot: 0, headRows: 1, sample: nil, extra: extra))
+                emit(result(0))
+                break
+            }
             let from = stateFromOverride ?? stateIndex % r.slots, to = (stateIndex + 1) % r.slots
             let mid = r.midSlots[verifies % 2]
             verifies += 1
@@ -142,11 +161,13 @@ extension Session {
                 // The cache holds next and the draft (= g0); g1 comes next.
                 next = g1
                 guess = useHead ? result(3) : draft!(out)
+                if useHead && recordDrafts { drafts[out.count] = DraftRecord(token: guess, logits: batch.logitsHash(row: 1, count: dv)) }
             } else {
                 // Keep only `next`: roll the draft's position back.
                 rollBack(from: from, to: to, mid: mid)
                 next = g0
                 guess = useHead ? result(2) : draft!(out)
+                if useHead && recordDrafts { drafts[out.count] = DraftRecord(token: guess, logits: batch.logitsHash(row: 0, count: dv)) }
             }
         }
         lastSpeculativeStats = stats

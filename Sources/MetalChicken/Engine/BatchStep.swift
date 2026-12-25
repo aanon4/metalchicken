@@ -47,9 +47,11 @@ extension Batch {
     /// with the kernels its entries would get alone (a decode-sized run of
     /// many rows gets a per-row view of the Ops), so every entry gets its
     /// solo bits whatever the step holds. One run: the step's own encoding.
-    func runs(_ es: [Entry]) -> [Run] {
+    /// `scale`: linear rows per token (the MTP head's per-stream fc_hidden
+    /// runs on tokens x streams rows); the expert kernels go by tokens.
+    func runs(_ es: [Entry], scale: Int = 1) -> [Run] {
         let ops = model.ops, expertsFrom = model.moe?.batchMinTokens ?? Int.max
-        func kind(_ e: Entry) -> (Bool, Bool) { (e.tokens >= ops.matmulMinRows, e.tokens >= expertsFrom) }
+        func kind(_ e: Entry) -> (Bool, Bool) { (e.tokens * scale >= ops.matmulMinRows, e.tokens >= expertsFrom) }
         var out: [Run] = []
         var i = 0
         while i < es.count {
@@ -57,7 +59,7 @@ extension Batch {
             var j = i + 1
             while j < es.count && kind(es[j]) == k { j += 1 }
             let row0 = es[i].row, tokens = es[i..<j].reduce(0) { $0 + $1.tokens }
-            let linears = !k.0 && tokens >= ops.matmulMinRows, experts = !k.1 && tokens >= expertsFrom
+            let linears = !k.0 && tokens * scale >= ops.matmulMinRows, experts = !k.1 && tokens >= expertsFrom
             let v = linears || experts ? ops.perRowView(linears: linears, experts: experts) : ops
             out.append(Run(entries: es[i..<j].map { $0.rebased(by: row0) }, row0: row0, tokens: tokens, ops: v))
             i = j
@@ -68,8 +70,11 @@ extension Batch {
     /// The head projection of the entries' rows of `normed` (gathered at
     /// their logit rows) into logits, in runs as `runs`: entries with fewer
     /// head rows than matmulMinRows take the per-row kernels.
-    func encodeHead(_ enc: MTLComputeCommandEncoder, _ es: [Entry]) throws {
-        let ops = model.ops, h = model.arch.hiddenSize, v = model.arch.vocabSize
+    /// `weight`: the head's rows to compute (default all of it), into rows
+    /// of the full vocabulary's stride from logits row `firstLogitRow`.
+    func encodeHead(_ enc: MTLComputeCommandEncoder, _ es: [Entry], weight: GPUTensor? = nil,
+                    firstLogitRow: Int = 0) throws {
+        let ops = model.ops, h = model.arch.hiddenSize, v = model.arch.vocabSize, w = weight ?? model.head
         let heads = es.filter { $0.headRows > 0 }
         var i = 0
         while i < heads.count {
@@ -78,8 +83,9 @@ extension Batch {
             while j < heads.count && (heads[j].headRows >= ops.matmulMinRows) == matrix { j += 1 }
             let rows = heads[i..<j].reduce(0) { $0 + $1.headRows }, first = heads[i].logitRow
             let o = !matrix && rows >= ops.matmulMinRows ? ops.perRowView(experts: false) : ops
-            try o.linear(enc, x: BufferSlice(normed, offset: first * h * 4), weight: model.head,
-                         out: BufferSlice(logits, offset: first * v * 4), rows: rows)
+            try o.linear(enc, x: BufferSlice(normed, offset: first * h * 4), weight: w,
+                         out: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), rows: rows,
+                         outStride: w.shape[0] == v ? nil : v)
             i = j
         }
     }
@@ -87,7 +93,11 @@ extension Batch {
     /// Encodes and commits one step of `entries` (rows side by side from
     /// row 0), reading ids/positions from `slot`. Advances each session's
     /// position immediately; does not wait for the GPU.
-    func encodeStep(_ es: [Entry], slot: Int, extra: [Session.Work] = []) throws -> Session.InFlight {
+    /// `mtp`: the MTP head over some of the entries' rows after the main
+    /// model (see `MTPEntry`), drafting from the first `draftVocabulary`
+    /// token ids (nil: all).
+    func encodeStep(_ es: [Entry], slot: Int, extra: [Session.Work] = [], mtp: [MTPEntry] = [],
+                    draftVocabulary: Int? = nil) throws -> Session.InFlight {
         precondition(!es.isEmpty, "empty step")
         var next = 0, nextLogit = 0
         for e in es {
@@ -99,9 +109,10 @@ extension Batch {
         }
         let n = next
         precondition(n <= maxRows, "\(n) rows in a step of at most \(maxRows)")
-        try ensureLogitRows(nextLogit)
+        try ensureLogitRows(nextLogit + mtp.reduce(0) { $0 + $1.headRows })
         var segments = buildSegments(es, slot: slot)
         segments[segments.count - 1].work += extra
+        segments[segments.count - 1].work += try buildMTPWork(mtp, firstLogitRow: nextLogit, vocabulary: draftVocabulary)
         let ctx = model.context
         let state = Session.GatedRunState()
         var buffers: [MTLCommandBuffer] = []
@@ -295,14 +306,20 @@ extension Batch {
         var sampled: [SampleRow] = []
         for e in es {
             guard let s = e.sample else { continue }
-            let row = e.logitRow + e.headRows - 1
-            let next = idsSlot(s.nextSlot).advanced(byBytes: s.nextRow * 4)
-            if let params = s.sampling {
-                sampled.append(SampleRow(logitsRow: row, params: params, position: e.start + e.tokens, nextID: next,
-                                         generated: BufferSlice(e.session.generated), outIndex: s.outIndex))
-            } else {
-                try model.ops.argmaxSample(enc, logits: BufferSlice(logits, offset: row * v * 4), vocab: v, nextID: next,
-                                           generated: BufferSlice(e.session.generated), outIndex: s.outIndex)
+            precondition(s.rows >= 1 && s.rows <= e.headRows, "samples beyond the entry's logits rows")
+            let next = s.nextIDs ?? idsSlot(s.nextSlot).advanced(byBytes: s.nextRow * 4)
+            for j in 0..<s.rows {
+                let row = e.logitRow + e.headRows - s.rows + j
+                let position = e.start + e.tokens - s.rows + j + 1
+                if let params = s.sampling {
+                    sampled.append(SampleRow(logitsRow: row, params: params, position: position,
+                                             nextID: next.advanced(byBytes: j * 4),
+                                             generated: BufferSlice(e.session.generated), outIndex: s.outIndex + j))
+                } else {
+                    try model.ops.argmaxSample(enc, logits: BufferSlice(logits, offset: row * v * 4), vocab: v,
+                                               nextID: next.advanced(byBytes: j * 4),
+                                               generated: BufferSlice(e.session.generated), outIndex: s.outIndex + j)
+                }
             }
         }
         try model.ops.sample(enc, logits: BufferSlice(logits), vocab: v, rows: sampled)
