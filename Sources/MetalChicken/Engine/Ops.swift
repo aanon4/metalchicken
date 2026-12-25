@@ -330,6 +330,16 @@ public final class Ops: @unchecked Sendable {
         dispatch1D(enc, p, count: count)
     }
 
+    /// out = x over `count` floats.
+    public func copy(_ enc: MTLComputeCommandEncoder, _ x: BufferSlice, to out: BufferSlice, count: Int) throws {
+        guard count > 0 else { return }
+        let p = try pipeline("copy_floats")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); bind(enc, out, 1)
+        set(enc, UInt32(count), index: 2)
+        dispatch1D(enc, p, count: count)
+    }
+
     /// out = a + b, element-wise over `count` floats.
     public func add(_ enc: MTLComputeCommandEncoder, _ a: BufferSlice, _ b: BufferSlice,
                     out: BufferSlice, count: Int) throws {

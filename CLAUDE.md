@@ -526,22 +526,27 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (caches, recurrent state, n-gram history, MTP cache, position).
   `makeSession(batch:)` shares one; without it each session has its own
   (unchanged behaviour). A step's entries are sessions' rows side by
-  side: embedding, norms, hyper reads / writes, FFN / MoE and the head
-  projection run once over all rows; attention, DeltaNet and the n-gram
-  injection (with their projections, for now) run per entry with that
-  session's state; head rows are gathered first. A one-entry step
+  side: embedding, norms, every projection, hyper reads / writes, FFN /
+  MoE and the head projection run once over all rows; attention over
+  its cache and the cache writes (MLA `mla_prepare`, indexed-attention
+  K norm / rope, V and index keys copied in by `copy_floats`), DeltaNet
+  convolution + recurrence and the n-gram injection run per entry with
+  that session's state (`MLAAttention.Sequence`, `Ops.AttentionSequence`,
+  `Ops.DeltaNetSequence`); head rows are gathered first. A one-entry step
   encodes the same dispatches as before (snapshots identical).
   `Batch.run(manifest, sessions:)` takes multi-request manifests;
   `Batch.generateGreedy` schedules decode rows first, then prompt
   chunks, one step at a time (not queued ahead). Below the matrix-kernel
-  threshold batched steps give each session its solo bits (tested,
-  mutations caught); above it within tolerance. Qwen4 decode, total
-  tok/s: solo 23.8, 2 seqs 28.4, 4 30.8, 8 21.1; Moonlight 44.0 / 54.9 /
-  61.8 / 66.0. Qwen4 step at 1 / 4 / 8 seqs (ms): DeltaNet 13.6 / 53.9
-  / 108 and attention 5.9 / 23.4 / 46.7 (projections repeated per
-  sequence), MoE 8.4 / 21.6 / 38.9, head 5.6 / 12.1 / 23.0 and hyper
-  reads 5.2 / 11.3 / 19.4 (per-row decode kernels do not share weight
-  reads across rows).
+  threshold batched steps give each session its solo bits (tested with
+  fast, unfused and reference kernels; mutations caught); above it
+  within tolerance. Decode, total tok/s (solo / 2 / 4 / 8 sequences):
+  Qwen4 24.0 / 35.9 / 44.0 / 31.9, Moonlight 43.9 / 60.6 / 74.8 / 82.0
+  (with projections still per sequence: Qwen4 4 seqs 30.8, Moonlight 8
+  66.0). Qwen4 step at 1 / 4 / 8 seqs (ms): DeltaNet 13.3 / 24.3 / 45.5,
+  attention 5.8 / 14.4 / 26.8, MoE 8.1 / 21.3 / 38.6, head 5.4 / 12.1 /
+  23.0, hyper reads 5.2 / 10.9 / 19.0: per-row decode kernels do not
+  share weight reads across rows. At 8 sequences the step (251 ms) is
+  ~90 ms longer than its items timed alone (161): not yet explained.
 - Not yet: non-greedy sampling, speculative steps in a batch, steps queued
   ahead in batched generation, int4 outside routed experts,
   `language_model.` name prefix (K2.6).

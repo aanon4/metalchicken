@@ -10,6 +10,15 @@ kernel void zero(device float *out        [[buffer(0)]],
     if (i < count) out[i] = 0.0f;
 }
 
+// out[i] = x[i]
+kernel void copy_floats(device const float *x [[buffer(0)]],
+                        device float *out     [[buffer(1)]],
+                        constant uint &count  [[buffer(2)]],
+                        uint i [[thread_position_in_grid]])
+{
+    if (i < count) out[i] = x[i];
+}
+
 // out[i] = silu(gate[i]) * up[i]
 kernel void swiglu(device const float *gate [[buffer(0)]],
                    device const float *up   [[buffer(1)]],

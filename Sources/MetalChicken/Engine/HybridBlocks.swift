@@ -340,6 +340,25 @@ extension Ops {
     func deltaNet(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, x: BufferSlice, out: BufferSlice, tokens n: Int,
                   state: DeltaNetState, from: Int, to: Int, eps: Float, scratch s: DeltaNetScratch,
                   mid: Int? = nil) throws {
+        try deltaNet(enc, w: w, x: x, out: out, tokens: n,
+                     sequences: [DeltaNetSequence(row: 0, tokens: n, state: state, from: from, to: to, mid: mid)],
+                     eps: eps, scratch: s)
+    }
+
+    /// One sequence's rows of a batched DeltaNet step.
+    struct DeltaNetSequence {
+        let row, tokens: Int
+        let state: DeltaNetState
+        let from, to: Int
+        let mid: Int?
+    }
+
+    /// DeltaNet over the rows of several sequences side by side: the
+    /// projections, gates, output norm and output projection run over all
+    /// `n` rows; the convolution, q/k norms and recurrence per sequence
+    /// with its own state.
+    func deltaNet(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, x: BufferSlice, out: BufferSlice, tokens n: Int,
+                  sequences: [DeltaNetSequence], eps: Float, scratch s: DeltaNetScratch) throws {
         let d = w.spec
         let dp = DeltaParams(tokens: UInt32(n), kHeads: UInt32(d.numKeyHeads), vHeads: UInt32(d.numValueHeads),
                              kDim: UInt32(d.keyHeadDim), vDim: UInt32(d.valueHeadDim), convDim: UInt32(d.convDim))
@@ -371,30 +390,38 @@ extension Ops {
             bind(enc, BufferSlice(s.beta), 4); bind(enc, BufferSlice(s.decay), 5); set(enc, dp, index: 6)
             grid(enc, pg, d.numValueHeads, n)
         }
-        if fusedDecode && n < matmulMinRows {
-            let cp = ConvParams(tokens: UInt32(n), channels: UInt32(d.convDim), taps: UInt32(d.convKernel),
-                                dilation: 1, stateRows: UInt32(d.convKernel - 1))
-            let pc = try weightPipeline("deltanet_conv_norm", w.conv)
-            enc.setComputePipelineState(pc)
-            bind(enc, BufferSlice(s.qkv), 0); bind(enc, BufferSlice(state.conv[from]), 1)
-            enc.setBuffer(w.conv.buffer, offset: w.conv.offset, index: 2)
-            bind(enc, BufferSlice(s.conv), 3); bind(enc, BufferSlice(state.conv[to]), 4)
-            bind(enc, BufferSlice(s.qn), 5); bind(enc, BufferSlice(s.kn), 6)
-            set(enc, cp, index: 7); set(enc, dp, index: 8)
-            simdgroups(enc, (d.convDim + d.keyHeadDim - 1) / d.keyHeadDim, 1)
-        } else {
-            try causalConv(enc, x: BufferSlice(s.qkv), weight: w.conv, out: BufferSlice(s.conv),
-                           stateIn: BufferSlice(state.conv[from]), stateOut: BufferSlice(state.conv[to]),
-                           tokens: n, channels: d.convDim, kernel: d.convKernel, dilation: 1)
-            let pn = try hybridPipeline("deltanet_qk_norm")
-            enc.setComputePipelineState(pn)
-            bind(enc, BufferSlice(s.conv), 0); bind(enc, BufferSlice(s.qn), 1); bind(enc, BufferSlice(s.kn), 2)
-            set(enc, dp, index: 3)
-            simdgroups(enc, d.numKeyHeads, n)
+        for q in sequences {
+            var qp = dp
+            qp.tokens = UInt32(q.tokens)
+            let state = q.state, from = q.from, to = q.to
+            let qkv = BufferSlice(s.qkv, offset: q.row * d.convDim * 4), conv = BufferSlice(s.conv, offset: q.row * d.convDim * 4)
+            let qn = BufferSlice(s.qn, offset: q.row * d.keyDim * 4), kn = BufferSlice(s.kn, offset: q.row * d.keyDim * 4)
+            if fusedDecode && q.tokens < matmulMinRows {
+                let cp = ConvParams(tokens: UInt32(q.tokens), channels: UInt32(d.convDim), taps: UInt32(d.convKernel),
+                                    dilation: 1, stateRows: UInt32(d.convKernel - 1))
+                let pc = try weightPipeline("deltanet_conv_norm", w.conv)
+                enc.setComputePipelineState(pc)
+                bind(enc, qkv, 0); bind(enc, BufferSlice(state.conv[from]), 1)
+                enc.setBuffer(w.conv.buffer, offset: w.conv.offset, index: 2)
+                bind(enc, conv, 3); bind(enc, BufferSlice(state.conv[to]), 4)
+                bind(enc, qn, 5); bind(enc, kn, 6)
+                set(enc, cp, index: 7); set(enc, qp, index: 8)
+                simdgroups(enc, (d.convDim + d.keyHeadDim - 1) / d.keyHeadDim, 1)
+            } else {
+                try causalConv(enc, x: qkv, weight: w.conv, out: conv,
+                               stateIn: BufferSlice(state.conv[from]), stateOut: BufferSlice(state.conv[to]),
+                               tokens: q.tokens, channels: d.convDim, kernel: d.convKernel, dilation: 1)
+                let pn = try hybridPipeline("deltanet_qk_norm")
+                enc.setComputePipelineState(pn)
+                bind(enc, conv, 0); bind(enc, qn, 1); bind(enc, kn, 2)
+                set(enc, qp, index: 3)
+                simdgroups(enc, d.numKeyHeads, q.tokens)
+            }
+            try deltaNetRecurrence(enc, qn: s.qn, kn: s.kn, conv: s.conv, beta: s.beta, decay: s.decay,
+                                   stateIn: state.recurrent[from], stateOut: state.recurrent[to], core: s.core,
+                                   params: qp, chunkScratch: s.chunk, stateMid: q.mid.map { state.recurrent[$0] },
+                                   midToken: 0, row: q.row)
         }
-        try deltaNetRecurrence(enc, qn: s.qn, kn: s.kn, conv: s.conv, beta: s.beta, decay: s.decay,
-                               stateIn: state.recurrent[from], stateOut: state.recurrent[to], core: s.core, params: dp,
-                               chunkScratch: s.chunk, stateMid: mid.map { state.recurrent[$0] }, midToken: 0)
         if fusedDecode {
             try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
                          rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0,
@@ -420,24 +447,32 @@ extension Ops {
     /// [tokens, kHeads, kDim]; v inside the conv output; beta, decay
     /// [tokens, vHeads]) from `stateIn` to `stateOut` ([vHeads, vDim, kDim]),
     /// writing `core` [tokens, vHeads, vDim]. Fast or reference kernel by
-    /// `deltaNetKernels`.
-    func deltaNetRecurrence(_ enc: MTLComputeCommandEncoder, qn: MTLBuffer, kn: MTLBuffer, conv: MTLBuffer,
-                            beta: MTLBuffer, decay: MTLBuffer, stateIn: MTLBuffer, stateOut: MTLBuffer,
-                            core: MTLBuffer, params dp: DeltaParams, chunkScratch: MTLBuffer? = nil,
-                            stateMid: MTLBuffer? = nil, midToken: Int = 0) throws {
+    /// `deltaNetKernels`. The token buffers are read and written from token
+    /// `row` (one sequence of a batched step).
+    func deltaNetRecurrence(_ enc: MTLComputeCommandEncoder, qn qnBuf: MTLBuffer, kn knBuf: MTLBuffer,
+                            conv convBuf: MTLBuffer, beta betaBuf: MTLBuffer, decay decayBuf: MTLBuffer,
+                            stateIn: MTLBuffer, stateOut: MTLBuffer, core coreBuf: MTLBuffer, params dp: DeltaParams,
+                            chunkScratch: MTLBuffer? = nil, stateMid: MTLBuffer? = nil, midToken: Int = 0,
+                            row: Int = 0) throws {
+        let keyWidth = Int(dp.kHeads * dp.kDim), valueWidth = Int(dp.vHeads * dp.vDim)
+        func at(_ b: MTLBuffer, _ width: Int) -> BufferSlice { BufferSlice(b, offset: row * width * 4) }
+        let qn = at(qnBuf, keyWidth), kn = at(knBuf, keyWidth), conv = at(convBuf, Int(dp.convDim))
+        let beta = at(betaBuf, Int(dp.vHeads)), decay = at(decayBuf, Int(dp.vHeads)), core = at(coreBuf, valueWidth)
         if stateMid == nil, let scratch = chunkScratch, usesChunkedDeltaNet(dp),
            scratch.length >= 4 * Self.deltaNetChunkScratchFloats(kDim: Int(dp.kDim), vDim: Int(dp.vDim),
                                                                   vHeads: Int(dp.vHeads), tokens: Int(dp.tokens)) {
             let groups = (Int(dp.tokens) + Self.deltaNetChunk - 1) / Self.deltaNetChunk
             let pp = try hybridPipeline("deltanet_chunk_prep")
             enc.setComputePipelineState(pp)
-            for (i, b) in [qn, kn, conv, beta, decay, scratch].enumerated() { bind(enc, BufferSlice(b), i) }
+            for (i, b) in [qn, kn, conv, beta, decay, BufferSlice(scratch)].enumerated() { bind(enc, b, i) }
             set(enc, dp, index: 6)
             enc.dispatchThreadgroups(MTLSize(width: groups, height: Int(dp.vHeads), depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             let ps = try hybridPipeline("deltanet_chunk_state")
             enc.setComputePipelineState(ps)
-            for (i, b) in [scratch, stateIn, stateOut, core].enumerated() { bind(enc, BufferSlice(b), i) }
+            for (i, b) in [BufferSlice(scratch), BufferSlice(stateIn), BufferSlice(stateOut), core].enumerated() {
+                bind(enc, b, i)
+            }
             set(enc, dp, index: 4)
             enc.dispatchThreadgroups(MTLSize(width: Int(dp.vDim) / Self.deltaNetChunkCols, height: Int(dp.vHeads), depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -451,8 +486,8 @@ extension Ops {
         let rows = [1, 2, 4, 8].first { 32 * $0 >= Int(dp.kDim) } ?? 8
         let pr = try hybridPipeline(fastRecurrent ? "deltanet_recurrent_fast_r\(rows)" : "deltanet_recurrent")
         enc.setComputePipelineState(pr)
-        for (i, b) in [qn, kn, conv, beta, decay, stateIn, stateOut, core].enumerated() {
-            bind(enc, BufferSlice(b), i)
+        for (i, b) in [qn, kn, conv, beta, decay, BufferSlice(stateIn), BufferSlice(stateOut), core].enumerated() {
+            bind(enc, b, i)
         }
         set(enc, dp, index: 8)
         // The state after token midToken also goes to stateMid (if given).
@@ -589,6 +624,24 @@ extension Ops {
                           out: BufferSlice, tokens n: Int, start: Int, positions: BufferSlice, invFreq: MTLBuffer,
                           ropeDim: Int, cache c: IndexedAttentionCache, eps: Float,
                           scratch s: IndexedAttentionScratch) throws {
+        try indexedAttention(enc, w: w, x: x, out: out, tokens: n,
+                             sequences: [AttentionSequence(row: 0, tokens: n, start: start, cache: c)],
+                             positions: positions, invFreq: invFreq, ropeDim: ropeDim, eps: eps, scratch: s)
+    }
+
+    /// One sequence's rows of a batched attention step.
+    struct AttentionSequence {
+        let row, tokens, start: Int
+        let cache: IndexedAttentionCache
+    }
+
+    /// Indexed attention over the rows of several sequences side by side
+    /// (`positions`: every row's position): projections, norms and rope
+    /// run over all `n` rows; cache writes, indexer groups, selection and
+    /// attention per sequence over its own cache.
+    func indexedAttention(_ enc: MTLComputeCommandEncoder, w: IndexedAttentionWeights, x: BufferSlice,
+                          out: BufferSlice, tokens n: Int, sequences: [AttentionSequence], positions: BufferSlice,
+                          invFreq: MTLBuffer, ropeDim: Int, eps: Float, scratch s: IndexedAttentionScratch) throws {
         let a = w.spec, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let row = kvh * hd
         try linear(enc, x: x, weight: w.q, out: BufferSlice(s.qg), rows: n)
@@ -596,58 +649,89 @@ extension Ops {
                      eps: eps, offset: 1, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
         try ropeHalf(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
                      headStride: hd, dim: ropeDim, rowStride: heads * hd)
-        let kSlot = BufferSlice(c.keys, offset: start * row * 4)
+        // Keys: projected for all rows into s.out, normed and roped into each cache.
         try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
-        try normRows(enc, x: BufferSlice(s.out), weight: w.kNorm, out: kSlot, rows: n * kvh, dim: hd, eps: eps, offset: 1)
-        try ropeHalf(enc, x: kSlot, positions: positions, invFreq: invFreq, rows: n, heads: kvh, headStride: hd,
-                     dim: ropeDim, rowStride: row)
-        try linear(enc, x: x, weight: w.v, out: BufferSlice(c.values, offset: start * row * 4), rows: n)
+        for q in sequences {
+            let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
+            try normRows(enc, x: BufferSlice(s.out, offset: q.row * row * 4), weight: w.kNorm, out: kSlot,
+                         rows: q.tokens * kvh, dim: hd, eps: eps, offset: 1)
+            try ropeHalf(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
+                         rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row)
+        }
+        // Values: written straight into the cache for one sequence, else
+        // projected for all rows and copied.
+        if sequences.count == 1, let q = sequences.first {
+            try linear(enc, x: x, weight: w.v, out: BufferSlice(q.cache.values, offset: q.start * row * 4), rows: n)
+        } else {
+            try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n)
+            for q in sequences {
+                try copy(enc, BufferSlice(s.out, offset: q.row * row * 4),
+                         to: BufferSlice(q.cache.values, offset: q.start * row * 4), count: q.tokens * row)
+            }
+        }
 
-        var hasIndexer = false, ratio = 1, groups = 0
+        var indexer: (ix: IndexerSpec, qn: MTLBuffer, scores: MTLBuffer, sel: MTLBuffer, ikn: GPUTensor)? = nil
         if let ix = a.indexer, let iq = w.indexQ, let ik = w.indexK, let iqn = w.indexQNorm, let ikn = w.indexKNorm,
-           let raw = c.rawIndexKeys, let keys = c.indexKeys, let qRaw = s.indexQRaw, let qn = s.indexQ,
-           let scores = s.scores, let sel = s.selected {
-            hasIndexer = true
-            ratio = ix.compressRatio
+           let qRaw = s.indexQRaw, let qn = s.indexQ, let scores = s.scores, let sel = s.selected,
+           sequences.allSatisfy({ $0.cache.rawIndexKeys != nil && $0.cache.indexKeys != nil }) {
+            indexer = (ix, qn, scores, sel, ikn)
             let d = ix.headDim
-            groups = (start + n) / ratio
             try linear(enc, x: x, weight: iq, out: BufferSlice(qRaw), rows: n)
             try normRows(enc, x: BufferSlice(qRaw), weight: iqn, out: BufferSlice(qn), rows: n * ix.numHeads, dim: d,
                          eps: eps, offset: 1)
             try ropeHalf(enc, x: BufferSlice(qn), positions: positions, invFreq: invFreq, rows: n, heads: ix.numHeads,
                          headStride: d, dim: ropeDim, rowStride: ix.numHeads * d)
-            try linear(enc, x: x, weight: ik, out: BufferSlice(raw, offset: start * d * 4), rows: n)
-            // Groups completed by this chunk.
-            let first = start / ratio
-            if groups > first {
-                let pc = try weightPipeline("qsa_compress", ikn)
-                enc.setComputePipelineState(pc)
-                bind(enc, BufferSlice(raw), 0); enc.setBuffer(ikn.buffer, offset: ikn.offset, index: 1)
-                enc.setBuffer(invFreq, offset: 0, index: 2); bind(enc, BufferSlice(keys), 3)
-                set(enc, CompressParams(firstGroup: UInt32(first), groups: UInt32(groups - first), ratio: UInt32(ratio),
-                                        dim: UInt32(d), ropeDim: UInt32(ropeDim), eps: eps, offset: 1), index: 4)
-                enc.dispatchThreadgroups(MTLSize(width: groups - first, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            }
-            if groups > 0 {
-                precondition(groups <= s.maxGroups, "indexer scratch too small")
-                let ps = try hybridPipeline("qsa_scores")
-                enc.setComputePipelineState(ps)
-                bind(enc, BufferSlice(qn), 0); bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(scores), 2)
-                set(enc, ScoreParams(tokens: UInt32(n), heads: UInt32(ix.numHeads), dim: UInt32(d), ratio: UInt32(ratio),
-                                     groups: UInt32(groups), startPos: UInt32(start),
-                                     scale: 1 / Float(d).squareRoot()), index: 3)
-                simdgroups(enc, groups, n)
-                let psel = try hybridPipeline("qsa_select")
-                enc.setComputePipelineState(psel)
-                bind(enc, BufferSlice(scores), 0); bind(enc, BufferSlice(sel), 1)
-                set(enc, SelectParams(tokens: UInt32(n), groups: UInt32(groups), budgetGroups: UInt32(ix.budget / ratio),
-                                      startPos: UInt32(start), ratio: UInt32(ratio)), index: 2)
-                grid(enc, psel, groups, n)
+            if sequences.count == 1, let q = sequences.first {
+                try linear(enc, x: x, weight: ik, out: BufferSlice(q.cache.rawIndexKeys!, offset: q.start * d * 4), rows: n)
+            } else {
+                try linear(enc, x: x, weight: ik, out: BufferSlice(s.out), rows: n)
+                for q in sequences {
+                    try copy(enc, BufferSlice(s.out, offset: q.row * d * 4),
+                             to: BufferSlice(q.cache.rawIndexKeys!, offset: q.start * d * 4), count: q.tokens * d)
+                }
             }
         }
-        try qsaAttention(enc, q: BufferSlice(s.q), keys: c.keys, values: c.values, selected: s.selected, out: s.out,
-                         tokens: n, start: start, spec: a, ratio: ratio, groups: hasIndexer ? groups : 0, scratch: s)
+        for q in sequences {
+            let c = q.cache, start = q.start, t = q.tokens
+            var ratio = 1, groups = 0
+            if let (ix, qn, scores, sel, ikn) = indexer, let raw = c.rawIndexKeys, let keys = c.indexKeys {
+                ratio = ix.compressRatio
+                let d = ix.headDim
+                groups = (start + t) / ratio
+                // Groups completed by this chunk.
+                let first = start / ratio
+                if groups > first {
+                    let pc = try weightPipeline("qsa_compress", ikn)
+                    enc.setComputePipelineState(pc)
+                    bind(enc, BufferSlice(raw), 0); enc.setBuffer(ikn.buffer, offset: ikn.offset, index: 1)
+                    enc.setBuffer(invFreq, offset: 0, index: 2); bind(enc, BufferSlice(keys), 3)
+                    set(enc, CompressParams(firstGroup: UInt32(first), groups: UInt32(groups - first), ratio: UInt32(ratio),
+                                            dim: UInt32(d), ropeDim: UInt32(ropeDim), eps: eps, offset: 1), index: 4)
+                    enc.dispatchThreadgroups(MTLSize(width: groups - first, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                }
+                if groups > 0 {
+                    precondition(groups <= s.maxGroups, "indexer scratch too small")
+                    let ps = try hybridPipeline("qsa_scores")
+                    enc.setComputePipelineState(ps)
+                    bind(enc, BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), 0); bind(enc, BufferSlice(keys), 1)
+                    bind(enc, BufferSlice(scores), 2)
+                    set(enc, ScoreParams(tokens: UInt32(t), heads: UInt32(ix.numHeads), dim: UInt32(d), ratio: UInt32(ratio),
+                                         groups: UInt32(groups), startPos: UInt32(start),
+                                         scale: 1 / Float(d).squareRoot()), index: 3)
+                    simdgroups(enc, groups, t)
+                    let psel = try hybridPipeline("qsa_select")
+                    enc.setComputePipelineState(psel)
+                    bind(enc, BufferSlice(scores), 0); bind(enc, BufferSlice(sel), 1)
+                    set(enc, SelectParams(tokens: UInt32(t), groups: UInt32(groups), budgetGroups: UInt32(ix.budget / ratio),
+                                          startPos: UInt32(start), ratio: UInt32(ratio)), index: 2)
+                    grid(enc, psel, groups, t)
+                }
+            }
+            try qsaAttention(enc, q: BufferSlice(s.q, offset: q.row * heads * hd * 4), keys: c.keys, values: c.values,
+                             selected: s.selected, out: s.out, tokens: t, start: start, spec: a, ratio: ratio,
+                             groups: indexer != nil ? groups : 0, scratch: s, outRow: q.row)
+        }
         if a.outputGate {
             try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg, offset: hd * 4), rows: n * heads, cols: hd,
                            xStride: hd, gateStride: 2 * hd)
@@ -664,11 +748,12 @@ extension Ops {
     /// the split kernels, chunks of at least `matmulMinRows` tokens compute
     /// the block partials on simdgroup matrices (headDim a multiple of 8;
     /// `keys` and `values` padded to whole key blocks, as
-    /// `IndexedAttentionCache` makes them).
+    /// `IndexedAttentionCache` makes them). Writes from row `outRow` of `out`.
     func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                       selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: IndexedAttentionSpec,
-                      ratio: Int, groups: Int, scratch s: IndexedAttentionScratch) throws {
+                      ratio: Int, groups: Int, scratch s: IndexedAttentionScratch, outRow: Int = 0) throws {
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
+        let outBase = outRow * heads * hd * 4
         let useIndexer: UInt32 = selected != nil && groups > 0 ? 1 : 0
         let fast: Bool = switch s.kernels {
         case .reference: false
@@ -710,7 +795,7 @@ extension Ops {
                 }
                 enc.setComputePipelineState(pm)
                 bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1)
-                bind(enc, BufferSlice(out, offset: t0 * heads * hd * 4), 2)
+                bind(enc, BufferSlice(out, offset: outBase + t0 * heads * hd * 4), 2)
                 set(enc, params, index: 3)
                 enc.dispatchThreadgroups(MTLSize(width: heads, height: g, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
@@ -720,7 +805,7 @@ extension Ops {
             let pa = try hybridPipeline("qsa_attention")
             enc.setComputePipelineState(pa)
             bind(enc, q, 0); bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(values), 2)
-            bind(enc, selected.map { BufferSlice($0) } ?? q, 3); bind(enc, BufferSlice(out), 4)
+            bind(enc, selected.map { BufferSlice($0) } ?? q, 3); bind(enc, BufferSlice(out, offset: outBase), 4)
             set(enc, QSAParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
                                startPos: UInt32(start), ratio: UInt32(ratio), hasIndexer: useIndexer,
                                groups: UInt32(max(groups, 1)), scale: a.softmaxScale), index: 5)

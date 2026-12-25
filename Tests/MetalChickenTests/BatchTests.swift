@@ -8,6 +8,21 @@ import Testing
 /// session exactly its solo results; at or above it rows round as matrix
 /// rows do (within tolerance, as other chunkings).
 @Suite struct BatchTests {
+    /// Kernel settings whose per-sequence code paths differ.
+    enum Kernels: String, CaseIterable, Sendable { case fast, unfused, reference }
+
+    static func load(_ m: ReferenceHarnessTests.Model, _ k: Kernels) throws -> MetalChicken.Model {
+        var t = KernelTuning.defaults
+        switch k {
+        case .fast: break
+        case .unfused: t.performance.fusedDecode = false
+        case .reference:
+            t.numerics.attentionKernels = .reference
+            t.numerics.deltaNetKernels = .reference
+        }
+        return try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t))
+    }
+
     static func prompts(_ m: ReferenceHarnessTests.Model) throws -> [[Int]] {
         let ids = try ReferenceFixture(m.name).inputIDs
         return [ids, Array(ids.reversed()), Array(ids[3...] + ids[..<3])]
@@ -15,9 +30,9 @@ import Testing
 
     /// Batched decode steps (one or two tokens per session, sessions at
     /// different positions) give bit for bit the logits of solo steps.
-    @Test(arguments: ReferenceHarnessTests.endToEndModels)
-    func decodeStepsAreBitIdentical(_ m: ReferenceHarnessTests.Model) throws {
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+    @Test(arguments: ReferenceHarnessTests.endToEndModels, Kernels.allCases)
+    func decodeStepsAreBitIdentical(_ m: ReferenceHarnessTests.Model, _ k: Kernels) throws {
+        let model = try Self.load(m, k)
         let prompts = try Self.prompts(m)
         let batch = try model.makeBatch(maxContext: 96)
         let shared = try (0..<3).map { try model.makeSession(maxContext: 96, requestID: $0, batch: batch) }
@@ -40,7 +55,7 @@ import Testing
             let together = try batch.run(manifest, sessions: shared)
             for i in 0..<3 {
                 let alone = try solo[i].forward(tokens[i], logits: .all)
-                #expect(together[i] == alone, "\(m.name) step \(step) session \(i)")
+                #expect(together[i] == alone, "\(m.name) \(k) step \(step) session \(i)")
                 last[i] = argmax(Array(alone.suffix(model.arch.vocabSize)))
             }
         }
@@ -49,9 +64,9 @@ import Testing
 
     /// A prompt in the same step as other sessions' decode tokens: exact
     /// below the matrix-kernel threshold, within tolerance above it.
-    @Test(arguments: ReferenceHarnessTests.endToEndModels)
-    func promptBesideDecodeAgrees(_ m: ReferenceHarnessTests.Model) throws {
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+    @Test(arguments: ReferenceHarnessTests.endToEndModels, Kernels.allCases)
+    func promptBesideDecodeAgrees(_ m: ReferenceHarnessTests.Model, _ k: Kernels) throws {
+        let model = try Self.load(m, k)
         let prompts = try Self.prompts(m)
         let batch = try model.makeBatch(maxContext: 96)
         let shared = try (0..<3).map { try model.makeSession(maxContext: 96, requestID: $0, batch: batch) }
@@ -70,10 +85,10 @@ import Testing
         let exact = manifest.tokenCount < model.ops.matmulMinRows
         for i in 0..<3 {
             if exact {
-                #expect(together[i] == alone[i], "\(m.name) session \(i)")
+                #expect(together[i] == alone[i], "\(m.name) \(k) session \(i)")
             } else {
                 let c = Comparison(together[i], alone[i], atol: 1e-4, rtol: 1e-3)
-                #expect(c.passed, "\(m.name) session \(i): \(c)")
+                #expect(c.passed, "\(m.name) \(k) session \(i): \(c)")
             }
         }
     }

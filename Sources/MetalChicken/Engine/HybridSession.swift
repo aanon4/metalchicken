@@ -169,22 +169,22 @@ extension Batch {
             }
             switch layer.mixer {
             case .gatedDeltaNet(let w):
-                cur.add("DeltaNet", bytes: w.byteCount * es.count) { enc in
-                    for e in es {
-                        try ops.deltaNet(enc, w: w, x: rows(mixed, e.row), out: rows(y, e.row), tokens: e.tokens,
-                                         state: e.session.hybrid!.deltaStates[layer.index]!, from: e.from, to: e.to,
-                                         eps: eps, scratch: r.delta!, mid: e.mid)
-                    }
+                let sequences = es.map {
+                    Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens, state: $0.session.hybrid!.deltaStates[layer.index]!,
+                                         from: $0.from, to: $0.to, mid: $0.mid)
+                }
+                cur.add("DeltaNet", bytes: w.byteCount) { enc in
+                    try ops.deltaNet(enc, w: w, x: mixed, out: y, tokens: n, sequences: sequences, eps: eps,
+                                     scratch: r.delta!)
                 }
             case .indexedAttention(let w):
-                cur.add("attention", bytes: w.byteCount * es.count) { enc in
-                    for e in es {
-                        try ops.indexedAttention(enc, w: w, x: rows(mixed, e.row), out: rows(y, e.row), tokens: e.tokens,
-                                                 start: e.start, positions: posIn.advanced(byBytes: e.row * 4),
-                                                 invFreq: m.invFreq!, ropeDim: a.rope.dim,
-                                                 cache: e.session.hybrid!.attnCaches[layer.index]!, eps: eps,
-                                                 scratch: r.attn!)
-                    }
+                let sequences = es.map {
+                    Ops.AttentionSequence(row: $0.row, tokens: $0.tokens, start: $0.start,
+                                          cache: $0.session.hybrid!.attnCaches[layer.index]!)
+                }
+                cur.add("attention", bytes: w.byteCount) { enc in
+                    try ops.indexedAttention(enc, w: w, x: mixed, out: y, tokens: n, sequences: sequences, positions: posIn,
+                                             invFreq: m.invFreq!, ropeDim: a.rope.dim, eps: eps, scratch: r.attn!)
                 }
             case .mla:
                 cur.add("unsupported") { _ in throw ConfigError.unsupported("MLA layer in a hyper-connection model") }

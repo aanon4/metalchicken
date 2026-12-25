@@ -157,32 +157,67 @@ public final class MLAAttention: @unchecked Sendable {
                        x: BufferSlice, out: BufferSlice, tokens: Int, startPosition: Int,
                        positions: BufferSlice, cache: MTLBuffer, scratch: MLAScratch,
                        heads: Range<Int>? = nil) throws {
+        try encode(enc, ops: ops, weights: w, x: x, out: out, tokens: tokens,
+                   sequences: [Sequence(row: 0, tokens: tokens, start: startPosition, cache: cache)],
+                   positions: positions, scratch: scratch, heads: heads)
+    }
+
+    /// One sequence's rows of a batched attention step.
+    public struct Sequence {
+        public let row, tokens, start: Int
+        public let cache: MTLBuffer
+        public init(row: Int, tokens: Int, start: Int, cache: MTLBuffer) {
+            self.row = row
+            self.tokens = tokens
+            self.start = start
+            self.cache = cache
+        }
+    }
+
+    /// Attention over the rows of several sequences side by side
+    /// (`positions`: every row's position): projections, q absorb, v
+    /// expand and o run over all `tokens` rows; the cache writes (latent
+    /// norm, key rope), query rope and attention per sequence.
+    public func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MLAWeights,
+                       x: BufferSlice, out: BufferSlice, tokens: Int, sequences: [Sequence],
+                       positions allPositions: BufferSlice, scratch: MLAScratch,
+                       heads: Range<Int>? = nil) throws {
         let m = spec, t = tokens, width = m.kvCacheEntryWidth
         let owned = heads ?? 0..<m.numHeads
         let h = owned.count
         precondition(owned.lowerBound >= 0 && owned.upperBound <= m.numHeads, "head range out of bounds")
         precondition(t <= scratch.maxTokens, "chunk larger than scratch")
-        precondition(startPosition + t <= scratch.maxContext, "context larger than scratch")
-        precondition((startPosition + t) * width * 4 <= cache.length, "context larger than cache")
-        let cacheRow = BufferSlice(cache, offset: startPosition * width * 4)
+        for sq in sequences {
+            precondition(sq.start + sq.tokens <= scratch.maxContext, "context larger than scratch")
+            precondition((sq.start + sq.tokens) * width * 4 <= sq.cache.length, "context larger than cache")
+        }
+        func cacheRow(_ sq: Sequence) -> BufferSlice { BufferSlice(sq.cache, offset: sq.start * width * 4) }
+        func rowPositions(_ sq: Sequence) -> BufferSlice { allPositions.advanced(byBytes: sq.row * 4) }
 
         // KV: latent (normed) and rotated rope key go straight into the cache.
         // Fused: one mla_prepare dispatch does the norm and both ropes once q exists.
         let fusedPrepare = fastKernels && ops.fusedDecode
         try ops.linear(enc, x: x, weight: w.kvA, out: BufferSlice(scratch.kvA), rows: t)
         if !fusedPrepare {
-            try ops.rmsNorm(enc, x: BufferSlice(scratch.kvA), weight: w.kvANorm, out: cacheRow, rows: t, eps: eps,
-                            inStride: width, outStride: width)
-            try encodeRope(enc, ops: ops, in: BufferSlice(scratch.kvA, offset: m.kvLoraRank * 4),
-                           out: cacheRow.advanced(byBytes: m.kvLoraRank * 4), positions: positions, rows: t, heads: 1,
-                           inStride: width, inHeadStride: 0, outStride: width, outHeadStride: 0)
+            for sq in sequences {
+                let kvA = BufferSlice(scratch.kvA, offset: sq.row * width * 4)
+                try ops.rmsNorm(enc, x: kvA, weight: w.kvANorm, out: cacheRow(sq), rows: sq.tokens, eps: eps,
+                                inStride: width, outStride: width)
+                try encodeRope(enc, ops: ops, in: kvA.advanced(byBytes: m.kvLoraRank * 4),
+                               out: cacheRow(sq).advanced(byBytes: m.kvLoraRank * 4), positions: rowPositions(sq),
+                               rows: sq.tokens, heads: 1, inStride: width, inHeadStride: 0, outStride: width,
+                               outHeadStride: 0)
+            }
         }
 
         let hidden = w.o.shape[0]
         guard h > 0 else {
             if fusedPrepare {
-                try encodePrepare(enc, ops: ops, weights: w, scratch: scratch, cacheRow: cacheRow,
-                                  q: BufferSlice(scratch.q), positions: positions, tokens: t, heads: 0)
+                for sq in sequences {
+                    try encodePrepare(enc, ops: ops, weights: w, scratch: scratch, cacheRow: cacheRow(sq),
+                                      q: BufferSlice(scratch.q), positions: rowPositions(sq), tokens: sq.tokens,
+                                      heads: 0, row: sq.row)
+                }
             }
             try ops.zero(enc, out: out, count: t * hidden)
             return
@@ -203,14 +238,17 @@ public final class MLAAttention: @unchecked Sendable {
                             rows: t, eps: eps)
             try ops.linear(enc, x: BufferSlice(scratch.qANorm), weight: b.rows(qRows), out: q, rows: t)
         }
-        if fusedPrepare {
-            try encodePrepare(enc, ops: ops, weights: w, scratch: scratch, cacheRow: cacheRow, q: q,
-                              positions: positions, tokens: t, heads: h)
-        } else {
-            let qRot = q.advanced(byBytes: m.qkNopeHeadDim * 4)
-            try encodeRope(enc, ops: ops, in: qRot, out: qRot, positions: positions, rows: t, heads: h,
-                           inStride: h * m.qkHeadDim, inHeadStride: m.qkHeadDim,
-                           outStride: h * m.qkHeadDim, outHeadStride: m.qkHeadDim)
+        for sq in sequences {
+            let qs = q.advanced(byBytes: sq.row * h * m.qkHeadDim * 4)
+            if fusedPrepare {
+                try encodePrepare(enc, ops: ops, weights: w, scratch: scratch, cacheRow: cacheRow(sq), q: qs,
+                                  positions: rowPositions(sq), tokens: sq.tokens, heads: h, row: sq.row)
+            } else {
+                let qRot = qs.advanced(byBytes: m.qkNopeHeadDim * 4)
+                try encodeRope(enc, ops: ops, in: qRot, out: qRot, positions: rowPositions(sq), rows: sq.tokens, heads: h,
+                               inStride: h * m.qkHeadDim, inHeadStride: m.qkHeadDim,
+                               outStride: h * m.qkHeadDim, outHeadStride: m.qkHeadDim)
+            }
         }
 
         let absorb = AbsorbParams(tokens: UInt32(t), heads: UInt32(h), nope: UInt32(m.qkNopeHeadDim),
@@ -255,7 +293,10 @@ public final class MLAAttention: @unchecked Sendable {
             dispatch3D(enc, pq, m.kvLoraRank, h, t)
         }
 
-        // Attention over the latent cache.
+        // Attention over the latent cache, per sequence.
+        for sq in sequences {
+        let t = sq.tokens, startPosition = sq.start, cache = sq.cache, positions = rowPositions(sq)
+        let latentBase = sq.row * h * m.kvLoraRank * 4, qBase = sq.row * h * m.qkHeadDim * 4
         if fastKernels {
             // Split-key: blocks of splitKeys keys in parallel, then a fixed-order
             // merge; tokens in groups so the partials fit their scratch.
@@ -287,8 +328,8 @@ public final class MLAAttention: @unchecked Sendable {
                 let ps = shape.paired ? psPaired : ps0
                 let hbThreads = min(shape.threads, ps.maxTotalThreadsPerThreadgroup / 32 * 32)
                 enc.setComputePipelineState(ps)
-                ops.bind(enc, BufferSlice(scratch.qAbs, offset: g0 * h * m.kvLoraRank * 4), 0)
-                ops.bind(enc, q.advanced(byBytes: g0 * h * m.qkHeadDim * 4), 1)
+                ops.bind(enc, BufferSlice(scratch.qAbs, offset: latentBase + g0 * h * m.kvLoraRank * 4), 0)
+                ops.bind(enc, q.advanced(byBytes: qBase + g0 * h * m.qkHeadDim * 4), 1)
                 enc.setBuffer(cache, offset: 0, index: 2)
                 ops.bind(enc, pos, 3)
                 ops.bind(enc, BufferSlice(scratch.partO), 4)
@@ -304,7 +345,7 @@ public final class MLAAttention: @unchecked Sendable {
                 ops.bind(enc, BufferSlice(scratch.partO), 0)
                 ops.bind(enc, BufferSlice(scratch.partML), 1)
                 ops.bind(enc, pos, 2)
-                ops.bind(enc, BufferSlice(scratch.outLatent, offset: g0 * h * m.kvLoraRank * 4), 3)
+                ops.bind(enc, BufferSlice(scratch.outLatent, offset: latentBase + g0 * h * m.kvLoraRank * 4), 3)
                 ops.set(enc, params, index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: h, height: g,
                                                  depth: (m.kvLoraRank + Self.mergeThreads - 1) / Self.mergeThreads),
@@ -314,18 +355,19 @@ public final class MLAAttention: @unchecked Sendable {
         } else {
             let pa = try ops.pipeline("mla_attention")
             enc.setComputePipelineState(pa)
-            ops.bind(enc, BufferSlice(scratch.qAbs), 0)
-            ops.bind(enc, q, 1)
+            ops.bind(enc, BufferSlice(scratch.qAbs, offset: latentBase), 0)
+            ops.bind(enc, q.advanced(byBytes: qBase), 1)
             enc.setBuffer(cache, offset: 0, index: 2)
             ops.bind(enc, positions, 3)
             ops.bind(enc, BufferSlice(scratch.scores), 4)
-            ops.bind(enc, BufferSlice(scratch.outLatent), 5)
+            ops.bind(enc, BufferSlice(scratch.outLatent, offset: latentBase), 5)
             ops.set(enc, AttnParams(tokens: UInt32(t), heads: UInt32(h), kvLora: UInt32(m.kvLoraRank),
                                     rope: UInt32(m.qkRopeHeadDim), entryWidth: UInt32(width), qkHead: UInt32(m.qkHeadDim),
                                     nope: UInt32(m.qkNopeHeadDim), maxContext: UInt32(scratch.maxContext),
                                     scale: m.softmaxScale), index: 6)
             enc.dispatchThreadgroups(MTLSize(width: h, height: t, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
         }
 
         // Expand latent output to per-head values, then project (partial over owned heads).
@@ -363,11 +405,12 @@ public final class MLAAttention: @unchecked Sendable {
     /// mla_prepare: latent norm and key rope into the cache rows, query rope
     /// in place for `heads` heads. Bit-identical to rmsNorm + two encodeRope.
     func encodePrepare(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MLAWeights, scratch: MLAScratch,
-                       cacheRow: BufferSlice, q: BufferSlice, positions: BufferSlice, tokens: Int, heads: Int) throws {
+                       cacheRow: BufferSlice, q: BufferSlice, positions: BufferSlice, tokens: Int, heads: Int,
+                       row: Int = 0) throws {
         let m = spec
         let p = try ops.weightPipeline("mla_prepare", w.kvANorm)
         enc.setComputePipelineState(p)
-        ops.bind(enc, BufferSlice(scratch.kvA), 0)
+        ops.bind(enc, BufferSlice(scratch.kvA, offset: row * m.kvCacheEntryWidth * 4), 0)
         enc.setBuffer(w.kvANorm.buffer, offset: w.kvANorm.offset, index: 1)
         ops.bind(enc, cacheRow, 2)
         ops.bind(enc, q, 3)

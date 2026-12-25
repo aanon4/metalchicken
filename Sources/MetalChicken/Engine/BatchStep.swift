@@ -2,9 +2,10 @@ import Foundation
 import Metal
 
 /// Steps over several sessions: each entry is one session's consecutive
-/// rows. Weight-only work (embedding, norms, hyper-connection reads and
-/// writes, FFN / MoE, the head projection) runs once over all rows; work
-/// with per-sequence state (attention and its cache, DeltaNet, n-gram
+/// rows. Weight-only work (embedding, norms, every projection, hyper-
+/// connection reads and writes, FFN / MoE, the head projection) runs once
+/// over all rows; work with per-sequence state (attention over its cache
+/// and the cache writes, DeltaNet convolution and recurrence, n-gram
 /// injection and lookup) runs per entry on its rows with its session's
 /// state, one after another on the batch's scratch. A one-entry step
 /// encodes the same dispatches as before batching.
@@ -173,13 +174,13 @@ extension Batch {
             cur.add("attention") { enc in
                 try ops.residualNorm(enc, x: BufferSlice(self.x), delta: delta.map { BufferSlice($0) },
                                      weight: layer.attnNorm, out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
-                for e in es {
-                    try m.attention.encode(enc, ops: ops, weights: layer.attention, x: rows(self.normed, e.row),
-                                           out: rows(self.attnOut, e.row), tokens: e.tokens, startPosition: e.start,
-                                           positions: posIn.advanced(byBytes: e.row * 4),
-                                           cache: e.session.cache.layers[layer.index], scratch: self.attnScratch,
-                                           heads: heads)
+                let sequences = es.map {
+                    MLAAttention.Sequence(row: $0.row, tokens: $0.tokens, start: $0.start,
+                                          cache: $0.session.cache.layers[layer.index])
                 }
+                try m.attention.encode(enc, ops: ops, weights: layer.attention, x: BufferSlice(self.normed),
+                                       out: BufferSlice(self.attnOut), tokens: n, sequences: sequences, positions: posIn,
+                                       scratch: self.attnScratch, heads: heads)
             }
             cur.allReduce = (BufferSlice(attnOut), n * h)
             segs.append(cur)
