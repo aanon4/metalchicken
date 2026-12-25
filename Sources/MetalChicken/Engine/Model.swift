@@ -170,10 +170,17 @@ public final class Model: @unchecked Sendable {
     /// With `batch`, the session runs its steps through that batch (shared
     /// with other sessions; maxChunk, maxWindow and the collective are the
     /// batch's), else through a batch of its own.
-    public func makeSession(maxContext: Int, maxChunk: Int = 1024, requestID: Int = 0, maxWindow: Int = 3,
-                            collective: Collective? = nil, batch: Batch? = nil) throws -> Session {
+    /// `maxWindow`: most steps the session keeps in flight (nil: the
+    /// batch's, else 3); each needs a copy of the recurrent state, so
+    /// sessions of a batch run one step at a time (`Batch.generateGreedy`)
+    /// need only 1. `speculative: false` leaves out the rollback copies and
+    /// the MTP cache (`generateSpeculative` and `mtpAcceptance` then throw).
+    /// On Qwen4 a copy of the DeltaNet state is 60 MB.
+    public func makeSession(maxContext: Int, maxChunk: Int = 1024, requestID: Int = 0, maxWindow: Int? = nil,
+                            speculative: Bool = true, collective: Collective? = nil,
+                            batch: Batch? = nil) throws -> Session {
         try Session(model: self, maxContext: maxContext, maxChunk: maxChunk, requestID: requestID,
-                    collective: collective, maxWindow: maxWindow, batch: batch)
+                    collective: collective, maxWindow: maxWindow, speculative: speculative, batch: batch)
     }
 }
 
@@ -190,8 +197,12 @@ public final class Session: @unchecked Sendable {
     /// The batch's: every session of a step reduces through it.
     public var collective: Collective { batch.collective }
     public let requestID: Int
-    /// Most decode steps `generateGreedy` may keep in flight.
-    public var maxWindow: Int { batch.maxWindow }
+    /// Most decode steps `generateGreedy` may keep in flight (at most the
+    /// batch's, whose input slots they use).
+    public let maxWindow: Int
+    /// Whether the session can roll back a rejected draft and run the MTP
+    /// head (`generateSpeculative`).
+    public let speculative: Bool
     /// Number of tokens already in the cache.
     public internal(set) var position = 0
     /// Steps run so far (manifest step numbers are informational for now).
@@ -255,16 +266,19 @@ public final class Session: @unchecked Sendable {
     let generated: MTLBuffer
 
     init(model: Model, maxContext: Int, maxChunk: Int, requestID: Int, collective: Collective?,
-         maxWindow: Int = 3, batch: Batch? = nil) throws {
-        precondition(maxWindow >= 1, "window must be at least 1")
+         maxWindow: Int? = nil, speculative: Bool = true, batch: Batch? = nil) throws {
+        precondition((maxWindow ?? 1) >= 1, "window must be at least 1")
         if let batch {
+            precondition((maxWindow ?? 1) <= batch.maxWindow, "window beyond the batch's \(batch.maxWindow)")
             precondition(batch.model === model, "batch of another model")
             precondition(maxContext <= batch.maxContext, "context \(maxContext) beyond the batch's \(batch.maxContext)")
             precondition(collective.map { $0 === batch.collective } ?? true, "the collective is the batch's")
         }
         let b = try batch ?? Batch(model: model, maxRows: min(maxChunk, maxContext), maxContext: maxContext,
-                                   maxWindow: maxWindow, collective: collective ?? LocalCollective())
+                                   maxWindow: maxWindow ?? 3, collective: collective ?? LocalCollective())
         self.batch = b
+        self.maxWindow = maxWindow ?? b.maxWindow
+        self.speculative = speculative
         self.model = model
         self.requestID = requestID
         self.maxContext = maxContext
@@ -272,7 +286,8 @@ public final class Session: @unchecked Sendable {
         if model.isHybrid {
             cache = nil
             // Up to maxWindow steps are dropped past a stop: keep one more copy.
-            hybrid = try HybridResources(model: model, scratch: b.hybrid!, maxContext: maxContext, slots: b.maxWindow + 1)
+            hybrid = try HybridResources(model: model, scratch: b.hybrid!, maxContext: maxContext,
+                                         slots: self.maxWindow + 1, speculative: speculative)
         } else {
             cache = try KVCache(context: ctx, spec: model.mla, numLayers: a.numLayers, maxPositions: maxContext)
             hybrid = nil

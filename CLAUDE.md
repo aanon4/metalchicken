@@ -539,14 +539,26 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   chunks, one step at a time (not queued ahead). Below the matrix-kernel
   threshold batched steps give each session its solo bits (tested with
   fast, unfused and reference kernels; mutations caught); above it
-  within tolerance. Decode, total tok/s (solo / 2 / 4 / 8 sequences):
-  Qwen4 24.0 / 35.9 / 44.0 / 31.9, Moonlight 43.9 / 60.6 / 74.8 / 82.0
-  (with projections still per sequence: Qwen4 4 seqs 30.8, Moonlight 8
-  66.0). Qwen4 step at 1 / 4 / 8 seqs (ms): DeltaNet 13.3 / 24.3 / 45.5,
+  within tolerance. The n-gram rows of all entries are looked up in
+  one concurrent pass. A session's `maxWindow` (default the batch's)
+  sets its copies of the recurrent state (window + 1) and
+  `speculative: false` drops the two rollback copies and the MTP cache:
+  a Qwen4 DeltaNet state copy is 60 MB, so a default session took ~410
+  MB at context 256 and a lean one (window 1, as batched generation
+  needs) ~145. With weights locked (24.3 GB) 6 default sessions passed
+  the GPU's recommended working set (26.8 GB on 32 GB) and the driver
+  paged buffers in before each command buffer: at 8 sequences the step
+  took 251 ms for 161 ms of GPU work (12-267 ms before a buffer
+  started, the host action only 2-5 ms). 16 lean sessions: 26.7 GB.
+  Decode, total tok/s (solo / 2 / 4 / 8 / 16 sequences, lean sessions):
+  Qwen4 24.0 / 36.1 / 44.5 / 48.1 / 39.1 (12: 48.1), Moonlight 44.2 /
+  61.3 / 75.4 / 81.8 / 66.7; 16 rows reach the matrix kernels
+  (`matmulMinRows`), slower than per-row kernels for so few rows.
+  With projections still per sequence: Qwen4 4 seqs 30.8, Moonlight 8
+  66.0. Qwen4 step at 1 / 4 / 8 seqs (ms): DeltaNet 13.3 / 24.3 / 45.5,
   attention 5.8 / 14.4 / 26.8, MoE 8.1 / 21.3 / 38.6, head 5.4 / 12.1 /
   23.0, hyper reads 5.2 / 10.9 / 19.0: per-row decode kernels do not
-  share weight reads across rows. At 8 sequences the step (251 ms) is
-  ~90 ms longer than its items timed alone (161): not yet explained.
+  share weight reads across rows.
 - Not yet: non-greedy sampling, speculative steps in a batch, steps queued
   ahead in batched generation, int4 outside routed experts,
   `language_model.` name prefix (K2.6).

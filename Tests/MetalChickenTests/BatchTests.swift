@@ -35,7 +35,11 @@ import Testing
         let model = try Self.load(m, k)
         let prompts = try Self.prompts(m)
         let batch = try model.makeBatch(maxContext: 96)
-        let shared = try (0..<3).map { try model.makeSession(maxContext: 96, requestID: $0, batch: batch) }
+        // Lean sessions (one step in flight, no rollback copies), as batched
+        // generation makes them: the slots they use give the same bits.
+        let shared = try (0..<3).map {
+            try model.makeSession(maxContext: 96, requestID: $0, maxWindow: 1, speculative: false, batch: batch)
+        }
         let solo = try (0..<3).map { try model.makeSession(maxContext: 96, requestID: $0) }
         var last: [Int] = []
         for i in 0..<3 {
@@ -109,7 +113,9 @@ import Testing
             solo.append(first + (try s.generateGreedy(prompt: [first.last!], maxNewTokens: 6, stopAtEOS: false)))
         }
         let batch = try model.makeBatch(maxRows: 8, maxContext: 96)
-        let sessions = try (0..<3).map { try model.makeSession(maxContext: 96, requestID: $0, batch: batch) }
+        let sessions = try (0..<3).map {
+            try model.makeSession(maxContext: 96, requestID: $0, maxWindow: 1, speculative: false, batch: batch)
+        }
         var streamed = [[Int]](repeating: [], count: 3)
         let first = try batch.generateGreedy((0..<3).map {
             Batch.Request(session: sessions[$0], prompt: prompts[$0], maxNewTokens: lengths[$0])
@@ -122,6 +128,34 @@ import Testing
             #expect(first[i] + second[i] == solo[i], "\(m.name) request \(i)")
             #expect(sessions[i].position == prompts[i].count + lengths[i] + 5)
         }
+    }
+
+    /// A session's window sets its copies of the recurrent state, and
+    /// `speculative: false` leaves out the rollback copies and MTP cache.
+    @Test func leanSessions() throws {
+        let m = ReferenceHarnessTests.endToEndModels.first { $0.name == Qwen4ReferenceTests.name }!
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let prompt = try Self.prompts(m)[0]
+        let full = try model.makeSession(maxContext: 64)
+        let r = full.hybrid!, d = r.deltaStates.values.first!
+        #expect(full.maxWindow == 3 && r.slots == 4 && r.midSlots == [4, 5] && d.recurrent.count == 6)
+        #expect(r.ngramConv.count == (model.ngram == nil ? 0 : 6) && (r.mtp != nil) == (model.mtp != nil))
+
+        let batch = try model.makeBatch(maxContext: 64)
+        let lean = try model.makeSession(maxContext: 64, maxWindow: 1, speculative: false, batch: batch)
+        let l = lean.hybrid!
+        #expect(lean.maxWindow == 1 && l.slots == 2 && l.midSlots.isEmpty)
+        #expect(l.deltaStates.values.allSatisfy { $0.recurrent.count == 2 && $0.conv.count == 2 })
+        #expect(l.ngramConv.count == (model.ngram == nil ? 0 : 2) && l.mtp == nil)
+        // The window applies to the session's own generation too.
+        let a = try lean.generateGreedy(prompt: prompt, maxNewTokens: 8, stopAtEOS: false, window: 1)
+        let b = try full.generateGreedy(prompt: prompt, maxNewTokens: 8, stopAtEOS: false, window: 2)
+        #expect(a == b)
+        #expect(throws: ConfigError.self) { try lean.generateSpeculative(prompt: prompt, maxNewTokens: 4) }
+        #expect(throws: ConfigError.self) { try lean.mtpAcceptance(prompt) }
+        // Without a batch the window sizes the session's own.
+        let own = try model.makeSession(maxContext: 64, maxWindow: 2)
+        #expect(own.maxWindow == 2 && own.batch.maxWindow == 2 && own.hybrid!.slots == 3)
     }
 
     @Test func rejectsBadManifests() throws {

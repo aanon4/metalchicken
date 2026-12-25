@@ -49,13 +49,14 @@ final class HybridScratch: @unchecked Sendable {
 /// recurrent state in `slots` copies (step k reads slot k % slots and
 /// writes slot (k + 1) % slots, so decode steps queued past a stop can be
 /// dropped without corrupting it), and the token history. Two more copies
-/// (`midSlots`) hold the state after the first token of a speculative
-/// 2-token step, for rolling back a rejected draft. The batch's scratch is
+/// (`midSlots`, only for speculative sessions) hold the state after the
+/// first token of a speculative 2-token step, for rolling back a rejected
+/// draft; those sessions also get the MTP head's cache. The batch's scratch is
 /// reached through it under the same names.
 final class HybridResources: @unchecked Sendable {
     let scratch: HybridScratch
     let slots: Int
-    var midSlots: [Int] { [slots, slots + 1] }
+    let midSlots: [Int]
     var streams: MTLBuffer { scratch.streams }
     var mixed: MTLBuffer { scratch.mixed }
     var blockOut: MTLBuffer { scratch.blockOut }
@@ -72,16 +73,18 @@ final class HybridResources: @unchecked Sendable {
     let history: UnsafeMutablePointer<Int32>
     let maxContext: Int
 
-    init(model m: Model, scratch: HybridScratch, maxContext: Int, slots: Int) throws {
+    init(model m: Model, scratch: HybridScratch, maxContext: Int, slots: Int, speculative: Bool) throws {
         let a = m.arch, ctx = m.context, h = a.hiddenSize
         let n = a.residual.streams
         self.scratch = scratch
         self.slots = slots
+        midSlots = speculative ? [slots, slots + 1] : []
+        let copies = slots + midSlots.count
         self.maxContext = maxContext
         var states: [Int: DeltaNetState] = [:], caches: [Int: IndexedAttentionCache] = [:]
         for l in a.layers {
             switch l.mixer {
-            case .gatedDeltaNet(let d): states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: slots + 2)
+            case .gatedDeltaNet(let d): states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: copies)
             case .indexedAttention(let s): caches[l.index] = try IndexedAttentionCache(context: ctx, spec: s, maxPositions: maxContext)
             case .mla: throw ConfigError.unsupported("MLA layers in a hyper-connection model")
             }
@@ -89,11 +92,11 @@ final class HybridResources: @unchecked Sendable {
         deltaStates = states
         attnCaches = caches
         if let g = a.ngram {
-            ngramConv = try (0..<(slots + 2)).map { _ in try ctx.floatBuffer(count: (g.convKernel - 1) * g.convDilation * n * h) }
+            ngramConv = try (0..<copies).map { _ in try ctx.floatBuffer(count: (g.convKernel - 1) * g.convDilation * n * h) }
         } else {
             ngramConv = []
         }
-        mtp = try m.mtp.map { try MTPResources(model: m, head: $0, maxContext: maxContext, scratch: scratch) }
+        mtp = try (speculative ? m.mtp : nil).map { try MTPResources(model: m, head: $0, maxContext: maxContext, scratch: scratch) }
         history = .allocate(capacity: max(maxContext, 1))
         history.initialize(repeating: 0, count: max(maxContext, 1))
         for s in 0..<slots { clear(slot: s) }
@@ -111,12 +114,14 @@ final class HybridResources: @unchecked Sendable {
 extension Session {
     /// Looks up the n-gram rows of a chunk on the CPU, once its token ids
     /// are final (they may come from the GPU sampler of the previous step).
-    func lookupNGrams(slot: Int, row: Int = 0, start: Int, count n: Int) {
-        guard let g = model.ngram, let r = hybrid, let scratch = r.ngram else { return }
+    /// Records the chunk's ids in the n-gram history and returns its part
+    /// of the step's lookup (embedding rows from `row`).
+    func ngramLookup(slot: Int, row: Int, start: Int, count n: Int) -> NGramTable.Lookup? {
+        guard let g = model.ngram, let r = hybrid, let scratch = r.ngram else { return nil }
         let ids = (self.ids.contents() + idsSlot(slot).offset + row * 4).bindMemory(to: Int32.self, capacity: n)
         for i in 0..<n { r.history[start + i] = ids[i] }
         let emb = scratch.embedding.contents().bindMemory(to: Float.self, capacity: (row + n) * g.spec.embedDim)
-        g.table.embed(history: r.history, positions: start..<(start + n), out: emb + row * g.spec.embedDim)
+        return NGramTable.Lookup(history: r.history, positions: start..<(start + n), out: emb + row * g.spec.embedDim)
     }
 }
 
@@ -144,7 +149,9 @@ extension Batch {
         for layer in m.layers {
             if let g = m.ngram, g.spec.layer == layer.index {
                 cur.host = {
-                    for e in es { e.session.lookupNGrams(slot: slot, row: e.row, start: e.start, count: e.tokens) }
+                    g.table.embed(es.compactMap {
+                        $0.session.ngramLookup(slot: slot, row: $0.row, start: $0.start, count: $0.tokens)
+                    })
                 }
                 segs.append(cur)
                 cur = Session.Segment(label: "layer \(layer.index) n-gram",

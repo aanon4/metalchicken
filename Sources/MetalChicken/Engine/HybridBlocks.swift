@@ -910,17 +910,36 @@ public final class NGramTable: @unchecked Sendable {
     /// done in order (measured ~9 ms for 2 tokens on M1 Pro), so the rows
     /// are copied concurrently, letting the SSD serve the faults together.
     func embed(history: UnsafePointer<Int32>, positions: Range<Int>, out: UnsafeMutablePointer<Float>) {
+        embed([Lookup(history: history, positions: positions, out: out)])
+    }
+
+    /// One sequence's part of a lookup: the tokens at `positions` of its
+    /// `history`, written to `out` (one row of embedDim per token).
+    struct Lookup {
+        let history: UnsafePointer<Int32>
+        let positions: Range<Int>
+        let out: UnsafeMutablePointer<Float>
+    }
+
+    /// Looks up several sequences' tokens at once: every row of every
+    /// sequence is copied in one concurrent pass, so the cold pages of all
+    /// of them are faulted together rather than one sequence after another.
+    func embed(_ lookups: [Lookup]) {
         let heads = spec.heads, hd = spec.headDim
-        var work: [(dst: Int, row: Int)] = []
-        work.reserveCapacity(positions.count * heads)
-        for (i, pos) in positions.enumerated() {
-            for (h, r) in rows(history: history, pos: pos).enumerated() { work.append((i * spec.embedDim + h * hd, r)) }
+        var work: [(dst: UnsafeMutablePointer<Float>, row: Int)] = []
+        work.reserveCapacity(lookups.reduce(0) { $0 + $1.positions.count } * heads)
+        for l in lookups {
+            for (i, pos) in l.positions.enumerated() {
+                for (h, r) in rows(history: l.history, pos: pos).enumerated() {
+                    work.append((l.out + i * spec.embedDim + h * hd, r))
+                }
+            }
         }
         let items = work
         DispatchQueue.concurrentPerform(iterations: min(items.count, 32)) { lane in
             var k = lane
             while k < items.count {
-                self.copyRow(items[k].row, to: out + items[k].dst)
+                self.copyRow(items[k].row, to: items[k].dst)
                 k += 32
             }
         }

@@ -40,6 +40,7 @@ extension Session {
                                     draftVocabulary: Int? = Session.defaultDraftVocabulary,
                                     onToken: ((Int) -> Void)? = nil) throws -> [Int] {
         guard let r = hybrid else { throw ConfigError.unsupported("speculative decoding needs a hyper-connection model") }
+        guard speculative else { throw ConfigError.unsupported("session made with speculative: false") }
         let useHead = draft == nil
         if useHead && (model.mtp == nil || r.mtp == nil) { throw ConfigError.unsupported("model without MTP head") }
         guard maxNewTokens > 0 else { return [] }

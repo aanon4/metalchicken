@@ -132,6 +132,7 @@ extension Session {
     /// with token t + 1. Returns, per position t < count - 2, the main
     /// model's prediction for token t + 2 and the head's.
     public func mtpAcceptance(_ tokens: [Int]) throws -> (main: [Int], draft: [Int]) {
+        guard speculative else { throw ConfigError.unsupported("session made with speculative: false") }
         precondition(position == 0 && tokens.count >= 3 && tokens.count <= maxChunk, "fresh session, 3...maxChunk tokens")
         let n = tokens.count, v = model.arch.vocabSize
         func argmaxRows(_ rows: Int) -> [Int] {
