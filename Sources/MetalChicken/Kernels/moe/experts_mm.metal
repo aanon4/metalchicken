@@ -79,8 +79,10 @@ kernel void moe_worklist(device const int *indices        [[buffer(0)]],
 
 // Tile: kEMMRows slots x kEMMOuts outputs, k in slices of kEMMK, staged in
 // threadgroup memory as 8-element words (each thread stages up to
-// EMM_PER_THREAD words per slice, the next slice prefetched into registers
-// during the products); simdgroup sg owns rows 16 * (sg / 2), outputs
+// EMM_PER_THREAD words per slice, loaded just before they are stored:
+// prefetching the next slice into registers during the products was
+// slower, 2026-12-24: Moonlight 30.1 -> 28.0 ms, Qwen4 20.1 -> 19.0 per
+// layer without it); simdgroup sg owns rows 16 * (sg / 2), outputs
 // 16 * (sg % 2). Measured on M1 Pro, Moonlight 512-token chunk (2026-12-23):
 // rows x k = 32 x 16 best (31.6 ms/layer); 32 x 32 34.2, 64 x 16 35.1,
 // 64 x 32 40.8, 16 x 16 37.2; 5+ words per thread spill (~92). Splitting
@@ -159,12 +161,14 @@ struct EmmStager {
 // Thin-tile staging (see below): as EmmStager, activations (Rows lines),
 // then each weight matrix (Lines lines each), every line K floats.
 // Activation word w belongs to thread w % Threads, weight word u to thread
-// u % Threads; the slice in flight holds activations as floats and weights
-// as raw words (W::Raw: an int4 word is 2 registers, not 8), decoded at
-// store time: the same values as decoding at fetch. Measured on M1 Pro:
-// MoE prefill (Qwen4, 512 tokens) 24.0 -> 22.2 ms per layer with thin
-// tiles; for the default tile this layout was slower (Moonlight 30.2 ->
-// 32.7), so EmmStager stays as it was.
+// u % Threads; weights are fetched as raw words (W::Raw: an int4 word is 2
+// registers, not 8) and decoded at store time: the same values as decoding
+// at fetch. (This mattered while the next slice was prefetched during the
+// products; neither tile prefetches now.) Measured on M1 Pro: MoE prefill
+// (Qwen4, 512 tokens) 24.0 -> 22.2 ms per layer with thin tiles; for the
+// default tile this layout was slower then (Moonlight 30.2 -> 32.7), and
+// staging each kind in its own rounds unbalanced it (64 words of each kind
+// for 128 threads): EmmStager keeps one round-robin over all words.
 template <typename F, uint Matrices, uint Rows, uint Lines, uint Threads, uint K, typename BT>
 struct EtStager {
     enum : uint {
@@ -209,8 +213,11 @@ struct EtStager {
         for (uint i = 0; i < weightPer; ++i) {
             uint k = k0 + wkw[i];
             if (!wok[i] || k >= inDim) { wv[i] = typename F::Raw{}; continue; }
+            // Which matrix: fixed by i when the words divide evenly among the
+            // threads (then known at compile time, no runtime branch).
+            uint m = weightWords % Threads == 0 ? (i * Threads) / weightWords : wm[i];
             if (down) wv[i] = F::fetch(e.down, e.downScale, wbase[i] + k, groupShift);
-            else if (wm[i] == 0) wv[i] = F::fetch(e.gate, e.gateScale, wbase[i] + k, groupShift);
+            else if (m == 0) wv[i] = F::fetch(e.gate, e.gateScale, wbase[i] + k, groupShift);
             else wv[i] = F::fetch(e.up, e.upScale, wbase[i] + k, groupShift);
         }
     }
@@ -255,11 +262,10 @@ kernel void moe_gate_up_mm(device const float *x                                
 
     EmmStager<W, 2> st;
     st.init(tid, n, o0, p.inter, p.hidden, p.topK, true, slotList + tile.y);
-    st.fetch(0, p.hidden, x, e, ctz(p.group), false);
     for (uint k0 = 0; k0 < p.hidden; k0 += kEMMK) {
+        st.fetch(k0, p.hidden, x, e, ctz(p.group), false);
         st.store(shared);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + kEMMK < p.hidden) st.fetch(k0 + kEMMK, p.hidden, x, e, ctz(p.group), false);   // in flight
         emm_step(As, Gs, sg, g);
         emm_step(As, Us, sg, u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -307,11 +313,10 @@ kernel void moe_down_mm(device const float *h                                   
 
     EmmStager<W, 1> st;
     st.init(tid, n, o0, p.hidden, p.inter, p.topK, false, slotList + tile.y);
-    st.fetch(0, p.inter, h, e, ctz(p.group), true);
     for (uint k0 = 0; k0 < p.inter; k0 += kEMMK) {
+        st.fetch(k0, p.inter, h, e, ctz(p.group), true);
         st.store(shared);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + kEMMK < p.inter) st.fetch(k0 + kEMMK, p.inter, h, e, ctz(p.group), true);
         emm_step(As, Bs, sg, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -394,11 +399,10 @@ kernel void moe_gate_up_thin(device const float *x                              
 
     EtStager<W, 2, kETRows, outs, kETThreads, K, BT> st;
     st.init(tid, n, o0, p.inter, p.hidden, p.topK, true, slotList + tile.y);
-    st.fetch(0, p.hidden, x, e, ctz(p.group), false);
     for (uint k0 = 0; k0 < p.hidden; k0 += K) {
+        st.fetch(k0, p.hidden, x, e, ctz(p.group), false);
         st.store(As, Bs);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + K < p.hidden) st.fetch(k0 + K, p.hidden, x, e, ctz(p.group), false);
         et_step(As, Ms, so, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -447,11 +451,10 @@ kernel void moe_down_thin(device const float *h                                 
 
     EtStager<W, 1, kETRows, outs, kETThreads, K, BT> st;
     st.init(tid, n, o0, p.hidden, p.inter, p.topK, false, slotList + tile.y);
-    st.fetch(0, p.inter, h, e, ctz(p.group), true);
     for (uint k0 = 0; k0 < p.inter; k0 += K) {
+        st.fetch(k0, p.inter, h, e, ctz(p.group), true);
         st.store(As, Bs);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + K < p.inter) st.fetch(k0 + K, p.inter, h, e, ctz(p.group), true);
         et_step(As, Bs, so, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

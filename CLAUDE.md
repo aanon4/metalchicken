@@ -250,6 +250,16 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   512-token prefill Qwen4 259 -> 295 tok/s, Moonlight 360 -> 377. No
   help: 4-element vector loads (-8%), weights staged [k][out] (-1%),
   unpadded lines (-2%), 32-wide k slices (-10%).
+  Same lesson in the expert tiles (default and thin, gate / up and
+  down): no register prefetch of the next slice (bit-identical, all
+  snapshots unchanged): MoE prefill per layer Qwen4 20.1 -> 18.6 ms,
+  Moonlight routed experts 30.1 -> 28.0. Staging each kind (activations,
+  gate, up) in its own rounds to make the matrix a compile-time choice
+  unbalanced the default tile (64 words of each kind, 128 threads: 28.0
+  -> 28.9), so its stager keeps one round-robin; the thin stager picks
+  the matrix at compile time where words divide evenly (~2%, noise).
+  512-token prefill after both changes: Qwen4 259 -> 311 tok/s,
+  Moonlight 360 -> 396.
   Fused kernels (`Ops.fusedDecode`, default on; bit-identical to the
   dispatches they replace, tested): `add_rms_norm` (residual add + next
   norm), `linear_swiglu_fast` (decode gate + up + SwiGLU), `mla_prepare`
