@@ -550,15 +550,28 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   paged buffers in before each command buffer: at 8 sequences the step
   took 251 ms for 161 ms of GPU work (12-267 ms before a buffer
   started, the host action only 2-5 ms). 16 lean sessions: 26.7 GB.
-  Decode, total tok/s (solo / 2 / 4 / 8 / 16 sequences, lean sessions):
-  Qwen4 24.0 / 36.1 / 44.5 / 48.1 / 39.1 (12: 48.1), Moonlight 44.2 /
-  61.3 / 75.4 / 81.8 / 66.7; 16 rows reach the matrix kernels
-  (`matmulMinRows`), slower than per-row kernels for so few rows.
-  With projections still per sequence: Qwen4 4 seqs 30.8, Moonlight 8
-  66.0. Qwen4 step at 1 / 4 / 8 seqs (ms): DeltaNet 13.3 / 24.3 / 45.5,
-  attention 5.8 / 14.4 / 26.8, MoE 8.1 / 21.3 / 38.6, head 5.4 / 12.1 /
-  23.0, hyper reads 5.2 / 10.9 / 19.0: per-row decode kernels do not
-  share weight reads across rows.
+  `linear_fast` (2026-12-24) read each weight word once per block of
+  rows already, but its time still grew with the rows (8192 x 2048: 1 /
+  4 / 8 rows 192 / 326 / 626 us): each lane re-read 32 bytes of x per
+  row for every 16 bytes of weights, and the per-row sums sat in an
+  array indexed by the runtime row count. Now each simdgroup computes 4
+  consecutive outputs (`kLinFastOuts`, x loaded once for all of them)
+  over blocks of R = 1, 2, 4 or 8 rows fixed at compile time
+  (`lin_partials_outs`, `Ops.linearFastBlockRows`): 183 / 191 / 314 us,
+  lm_head-sized 65536 x 2048 at 8 rows 5.7 -> 2.4 ms, one row as fast or
+  faster. Same operations per (output, row): bit-identical (tested for
+  every block size; all snapshots unchanged). Decode, total tok/s (solo
+  / 2 / 4 / 8 / 12 sequences, lean sessions): Qwen4 24.3 / 38.2 / 53.3 /
+  61.2 / 57.5, Moonlight 44.0 / 64.9 / 84.3 / 94.5 / 89.9 (before:
+  Qwen4 8 seqs 48.1, Moonlight 81.8; 16 rows reach the matrix kernels
+  (`matmulMinRows`), slower than per-row kernels for so few rows: Qwen4
+  39.1, Moonlight 66.7). With projections still per sequence: Qwen4 4
+  seqs 30.8, Moonlight 8 66.0. Qwen4 step at 1 / 4 / 8 seqs (ms):
+  DeltaNet 13.1 / 18.1 / 29.9, attention 5.6 / 12.7 / 23.1, MoE 7.9 /
+  21.4 / 38.2, head 5.6 / 5.9 / 9.6, hyper reads 4.9 / 10.9 / 19.1 (were
+  DeltaNet 45.5, attention 26.8, head 23.0 at 8): `linear_wide`, the
+  fused decode kernels (`linear_swiglu_fast`, hyper reads, DeltaNet
+  gates) and the expert kernels still use the per-row loop.
 - Not yet: non-greedy sampling, speculative steps in a batch, steps queued
   ahead in batched generation, int4 outside routed experts,
   `language_model.` name prefix (K2.6).

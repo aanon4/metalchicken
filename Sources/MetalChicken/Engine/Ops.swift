@@ -236,7 +236,9 @@ public final class Ops: @unchecked Sendable {
         let fast = !mm && supported
         let wide = fast && usesWideLinear(w)
         let large = mm && ((outDim + 63) / 64) * ((rows + 63) / 64) >= linearLargeTileFrom
-        let p = try weightPipeline(large ? "linear_mm64" : mm ? "linear_mm" : wide ? "linear_wide" : fast ? "linear_fast" : "linear", w)
+        let fastRows = Ops.linearFastBlockRows(rows)
+        let p = try weightPipeline(large ? "linear_mm64" : mm ? "linear_mm" : wide ? "linear_wide"
+                                   : fast ? "linear_fast_r\(fastRows)" : "linear", w)
         enc.setComputePipelineState(p)
         bind(enc, x, 0)
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
@@ -257,13 +259,19 @@ public final class Ops: @unchecked Sendable {
             enc.dispatchThreadgroups(MTLSize(width: outDim, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else if fast {
-            let outs = 4, rowsPer = 8   // kLinOutsPerGroup, kLinRows in include/linear.h
-            enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32 * outs, height: 1, depth: 1))
+            let simdgroups = 4, outs = simdgroups * 4   // kLinOutsPerGroup, x kLinFastOuts in include/linear.h
+            enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs,
+                                             height: (rows + fastRows - 1) / fastRows, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
         } else {
             dispatch2D(enc, p, width: outDim, height: rows)
         }
     }
+
+    /// Rows per block of `linear_fast` for a call of `rows` rows: the next
+    /// power of two up to 8 (blocks of fixed size keep its sums in registers;
+    /// every block size gives each row the same bits).
+    static func linearFastBlockRows(_ rows: Int) -> Int { rows <= 1 ? 1 : rows <= 2 ? 2 : rows <= 4 ? 4 : 8 }
 
     /// Whether a decode `linear` (fast family, below `matmulMinRows`) on this
     /// weight runs `linear_wide`: few outputs for the row length (measured on

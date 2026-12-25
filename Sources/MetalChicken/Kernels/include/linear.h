@@ -7,6 +7,7 @@
 
 constant uint kLinRows = 8;                 // rows per block
 constant uint kLinOutsPerGroup = 4;         // linear_fast: simdgroups per threadgroup
+constant uint kLinFastOuts = 4;             // linear_fast: outputs per simdgroup
 constant uint kLinWideThreads = 256;        // linear_wide: threads per output
 constant uint kLinWideSimdgroups = kLinWideThreads / 32;
 
@@ -24,6 +25,36 @@ static inline void lin_partials(device const float *x, device const typename L::
             float a = acc[r];
             for (uint j = 0; j < 8; ++j) a = fma(wv[j], xr[j], a);
             acc[r] = a;
+        }
+    }
+}
+
+// lin_partials for `outs` (<= OUTS) consecutive outputs from `o0` and
+// blocks of R rows (`nr` <= R real), lanes over words lane, lane + 32, ...
+// Each x word is loaded once and applied to every output: per (output, row)
+// the operations are exactly lin_partials' (same words, same fma order), so
+// the sums are bit-identical; only fewer x reads. R and OUTS are compile
+// time so acc stays in registers (rows past nr re-read row nr - 1, outputs
+// past `outs` re-read the last; their sums are not stored). M1 Pro, Qwen4
+// shapes: 8 rows of 8192 x 2048 626 -> 314 us, 65536 x 2048 5.7 -> 2.4 ms;
+// one row as fast or faster (512 x 2048 27 -> 8 us).
+template <typename L, uint OUTS, uint R>
+static inline void lin_partials_outs(device const float *x, device const typename L::storage *w, uint o0, uint outs,
+                                     uint wStride, uint words, uint inStride, uint r0, uint nr, uint lane,
+                                     thread float (*acc)[R]) {
+    for (uint c = 0; c < OUTS; ++c) for (uint r = 0; r < R; ++r) acc[c][r] = 0.0f;
+    for (uint k = lane; k < words; k += 32) {
+        float wv[OUTS][8];
+        for (uint c = 0; c < OUTS; ++c) L::load8(w, (o0 + min(c, outs - 1)) * wStride + 8 * k, wv[c]);
+        for (uint r = 0; r < R; ++r) {
+            device const float *xr = x + (r0 + min(r, nr - 1)) * inStride + 8 * k;
+            float xv[8];
+            for (uint j = 0; j < 8; ++j) xv[j] = xr[j];
+            for (uint c = 0; c < OUTS; ++c) {
+                float a = acc[c][r];
+                for (uint j = 0; j < 8; ++j) a = fma(wv[c][j], xv[j], a);
+                acc[c][r] = a;
+            }
         }
     }
 }

@@ -25,17 +25,20 @@ template [[host_name("linear_bf16")]] kernel void linear<LoadBF16>(
 
 // ---- fast linear (decode-oriented) -------------------------------------------
 //
-// One simdgroup per output o and block of up to kLinRows input rows: lane l
-// takes 8-element words l, l + 32, ... of w[o] (contiguous reads across the
-// simdgroup), each word read once and applied to every row of the block;
+// One simdgroup per kLinFastOuts consecutive outputs and block of R input
+// rows (R = 1, 2, 4 or 8, picked by the host from the row count): lane l
+// takes 8-element words l, l + 32, ... of each output's weights (contiguous
+// reads across the simdgroup), each word read once and applied to every
+// row of the block, each x word once for every output (lin_partials_outs);
 // partials are combined with simd_sum. Each row's result is computed the
-// same way whatever the block, so chunking never changes a bit. Summation
-// order differs from `linear` (the reference), so results are close, not equal.
+// same way whatever the block or R, so chunking never changes a bit.
+// Summation order differs from `linear` (the reference), so results are
+// close, not equal.
 // Host requirements: inDim % 8 == 0; for BF16, weight rows 4-byte aligned
 // (even wStride, buffer offset % 4 == 0).
 
-// Threadgroups: (ceil(outDim / kLinOutsPerGroup), ceil(rows / kLinRows)) x (32 * kLinOutsPerGroup).
-template <typename L>
+// Threadgroups: (ceil(outDim / (kLinOutsPerGroup * kLinFastOuts)), ceil(rows / R)) x (32 * kLinOutsPerGroup).
+template <typename L, uint R>
 kernel void linear_fast(device const float *x                   [[buffer(0)]],
                         device const typename L::storage *w     [[buffer(1)]],
                         device float *y                         [[buffer(2)]],
@@ -44,15 +47,18 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
                         uint sg    [[simdgroup_index_in_threadgroup]],
                         uint lane  [[thread_index_in_simdgroup]])
 {
-    uint o = tg.x * kLinOutsPerGroup + sg;
-    if (o >= p.outDim) return;
-    uint r0 = tg.y * kLinRows;
-    uint nr = min(kLinRows, p.rows - r0);
-    float acc[kLinRows];
-    lin_partials<L>(x, w, o * p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, 32, acc);
-    for (uint r = 0; r < nr; ++r) {
-        float s = simd_sum(acc[r]);
-        if (lane == 0) y[(r0 + r) * p.outStride + o] = s;
+    uint o0 = (tg.x * kLinOutsPerGroup + sg) * kLinFastOuts;
+    if (o0 >= p.outDim) return;
+    uint outs = min(kLinFastOuts, p.outDim - o0);
+    uint r0 = tg.y * R;
+    uint nr = min(R, p.rows - r0);
+    float acc[kLinFastOuts][R];
+    lin_partials_outs<L, kLinFastOuts, R>(x, w, o0, outs, p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, acc);
+    for (uint c = 0; c < kLinFastOuts; ++c) {
+        for (uint r = 0; r < R; ++r) {
+            float s = simd_sum(acc[c][r]);
+            if (lane == 0 && c < outs && r < nr) y[(r0 + r) * p.outStride + o0 + c] = s;
+        }
     }
 }
 
@@ -94,9 +100,21 @@ kernel void linear_swiglu_fast(device const float *x                   [[buffer(
     }
 }
 
-template [[host_name("linear_fast_f32")]] kernel void linear_fast<Load8F32>(
+template [[host_name("linear_fast_r1_f32")]] kernel void linear_fast<Load8F32, 1>(
     device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_fast_bf16")]] kernel void linear_fast<Load8BF16>(
+template [[host_name("linear_fast_r1_bf16")]] kernel void linear_fast<Load8BF16, 1>(
+    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
+template [[host_name("linear_fast_r2_f32")]] kernel void linear_fast<Load8F32, 2>(
+    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
+template [[host_name("linear_fast_r2_bf16")]] kernel void linear_fast<Load8BF16, 2>(
+    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
+template [[host_name("linear_fast_r4_f32")]] kernel void linear_fast<Load8F32, 4>(
+    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
+template [[host_name("linear_fast_r4_bf16")]] kernel void linear_fast<Load8BF16, 4>(
+    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
+template [[host_name("linear_fast_r8_f32")]] kernel void linear_fast<Load8F32, 8>(
+    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
+template [[host_name("linear_fast_r8_bf16")]] kernel void linear_fast<Load8BF16, 8>(
     device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
 template [[host_name("linear_swiglu_fast_f32")]] kernel void linear_swiglu_fast<Load8F32>(
     device const float *, device const float *, device const float *, device float *, constant LinearParams &,

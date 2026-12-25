@@ -104,14 +104,21 @@ import Testing
         let w = GPUTensor(name: "w", dtype: .bf16, shape: [out, inDim], slice: BufferSlice(wb))
         let xs = (0..<(rows * inDim)).map { _ in Float(rng.normal()) }
         let x = try ctx.floatBuffer(xs)
-        let all = try ctx.floatBuffer(count: rows * out)
-        try ctx.run { enc in try ops.linear(enc, x: BufferSlice(x), weight: w, out: BufferSlice(all), rows: rows) }
+        var single: [[Float]] = []
         for r in 0..<rows {
             let one = try ctx.floatBuffer(count: out)
             try ctx.run { enc in
                 try ops.linear(enc, x: BufferSlice(x, offset: r * inDim * 4), weight: w, out: BufferSlice(one), rows: 1)
             }
-            #expect(one.floats(count: out) == all.floats(count: out, offset: r * out * 4), "row \(r)")
+            single.append(one.floats(count: out))
+        }
+        // linear_fast's block size follows the row count (1, 2, 4, 8).
+        for n in [2, 3, 4, 5, rows] {
+            let all = try ctx.floatBuffer(count: n * out)
+            try ctx.run { enc in try ops.linear(enc, x: BufferSlice(x), weight: w, out: BufferSlice(all), rows: n) }
+            for r in 0..<n {
+                #expect(single[r] == all.floats(count: out, offset: r * out * 4), "rows \(n) row \(r)")
+            }
         }
     }
 }
