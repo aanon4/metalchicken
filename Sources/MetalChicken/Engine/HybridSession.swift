@@ -156,14 +156,13 @@ extension Batch {
                 segs.append(cur)
                 cur = Session.Segment(label: "layer \(layer.index) n-gram",
                                       startsLayer: layer.index != m.layers.first!.index)
-                cur.add("n-gram inject", bytes: g.weights.byteCount * es.count) { enc in
-                    for e in es {
-                        let s = e.session.hybrid!
-                        try ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streamRows(e.row), tokens: e.tokens,
-                                            hidden: h, count: sN, eps: eps, convIn: BufferSlice(s.ngramConv[e.from]),
-                                            convOut: BufferSlice(s.ngramConv[e.to]), scratch: r.ngram!,
-                                            embeddingRow: e.row)
-                    }
+                let ngramSequences = es.map {
+                    Ops.NGramSequence(row: $0.row, tokens: $0.tokens, convIn: BufferSlice($0.session.hybrid!.ngramConv[$0.from]),
+                                      convOut: BufferSlice($0.session.hybrid!.ngramConv[$0.to]))
+                }
+                cur.add("n-gram inject", bytes: g.weights.byteCount) { enc in
+                    try ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streams, tokens: n, hidden: h, count: sN,
+                                        eps: eps, sequences: ngramSequences, scratch: r.ngram!)
                 }
             } else if layer.index != m.layers.first!.index {
                 segs.append(cur)

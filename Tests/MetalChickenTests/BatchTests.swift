@@ -131,11 +131,10 @@ import Testing
     }
 
     /// Batched attention with sessions past one key block (64 positions),
-    /// a two-token step across the block boundary, and a sparse indexer
-    /// selection: each session gets its solo bits.
-    @Test(arguments: [Kernels.fast, .unfused])
-    func attentionAcrossKeyBlocks(_ k: Kernels) throws {
-        let m = ReferenceHarnessTests.endToEndModels.first { $0.name == Qwen4ReferenceTests.name }!
+    /// a two-token step across the block boundary, and (Qwen4) a sparse
+    /// indexer selection: each session gets its solo bits.
+    @Test(arguments: ReferenceHarnessTests.endToEndModels, [Kernels.fast, .unfused])
+    func attentionAcrossKeyBlocks(_ m: ReferenceHarnessTests.Model, _ k: Kernels) throws {
         let model = try Self.load(m, k)
         let ids = try ReferenceFixture(m.name).inputIDs
         func prompt(_ n: Int, _ shift: Int) -> [Int] { (0..<n).map { ids[($0 * 7 + shift) % ids.count] } }
@@ -159,7 +158,7 @@ import Testing
             let together = try batch.run(manifest, sessions: shared)
             for i in 0..<3 {
                 let alone = try solo[i].forward(tokens[i], logits: .all)
-                #expect(together[i] == alone, "\(k) step \(step) session \(i)")
+                #expect(together[i] == alone, "\(m.name) \(k) step \(step) session \(i)")
                 last[i] = argmax(Array(alone.suffix(model.arch.vocabSize)))
             }
         }

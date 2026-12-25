@@ -293,7 +293,14 @@ public final class MLAAttention: @unchecked Sendable {
             dispatch3D(enc, pq, m.kvLoraRank, h, t)
         }
 
-        // Attention over the latent cache, per sequence.
+        // Attention over the latent cache: several sequences in one split and
+        // one merge where the head-batched kernels apply, else per sequence.
+        let headBatchedAll = fastKernels && h % 8 == 0 && h <= Self.headBatchedMaxRows && m.kvLoraRank % 8 == 0
+            && m.qkRopeHeadDim % 8 == 0
+        if headBatchedAll && sequences.count > 1 && sequences.count <= Self.maxSequences && t <= scratch.splitGroup {
+            try encodeAttentionMulti(enc, ops: ops, sequences: sequences, rows: t, heads: h, q: q,
+                                     positions: allPositions, scratch: scratch)
+        } else {
         for sq in sequences {
         let t = sq.tokens, startPosition = sq.start, cache = sq.cache, positions = rowPositions(sq)
         let latentBase = sq.row * h * m.kvLoraRank * 4, qBase = sq.row * h * m.qkHeadDim * 4
@@ -369,6 +376,7 @@ public final class MLAAttention: @unchecked Sendable {
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
         }
+        }
 
         // Expand latent output to per-head values, then project (partial over owned heads).
         if expandBatched {
@@ -395,6 +403,55 @@ public final class MLAAttention: @unchecked Sendable {
         }
 
         try ops.linear(enc, x: BufferSlice(scratch.attnV), weight: o, out: out, rows: t)
+    }
+
+    /// One sequence of `encodeAttentionMulti` (MLASequence in mla/attention_split.metal).
+    struct MLASequence { var cache: UInt64; var row0, tokens: UInt32 }
+    static let maxSequences = 4096 / MemoryLayout<MLASequence>.stride   // setBytes limit
+
+    /// Head-batched split-key attention of several sequences (rows side by
+    /// side, each over its own cache) in one split and one merge dispatch:
+    /// one token per threadgroup, each running exactly the per-sequence
+    /// kernel's code for that token (results do not depend on tokens per
+    /// group or on the threadgroup shape), so the bits are the same. At
+    /// short context a sequence alone fills one threadgroup per key block.
+    func encodeAttentionMulti(_ enc: MTLComputeCommandEncoder, ops: Ops, sequences: [Sequence], rows t: Int,
+                              heads h: Int, q: BufferSlice, positions: BufferSlice, scratch: MLAScratch) throws {
+        let m = spec, width = m.kvCacheEntryWidth
+        var table = sequences.map { MLASequence(cache: $0.cache.gpuAddress, row0: UInt32($0.row), tokens: UInt32($0.tokens)) }
+        for sq in sequences { enc.useResource(sq.cache, usage: .read) }
+        var count = UInt32(table.count)
+        let blocks = sequences.map { ($0.start + $0.tokens + Self.splitKeys - 1) / Self.splitKeys }.max() ?? 1
+        let params = SplitParams(tokens: UInt32(t), heads: UInt32(h), kvLora: UInt32(m.kvLoraRank),
+                                 rope: UInt32(m.qkRopeHeadDim), entryWidth: UInt32(width),
+                                 qkHead: UInt32(m.qkHeadDim), nope: UInt32(m.qkNopeHeadDim),
+                                 maxSplits: UInt32(scratch.maxSplits), scale: m.softmaxScale, tokensPerGroup: 1)
+        let groups = blocks * t
+        let shape = headBatchedShape
+            ?? (paired: groups >= tuning.attentionPairedFrom,
+                threads: groups < tuning.attentionNarrowFrom ? tuning.attentionWideThreads : tuning.attentionNarrowThreads)
+        let ps = try ops.pipeline(shape.paired ? "mla_attention_split_hb_multi_paired" : "mla_attention_split_hb_multi")
+        enc.setComputePipelineState(ps)
+        ops.bind(enc, BufferSlice(scratch.qAbs), 0)
+        ops.bind(enc, q, 1)
+        enc.setBytes(&table, length: table.count * MemoryLayout<MLASequence>.stride, index: 2)
+        ops.bind(enc, positions, 3)
+        ops.bind(enc, BufferSlice(scratch.partO), 4)
+        ops.bind(enc, BufferSlice(scratch.partML), 5)
+        ops.set(enc, params, index: 6)
+        enc.setBytes(&count, length: 4, index: 7)
+        enc.dispatchThreadgroups(MTLSize(width: blocks, height: t, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: min(shape.threads, ps.maxTotalThreadsPerThreadgroup / 32 * 32),
+                                                                height: 1, depth: 1))
+        let pm = try ops.pipeline("mla_attention_merge")
+        enc.setComputePipelineState(pm)
+        ops.bind(enc, BufferSlice(scratch.partO), 0)
+        ops.bind(enc, BufferSlice(scratch.partML), 1)
+        ops.bind(enc, positions, 2)
+        ops.bind(enc, BufferSlice(scratch.outLatent), 3)
+        ops.set(enc, params, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: h, height: t, depth: (m.kvLoraRank + Self.mergeThreads - 1) / Self.mergeThreads),
+                                 threadsPerThreadgroup: MTLSize(width: Self.mergeThreads, height: 1, depth: 1))
     }
 
     struct PrepParams {

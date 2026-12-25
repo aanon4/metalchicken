@@ -1096,10 +1096,28 @@ extension Ops {
     /// streams += n-gram injection, from the CPU-written embedding rows.
     func ngramInject(_ enc: MTLComputeCommandEncoder, w: NGramWeights, spec g: NGramSpec, streams x: BufferSlice,
                      tokens n: Int, hidden: Int, count: Int, eps: Float, convIn: BufferSlice, convOut: BufferSlice,
-                     scratch s: NGramScratch, embeddingRow: Int = 0) throws {
+                     scratch s: NGramScratch) throws {
+        try ngramInject(enc, w: w, spec: g, streams: x, tokens: n, hidden: hidden, count: count, eps: eps,
+                        sequences: [NGramSequence(row: 0, tokens: n, convIn: convIn, convOut: convOut)], scratch: s)
+    }
+
+    /// One sequence of a batched n-gram injection: its rows and conv state.
+    struct NGramSequence {
+        let row, tokens: Int
+        let convIn, convOut: BufferSlice
+    }
+
+    /// The injection for several sequences' rows side by side (`streams`
+    /// and the looked-up embeddings from row 0): everything but the causal
+    /// convolution is per row and runs once over all rows; the convolution
+    /// runs per sequence with its own state (the same operations per row,
+    /// so the same bits).
+    func ngramInject(_ enc: MTLComputeCommandEncoder, w: NGramWeights, spec g: NGramSpec, streams x: BufferSlice,
+                     tokens n: Int, hidden: Int, count: Int, eps: Float, sequences: [NGramSequence],
+                     scratch s: NGramScratch) throws {
         let width = count * hidden
         // The CPU lookup fills the rows of every sequence of a step at once.
-        let emb = BufferSlice(s.embedding, offset: embeddingRow * g.embedDim * 4)
+        let emb = BufferSlice(s.embedding)
         try linear(enc, x: emb, weight: w.keyProj, out: BufferSlice(s.gated), rows: n)
         try normRows(enc, x: BufferSlice(s.gated), weight: w.normKey, out: BufferSlice(s.key), rows: n * count,
                      dim: hidden, eps: eps, offset: 1)
@@ -1113,8 +1131,11 @@ extension Ops {
         simdgroups(enc, count, n)
         try normRows(enc, x: BufferSlice(s.gated), weight: w.normConv, out: BufferSlice(s.gatedNormed), rows: n * count,
                      dim: hidden, eps: eps, offset: 1)
-        try causalConv(enc, x: BufferSlice(s.gatedNormed), weight: w.conv, out: BufferSlice(s.conv), stateIn: convIn,
-                       stateOut: convOut, tokens: n, channels: width, kernel: g.convKernel, dilation: g.convDilation)
+        for q in sequences {
+            try causalConv(enc, x: BufferSlice(s.gatedNormed, offset: q.row * width * 4), weight: w.conv,
+                           out: BufferSlice(s.conv, offset: q.row * width * 4), stateIn: q.convIn, stateOut: q.convOut,
+                           tokens: q.tokens, channels: width, kernel: g.convKernel, dilation: g.convDilation)
+        }
         try addSum(enc, x: x, BufferSlice(s.gated), BufferSlice(s.conv), count: n * width)
     }
 }

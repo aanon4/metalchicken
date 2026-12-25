@@ -609,6 +609,19 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Attention at 1 / 4 / 8 sessions: 6.1 / 6.5 / 9.2 ms (was 5.8 / 12.6 /
   23.1). Qwen4 decode, total tok/s (1 / 2 / 4 / 8 / 12 / 16): 24.5 /
   41.4 / 60.3 / 69.5 / 65.2 / 42.5 (16 rows: matrix kernels).
+  MLA: the head-batched split runs one threadgroup per (key block, token
+  group), so one decode token at short context is one threadgroup per
+  layer; `mla_attention_split_hb_multi` (body shared with the
+  per-sequence kernel, `mla_split_hb_group`) runs one token per
+  threadgroup over its own session's cache (table as above; results do
+  not depend on tokens per group), and one `mla_attention_merge` covers
+  all rows (it already reads each row's position). The latent prepare
+  still runs per session. Moonlight attention at 1 / 4 / 8 sessions:
+  6.0 / 8.5 / 13.5 ms (was 6.3 / 12.5 / 22.2); decode 1 / 2 / 4 / 8 /
+  12 / 16: 43 / 69.1 / 92.1 / 102.6 / 96.8 / 71.3 tok/s. N-gram
+  injection: projections, norms and gate once over all rows, the causal
+  conv per session (Qwen4 8 sessions 2.5 -> 0.6 ms). The block-boundary
+  test runs on every model.
 - Not yet: non-greedy sampling, speculative steps in a batch, steps queued
   ahead in batched generation, int4 outside routed experts,
   `language_model.` name prefix (K2.6).

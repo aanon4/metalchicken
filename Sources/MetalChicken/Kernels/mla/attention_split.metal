@@ -110,28 +110,20 @@ kernel void mla_attention_split(device const float *qAbs       [[buffer(0)]],
 // (results do not depend on it).
 constant uint kHBMaxRows = 64;
 
+// The threadgroup's work: block blk for the tokens t0 .. t0 + tokensPerGroup
+// of the dispatch, whose keys are in `cache`; S is its threadgroup buffer.
 template <bool Paired>
-kernel void mla_attention_split_hb(device const float *qAbs       [[buffer(0)]],
-                                   device const float *q          [[buffer(1)]],
-                                   device const float *cache      [[buffer(2)]],
-                                   device const int *positions    [[buffer(3)]],
-                                   device float *partO            [[buffer(4)]],
-                                   device float *partML           [[buffer(5)]],
-                                   constant SplitParams &p        [[buffer(6)]],
-                                   uint2 tg   [[threadgroup_position_in_grid]],
-                                   uint lane  [[thread_index_in_simdgroup]],
-                                   uint sg    [[simdgroup_index_in_threadgroup]],
-                                   uint nsg   [[simdgroups_per_threadgroup]])
+static inline void mla_split_hb_group(device const float *qAbs, device const float *q, device const float *cache,
+                                      device const int *positions, device float *partO, device float *partML,
+                                      constant SplitParams &p, uint blk, uint t0, threadgroup float *S,
+                                      uint lane, uint sg, uint nsg)
 {
-    uint blk = tg.x, t0 = tg.y * p.tokensPerGroup;
     uint H = p.heads, W = p.entryWidth;
     uint nt = min(p.tokensPerGroup, p.tokens - t0);         // tokens in this group
     uint s0 = blk * kSplitKeys;
     uint maxN = 0;                                           // uniform: every thread reads the same
     for (uint i = 0; i < nt; ++i) maxN = max(maxN, uint(positions[t0 + i]) + 1);
     if (s0 >= maxN) return;
-    // (Threadgroup memory is at the limit with S: keys per token come from positions.)
-    threadgroup float S[kHBMaxRows * kSplitKeys];
     auto lenOf = [&](uint i) {                               // keys of this block for token t0 + i
         uint n = uint(positions[t0 + i]) + 1;
         return n > s0 ? min(kSplitKeys, n - s0) : 0u;
@@ -233,12 +225,72 @@ kernel void mla_attention_split_hb(device const float *qAbs       [[buffer(0)]],
     }
 }
 
+template <bool Paired>
+kernel void mla_attention_split_hb(device const float *qAbs       [[buffer(0)]],
+                                   device const float *q          [[buffer(1)]],
+                                   device const float *cache      [[buffer(2)]],
+                                   device const int *positions    [[buffer(3)]],
+                                   device float *partO            [[buffer(4)]],
+                                   device float *partML           [[buffer(5)]],
+                                   constant SplitParams &p        [[buffer(6)]],
+                                   uint2 tg   [[threadgroup_position_in_grid]],
+                                   uint lane  [[thread_index_in_simdgroup]],
+                                   uint sg    [[simdgroup_index_in_threadgroup]],
+                                   uint nsg   [[simdgroups_per_threadgroup]])
+{
+    // (Threadgroup memory is at the limit with S: keys per token come from positions.)
+    threadgroup float S[kHBMaxRows * kSplitKeys];
+    mla_split_hb_group<Paired>(qAbs, q, cache, positions, partO, partML, p, tg.x, tg.y * p.tokensPerGroup, S,
+                               lane, sg, nsg);
+}
+
+// Batched steps: the dispatch's rows belong to several sequences, each with
+// its own cache; seqs gives each one's rows and cache address (the host
+// declares the caches with useResource). One token per threadgroup
+// (p.tokensPerGroup = 1), so each threadgroup runs exactly the code of
+// mla_attention_split_hb for one token over its own cache: the same bits
+// (results do not depend on tokensPerGroup).
+struct MLASequence {
+    ulong cache;          // device const float *
+    uint row0, tokens;
+};
+
+template <bool Paired>
+kernel void mla_attention_split_hb_multi(device const float *qAbs       [[buffer(0)]],
+                                         device const float *q          [[buffer(1)]],
+                                         constant MLASequence *seqs     [[buffer(2)]],
+                                         device const int *positions    [[buffer(3)]],
+                                         device float *partO            [[buffer(4)]],
+                                         device float *partML           [[buffer(5)]],
+                                         constant SplitParams &p        [[buffer(6)]],
+                                         constant uint &count           [[buffer(7)]],
+                                         uint2 tg   [[threadgroup_position_in_grid]],
+                                         uint lane  [[thread_index_in_simdgroup]],
+                                         uint sg    [[simdgroup_index_in_threadgroup]],
+                                         uint nsg   [[simdgroups_per_threadgroup]])
+{
+    threadgroup float S[kHBMaxRows * kSplitKeys];
+    uint t = tg.y;
+    if (t >= p.tokens) return;
+    uint i = 0;
+    while (i < count && !(t >= seqs[i].row0 && t < seqs[i].row0 + seqs[i].tokens)) ++i;
+    if (i >= count) return;
+    mla_split_hb_group<Paired>(qAbs, q, (device const float *)seqs[i].cache, positions, partO, partML, p, tg.x, t,
+                               S, lane, sg, nsg);
+}
+
 template [[host_name("mla_attention_split_hb")]] kernel void mla_attention_split_hb<false>(
     device const float *, device const float *, device const float *, device const int *, device float *,
     device float *, constant SplitParams &, uint2, uint, uint, uint);
 template [[host_name("mla_attention_split_hb_paired")]] kernel void mla_attention_split_hb<true>(
     device const float *, device const float *, device const float *, device const int *, device float *,
     device float *, constant SplitParams &, uint2, uint, uint, uint);
+template [[host_name("mla_attention_split_hb_multi")]] kernel void mla_attention_split_hb_multi<false>(
+    device const float *, device const float *, constant MLASequence *, device const int *, device float *,
+    device float *, constant SplitParams &, constant uint &, uint2, uint, uint, uint);
+template [[host_name("mla_attention_split_hb_multi_paired")]] kernel void mla_attention_split_hb_multi<true>(
+    device const float *, device const float *, constant MLASequence *, device const int *, device float *,
+    device float *, constant SplitParams &, constant uint &, uint2, uint, uint, uint);
 
 constant uint kMergeThreads = 128;   // columns per threadgroup (one per thread)
 
