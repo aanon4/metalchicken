@@ -16,7 +16,9 @@ import Testing
                                ("synthetic-qwen4", "Qwen4"), ("synthetic-qwen4-int4", "Qwen4"),
                                ("synthetic-llama", "Llama"), ("synthetic-qwen2", "Llama"), ("synthetic-qwen3", "Llama"),
                                ("synthetic-granite", "Granite hybrid"), ("synthetic-bamba", "Bamba"),
-                               ("synthetic-falcon-h1", "Falcon-H1"), ("synthetic-nemotron-h", "Nemotron-H")] {
+                               ("synthetic-falcon-h1", "Falcon-H1"), ("synthetic-nemotron-h", "Nemotron-H"),
+                               ("synthetic-olmo2", "Llama"), ("synthetic-phi3", "Llama"), ("synthetic-starcoder2", "Llama"),
+                               ("synthetic-glm", "Llama"), ("synthetic-glm4", "Llama")] {
             let a = try ModelArchitecture.load(directory: Self.fixture(name))
             #expect(a.family == family && a.unsupportedFeatures.isEmpty, "\(name): \(a.unsupportedFeatures)")
             #expect(a.summary.contains("engine         supported"))
@@ -58,13 +60,15 @@ import Testing
         var q = qwen; q.activation = .geluTanh
         cases.append((q, "activation gelu_pytorch_tanh in experts; activation gelu_pytorch_tanh with hyper-connections"))
         q = qwen; q.activation = .gelu; cases.append((q, "activation gelu; activation gelu in experts; activation gelu with hyper-connections"))
-        q = qwen; q.mlpBias = true; cases.append((q, "FFN biases"))
+        q = qwen; q.mlpBias = true; cases.append((q, "FFN biases with MLA, hyper-connections or experts"))
         q = qwen; q.gatedFFN = false; cases.append((q, "ungated FFN with MLA, hyper-connections or experts"))
         q = qwen; q.embeddingScale = 8; cases.append((q, "scaled token embeddings with hyper-connections"))
         q = qwen; q.finalLogitSoftcap = 30; cases.append((q, "final logit softcapping"))
         q = qwen; q.norm.placement = .sandwich; cases.append((q, "sandwich norm placement with hyper-connections"))
-        q = qwen; q.norm.placement = .post; cases.append((q, "post norm placement; post norm placement with hyper-connections"))
-        q = qwen; q.norm.kind = .layer; cases.append((q, "layer norms"))
+        q = qwen; q.norm.placement = .post
+        cases.append((q, "post norm placement outside one-stream classic layers; post norm placement with hyper-connections"))
+        q = qwen; q.norm.kind = .layer
+        cases.append((q, "layer norms outside one-stream pre-norm layers; layer norms with q / k norms"))
         var l = llama; l.norm.placement = .sandwich; cases.append((l, "sandwich norms without their names"))
         q = qwen
         q.rope.kind = .yarn(YarnSpec(factor: 2, originalMaxPositionEmbeddings: 64, betaFast: 32, betaSlow: 1, mscale: 0,
@@ -177,6 +181,51 @@ import Testing
         #expect(throws: ConfigError.badField("num_key_value_heads")) { try parse("llama", ["num_key_value_heads": 3]) }
     }
 
+    /// The 2026-12-26 members' switches and their config classes' defaults
+    /// (checked against transformers 5.27.1's Olmo2 / Phi3 / Starcoder2 /
+    /// Glm / Glm4 configs).
+    @Test func smallFamilySwitches() throws {
+        func parse(_ type: String, _ extra: [String: Any] = [:], eps: Bool = true) throws -> ModelArchitecture {
+            var c: [String: Any] = ["model_type": type, "hidden_size": 64, "num_hidden_layers": 2,
+                                    "num_attention_heads": 4, "num_key_value_heads": 2, "intermediate_size": 96,
+                                    "vocab_size": 256]
+            c.merge(extra) { $1 }
+            return try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: c))
+        }
+        func attn(_ a: ModelArchitecture) -> AttentionSpec {
+            guard case .attention(let s) = a.layers[0].mixer else { fatalError("not attention") }
+            return s
+        }
+        let olmo = try parse("olmo2")
+        #expect(olmo.norm.placement == .post && attn(olmo).qkNorm && attn(olmo).qkNormWhole && olmo.norm.eps == 1e-5)
+        #expect(olmo.names.attnOutNorm == "post_attention_layernorm" && olmo.unsupportedFeatures.isEmpty)
+        let phi = try parse("phi3", ["sliding_window": 7, "partial_rotary_factor": 0.5])
+        #expect(phi.names.fusedQKV == "qkv_proj" && phi.names.gateUp == "gate_up_proj" && attn(phi).slidingWindow == 7)
+        #expect(attn(phi).rope?.dim == 8 && !attn(phi).rope!.interleaved && !attn(phi).qkvBias)
+        let sc = try parse("starcoder2")
+        #expect(sc.norm.kind == .layer && sc.norm.bias && sc.norm.eps == 1e-5 && sc.tieWordEmbeddings)
+        #expect(!sc.gatedFFN && sc.mlpBias && attn(sc).qkvBias && attn(sc).outputBias)
+        #expect(sc.activation == .geluTanh && sc.names.up == "c_fc" && sc.names.down == "c_proj")
+        #expect(sc.unsupportedFeatures.isEmpty)
+        let scNoBias = try parse("starcoder2", ["use_bias": false, "tie_word_embeddings": false])
+        #expect(!scNoBias.mlpBias && !attn(scNoBias).qkvBias && !scNoBias.tieWordEmbeddings)
+        for type in ["glm", "glm4"] {
+            // head_dim 128 and partial factor 0.5 by default; rope_parameters' factor wins.
+            let g = try parse(type)
+            #expect(attn(g).headDim == 128 && attn(g).rope?.dim == 64 && attn(g).rope!.interleaved)
+            #expect(attn(g).qkvBias && !attn(g).outputBias && g.names.gateUp == "gate_up_proj" && g.names.fusedQKV == nil)
+            #expect(g.norm.eps == 1.5625e-7 && g.unsupportedFeatures.isEmpty)
+            #expect(g.norm.placement == (type == "glm4" ? .sandwich : .pre))
+            let top = try parse(type, ["head_dim": 16, "partial_rotary_factor": 1.0])
+            #expect(attn(top).rope?.dim == 16)
+            let nested = try parse(type, ["head_dim": 16, "partial_rotary_factor": 1.0,
+                                          "rope_parameters": ["rope_type": "default", "rope_theta": 1e4,
+                                                              "partial_rotary_factor": 0.25]])
+            #expect(attn(nested).rope?.dim == 4)
+        }
+        #expect(try parse("glm4").names.ffnOutNorm == "post_mlp_layernorm")
+    }
+
     /// The Llama family's MoE members, configs as the Hub writes them.
     @Test func llamaMoEConfigs() throws {
         func parse(_ type: String, _ extra: [String: Any]) throws -> ModelArchitecture {
@@ -267,10 +316,10 @@ import Testing
         try Data("{}".utf8).write(to: dir.appendingPathComponent("tokenizer.json"))
         let url = dir.appendingPathComponent("config.json")
         var config = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
-        config["mlp_bias"] = true
+        config["hidden_act"] = "gelu"
         try JSONSerialization.data(withJSONObject: config).write(to: url)
         let c = ModelCatalog(huggingFaceCache: nil, modelsDirectories: [root], gpuBudget: 64 << 30)
-        #expect(c.entries.first?.support.reason == "not supported yet: FFN biases")
+        #expect(c.entries.first?.support.reason == "not supported yet: activation gelu")
     }
 
     /// The norm offset comes from the description (it was hard-coded): the

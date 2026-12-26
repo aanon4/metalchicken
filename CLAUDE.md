@@ -480,8 +480,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   attention_bias on q/k/v/o, mlp_bias; mistral: no biases, sliding_window
   on every layer; qwen2: q/k/v biases always; qwen2 / 3 sliding layers by
   layer_types or use_sliding_window + max_window_layers; qwen3: q/k norms).
-  Still refused: FFN biases, YaRN outside MLA, fused-name families
-  (Phi-3). Sliding windows (2026-12-26): every
+  (FFN biases, YaRN and fused names came later; see the small members
+  below.) Sliding windows (2026-12-26): every
   indexed-attention kernel (reference, split, matrix, multi-sequence)
   takes `window` (0: none) and sees positions pos - window < j <= pos (as
   transformers' mask); split / matrix blocks wholly before the window
@@ -788,6 +788,52 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   388 tok/s. Bit-identical on every other model (75 snapshots against
   the previous commit). Not yet: Nemotron-H MoE, F16 weights, chunked
   (matrix) prefill scan.
+- Small Llama-shaped members (2026-12-26, branch families; all in
+  `Families/Llama.swift`): olmo2, phi3, starcoder2, glm, glm4. Engine
+  switches, each on the general single-stream path only: post norm
+  placement (OLMo 2: no norm before a block, `HybridSession.read` copies
+  x; output norms by name), q / k norms over the whole projection
+  (`AttentionSpec.qkNormWhole`, weight [heads * headDim]), fused q / k / v
+  (`WeightNames.fusedQKV`, row views as gateUp; Phi-3's qkv_proj),
+  LayerNorm (`layer_norm` kernel in core/norm.metal: mean, then biased
+  variance, optional bias; `NormSpec.bias`, `Layer.attnNormBias /
+  ffnNormBias`, `Model.finalNormBias`; `Ops.residualNorm(layerNorm:)`
+  adds then norms, unfused), dense MLP biases (`SwiGLUWeights.gateBias /
+  upBias / downBias`, gated or not; the fused SwiGLU steps aside; refused
+  with a partial intermediate range), interleaved rope (GLM: pairs (2i,
+  2i + 1) by inv_freq[i], kept in place: the existing rope kernel's
+  interleaved mode, as transformers' GLM). Members: olmo2 (post norms,
+  whole q / k norms, eps 1e-5), phi3 (fused qkv_proj / gate_up_proj,
+  window on every layer, partial rope), starcoder2 (LayerNorms with
+  biases, ungated GELU-tanh mlp.c_fc / c_proj, use_bias on q / k / v / o /
+  MLP, tied by default), glm (fused gate / up, interleaved rope on
+  partial_rotary_factor, default 0.5 as GlmConfig, head_dim default 128,
+  eps 1.5625e-7, q / k / v biases), glm4 (glm plus sandwich norms
+  post_self_attn_layernorm / post_mlp_layernorm). Tokenizers: transformers'
+  AutoTokenizer ignores a LlamaTokenizer class for 90 model types (their
+  registered tokenizer is a generic backend, or they are listed as having
+  wrong hub classes; `BPETokenizer.notLlamaTokenizerModelTypes`, from
+  transformers 5.27.1): Phi-3's file is read as written (TinyLlama, type
+  llama, still rebuilt); a Digits pre-tokenizer step (Rust is_numeric:
+  Nd / Nl / No, individual or runs) and a regex ByteLevel inside a
+  Sequence (StarCoder2: its GPT-2 split at its place). Fixtures
+  `synthetic-olmo2` (seed 4601: 4321 gave a one-token chat answer),
+  `synthetic-phi3` (window 5, half rope), `synthetic-starcoder2`
+  (window 6), `synthetic-glm`, `synthetic-glm4` (head_dim 24),
+  `synthetic-llama-mlp-bias` (gated MLP biases) in the end-to-end list.
+  Real models in `HubFamilyTests` (DenseModelTests.swift, one table,
+  serialized: together they exceed memory; references by
+  dense_reference.py --long, GLM --layerwise), logits short / long:
+  allenai/OLMo-2-0425-1B-Instruct (48d788ec, Apache-2.0) 4.6e-5 / 9.6e-5;
+  microsoft/Phi-3-mini-4k-instruct (f39ac1d2, MIT) 1.0e-4 / 2.2e-4;
+  bigcode/starcoder2-3b (733247c5, BigCode OpenRAIL-M; F32 weights run
+  as stored) 3.7e-5 / 1.1e-4; zai-org/GLM-4-9B-0414 (645b8482, MIT)
+  1.4e-4 / 4.3e-4 (logits ~20); greedy tokens and tokenizer cases equal.
+  Generate on M1 Pro (unoptimised general path): OLMo 2 1B 35 tok/s,
+  StarCoder2 3B F32 11, GLM-4 9B 8. Every earlier model bit-identical (78
+  snapshots against the previous commit). Not yet: Cohere (parallel
+  blocks, LayerNorm without bias), DeepSeek-V2 (MLA with a softmax
+  router), Phi-3 longrope (Phi-3.5 / 4-mini), window on a real checkpoint.
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

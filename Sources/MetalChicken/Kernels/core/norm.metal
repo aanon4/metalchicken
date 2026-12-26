@@ -91,3 +91,54 @@ template [[host_name("add_rms_norm_f32")]] kernel void add_rms_norm<LoadF32>(
 template [[host_name("add_rms_norm_bf16")]] kernel void add_rms_norm<LoadBF16>(
     device float *, device const float *, device const ushort *, device float *, constant RMSNormParams &,
     uint, uint, uint, uint);
+
+// ---- LayerNorm ---------------------------------------------------------------
+//
+// torch.nn.LayerNorm: out = (x - mean) / sqrt(var + eps) * w (+ b), var the
+// biased variance (two passes: mean, then mean of squared deviations), per
+// row of `dim` (inStride / outStride as rms_norm). `hasBias` 0: b unread.
+// One threadgroup of kNormThreads per row; fixed reduction order.
+static inline float ln_row_sum(float v, threadgroup float *partial, uint lane, uint sg) {
+    v = simd_sum(v);
+    if (lane == 0) partial[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint s = 0; s < kNormThreads / 32; ++s) total += partial[s];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+template <typename L>
+kernel void layer_norm(device const float *x                   [[buffer(0)]],
+                       device const typename L::storage *w     [[buffer(1)]],
+                       device float *out                       [[buffer(2)]],
+                       constant RMSNormParams &p               [[buffer(3)]],
+                       device const typename L::storage *b     [[buffer(4)]],
+                       constant uint &hasBias                  [[buffer(5)]],
+                       uint row  [[threadgroup_position_in_grid]],
+                       uint tid  [[thread_position_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg   [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.rows) return;
+    threadgroup float partial[kNormThreads / 32];
+    device const float *xr = x + row * p.inStride;
+    float s = 0.0f;
+    for (uint i = tid; i < p.dim; i += kNormThreads) s += xr[i];
+    float mean = ln_row_sum(s, partial, lane, sg) / float(p.dim);
+    float ss = 0.0f;
+    for (uint i = tid; i < p.dim; i += kNormThreads) { float d = xr[i] - mean; ss += d * d; }
+    float inv = rsqrt(ln_row_sum(ss, partial, lane, sg) / float(p.dim) + p.eps);
+    device float *outr = out + row * p.outStride;
+    for (uint i = tid; i < p.dim; i += kNormThreads) {
+        float v = (xr[i] - mean) * inv * L::load(w, i);
+        outr[i] = hasBias != 0 ? v + L::load(b, i) : v;
+    }
+}
+
+template [[host_name("layer_norm_f32")]] kernel void layer_norm<LoadF32>(
+    device const float *, device const float *, device float *, constant RMSNormParams &, device const float *,
+    constant uint &, uint, uint, uint, uint);
+template [[host_name("layer_norm_bf16")]] kernel void layer_norm<LoadBF16>(
+    device const float *, device const ushort *, device float *, constant RMSNormParams &, device const ushort *,
+    constant uint &, uint, uint, uint, uint);

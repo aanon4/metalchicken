@@ -97,9 +97,35 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
            let cfg = try? JSONObject.parseDictionaries(data) as? [String: Any] {
             let types = [cfg["model_type"] as? String, (cfg["text_config"] as? [String: Any])?["model_type"] as? String]
             if types.contains(where: { $0.map(Self.gemmaModelTypes.contains) ?? false }) { gemma = true; llama = nil }
+            // AutoTokenizer overrides a LlamaTokenizer class for these
+            // (config.json's own model_type only).
+            if let t = cfg["model_type"] as? String, Self.notLlamaTokenizerModelTypes.contains(t) { llama = nil }
         }
         try self.init(json: Data(contentsOf: url), bosToken: bos, eosToken: eos, llama: llama, gemma: gemma)
     }
+
+    /// Model types for which transformers' AutoTokenizer does not load a
+    /// tokenizer_class of LlamaTokenizer as one: their registered tokenizer
+    /// is a generic backend (the file read as written) or, for types it
+    /// lists as having wrong hub classes, its own class. From transformers
+    /// 5.27.1's TOKENIZER_MAPPING_NAMES and
+    /// MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS (Phi-3 says LlamaTokenizer
+    /// and is read as written; TinyLlama, model type llama, is rebuilt).
+    static let notLlamaTokenizerModelTypes: Set<String> = [
+        "EvollaModel", "arctic", "aria", "beam", "bigbird_pegasus", "canary", "chatlm", "cohere_asr",
+        "ernie4_5", "ernie4_5_moe", "flex_olmo", "fuyu", "glm", "glm4", "glm4_moe", "glm4_moe_lite", "glm4v",
+        "glm4v_moe", "glm_image", "glmasr", "got_ocr2", "gpt_bigcode", "gradium_phonon_tts", "granite",
+        "granitemoe", "granitemoehybrid", "granitemoeshared", "h2ovl_chat", "hyperclovax",
+        "hyperclovax_vision_v2", "hyperclovax_vlm", "internlm2", "internlm3", "iquestcoder", "jamba",
+        "kimi_k25", "kimi_linear", "kosmos-2", "llava", "llava_next", "mimo_v2_flash", "minicpm3",
+        "minicpm_ocr", "minicpmv", "minicpmv4_6", "minicpmv4_7", "minimax_m2", "ministral", "ministral3",
+        "mistral", "mistral3", "mistral_large4", "mixtral", "modernbert", "modernbert-decoder", "molmo",
+        "molmo2", "nemo_speechlm", "nemotron", "nvfp4", "nystromformer", "olmo2", "olmo3", "olmo_hybrid",
+        "omniasr", "opencua", "openvla", "paddleocr_vl", "pegasus_x", "persimmon", "phi3", "phi3_v",
+        "phimoe", "pix2struct", "pixtral", "pocket_tts", "qwen2", "qwen3_5", "qwen3_5_moe",
+        "qwen3_5_moe_text", "qwen4_exp", "siglip2", "smolvlm", "stablelm", "step3_vl", "umt5", "vipllava",
+        "voxtral", "voxtral_realtime", "xlm-roberta-xl"
+    ]
 
     /// Model types transformers tokenizes with GemmaTokenizer.
     static let gemmaModelTypes: Set<String> = ["gemma", "gemma2", "gemma3", "gemma3_text"]
@@ -217,8 +243,8 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     /// The splitting steps of the supported byte-level shapes:
     /// ByteLevel(use_regex: true), or a Sequence of Split (Regex, Isolated,
     /// or Removed inverted: matches only; Granite 4) and Punctuation
-    /// (Isolated or Contiguous; Falcon-H1) steps around one
-    /// ByteLevel(use_regex: false). A Split after the ByteLevel sees mapped
+    /// (Isolated or Contiguous; Falcon-H1) and Digits (StarCoder2) steps
+    /// around one ByteLevel (its regex, if used, splits at its place). A Split after the ByteLevel sees mapped
     /// characters: only ASCII digit patterns are taken there (digits map to
     /// themselves).
     static func preTokenizerSteps(_ any: Any?) throws -> [TokenizerPipeline.SplitStep] {
@@ -258,12 +284,17 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
                         throw TokenizerError.unsupported("Punctuation pre-tokenizer \(behavior)")
                     }
                     out.append(.punctuation(contiguous: behavior == "Contiguous"))
+                case "Digits":
+                    guard !sawByteLevel else { throw TokenizerError.unsupported("Digits after ByteLevel") }
+                    out.append(.digits(contiguous: (step["individual_digits"] as? Bool) != true))
+                    sawSplit = true
                 case "ByteLevel":
                     try checkByteLevel(step)
-                    if (step["use_regex"] as? Bool) == true {
-                        throw TokenizerError.unsupported("Split followed by regex ByteLevel")
-                    }
                     guard !sawByteLevel else { throw TokenizerError.unsupported("two ByteLevel steps") }
+                    // Its own regex splits before the byte mapping (StarCoder2: Digits, then this).
+                    if (step["use_regex"] as? Bool) ?? true {
+                        out.append(.regex(try NSRegularExpression(pattern: gpt2Pattern), gaps: true))
+                    }
                     sawByteLevel = true
                 default:
                     throw TokenizerError.unsupported("pre-tokenizer step \(step["type"] ?? "nil")")

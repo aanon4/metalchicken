@@ -211,12 +211,16 @@ def capture_forward(model, input_ids):
             hooks.append(layer.norm.register_forward_hook(hook_out(p + (".ffn_norm" if ffn_block else ".attn_norm"))))
             hooks.append(layer.mixer.register_forward_hook(hook_out(p + (".ffn_out" if ffn_block else ".attn_out"))))
             continue
-        hooks.append(layer.input_layernorm.register_forward_hook(hook_out(p + ".attn_norm")))
+        # Post-norm layers (OLMo 2) have no norms before their blocks.
+        post_norm = not hasattr(layer, "input_layernorm")
+        if not post_norm:
+            hooks.append(layer.input_layernorm.register_forward_hook(hook_out(p + ".attn_norm")))
         # The token mixer: attention, or Granite's Mamba2 (`mamba`; self_attn is None there).
         mixer = getattr(layer, "self_attn", None) or getattr(layer, "mamba", None)
         hooks.append(mixer.register_forward_hook(hook_out(p + ".attn_out")))
-        ffn_norm = getattr(layer, "post_attention_layernorm", None) or layer.pre_ff_layernorm   # Bamba
-        hooks.append(ffn_norm.register_forward_hook(hook_out(p + ".ffn_norm")))
+        if not post_norm:
+            ffn_norm = getattr(layer, "post_attention_layernorm", None) or layer.pre_ff_layernorm   # Bamba
+            hooks.append(ffn_norm.register_forward_hook(hook_out(p + ".ffn_norm")))
         # Granite computes its FFN inline (shared_mlp [+ block_sparse_moe]): no ffn_out there.
         mlp = getattr(layer, "mlp", None) or getattr(layer, "block_sparse_moe", None)
         if hasattr(layer, "mlp"):
@@ -520,13 +524,49 @@ def dense_family_model(name):
                              tie_word_embeddings=False,
                              rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
         cls = Qwen2MoeForCausalLM
+    elif name == "synthetic-olmo2":
+        # OLMo 2: post norms on the block outputs, q / k norms over the whole
+        # projections, attention biases, head_dim 32 != hidden / heads.
+        from transformers import Olmo2Config, Olmo2ForCausalLM
+        cfg = Olmo2Config(**common, head_dim=32, attention_bias=True, tie_word_embeddings=False,
+                          rope_parameters={"rope_type": "default", "rope_theta": 500000.0})
+        cls = Olmo2ForCausalLM
+    elif name == "synthetic-phi3":
+        # Phi-3: fused qkv_proj and gate_up_proj, rope on half of each head,
+        # a sliding window of 5 on every layer.
+        from transformers import Phi3Config, Phi3ForCausalLM
+        cfg = Phi3Config(**common, sliding_window=5, tie_word_embeddings=False,
+                         rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5})
+        cls = Phi3ForCausalLM
+    elif name == "synthetic-starcoder2":
+        # StarCoder2: LayerNorms with biases, ungated GELU-tanh MLP with
+        # biases, q / k / v / o biases, a sliding window of 6, tied head.
+        from transformers import Starcoder2Config, Starcoder2ForCausalLM
+        cfg = Starcoder2Config(**common, sliding_window=6, use_bias=True, norm_epsilon=1e-5,
+                               rope_parameters={"rope_type": "default", "rope_theta": 100000.0})
+        cls = Starcoder2ForCausalLM
+    elif name in ("synthetic-glm4", "synthetic-glm"):
+        # GLM(-4): fused gate_up_proj, interleaved rope on half of each head
+        # (the classes' default), q / k / v biases; GLM-4 adds norms on the
+        # block outputs. head_dim 24 != hidden / heads.
+        from transformers import Glm4Config, Glm4ForCausalLM, GlmConfig, GlmForCausalLM
+        C, cls = (Glm4Config, Glm4ForCausalLM) if name == "synthetic-glm4" else (GlmConfig, GlmForCausalLM)
+        cfg = C(**common, head_dim=24, attention_bias=True, tie_word_embeddings=False,
+                rope_parameters={"rope_type": "default", "rope_theta": 10000.0})
+    elif name == "synthetic-llama-mlp-bias":
+        # Llama with mlp_bias (gate / up / down biases on a gated MLP) and
+        # attention_bias.
+        cfg = LlamaConfig(**common, mlp_bias=True, attention_bias=True, tie_word_embeddings=False,
+                          rope_parameters={"rope_type": "default", "rope_theta": 10000.0})
+        cls = LlamaForCausalLM
     elif name == "synthetic-qwen3":
         cfg = Qwen3Config(**common, head_dim=32, attention_bias=True, tie_word_embeddings=False,
                           rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
         cls = Qwen3ForCausalLM
     else:
         raise ValueError(name)
-    torch.manual_seed(4321)
+    # Other seeds where 4321 gives a chat answer of one repeated token.
+    torch.manual_seed({"synthetic-olmo2": 4601}.get(name, 4321))
     model = cls(cfg).to(torch.float32)
     # As synthetic_model: useful magnitudes, weights exact in BF16. Norm
     # weights near 1, biases small.
@@ -1376,7 +1416,8 @@ def qwen4_tokenizer(name="qwen4-35b-a3b"):
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
     parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
-                             "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
+                             "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral", "synthetic-olmo2", "synthetic-phi3", "synthetic-starcoder2",
+                             "synthetic-glm", "synthetic-glm4", "synthetic-llama-mlp-bias",
                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
                  "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
                              "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-granite", "synthetic-granite-moe",
@@ -1394,7 +1435,8 @@ if __name__ == "__main__":
         synthetic_qwen4_int4_model()
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
                  "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral", "synthetic-qwen3-moe",
-                 "synthetic-qwen2-moe"]:
+                 "synthetic-qwen2-moe", "synthetic-olmo2", "synthetic-phi3", "synthetic-starcoder2",
+                 "synthetic-glm", "synthetic-glm4", "synthetic-llama-mlp-bias"]:
         if name in parts:
             dense_family_model(name)
     if "synthetic-granite" in parts:

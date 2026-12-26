@@ -135,13 +135,14 @@ extension Ops {
     /// into `out`, cos / sin times `attnFactor` (YaRN's attention factor).
     public func ropeHalf(_ enc: MTLComputeCommandEncoder, x: BufferSlice, out: BufferSlice? = nil, positions: BufferSlice,
                          invFreq: MTLBuffer, rows: Int, heads: Int, headStride: Int, dim: Int, rowStride: Int,
-                         attnFactor: Float = 1) throws {
+                         attnFactor: Float = 1, interleaved: Bool = false) throws {
         let p = try pipeline("rope")
         enc.setComputePipelineState(p)
         bind(enc, x, 0); bind(enc, out ?? x, 1); bind(enc, positions, 2); enc.setBuffer(invFreq, offset: 0, index: 3)
         set(enc, RopeParams(rows: UInt32(rows), heads: UInt32(heads), dim: UInt32(dim), inStride: UInt32(rowStride),
                             inHeadStride: UInt32(headStride), outStride: UInt32(rowStride),
-                            outHeadStride: UInt32(headStride), interleaved: 0, attnFactor: attnFactor), index: 4)
+                            outHeadStride: UInt32(headStride), interleaved: interleaved ? 1 : 0,
+                            attnFactor: attnFactor), index: 4)
         let tw = min(p.threadExecutionWidth, max(dim / 2, 1))
         enc.dispatchThreads(MTLSize(width: dim / 2, height: heads, depth: rows),
                             threadsPerThreadgroup: MTLSize(width: tw, height: 1, depth: 1))
@@ -537,16 +538,24 @@ public struct AttentionWeights: Sendable {
 
     /// Projections may be int4 under an int4 `quantization` (`ModelWeights.linear`).
     init(weights w: ModelWeights, prefix p: String, spec a: AttentionSpec, hidden: Int,
-         quantization: WeightQuantization? = nil) throws {
+         quantization: WeightQuantization? = nil, fusedQKV: String? = nil) throws {
         spec = a
         let hd = a.headDim
         let qRows = a.numHeads * hd * (a.outputGate ? 2 : 1), kvRows = a.numKVHeads * hd
-        q = try w.linear("\(p).q_proj", out: qRows, in: hidden, quantization: quantization)
-        k = try w.linear("\(p).k_proj", out: kvRows, in: hidden, quantization: quantization)
-        v = try w.linear("\(p).v_proj", out: kvRows, in: hidden, quantization: quantization)
+        if let f = fusedQKV {
+            guard !a.qkvBias else { throw ConfigError.unsupported("fused q / k / v with biases") }
+            let all = try w.linear("\(p).\(f)", out: qRows + 2 * kvRows, in: hidden, quantization: quantization)
+            q = all.rows(0..<qRows)
+            k = all.rows(qRows..<(qRows + kvRows))
+            v = all.rows((qRows + kvRows)..<(qRows + 2 * kvRows))
+        } else {
+            q = try w.linear("\(p).q_proj", out: qRows, in: hidden, quantization: quantization)
+            k = try w.linear("\(p).k_proj", out: kvRows, in: hidden, quantization: quantization)
+            v = try w.linear("\(p).v_proj", out: kvRows, in: hidden, quantization: quantization)
+        }
         o = try w.linear("\(p).o_proj", out: hidden, in: a.numHeads * hd, quantization: quantization)
-        qNorm = a.qkNorm ? try w.tensor("\(p).q_norm.weight", shape: [hd]) : nil
-        kNorm = a.qkNorm ? try w.tensor("\(p).k_norm.weight", shape: [hd]) : nil
+        qNorm = a.qkNorm ? try w.tensor("\(p).q_norm.weight", shape: [a.qkNormWhole ? a.numHeads * hd : hd]) : nil
+        kNorm = a.qkNorm ? try w.tensor("\(p).k_norm.weight", shape: [a.qkNormWhole ? kvRows : hd]) : nil
         qBias = a.qkvBias ? try w.tensor("\(p).q_proj.bias", shape: [qRows]) : nil
         kBias = a.qkvBias ? try w.tensor("\(p).k_proj.bias", shape: [kvRows]) : nil
         vBias = a.qkvBias ? try w.tensor("\(p).v_proj.bias", shape: [kvRows]) : nil
@@ -696,18 +705,23 @@ extension Ops {
         // NoPE layers (Granite 4.0-H): no rotary encoding at all.
         func rope(_ enc: MTLComputeCommandEncoder, x: BufferSlice, positions: BufferSlice, invFreq: MTLBuffer, rows: Int,
                   heads: Int, headStride: Int, dim: Int, rowStride: Int, attnFactor: Float) throws {
-            guard a.rope != nil else { return }
+            guard let r = a.rope else { return }
+            // Interleaved (GLM): pairs (2i, 2i + 1) by inv_freq[i], kept in place, as transformers.
             try ropeHalf(enc, x: x, positions: positions, invFreq: invFreq, rows: rows, heads: heads,
-                         headStride: headStride, dim: dim, rowStride: rowStride, attnFactor: attnFactor)
+                         headStride: headStride, dim: dim, rowStride: rowStride, attnFactor: attnFactor,
+                         interleaved: r.interleaved)
         }
         // q = q_proj(x) (+ bias), then the per-head norm (from the gated
         // projection's q halves, or in place), then rope.
         let qOut = a.qkNorm ? s.qg : s.q
         try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n)
         if let b = w.qBias { try addBias(enc, x: BufferSlice(qOut), bias: b, rows: n) }
+        // Norm units: one head, or (qkNormWhole) a token's whole projection.
+        let qUnit = a.qkNormWhole ? heads : 1, kUnit = a.qkNormWhole ? kvh : 1
         if let qn = w.qNorm {
-            try normRows(enc, x: BufferSlice(s.qg), weight: qn, out: BufferSlice(s.q), rows: n * heads, dim: hd,
-                         eps: norm.eps, offset: norm.weightOffset, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
+            try normRows(enc, x: BufferSlice(s.qg), weight: qn, out: BufferSlice(s.q), rows: n * heads / qUnit,
+                         dim: hd * qUnit, eps: norm.eps, offset: norm.weightOffset,
+                         inStride: a.outputGate ? 2 * hd : hd * qUnit, outStride: hd * qUnit)
         }
         try rope(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
                      headStride: hd, dim: ropeDim, rowStride: heads * hd, attnFactor: af)
@@ -726,7 +740,7 @@ extension Ops {
                 try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
                 if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
                 try normRows(enc, x: BufferSlice(s.out, offset: q.row * row * 4), weight: kn, out: kSlot,
-                             rows: q.tokens * kvh, dim: hd, eps: norm.eps, offset: norm.weightOffset)
+                             rows: q.tokens * kvh / kUnit, dim: hd * kUnit, eps: norm.eps, offset: norm.weightOffset)
             } else {
                 try linear(enc, x: x, weight: w.k, out: kSlot, rows: n)
                 if let b = w.kBias { try addBias(enc, x: kSlot, bias: b, rows: n) }
@@ -740,8 +754,8 @@ extension Ops {
             try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
             if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
             if let kn = w.kNorm {
-                try normRows(enc, x: BufferSlice(s.out), weight: kn, out: BufferSlice(s.out), rows: n * kvh, dim: hd,
-                             eps: norm.eps, offset: norm.weightOffset)
+                try normRows(enc, x: BufferSlice(s.out), weight: kn, out: BufferSlice(s.out), rows: n * kvh / kUnit,
+                             dim: hd * kUnit, eps: norm.eps, offset: norm.weightOffset)
             }
             try rope(enc, x: BufferSlice(s.out), positions: positions, invFreq: invFreq, rows: n, heads: kvh,
                          headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af)

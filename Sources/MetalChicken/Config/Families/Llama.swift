@@ -11,6 +11,20 @@ extension ModelArchitecture {
     ///    `layer_types` (or `use_sliding_window` + `max_window_layers`)
     ///  - qwen3: per-head q / k norms; `attention_bias` on q / k / v / o;
     ///    sliding layers as qwen2
+    ///  - phi3: q / k / v fused (qkv_proj, read as row views), gate / up
+    ///    fused (gate_up_proj, gate first), no biases, `sliding_window` (when
+    ///    set) on every layer, partial rope by partial_rotary_factor
+    ///  - olmo2: post norms (post_attention_layernorm / post_feedforward_layernorm
+    ///    on the block outputs, none before), q / k norms over the whole
+    ///    projections; `attention_bias` on q / k / v / o
+    ///  - starcoder2: LayerNorms with biases (`norm_epsilon`), ungated
+    ///    GELU-tanh MLP (mlp.c_fc / c_proj), `use_bias` on q / k / v / o and
+    ///    the MLP, `sliding_window` (when set) on every layer, tied head by
+    ///    default
+    ///  - glm: fused gate / up, interleaved rope on partial_rotary_factor
+    ///    (default 0.5) of each head, `attention_bias` on q / k / v (o none)
+    ///  - glm4: as glm, plus norms on the block outputs (sandwich:
+    ///    post_self_attn_layernorm, post_mlp_layernorm)
     /// and their MoE members, attention as the dense relative:
     ///  - mixtral (as mistral): every layer MoE, softmax top-k renormalized
     ///    (`num_local_experts`, experts `intermediate_size` wide;
@@ -30,23 +44,31 @@ extension ModelArchitecture {
         let kvHeads = c.optInt("num_key_value_heads") ?? heads
         guard hidden > 0, numLayers > 0, heads > 0 else { throw ConfigError.badField("num_attention_heads") }
         guard kvHeads >= 1, heads % kvHeads == 0 else { throw ConfigError.badField("num_key_value_heads") }
-        let headDim = c.optInt("head_dim") ?? hidden / heads
+        // GLM's config classes default head_dim to 128.
+        let headDim = c.optInt("head_dim") ?? (["glm", "glm4"].contains(base) ? 128 : hidden / heads)
         guard headDim > 0, headDim % 2 == 0 else { throw ConfigError.badField("head_dim") }
+        let glm = base == "glm" || base == "glm4"
         let partial = c.optObject("rope_parameters")?.optDouble("partial_rotary_factor")
-            ?? c.optDouble("partial_rotary_factor") ?? 1
+            ?? c.optDouble("partial_rotary_factor") ?? (glm ? 0.5 : 1)
         let ropeDim = Int(Double(headDim) * partial)
         guard ropeDim > 0, ropeDim % 2 == 0, ropeDim <= headDim else { throw ConfigError.badField("partial_rotary_factor") }
-        let rope = try parseRope(c, dim: ropeDim, interleaved: false)
+        let rope = try parseRope(c, dim: ropeDim, interleaved: glm)
 
         let qkvBias: Bool, outputBias: Bool
         switch base {
         case "qwen2": qkvBias = true; outputBias = false
-        case "mistral": qkvBias = false; outputBias = false
+        case "mistral", "phi3": qkvBias = false; outputBias = false
+        case "starcoder2":
+            let b = c.optBool("use_bias") ?? true
+            qkvBias = b; outputBias = b
+        case "glm", "glm4":
+            qkvBias = c.optBool("attention_bias") ?? true; outputBias = false
         default:
             let b = c.optBool("attention_bias") ?? false
             qkvBias = b; outputBias = b
         }
-        let mlpBias = modelType == "llama" ? c.optBool("mlp_bias") ?? false : false
+        let mlpBias = modelType == "llama" ? c.optBool("mlp_bias") ?? false
+            : modelType == "starcoder2" ? c.optBool("use_bias") ?? true : false
 
         // Sliding-window layers. Qwen2 / Qwen3 configs drop sliding_window
         // unless use_sliding_window is set (even for layers layer_types marks
@@ -55,7 +77,7 @@ extension ModelArchitecture {
             ? nil : c.optInt("sliding_window")
         var sliding = Array(repeating: false, count: numLayers)
         switch base {
-        case "mistral":
+        case "mistral", "phi3", "starcoder2":
             if window != nil { sliding = Array(repeating: true, count: numLayers) }
         case "qwen2", "qwen3":
             if let types = c.optStringList("layer_types") {
@@ -80,12 +102,33 @@ extension ModelArchitecture {
             .attention(AttentionSpec(
                 numHeads: heads, numKVHeads: kvHeads, headDim: headDim,
                 softmaxScale: Float(1 / Double(headDim).squareRoot()), outputGate: false,
-                qkNorm: base == "qwen3", qkvBias: qkvBias, outputBias: outputBias,
-                slidingWindow: sliding ? window : nil, rope: rope))
+                qkNorm: base == "qwen3" || base == "olmo2", qkvBias: qkvBias, outputBias: outputBias,
+                slidingWindow: sliding ? window : nil, rope: rope, qkNormWhole: base == "olmo2"))
         }
         let ffns = try Self.llamaFFNs(c, modelType: modelType, numLayers: numLayers)
         let layers = (0..<numLayers).map { LayerSpec(index: $0, mixer: attention(sliding: sliding[$0]), ffn: ffns[$0]) }
 
+        var names = modelType == "mixtral" ? WeightNames.mixtral : .standard
+        var placement = NormSpec.Placement.pre
+        if base == "phi3" { names.fusedQKV = "qkv_proj" }
+        if base == "phi3" || glm { names.gateUp = "gate_up_proj" }
+        let defaultEps = ["olmo2": 1e-5, "glm": 1.5625e-7, "glm4": 1.5625e-7][base] ?? 1e-6
+        var norm = NormSpec(eps: Float(c.optDouble("rms_norm_eps") ?? defaultEps))
+        if base == "starcoder2" {
+            names.up = "c_fc"
+            names.down = "c_proj"
+            norm = NormSpec(kind: .layer, eps: Float(c.optDouble("norm_epsilon") ?? 1e-5))
+        }
+        if base == "glm4" {
+            placement = .sandwich
+            names.attnOutNorm = "post_self_attn_layernorm"
+            names.ffnOutNorm = "post_mlp_layernorm"
+        }
+        if base == "olmo2" {
+            placement = .post
+            names.attnOutNorm = "post_attention_layernorm"
+            names.ffnOutNorm = "post_feedforward_layernorm"
+        }
         let quantConfig = c.optObject("quantization_config")
         return ModelArchitecture(
             family: "Llama",
@@ -94,14 +137,14 @@ extension ModelArchitecture {
             vocabSize: try c.int("vocab_size"),
             hiddenSize: hidden,
             maxPositionEmbeddings: c.optInt("max_position_embeddings") ?? 4096,
-            norm: NormSpec(eps: Float(c.optDouble("rms_norm_eps") ?? 1e-6)),
-            tieWordEmbeddings: c.optBool("tie_word_embeddings") ?? false,
-            activation: try parseActivation(c),
-            gatedFFN: true,
+            norm: { var n = norm; n.placement = placement; return n }(),
+            tieWordEmbeddings: c.optBool("tie_word_embeddings") ?? (base == "starcoder2"),
+            activation: try parseActivation(c, default: base == "starcoder2" ? "gelu_pytorch_tanh" : "silu"),
+            gatedFFN: base != "starcoder2",
             mlpBias: mlpBias,
             embeddingScale: nil,
             finalLogitSoftcap: nil,
-            names: modelType == "mixtral" ? .mixtral : .standard,
+            names: names,
             rope: rope,
             layers: layers,
             residual: .single,

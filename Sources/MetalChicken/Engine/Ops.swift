@@ -222,6 +222,38 @@ public final class Ops: @unchecked Sendable {
 
     /// x += delta (if any), then out = rmsNorm(x): `addRMSNorm` when
     /// `fusedDecode`, else `add` and `rmsNorm` (bit-identical). Rows are dense.
+    /// LayerNorm (torch.nn.LayerNorm, biased variance) per row of
+    /// `weight.elementCount`, with an optional bias of the weight's dtype.
+    public func layerNorm(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, bias: GPUTensor?,
+                          out: BufferSlice, rows: Int, eps: Float) throws {
+        precondition(bias == nil || (bias!.dtype == w.dtype && bias!.elementCount == w.elementCount), "LayerNorm bias")
+        let dim = w.elementCount
+        let p = try weightPipeline("layer_norm", w)
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0)
+        enc.setBuffer(w.buffer, offset: w.offset, index: 1)
+        bind(enc, out, 2)
+        set(enc, RMSNormParams(rows: UInt32(rows), dim: UInt32(dim), inStride: UInt32(dim), outStride: UInt32(dim),
+                               eps: eps, offset: 0), index: 3)
+        let b = bias ?? w
+        enc.setBuffer(b.buffer, offset: b.offset, index: 4)
+        set(enc, UInt32(bias == nil ? 0 : 1), index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+    }
+
+    /// x += delta (if any), then out = norm(x): RMSNorm, or LayerNorm when
+    /// `layerNorm` (with `bias`; StarCoder2, Cohere).
+    public func residualNorm(_ enc: MTLComputeCommandEncoder, x: BufferSlice, delta: BufferSlice?, weight w: GPUTensor,
+                             out: BufferSlice, rows: Int, eps: Float, offset: Float = 0, layerNorm: Bool,
+                             bias: GPUTensor? = nil) throws {
+        guard layerNorm else {
+            return try residualNorm(enc, x: x, delta: delta, weight: w, out: out, rows: rows, eps: eps, offset: offset)
+        }
+        if let delta { try add(enc, x, delta, out: x, count: rows * w.elementCount) }
+        try self.layerNorm(enc, x: x, weight: w, bias: bias, out: out, rows: rows, eps: eps)
+    }
+
     public func residualNorm(_ enc: MTLComputeCommandEncoder, x: BufferSlice, delta: BufferSlice?, weight w: GPUTensor,
                              out: BufferSlice, rows: Int, eps: Float, offset: Float = 0) throws {
         guard let delta else {

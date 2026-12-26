@@ -9,6 +9,9 @@ public struct SwiGLUWeights: Sendable {
     public let up: GPUTensor     // [inter, hidden]
     public let down: GPUTensor   // [hidden, inter]
     public var intermediate: Int { up.shape[0] }
+    /// Projection biases (`mlp_bias` / StarCoder2's `use_bias`), nil when absent.
+    public private(set) var gateBias: GPUTensor? = nil, upBias: GPUTensor? = nil, downBias: GPUTensor? = nil
+    public var hasBias: Bool { gateBias != nil || upBias != nil || downBias != nil }
 
     init(gate: GPUTensor?, up: GPUTensor, down: GPUTensor) {
         self.gate = gate; self.up = up; self.down = down
@@ -18,7 +21,8 @@ public struct SwiGLUWeights: Sendable {
     /// `names` gives the projections' names (a fused gate / up tensor is
     /// read as two row views).
     public init(weights: ModelWeights, prefix: String, hidden: Int, intermediate: Int,
-                quantization: WeightQuantization? = nil, names: WeightNames = .standard, gated: Bool = true) throws {
+                quantization: WeightQuantization? = nil, names: WeightNames = .standard, gated: Bool = true,
+                bias: Bool = false) throws {
         if !gated {
             gate = nil
             up = try weights.linear("\(prefix).\(names.up)", out: intermediate, in: hidden, quantization: quantization)
@@ -31,6 +35,12 @@ public struct SwiGLUWeights: Sendable {
             up = try weights.linear("\(prefix).\(names.up)", out: intermediate, in: hidden, quantization: quantization)
         }
         down = try weights.linear("\(prefix).\(names.down)", out: hidden, in: intermediate, quantization: quantization)
+        if bias {
+            guard names.gateUp == nil else { throw ConfigError.unsupported("fused gate / up with biases") }
+            if gated { gateBias = try weights.tensor("\(prefix).\(names.gate).bias", shape: [intermediate]) }
+            upBias = try weights.tensor("\(prefix).\(names.up).bias", shape: [intermediate])
+            downBias = try weights.tensor("\(prefix).\(names.down).bias", shape: [hidden])
+        }
     }
 }
 
@@ -64,26 +74,36 @@ extension Ops {
             try zero(enc, out: out, count: rows * w.down.shape[0])
             return
         }
+        // Biases: the down bias belongs to the whole sum, so only unsplit MLPs have them.
+        precondition(!w.hasBias || r == 0..<w.intermediate, "MLP biases with a partial intermediate range")
+        func bias(_ b: GPUTensor?, _ y: BufferSlice) throws {
+            if let b { try addBias(enc, x: y, bias: b, rows: rows) }
+        }
         guard let fullGate = w.gate else {   // ungated: down(act(up x))
             try linear(enc, x: x, weight: w.up.rows(r), out: BufferSlice(s.act), rows: rows)
+            try bias(w.upBias, BufferSlice(s.act))
             try activate(enc, BufferSlice(s.act), count: rows * r.count, activation: activation)
             try linear(enc, x: BufferSlice(s.act), weight: w.down.columns(r), out: out, rows: rows)
+            try bias(w.downBias, out)
             if let o = outputScale { try scale(enc, x: out, by: o, count: rows * w.down.shape[0]) }
             return
         }
         let gate = fullGate.rows(r), up = w.up.rows(r)
-        if gateScale == nil && fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
+        if gateScale == nil && !w.hasBias && fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
             && !usesWideLinear(gate)
             && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize {
             try linearSwiGLU(enc, x: x, gate: gate, up: up, out: BufferSlice(s.act), rows: rows, activation: activation)
         } else {
             try linear(enc, x: x, weight: gate, out: BufferSlice(s.gate), rows: rows)
+            try bias(w.gateBias, BufferSlice(s.gate))
             if let g = gateScale { try scale(enc, x: BufferSlice(s.gate), by: g, count: rows * r.count) }
             try linear(enc, x: x, weight: up, out: BufferSlice(s.up), rows: rows)
+            try bias(w.upBias, BufferSlice(s.up))
             try swiglu(enc, gate: BufferSlice(s.gate), up: BufferSlice(s.up), out: BufferSlice(s.act),
                        count: rows * r.count, activation: activation)
         }
         try linear(enc, x: BufferSlice(s.act), weight: w.down.columns(r), out: out, rows: rows)
+        try bias(w.downBias, out)
         if let o = outputScale { try scale(enc, x: out, by: o, count: rows * w.down.shape[0]) }
     }
 }

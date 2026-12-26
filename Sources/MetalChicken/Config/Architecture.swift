@@ -187,8 +187,11 @@ public struct NormSpec: Sendable, Equatable {
     /// (Qwen3-Next / Qwen4, Gemma: out = norm(x) * (1 + w)), else 0.
     public var weightOffset: Float
     public var placement: Placement
+    /// LayerNorms: whether they have a bias (StarCoder2 yes, Cohere no).
+    public var bias: Bool = true
 
-    public init(kind: Kind = .rms, eps: Float, weightOffset: Float = 0, placement: Placement = .pre) {
+    public init(kind: Kind = .rms, eps: Float, weightOffset: Float = 0, placement: Placement = .pre, bias: Bool = true) {
+        self.bias = bias
         self.kind = kind
         self.eps = eps
         self.weightOffset = weightOffset
@@ -230,6 +233,9 @@ public struct WeightNames: Sendable, Equatable {
     /// `gate` and `up` (Granite: input_linear).
     public var gate = "gate_proj", up = "up_proj", down = "down_proj"
     public var gateUp: String? = nil
+    /// Attention's q / k / v as one [q | k | v rows, hidden] tensor read as
+    /// row views (Phi-3: qkv_proj); nil: q_proj / k_proj / v_proj.
+    public var fusedQKV: String? = nil
     /// Routed experts stored as fused 3-D tensors in the MoE block:
     /// `<gateUp>.weight` [E, 2 * inter, hidden] (gate rows first) and
     /// `<down>.weight` [E, hidden, inter] (Granite MoE: input_linear /
@@ -294,6 +300,9 @@ public struct AttentionSpec: Sendable, Equatable {
     public var outputGate: Bool
     /// Per-head norms of q and k before rope (Qwen3, Gemma 3, OLMo 2).
     public var qkNorm: Bool
+    /// With `qkNorm`: one RMSNorm over the whole q / k projection (all
+    /// heads, weight [heads * headDim]; OLMo 2) instead of one per head.
+    public var qkNormWhole: Bool = false
     /// q / k / v projections have biases (Qwen2).
     public var qkvBias: Bool
     /// The output projection has a bias.
@@ -310,7 +319,9 @@ public struct AttentionSpec: Sendable, Equatable {
 
     public init(numHeads: Int, numKVHeads: Int, headDim: Int, softmaxScale: Float, outputGate: Bool = false,
                 qkNorm: Bool = false, qkvBias: Bool = false, outputBias: Bool = false, slidingWindow: Int? = nil,
-                logitSoftcap: Float? = nil, sinks: Bool = false, rope: RopeSpec?, indexer: IndexerSpec? = nil) {
+                logitSoftcap: Float? = nil, sinks: Bool = false, rope: RopeSpec?, indexer: IndexerSpec? = nil,
+                qkNormWhole: Bool = false) {
+        self.qkNormWhole = qkNormWhole
         self.numHeads = numHeads
         self.numKVHeads = numKVHeads
         self.headDim = headDim

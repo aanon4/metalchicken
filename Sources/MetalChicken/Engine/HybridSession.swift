@@ -188,7 +188,8 @@ extension Batch {
         // One stream: whether y holds a block output not yet added to x.
         var pending = false
         // The block input in `mixed`: a hyper read, or x (+ pending) normed.
-        func read(_ hp: HyperWeights?, _ w: GPUTensor?) {
+        let layerNorm = norm.kind == .layer
+        func read(_ hp: HyperWeights?, _ w: GPUTensor?, bias: GPUTensor? = nil) {
             if let hp {
                 cur.add("hyper read", bytes: hp.byteCount * runs.count) { enc in
                     for run in runs {
@@ -197,11 +198,18 @@ extension Batch {
                                               injectRow: run.row0)
                     }
                 }
-            } else {
+            } else if let w {
                 let delta = pending ? y : nil
                 cur.add("norm") { enc in
-                    try ops.residualNorm(enc, x: x, delta: delta, weight: w!, out: mixed, rows: n, eps: eps,
-                                         offset: norm.weightOffset)
+                    try ops.residualNorm(enc, x: x, delta: delta, weight: w, out: mixed, rows: n, eps: eps,
+                                         offset: norm.weightOffset, layerNorm: layerNorm, bias: bias)
+                }
+            } else {
+                // Post placement (OLMo 2): no norm before the block; x itself.
+                let delta = pending ? y : nil
+                cur.add("residual") { enc in
+                    if let delta { try ops.add(enc, x, delta, out: x, count: n * h) }
+                    try ops.copy(enc, x, to: mixed, count: n * h)
                 }
             }
         }
@@ -296,7 +304,7 @@ extension Batch {
                 }
             }
             if !layer.mixers.isEmpty {
-                read(layer.hyper?.attn, layer.attnNorm)
+                read(layer.hyper?.attn, layer.attnNorm, bias: layer.attnNormBias)
                 if layer.mixers.count == 1, layer.mixers[0].inputScale == nil, layer.mixers[0].outputScale == nil {
                     addMixer(layer.mixers[0].mixer, input: mixed, output: y)
                 } else {
@@ -326,7 +334,7 @@ extension Batch {
                 write(layer.attnOutNorm)
             }
             if let ffn = layer.ffn {
-                read(layer.hyper?.ffn, layer.ffnNorm)
+                read(layer.hyper?.ffn, layer.ffnNorm, bias: layer.ffnNormBias)
                 switch ffn {
                 case .moe(let w):
                     cur.add("MoE", bytes: runs.reduce(0) { $0 + w.bytesRead(tokens: $1.tokens) }) { enc in
@@ -364,7 +372,7 @@ extension Batch {
                     } else {
                         try ops.residualNorm(enc, x: rows(x, first), delta: delta.map { rows($0, first) },
                                              weight: m.finalNorm, out: out, rows: e.headRows, eps: eps,
-                                             offset: norm.weightOffset)
+                                             offset: norm.weightOffset, layerNorm: layerNorm, bias: m.finalNormBias)
                     }
                 }
                 try self.encodeHead(enc, es)

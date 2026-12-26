@@ -15,14 +15,26 @@ extension ModelArchitecture {
         func add(_ s: String) { if !out.contains(s) { out.append(s) } }
 
         // Whole-model switches.
-        if norm.kind != .rms { add("\(norm.kind.rawValue) norms") }
-        if norm.placement == .post { add("post norm placement") }
+        // LayerNorms on the general single-stream path, before each block (StarCoder2).
+        if norm.kind != .rms && (residual != .single || isDeepseekShaped || norm.placement != .pre
+                                 || norm.weightOffset != 0 || mtp != nil) {
+            add("\(norm.kind.rawValue) norms outside one-stream pre-norm layers")
+        }
+        if norm.kind != .rms && layers.contains(where: { $0.mixers.contains { if case .attention(let a) = $0.mixer { a.qkNorm } else { false } } }) {
+            add("\(norm.kind.rawValue) norms with q / k norms")
+        }
+        if norm.placement == .post && (residual != .single || isDeepseekShaped || layers.contains { !$0.isClassic }) {
+            add("post norm placement outside one-stream classic layers")
+        }
         if activation == .gelu { add("activation gelu") }
         // Ungated dense MLPs run on the general single-stream path (Nemotron-H).
         if !gatedFFN && (isDeepseekShaped || residual != .single || layers.contains { $0.ffn?.isMoE == true }) {
             add("ungated FFN with MLA, hyper-connections or experts")
         }
-        if mlpBias { add("FFN biases") }
+        // Dense MLP biases on the general single-stream path (StarCoder2, Llama's mlp_bias).
+        if mlpBias && (isDeepseekShaped || residual != .single || layers.contains { $0.ffn?.isMoE == true }) {
+            add("FFN biases with MLA, hyper-connections or experts")
+        }
         if finalLogitSoftcap != nil { add("final logit softcapping") }
         let hasMoE = layers.contains { if case .moe = $0.ffn { true } else { false } }
         if activation != .silu && (hasMoE || mtp != nil) { add("activation \(activation.rawValue) in experts") }
@@ -66,17 +78,18 @@ extension ModelArchitecture {
             if gptOssMoE { add("expert biases, clamped experts or router logit bias with MLA") }
             if residualScale != nil || logitScale != nil { add("residual or logit multipliers with MLA") }
             if names.gateUp != nil { add("fused gate / up projections with MLA") }
+            if names.fusedQKV != nil { add("fused q / k / v projections with MLA") }
         } else {
             // The general path, as checked so far (Qwen4, Llama / Qwen2 / Qwen3 /
             // Mistral, Gemma 3).
             if residual == .single {
-                if norm.placement == .sandwich && (names.attnOutNorm == nil || names.ffnOutNorm == nil) {
-                    add("sandwich norms without their names")
+                if norm.placement != .pre && (names.attnOutNorm == nil || names.ffnOutNorm == nil) {
+                    add("\(norm.placement.rawValue) norms without their names")
                 }
                 if mtp != nil { add("an MTP head without hyper-connections") }
                 if ngram != nil { add("n-gram embedding without hyper-connections") }
             }
-            if rope.interleaved { add("interleaved rope outside MLA models") }
+            if rope.interleaved && residual != .single { add("interleaved rope with hyper-connections") }
             if case .yarn = rope.kind, residual != .single { add("YaRN rope with hyper-connections") }
             if residual != .single {
                 if gptOssMoE { add("expert biases, clamped experts or router logit bias with hyper-connections") }
@@ -84,6 +97,7 @@ extension ModelArchitecture {
                 if embeddingScale != nil { add("scaled token embeddings with hyper-connections") }
                 if activation != .silu { add("activation \(activation.rawValue) with hyper-connections") }
                 if residualScale != nil || logitScale != nil { add("residual or logit multipliers with hyper-connections") }
+                if names.fusedQKV != nil { add("fused q / k / v projections with hyper-connections") }
             }
         }
         for m in mixers {
@@ -95,13 +109,16 @@ extension ModelArchitecture {
         for m in mixers {
             guard case .attention(let a) = m else { continue }
             if a.outputGate && !a.qkNorm { add("attention output gate without q/k norms") }
+            if a.qkNormWhole && (a.outputGate || a.indexer != nil || residual != .single) {
+                add("whole-projection q/k norms with an output gate, indexer or hyper-connections")
+            }
             if a.slidingWindow != nil && a.indexer != nil { add("sliding-window attention with an indexer") }
             if a.logitSoftcap != nil { add("attention logit softcapping") }
             if a.sinks && (hasMLA || residual != .single) { add("attention sinks with MLA or hyper-connections") }
             if a.rope == nil && (hasMLA || residual != .single) { add("attention layers without rope with hyper-connections") }
             else if a.rope != rope && (hasMLA || residual != .single) { add("per-layer rope settings") }
             if let r = a.rope {
-                if r.interleaved && !hasMLA { add("interleaved rope outside MLA models") }
+                if r.interleaved && !hasMLA && residual != .single { add("interleaved rope with hyper-connections") }
                 if case .yarn = r.kind, !hasMLA, residual != .single { add("YaRN rope with hyper-connections") }
             }
         }

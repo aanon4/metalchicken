@@ -40,6 +40,9 @@ public final class Model: @unchecked Sendable {
         public let ffnNorm: GPUTensor!
         /// Sandwich placement (Gemma): the norms of the two blocks' outputs.
         public var attnOutNorm: GPUTensor? = nil
+        /// LayerNorm models with norm biases: those of attnNorm / ffnNorm.
+        public var attnNormBias: GPUTensor? = nil
+        public var ffnNormBias: GPUTensor? = nil
         public var ffnOutNorm: GPUTensor? = nil
         /// Hyper-connection models.
         public let hyper: HyperPair?
@@ -79,6 +82,8 @@ public final class Model: @unchecked Sendable {
     public let layers: [Layer]
     /// Single-stream models: the norm before the head.
     public let finalNorm: GPUTensor!
+    /// LayerNorm models with norm biases: the final norm's.
+    public private(set) var finalNormBias: GPUTensor? = nil
     /// Hyper-connection models: the stream mix before the head.
     public let finalMixer: HyperWeights?
     /// Multi-token prediction head (hyper-connection models that have one).
@@ -140,7 +145,8 @@ public final class Model: @unchecked Sendable {
                     case .mla: throw ConfigError.unsupported("MLA layers on the general path")
                     case .attention(let a):
                         mixer = .attention(try AttentionWeights(weights: w, prefix: "\(p).\(names.attention)", spec: a,
-                                                                hidden: h, quantization: arch.quantization))
+                                                                hidden: h, quantization: arch.quantization,
+                                                                fusedQKV: names.fusedQKV))
                     case .gatedDeltaNet(let d):
                         mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).\(names.linearAttention)",
                                                                    spec: d, hidden: h))
@@ -154,7 +160,8 @@ public final class Model: @unchecked Sendable {
                 switch l.ffn {
                 case .dense(let inter):
                     ffn = .dense(try SwiGLUWeights(weights: w, prefix: "\(p).\(names.mlp)", hidden: h, intermediate: inter,
-                                               quantization: arch.quantization, names: names, gated: arch.gatedFFN))
+                                               quantization: arch.quantization, names: names, gated: arch.gatedFFN,
+                                               bias: arch.mlpBias))
                 case .moe(let spec):
                     ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
                                               quantization: arch.quantization, prefix: "\(p).\(names.moeBlock)", names: names))
@@ -164,11 +171,18 @@ public final class Model: @unchecked Sendable {
                 guard let (streams, rank) = hyperShape else {
                     // A layer's first block reads `inputNorm` (an FFN-only layer's FFN too).
                     let ffnNormName = mixers.isEmpty ? names.inputNorm : names.ffnNorm
+                    // Post placement (OLMo 2): only the blocks' output norms.
+                    let pre = arch.norm.placement != .post
                     var layer = Layer(index: l.index, mixers: mixers, ffn: ffn,
-                                      attnNorm: mixers.isEmpty ? nil : try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
-                                      ffnNorm: ffn == nil ? nil : try w.tensor("\(p).\(ffnNormName).weight", shape: [h]),
+                                      attnNorm: mixers.isEmpty || !pre ? nil
+                                          : try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
+                                      ffnNorm: ffn == nil || !pre ? nil : try w.tensor("\(p).\(ffnNormName).weight", shape: [h]),
                                       hyper: nil)
-                    if arch.norm.placement == .sandwich, let a = names.attnOutNorm, let f = names.ffnOutNorm {
+                    if arch.norm.kind == .layer && arch.norm.bias {
+                        if layer.attnNorm != nil { layer.attnNormBias = try w.tensor("\(p).\(names.inputNorm).bias", shape: [h]) }
+                        if layer.ffnNorm != nil { layer.ffnNormBias = try w.tensor("\(p).\(ffnNormName).bias", shape: [h]) }
+                    }
+                    if arch.norm.placement != .pre, let a = names.attnOutNorm, let f = names.ffnOutNorm {
                         layer.attnOutNorm = try w.tensor("\(p).\(a).weight", shape: [h])
                         layer.ffnOutNorm = try w.tensor("\(p).\(f).weight", shape: [h])
                     }
@@ -197,6 +211,9 @@ public final class Model: @unchecked Sendable {
             } else {
                 finalMixer = nil
                 finalNorm = try w.tensor("\(root)\(names.finalNorm).weight", shape: [h])
+                if arch.norm.kind == .layer && arch.norm.bias {
+                    finalNormBias = try w.tensor("\(root)\(names.finalNorm).bias", shape: [h])
+                }
                 mtp = nil
                 ngram = nil
             }

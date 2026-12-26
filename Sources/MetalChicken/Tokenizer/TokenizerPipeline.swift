@@ -130,15 +130,28 @@ enum TokenizerPipeline {
         /// Punctuation characters apart from the rest; `contiguous`: a run
         /// of them is one piece (behavior Contiguous), else one each (Isolated).
         case punctuation(contiguous: Bool)
+        /// Numeric characters (Rust's char::is_numeric: Nd, Nl, No) apart
+        /// from the rest, one each (individual_digits) or in runs (Digits).
+        case digits(contiguous: Bool)
 
         func pieces(_ text: String, _ body: (String) throws -> Void) rethrows {
             switch self {
             case .regex(let r, let gaps):
                 try regexPieces(r, text, gaps: gaps, body)
             case .punctuation(let contiguous):
+                try Self.classPieces(text, contiguous: contiguous, Self.isPunctuation, body)
+            case .digits(let contiguous):
+                try Self.classPieces(text, contiguous: contiguous, Self.isNumeric, body)
+            }
+        }
+
+        /// Characters of a class apart from the rest: runs of the class as
+        /// one piece (`contiguous`) or one each; other text in runs.
+        static func classPieces(_ text: String, contiguous: Bool, _ inClass: (Unicode.Scalar) -> Bool,
+                                _ body: (String) throws -> Void) rethrows {
                 var piece = String.UnicodeScalarView(), inPunct = false
                 for s in text.unicodeScalars {
-                    let p = Self.isPunctuation(s)
+                    let p = inClass(s)
                     if !piece.isEmpty && (p != inPunct || (p && !contiguous)) {
                         try body(String(piece)); piece = .init()
                     }
@@ -146,6 +159,12 @@ enum TokenizerPipeline {
                     inPunct = p
                 }
                 if !piece.isEmpty { try body(String(piece)) }
+        }
+
+        static func isNumeric(_ s: Unicode.Scalar) -> Bool {
+            switch s.properties.generalCategory {
+            case .decimalNumber, .letterNumber, .otherNumber: return true
+            default: return false
             }
         }
 

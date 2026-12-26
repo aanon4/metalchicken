@@ -141,4 +141,21 @@ struct SentencePieceTokenizerTests {
         #expect(try tok.encode("<s>Hello</s> there<s>  x") == [1, 15043, 2, 29871, 727, 1, 259, 921])
         #expect(tok.decode([1, 15043, 2, 29871, 727, 1, 259, 921]) == "<s> Hello</s>  there<s>   x")
     }
+
+    /// A LlamaTokenizer class is rebuilt for model type llama but read as
+    /// written for one AutoTokenizer overrides (phi3), as transformers
+    /// does: the same TinyLlama files with each config.json.
+    @Test(arguments: [("llama", [8236, 2913]), ("phi3", [29871, 8236, 2913])])
+    func llamaClassFollowsModelType(_ modelType: String, _ expected: [Int]) throws {
+        let src = SentencePieceFixtures.dir("tinyllama-1.1b-chat")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("llama-class-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for f in ["tokenizer.json", "tokenizer_config.json"] {
+            try FileManager.default.copyItem(at: src.appendingPathComponent(f), to: dir.appendingPathComponent(f))
+        }
+        try Data(#"{"model_type": "\#(modelType)"}"#.utf8).write(to: dir.appendingPathComponent("config.json"))
+        let tok = try BPETokenizer(contentsOf: dir.appendingPathComponent("tokenizer.json"))
+        #expect(try tok.encode(" leading space") == expected)
+    }
 }

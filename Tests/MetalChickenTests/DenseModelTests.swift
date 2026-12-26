@@ -49,6 +49,7 @@ import Testing
         let logits = try model.makeSession(maxContext: 64).forward(ref.prompt_ids)
         let c = Comparison(logits, ref.last_logits, atol: atol, rtol: 0)
         #expect(c.passed, "\(name) last-token logits: \(c)")
+        print("ZZERR \(name) short: \(c)")
         #expect(argmax(logits) == argmax(ref.last_logits))
         let out = try model.makeSession(maxContext: 64)
             .generateGreedy(prompt: ref.prompt_ids, maxNewTokens: ref.generated.count, stopAtEOS: false)
@@ -362,5 +363,59 @@ import Testing
         for c in ref.tokenizer_cases {
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
+    }
+}
+
+/// Hub-cache checkpoints of the smaller families, each against its
+/// `dense_reference.py MODEL_DIR Models/<dir>/reference --long` output
+/// (opt-in, METALCHICKEN_SLOW_TESTS=1; a missing model or reference skips
+/// its case; serialized: the models together exceed memory): last-token
+/// logits (short and long prompts), 16 greedy tokens,
+/// tokenizer cases.
+@Suite(.serialized) struct HubFamilyTests {
+    struct Case: CustomStringConvertible, Sendable {
+        let id: String          // org/name@revision
+        let referenceDir: String
+        var description: String { id.components(separatedBy: "@")[0] }
+    }
+
+    static let cases: [Case] = [
+        // Apache-2.0; 16 layers, post norms, whole-projection q/k norms.
+        Case(id: "allenai/OLMo-2-0425-1B-Instruct@48d788eca847d4d7548f375ad03d3c9312f6139e", referenceDir: "olmo2-1b"),
+        // MIT; fused qkv_proj / gate_up_proj, sliding window 2047 (the long
+        // prompt is inside it: synthetic-phi3 covers the window).
+        Case(id: "microsoft/Phi-3-mini-4k-instruct@f39ac1d28e925b323eae81227eaba4464caced4e", referenceDir: "phi3-mini-4k"),
+        // BigCode OpenRAIL-M; F32 weights, LayerNorms with biases, ungated
+        // GELU MLP with biases, Digits + ByteLevel pre-tokenizer.
+        Case(id: "bigcode/starcoder2-3b@733247c55e3f73af49ce8e9c7949bf14af205928", referenceDir: "starcoder2-3b"),
+        // MIT; 40 layers, sandwich norms, interleaved rope on half of each
+        // head, q / k / v biases, fused gate / up (reference layer-wise).
+        Case(id: "zai-org/GLM-4-9B-0414@645b8482494e31b6b752272bf7f7f273ef0f3caf", referenceDir: "glm-4-9b-0414"),
+    ]
+
+    static func directory(_ c: Case) -> URL? {
+        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(c.id)?.directory
+    }
+    static func referenceURL(_ c: Case) -> URL {
+        TestPaths.models.appendingPathComponent("\(c.referenceDir)/reference/reference.json")
+    }
+    static var enabled: Bool { ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" }
+
+    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1"), arguments: cases)
+    func matchesReference(_ c: Case) throws {
+        guard let dir = Self.directory(c), FileManager.default.fileExists(atPath: Self.referenceURL(c).path) else { return }
+        try DenseModelTests.check(directory: dir, reference: Self.referenceURL(c), atol: 5e-4, name: c.description)
+        let ref = try DenseModelTests.reference(Self.referenceURL(c))
+        let tok = try loadTokenizer(directory: dir)
+        for t in ref.tokenizer_cases {
+            #expect(try tok.encode(t.text) == t.ids, "\(c): \(t.text)")
+        }
+        let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let logits = try model.makeSession(maxContext: 1024).forward(ids)
+        let cmp = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        print("ZZERR \(c) long: \(cmp)")
+        #expect(cmp.passed, "\(c) long-prompt logits: \(cmp)")
+        #expect(argmax(logits) == argmax(expected))
     }
 }
