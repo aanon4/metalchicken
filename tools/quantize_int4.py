@@ -13,6 +13,12 @@ Usage: quantize_int4.py SRC_DIR DST_DIR             whole checkpoint
        quantize_int4.py --selftest
 Whole conversions and --finish take --source ORG/NAME@REVISION (the hub
 repo converted): written to metalchicken.json for MetalChicken's catalog.
+Every form takes --linears (also quantise the Linears the engine reads as
+plain linears: attention q/k/v/o outside MLA models, dense MLP and shared
+expert gate/up/down, MTP head likewise) and --head (also lm_head; a tied
+head is written as its own int4 lm_head and the config untied, the BF16
+embedding kept for lookups). Routers, gates, DeltaNet, indexer, hyper-
+connection and MLA projections stay float.
 
 Routed experts come per expert (`<p>.experts.E.{gate,up,down}_proj.weight`,
 DeepSeek) or fused (`<p>.experts.gate_up_proj` [E, 2I, H], gate rows first,
@@ -26,8 +32,9 @@ per expert. Per quantised Linear `<p>.weight` [out, in] the output holds
 and dequantises as w = q * scale (= (nibble - 8) * scale). This mirrors
 compressed_tensors' pack_to_int32 and symmetric min-max scale (checked
 against compressed-tensors 0.21.0 source and K2.6's shard headers).
-Which tensors are quantised follows K2.6's `ignore` list: only routed
-experts (attention, shared experts, dense MLPs, router, head stay float).
+By default which tensors are quantised follows K2.6's `ignore` list: only
+routed experts (attention, shared experts, dense MLPs, router, head stay
+float); --linears / --head widen it (above).
 
 N-gram table shards `...ngram_embedding.shard_K.weight` [rows, d] become
   ...shard_K.weight        I8  [rows, d]   q = round(w / scale), |q| <= 127
@@ -56,7 +63,13 @@ TABLE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")
 VISION = re.compile(r"(^|\.)visual\.")
 MTP = re.compile(r"^mtp\.")
 EMBED = re.compile(r"(^|\.)embed_tokens\.weight$")
-COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer_config.json", "chat_template.jinja"]
+ATTENTION = re.compile(r"(^|\.)self_attn\.(q|k|v|o)_proj\.weight$")
+MLP = re.compile(r"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$")
+HEAD = re.compile(r"^lm_head\.weight$")
+MLA_TYPES = {"deepseek_v3", "kimi_k2", "kimi_k25"}
+# --linears / --head, and what the source config says (set_options).
+OPTIONS = {"linears": False, "head": False, "attention": True, "tied": False}
+COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]
 # Chat templates we keep for models whose chat format is code, not a template
 # (Qwen4: encoding_qwen4.py, translated in tools/chat_templates/qwen4.jinja).
 # Written as chat_template.jinja when the source has no template of its own.
@@ -99,6 +112,16 @@ QUANT_CONFIG = {
     "quant_method": "compressed-tensors",
     "quantization_status": "compressed",
 }
+
+
+def set_options(config_dir: Path, linears: bool, head: bool):
+    """Records the flags and the source config's facts they depend on."""
+    cfg_path = config_dir / "config.json"
+    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+    text = cfg.get("text_config", cfg)
+    OPTIONS.update(linears=linears, head=head,
+                   attention=text.get("model_type", cfg.get("model_type")) not in MLA_TYPES,
+                   tied=bool(text.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False))))
 
 
 def quantize(w: torch.Tensor):
@@ -217,6 +240,21 @@ def transform(name: str, t: torch.Tensor, stats):
             else:
                 out += int4_outputs(f"{prefix}{e}.down_proj.", t[e], stats)
         return out, []
+    if OPTIONS["linears"] and ((OPTIONS["attention"] and ATTENTION.search(name)) or MLP.search(name)):
+        assert t.ndim == 2, name
+        return int4_outputs(name[: -len("weight")], t, stats), []
+    if OPTIONS["head"] and HEAD.search(name):
+        if OPTIONS["tied"]:
+            # Some tied checkpoints also store lm_head; tied means the
+            # embedding is the head (transformers ignores this copy), and
+            # the int4 head is made from the embedding below.
+            stats["dropped"] += 1
+            return [], []
+        return int4_outputs("lm_head.", t, stats), []
+    if OPTIONS["head"] and OPTIONS["tied"] and EMBED.search(name) and not name.startswith("mtp."):
+        # A tied head becomes its own int4 lm_head; the embedding stays.
+        stats["copied"] += 1
+        return [(name, t.contiguous())] + int4_outputs("lm_head.", t, stats), []
     if TABLE.search(name):
         assert t.ndim == 2, name
         q, scale = quantize_rows_int8(t)
@@ -264,6 +302,21 @@ def finish(src: Path, dst: Path):
                 has_table |= bool(TABLE.search(k))
         total += f.stat().st_size
     quant = json.loads(json.dumps(QUANT_CONFIG))
+    if OPTIONS["linears"] or OPTIONS["head"]:
+        # The Linears left float.
+        ignore = ["re:.*mlp\\.gate$", "re:.*shared_expert_gate.*", "re:.*linear_attn.*", "re:.*indexer.*",
+                  "re:.*hyper_connection.*", "re:.*ple.*"]
+        if not OPTIONS["linears"]:
+            ignore += QUANT_CONFIG["ignore"][:3]
+        elif not OPTIONS["attention"]:
+            ignore.append("re:.*self_attn.*")
+        if not OPTIONS["head"]:
+            ignore.append("re:.*lm_head.*")
+        quant["ignore"] = ignore
+    if OPTIONS["head"] and OPTIONS["tied"]:
+        if "text_config" in config:
+            config["text_config"]["tie_word_embeddings"] = False
+        config["tie_word_embeddings"] = False
     if has_table:
         quant["config_groups"]["group_1"] = INT8_ROWS_GROUP
     config["quantization_config"] = quant
@@ -276,7 +329,8 @@ def finish(src: Path, dst: Path):
     install_chat_template(src, dst, config)
     if SOURCE:
         repo, _, rev = SOURCE.partition("@")
-        info = {"source": repo, "revision": rev or None, "format": "int4"}
+        scope = "+".join(["experts"] + (["linears"] if OPTIONS["linears"] else []) + (["head"] if OPTIONS["head"] else []))
+        info = {"source": repo, "revision": rev or None, "format": "int4", "int4": scope}
         (dst / "metalchicken.json").write_text(json.dumps(info, indent=2) + "\n")
     return total
 
@@ -312,7 +366,7 @@ def main(src: Path, dst: Path):
         src_bytes += (src / f).stat().st_size
         print(f"[{i + 1}/{len(files)}] {f}  ({time.time() - t0:.0f}s)", flush=True)
     total = finish(src, dst)
-    print(f"quantised {stats['quantized']} expert matrices, {stats['table_rows']} table rows; "
+    print(f"quantised {stats['quantized']} matrices, {stats['table_rows']} table rows; "
           f"copied {stats['copied']} tensors, dropped {stats['dropped']}; "
           f"{src_bytes / 1e9:.2f} GB -> {total / 1e9:.2f} GB; "
           f"spot-check max relative error {stats['max_rel_err']:.4f}")
@@ -326,13 +380,19 @@ if __name__ == "__main__":
             sys.exit("--source takes ORG/NAME[@REVISION]")
         SOURCE = a[i + 1]
         del a[i:i + 2]
+    linears, head = "--linears" in a, "--head" in a
+    a = [x for x in a if x not in ("--linears", "--head")]
+    if len(a) == 3 and a[0] == "--shard":
+        set_options(Path(a[1]).parent, linears, head)
+    elif len(a) == 3 and a[0] == "--finish" or len(a) == 2:
+        set_options(Path(a[-2]), linears, head)
     if a == ["--selftest"]:
         selftest()
         selftest_int8()
         print("int8 selftest ok")
     elif len(a) == 3 and a[0] == "--shard":
         st = convert_shard(Path(a[1]), Path(a[2]))
-        print(f"{Path(a[1]).name}: {st['quantized']} expert matrices, {st['table_rows']} table rows, "
+        print(f"{Path(a[1]).name}: {st['quantized']} matrices, {st['table_rows']} table rows, "
               f"{st['copied']} copied, {st['dropped']} dropped")
     elif len(a) == 3 and a[0] == "--finish":
         print(f"index written ({finish(Path(a[1]), Path(a[2])) / 1e9:.2f} GB)")

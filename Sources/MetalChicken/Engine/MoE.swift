@@ -13,10 +13,12 @@ public struct SwiGLUWeights: Sendable {
         self.gate = gate; self.up = up; self.down = down
     }
 
-    public init(weights: ModelWeights, prefix: String, hidden: Int, intermediate: Int) throws {
-        gate = try weights.tensor("\(prefix).gate_proj.weight", shape: [intermediate, hidden])
-        up = try weights.tensor("\(prefix).up_proj.weight", shape: [intermediate, hidden])
-        down = try weights.tensor("\(prefix).down_proj.weight", shape: [hidden, intermediate])
+    /// Projections may be int4 under an int4 `quantization` (`ModelWeights.linear`).
+    public init(weights: ModelWeights, prefix: String, hidden: Int, intermediate: Int,
+                quantization: WeightQuantization? = nil) throws {
+        gate = try weights.linear("\(prefix).gate_proj", out: intermediate, in: hidden, quantization: quantization)
+        up = try weights.linear("\(prefix).up_proj", out: intermediate, in: hidden, quantization: quantization)
+        down = try weights.linear("\(prefix).down_proj", out: hidden, in: intermediate, quantization: quantization)
     }
 }
 
@@ -52,7 +54,7 @@ extension Ops {
         let gate = w.gate.rows(r), up = w.up.rows(r)
         if fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
             && !usesWideLinear(gate)
-            && gate.dtype == up.dtype && gate.rowStride == up.rowStride {
+            && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize {
             try linearSwiGLU(enc, x: x, gate: gate, up: up, out: BufferSlice(s.act), rows: rows)
         } else {
             try linear(enc, x: x, weight: gate, out: BufferSlice(s.gate), rows: rows)
@@ -220,7 +222,7 @@ public final class MoEWeights: @unchecked Sendable {
             : "\(p).shared_experts"
         shared = spec.numSharedExperts > 0
             ? try SwiGLUWeights(weights: weights, prefix: sharedPrefix, hidden: hidden,
-                                intermediate: spec.sharedIntermediateSize) : nil
+                                intermediate: spec.sharedIntermediateSize, quantization: quantization) : nil
         sharedGate = spec.sharedExpertGate
             ? try weights.tensor("\(p).shared_expert_gate.weight", shape: [1, hidden]) : nil
 

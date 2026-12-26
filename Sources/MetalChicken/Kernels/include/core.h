@@ -14,4 +14,5 @@ struct LinearParams {
     uint inStride;   // elements between rows of x
     uint outStride;  // elements between rows of y
     uint wStride;    // elements between rows of w (> inDim for a column view)
+    uint groupShift; // int4 weights: log2 of the scale group (float: unused)
 };

@@ -37,6 +37,11 @@ Models:
                      q/k/v/o (attention_bias, off in the published models),
                      untied (tied random models tend to repeat one token,
                      which starves the chat tests).
+  synthetic-llama-int4, synthetic-qwen2-int4
+                     those converted with quantize_int4.py --linears --head
+                     (every Linear and the head int4; Qwen2's tied head
+                     becomes its own int4 lm_head); reference as
+                     synthetic-int4 (exactly dequantised weights).
   tokenizers         Kimi K2.6 and Moonlight tiktoken tokenizers (cases only;
                      the rank file is not committed). Reference IDs come from
                      tiktoken.Encoding built exactly as Moonshot's
@@ -618,14 +623,22 @@ def dequantize_int4(packed, scale, shape, group):
 
 
 def synthetic_int4_model():
+    int4_fixture("synthetic-mla", "synthetic-int4", [], "routed experts")
+
+
+def int4_fixture(src_name, dst_name, flags, what):
+    """`src_name` converted by quantize_int4.py with `flags`; the reference
+    is transformers on the converted weights dequantised exactly to float32
+    (by dequantize_int4, independent of the converter)."""
     import subprocess
     from safetensors import safe_open
-    src = FIXTURES / "models" / "synthetic-mla"
-    dst = FIXTURES / "models" / "synthetic-int4"
+    src = FIXTURES / "models" / src_name
+    dst = FIXTURES / "models" / dst_name
     if dst.exists():
         for f in dst.iterdir():
             f.unlink()
-    subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), str(src), str(dst)], check=True)
+    subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), *flags, str(src), str(dst)],
+                   check=True)
     cfg = json.loads((dst / "config.json").read_text())
     group = cfg["quantization_config"]["config_groups"]["group_0"]["weights"]["group_size"]
 
@@ -651,12 +664,12 @@ def synthetic_int4_model():
                   metadata={"format": "pt"})
         model = AutoModelForCausalLM.from_pretrained(tmp, dtype=torch.float32)
     model.eval()
-    ref = json.loads((FIXTURES / "reference" / "synthetic-mla" / "manifest.json").read_text())
+    ref = json.loads((FIXTURES / "reference" / src_name / "manifest.json").read_text())
     ids = torch.tensor([ref["input_ids"]])
-    write_reference("synthetic-int4", model, ids,
+    write_reference(dst_name, model, ids,
                     {"prompt": None, "prompt_prefixed_with_bos": False,
-                     "weights": "routed experts int4 (group %d), dequantised exactly to float32" % group})
-    write_greedy("synthetic-int4", model, ids[0, :6].tolist(), 32)
+                     "weights": "%s int4 (group %d), dequantised exactly to float32" % (what, group)})
+    write_greedy(dst_name, model, ids[0, :6].tolist(), 32)
 
 
 def check_fused_experts(src, converted):
@@ -916,7 +929,8 @@ def qwen4_tokenizer(name="qwen4-35b-a3b"):
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
     parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
-                             "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "tokenizers"]
+                             "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-llama-int4",
+                             "synthetic-qwen2-int4", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -930,6 +944,9 @@ if __name__ == "__main__":
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3"]:
         if name in parts:
             dense_family_model(name)
+    for name in ["synthetic-llama", "synthetic-qwen2"]:
+        if name + "-int4" in parts:
+            int4_fixture(name, name + "-int4", ["--linears", "--head"], "every Linear and the head")
     if "tokenizers" in parts:
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")

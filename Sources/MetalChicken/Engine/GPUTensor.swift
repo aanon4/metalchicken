@@ -17,40 +17,74 @@ public struct BufferSlice: @unchecked Sendable {
 /// A weight tensor resident on the GPU, usually aliasing the memory-mapped file.
 /// A 2-D tensor may be a view of a larger one: `rowStride` (elements between
 /// rows) can exceed `shape[1]` when the view selects a column range.
+///
+/// An int4 tensor (`int4 != nil`, a Linear stored pack-quantized as
+/// `WeightQuantization.int4Grouped`) has the logical shape [out, in]; its
+/// slice holds the packed I32 words (8 values each, `dtype` .i32) and
+/// `int4.scales` one BF16 scale per `groupSize` inputs. Element e (row-major
+/// with `rowStride`) is word e / 8 and scale e / groupSize.
 public struct GPUTensor: @unchecked Sendable {
+    public struct Int4Scales: @unchecked Sendable {
+        public let scales: BufferSlice
+        public let groupSize: Int
+        public var groupShift: Int { groupSize.trailingZeroBitCount }
+    }
     public let name: String
     public let dtype: DType
     public let shape: [Int]
     public let slice: BufferSlice
     public let rowStride: Int
+    public let int4: Int4Scales?
 
-    public init(name: String, dtype: DType, shape: [Int], slice: BufferSlice, rowStride: Int? = nil) {
+    public init(name: String, dtype: DType, shape: [Int], slice: BufferSlice, rowStride: Int? = nil,
+                int4: Int4Scales? = nil) {
         self.name = name
         self.dtype = dtype
         self.shape = shape
         self.slice = slice
         self.rowStride = rowStride ?? (shape.last ?? 1)
+        self.int4 = int4
     }
 
     public var elementCount: Int { shape.reduce(1, *) }
-    public var byteCount: Int { elementCount * dtype.byteSize }
+    /// Bytes of the weights (int4: packed values plus scales).
+    public var byteCount: Int {
+        guard let q = int4 else { return elementCount * dtype.byteSize }
+        return elementCount / 2 + elementCount / q.groupSize * 2
+    }
     public var buffer: MTLBuffer { slice.buffer }
     public var offset: Int { slice.offset }
     /// true when rows are contiguous (not a column view).
     public var isContiguous: Bool { rowStride == (shape.last ?? 1) }
 
+    /// Byte offset of element `e` (row-major with rowStride) in the values
+    /// and in the scales (int4; e on a group boundary).
+    private func offsets(_ e: Int) -> (values: Int, scales: Int) {
+        guard let q = int4 else { return (e * dtype.byteSize, 0) }
+        precondition(e % q.groupSize == 0, "int4 view not on a group boundary")
+        return (e / 2, e / q.groupSize * 2)
+    }
+
+    private func view(_ name: String, shape: [Int], at e: Int) -> GPUTensor {
+        let o = offsets(e)
+        return GPUTensor(name: name, dtype: dtype, shape: shape, slice: slice.advanced(byBytes: o.values),
+                         rowStride: rowStride,
+                         int4: int4.map { Int4Scales(scales: $0.scales.advanced(byBytes: o.scales), groupSize: $0.groupSize) })
+    }
+
     /// View of rows `r` of a 2-D tensor (no copy).
     public func rows(_ r: Range<Int>) -> GPUTensor {
         precondition(shape.count == 2 && r.lowerBound >= 0 && r.upperBound <= shape[0], "row range out of bounds")
-        return GPUTensor(name: "\(name)[\(r.lowerBound)..<\(r.upperBound), :]", dtype: dtype, shape: [r.count, shape[1]],
-                         slice: slice.advanced(byBytes: r.lowerBound * rowStride * dtype.byteSize), rowStride: rowStride)
+        return view("\(name)[\(r.lowerBound)..<\(r.upperBound), :]", shape: [r.count, shape[1]], at: r.lowerBound * rowStride)
     }
 
-    /// View of columns `c` of a 2-D tensor (no copy; rows become strided).
+    /// View of columns `c` of a 2-D tensor (no copy; rows become strided;
+    /// int4: whole groups only). All columns: the tensor itself.
     public func columns(_ c: Range<Int>) -> GPUTensor {
         precondition(shape.count == 2 && c.lowerBound >= 0 && c.upperBound <= shape[1], "column range out of bounds")
-        return GPUTensor(name: "\(name)[:, \(c.lowerBound)..<\(c.upperBound)]", dtype: dtype, shape: [shape[0], c.count],
-                         slice: slice.advanced(byBytes: c.lowerBound * dtype.byteSize), rowStride: rowStride)
+        if c == 0..<shape[1] { return self }
+        if let q = int4 { precondition(c.count % q.groupSize == 0, "int4 column view not of whole groups") }
+        return view("\(name)[:, \(c.lowerBound)..<\(c.upperBound)]", shape: [shape[0], c.count], at: c.lowerBound)
     }
 }
 
@@ -144,6 +178,19 @@ public final class ModelWeights: @unchecked Sendable {
     }
 
     /// Looks up a tensor, optionally checking its shape.
+    /// A Linear's weight [out, in]: `<prefix>.weight` (float), or its int4
+    /// form (`<prefix>.weight_packed` / `weight_scale`, checked against
+    /// `weight_shape` when present) under an int4 quantization_config.
+    public func linear(_ prefix: String, out: Int, in inn: Int, quantization: WeightQuantization?) throws -> GPUTensor {
+        let m = try ExpertMatrix.load(self, prefix: prefix, out: out, in: inn, quantization: quantization)
+        guard let scales = m.scales, case .int4(let group) = m.format else { return m.values }
+        guard group > 0, group & (group - 1) == 0 else {
+            throw ConfigError.unsupported("int4 '\(prefix)': group size \(group) is not a power of two")
+        }
+        return GPUTensor(name: prefix + ".weight", dtype: .i32, shape: [out, inn], slice: m.values.slice,
+                         int4: .init(scales: scales.slice, groupSize: group))
+    }
+
     public func tensor(_ name: String, shape: [Int]? = nil,
                        alignment: Int = ModelWeights.defaultAlignment) throws -> GPUTensor {
         let file = try store.file(for: name)

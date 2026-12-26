@@ -7,21 +7,25 @@ kernel void linear(device const float *x                   [[buffer(0)]],
                    device const typename L::storage *w     [[buffer(1)]],
                    device float *y                         [[buffer(2)]],
                    constant LinearParams &p                [[buffer(3)]],
+                   device const ushort *s                  [[buffer(4)]],
                    uint2 gid [[thread_position_in_grid]])
 {
     uint o = gid.x, r = gid.y;
     if (o >= p.outDim || r >= p.rows) return;
     device const float *xr = x + r * p.inStride;
-    uint base = o * p.wStride;
+    uint base = o * p.wStride, group = 1u << p.groupShift;
     float acc = 0.0f;
-    for (uint i = 0; i < p.inDim; ++i) acc = fma(xr[i], L::load(w, base + i), acc);
+    for (uint i = 0; i < p.inDim; ++i) acc = fma(xr[i], L::load(w, s, base + i, group), acc);
     y[r * p.outStride + o] = acc;
 }
 
-template [[host_name("linear_f32")]] kernel void linear<LoadF32>(
-    device const float *, device const float *, device float *, constant LinearParams &, uint2);
-template [[host_name("linear_bf16")]] kernel void linear<LoadBF16>(
-    device const float *, device const ushort *, device float *, constant LinearParams &, uint2);
+
+#define INSTANTIATE_LINEAR(SUFFIX, L, T)                                                                  \
+template [[host_name("linear_" SUFFIX)]] kernel void linear<L>(                                              \
+    device const float *, device const T *, device float *, constant LinearParams &, device const ushort *, uint2);
+INSTANTIATE_LINEAR("f32", LoadF32, float)
+INSTANTIATE_LINEAR("bf16", LoadBF16, ushort)
+INSTANTIATE_LINEAR("int4", LoadInt4, uint)
 
 // ---- fast linear (decode-oriented) -------------------------------------------
 //
@@ -35,7 +39,9 @@ template [[host_name("linear_bf16")]] kernel void linear<LoadBF16>(
 // Summation order differs from `linear` (the reference), so results are
 // close, not equal.
 // Host requirements: inDim % 8 == 0; for BF16, weight rows 4-byte aligned
-// (even wStride, buffer offset % 4 == 0).
+// (even wStride, buffer offset % 4 == 0); for int4, inDim and wStride
+// multiples of the group (a power of two; scales at buffer 4, its log2 in
+// p.groupShift). Float kernels get a bound but unread scales buffer.
 
 // Threadgroups: (ceil(outDim / (kLinOutsPerGroup * kLinFastOuts)), ceil(rows / R)) x (32 * kLinOutsPerGroup).
 template <typename L, uint R>
@@ -43,6 +49,7 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
                         device const typename L::storage *w     [[buffer(1)]],
                         device float *y                         [[buffer(2)]],
                         constant LinearParams &p                [[buffer(3)]],
+                        device const ushort *s                  [[buffer(4)]],
                         uint2 tg   [[threadgroup_position_in_grid]],
                         uint sg    [[simdgroup_index_in_threadgroup]],
                         uint lane  [[thread_index_in_simdgroup]])
@@ -53,7 +60,7 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
     uint r0 = tg.y * R;
     uint nr = min(R, p.rows - r0);
     float acc[kLinFastOuts][R];
-    lin_partials_outs<L, kLinFastOuts, R>(x, w, o0, outs, p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, acc);
+    lin_partials_outs<L, kLinFastOuts, R>(x, w, s, p.groupShift, o0, outs, p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, acc);
     for (uint c = 0; c < kLinFastOuts; ++c) {
         for (uint r = 0; r < R; ++r) {
             float s = simd_sum(acc[c][r]);
@@ -72,6 +79,8 @@ kernel void linear_swiglu_fast(device const float *x                   [[buffer(
                                device const typename L::storage *wu    [[buffer(2)]],
                                device float *y                         [[buffer(3)]],
                                constant LinearParams &p                [[buffer(4)]],
+                               device const ushort *sg_                [[buffer(5)]],
+                               device const ushort *su                 [[buffer(6)]],
                                uint2 tg   [[threadgroup_position_in_grid]],
                                uint sg    [[simdgroup_index_in_threadgroup]],
                                uint lane  [[thread_index_in_simdgroup]])
@@ -83,8 +92,8 @@ kernel void linear_swiglu_fast(device const float *x                   [[buffer(
     uint nr = min(R, p.rows - r0);
     uint words = p.inDim / 8;
     float accG[kLinFastOuts][R], accU[kLinFastOuts][R];
-    lin_partials_outs<L, kLinFastOuts, R>(x, wg, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accG);
-    lin_partials_outs<L, kLinFastOuts, R>(x, wu, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accU);
+    lin_partials_outs<L, kLinFastOuts, R>(x, wg, sg_, p.groupShift, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accG);
+    lin_partials_outs<L, kLinFastOuts, R>(x, wu, su, p.groupShift, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accU);
     for (uint c = 0; c < kLinFastOuts; ++c) {
         for (uint r = 0; r < R; ++r) {
             float g = simd_sum(accG[c][r]), u = simd_sum(accU[c][r]);
@@ -93,34 +102,38 @@ kernel void linear_swiglu_fast(device const float *x                   [[buffer(
     }
 }
 
-template [[host_name("linear_fast_r1_f32")]] kernel void linear_fast<Load8F32, 1>(
-    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_fast_r1_bf16")]] kernel void linear_fast<Load8BF16, 1>(
-    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_fast_r2_f32")]] kernel void linear_fast<Load8F32, 2>(
-    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_fast_r2_bf16")]] kernel void linear_fast<Load8BF16, 2>(
-    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_fast_r4_f32")]] kernel void linear_fast<Load8F32, 4>(
-    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_fast_r4_bf16")]] kernel void linear_fast<Load8BF16, 4>(
-    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_fast_r8_f32")]] kernel void linear_fast<Load8F32, 8>(
-    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_fast_r8_bf16")]] kernel void linear_fast<Load8BF16, 8>(
-    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
+#define INSTANTIATE_LINEAR_FAST(SUFFIX, RS, L, T, R)                                                             \
+template [[host_name("linear_fast_r" RS "_" SUFFIX)]] kernel void linear_fast<L, R>(                        \
+    device const float *, device const T *, device float *, constant LinearParams &, device const ushort *, \
+    uint2, uint, uint);
+INSTANTIATE_LINEAR_FAST("f32", "1", Load8F32, float, 1)
+INSTANTIATE_LINEAR_FAST("bf16", "1", Load8BF16, ushort, 1)
+INSTANTIATE_LINEAR_FAST("int4", "1", Load8Int4, uint, 1)
+INSTANTIATE_LINEAR_FAST("f32", "2", Load8F32, float, 2)
+INSTANTIATE_LINEAR_FAST("bf16", "2", Load8BF16, ushort, 2)
+INSTANTIATE_LINEAR_FAST("int4", "2", Load8Int4, uint, 2)
+INSTANTIATE_LINEAR_FAST("f32", "4", Load8F32, float, 4)
+INSTANTIATE_LINEAR_FAST("bf16", "4", Load8BF16, ushort, 4)
+INSTANTIATE_LINEAR_FAST("int4", "4", Load8Int4, uint, 4)
+INSTANTIATE_LINEAR_FAST("f32", "8", Load8F32, float, 8)
+INSTANTIATE_LINEAR_FAST("bf16", "8", Load8BF16, ushort, 8)
+INSTANTIATE_LINEAR_FAST("int4", "8", Load8Int4, uint, 8)
 #define INSTANTIATE_SWIGLU(SUFFIX, RS, L, T, R)                                                           \
 template [[host_name("linear_swiglu_fast_r" RS "_" SUFFIX)]] kernel void linear_swiglu_fast<L, R>(          \
     device const float *, device const T *, device const T *, device float *, constant LinearParams &,      \
-    uint2, uint, uint);
+    device const ushort *, device const ushort *, uint2, uint, uint);
 INSTANTIATE_SWIGLU("f32", "1", Load8F32, float, 1)
 INSTANTIATE_SWIGLU("bf16", "1", Load8BF16, ushort, 1)
+INSTANTIATE_SWIGLU("int4", "1", Load8Int4, uint, 1)
 INSTANTIATE_SWIGLU("f32", "2", Load8F32, float, 2)
 INSTANTIATE_SWIGLU("bf16", "2", Load8BF16, ushort, 2)
+INSTANTIATE_SWIGLU("int4", "2", Load8Int4, uint, 2)
 INSTANTIATE_SWIGLU("f32", "4", Load8F32, float, 4)
 INSTANTIATE_SWIGLU("bf16", "4", Load8BF16, ushort, 4)
+INSTANTIATE_SWIGLU("int4", "4", Load8Int4, uint, 4)
 INSTANTIATE_SWIGLU("f32", "8", Load8F32, float, 8)
 INSTANTIATE_SWIGLU("bf16", "8", Load8BF16, ushort, 8)
+INSTANTIATE_SWIGLU("int4", "8", Load8Int4, uint, 8)
 
 // ---- wide linear (decode, few outputs) ------------------------------------------
 //
@@ -140,6 +153,7 @@ kernel void linear_wide(device const float *x                   [[buffer(0)]],
                         device const typename L::storage *w     [[buffer(1)]],
                         device float *y                         [[buffer(2)]],
                         constant LinearParams &p                [[buffer(3)]],
+                        device const ushort *s                  [[buffer(4)]],
                         uint2 tg   [[threadgroup_position_in_grid]],
                         uint tid   [[thread_index_in_threadgroup]],
                         uint sg    [[simdgroup_index_in_threadgroup]],
@@ -151,12 +165,15 @@ kernel void linear_wide(device const float *x                   [[buffer(0)]],
     uint r0 = tg.y * kLinRows;
     uint nr = min(kLinRows, p.rows - r0);
     float acc[kLinRows];
-    lin_partials<L>(x, w, o * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
-    float s = lin_wide_reduce(acc, nr, partial, sg, lane);
-    if (sg == 0 && lane < nr) y[(r0 + lane) * p.outStride + o] = s;
+    lin_partials<L>(x, w, s, p.groupShift, o * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
+    float sum = lin_wide_reduce(acc, nr, partial, sg, lane);
+    if (sg == 0 && lane < nr) y[(r0 + lane) * p.outStride + o] = sum;
 }
 
-template [[host_name("linear_wide_f32")]] kernel void linear_wide<Load8F32>(
-    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint, uint);
-template [[host_name("linear_wide_bf16")]] kernel void linear_wide<Load8BF16>(
-    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint, uint);
+#define INSTANTIATE_WIDE(SUFFIX, L, T)                                                                    \
+template [[host_name("linear_wide_" SUFFIX)]] kernel void linear_wide<L>(                                    \
+    device const float *, device const T *, device float *, constant LinearParams &, device const ushort *, \
+    uint2, uint, uint, uint);
+INSTANTIATE_WIDE("f32", Load8F32, float)
+INSTANTIATE_WIDE("bf16", Load8BF16, ushort)
+INSTANTIATE_WIDE("int4", Load8Int4, uint)

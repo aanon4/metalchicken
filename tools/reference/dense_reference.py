@@ -3,7 +3,12 @@
 transformers' built-in classes in float32 (no remote code).
 
 Usage (from the repo root; run with -I, paths as arguments):
-  .venv/bin/python -I tools/reference/dense_reference.py MODEL_DIR OUT_DIR
+  .venv/bin/python -I tools/reference/dense_reference.py MODEL_DIR OUT_DIR [--int4 CONVERTED_DIR]
+
+With --int4, every Linear that quantize_int4.py stored int4 in
+CONVERTED_DIR (`<p>.weight_packed` / `weight_scale`) replaces MODEL_DIR's
+weight, dequantised exactly to float32 (decoded here, independently of the
+converter); an int4 lm_head unties a tied head.
 
 Writes OUT_DIR/reference.json: the prompt's token ids, the last token's
 logits (full vocabulary), 16 greedy tokens by full recomputation with the
@@ -16,6 +21,7 @@ from pathlib import Path
 
 import torch
 import transformers
+from safetensors import safe_open
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 TOKENIZER_CASES = [
@@ -30,11 +36,44 @@ TOKENIZER_CASES = [
 PROMPT = "The three primary colors of light are"
 
 
-def main(model_dir, out_dir):
+def dequantize_int4(packed, scale, out, inn):
+    """compressed-tensors pack-quantized: value k of each int32 word at bits 4k, q + 8."""
+    words = packed.to(torch.int64) & 0xFFFFFFFF
+    q = torch.stack([((words >> (4 * k)) & 0xF) - 8 for k in range(8)], dim=2).reshape(out, inn)
+    group = inn // scale.shape[1]
+    return q.to(torch.float32) * scale.to(torch.float32).repeat_interleave(group, dim=1)
+
+
+def load_int4(model, converted):
+    tensors = {}
+    for f in sorted(Path(converted).glob("*.safetensors")):
+        with safe_open(str(f), framework="pt") as fh:
+            for n in fh.keys():
+                if n.endswith((".weight_packed", ".weight_scale")):
+                    tensors[n] = fh.get_tensor(n)
+    params = dict(model.named_parameters())
+    replaced = 0
+    for n in [k for k in tensors if k.endswith(".weight_packed")]:
+        base = n[: -len("_packed")]
+        if base == "lm_head.weight":
+            w = model.lm_head.weight
+            model.lm_head.weight = torch.nn.Parameter(
+                dequantize_int4(tensors[n], tensors[base + "_scale"], *w.shape))   # unties a tied head
+        else:
+            p = params[base]
+            with torch.no_grad():
+                p.copy_(dequantize_int4(tensors[n], tensors[base + "_scale"], *p.shape))
+        replaced += 1
+    print(f"replaced {replaced} weights with their int4 values")
+
+
+def main(model_dir, out_dir, int4=None):
     torch.set_grad_enabled(False)
     model_dir, out_dir = Path(model_dir), Path(out_dir)
     tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
     model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32, trust_remote_code=False)
+    if int4:
+        load_int4(model, int4)
     model.eval()
     ids = tok.encode(PROMPT, add_special_tokens=False)
     with torch.inference_mode():
@@ -64,6 +103,10 @@ def main(model_dir, out_dir):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    a = sys.argv[1:]
+    if len(a) == 4 and a[2] == "--int4":
+        main(a[0], a[1], a[3])
+    elif len(a) == 2:
+        main(a[0], a[1])
+    else:
         sys.exit(__doc__)
-    main(sys.argv[1], sys.argv[2])

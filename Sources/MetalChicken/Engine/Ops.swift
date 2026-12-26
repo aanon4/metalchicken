@@ -101,6 +101,7 @@ public final class Ops: @unchecked Sendable {
     /// row and, for BF16, 4-byte aligned rows.
     func fastLinearSupported(_ w: GPUTensor) -> Bool {
         guard w.shape[1] % 8 == 0 else { return false }
+        if let q = w.int4 { return w.shape[1] % q.groupSize == 0 && w.rowStride % q.groupSize == 0 }
         switch w.dtype {
         case .f32: return true
         case .bf16: return w.rowStride % 2 == 0 && w.offset % 4 == 0
@@ -119,7 +120,8 @@ public final class Ops: @unchecked Sendable {
     }
 
     func weightPipeline(_ base: String, _ w: GPUTensor) throws -> MTLComputePipelineState {
-        switch w.dtype {
+        if w.int4 != nil { return try pipeline(base + "_int4") }
+        return switch w.dtype {
         case .f32: try pipeline(base + "_f32")
         case .bf16: try pipeline(base + "_bf16")
         default: throw EngineError.unsupportedDType(w.name, w.dtype)
@@ -129,7 +131,22 @@ public final class Ops: @unchecked Sendable {
     // Parameter structs mirror the kernels' structs exactly.
     struct EmbeddingParams { var tokens, hidden, vocab: UInt32 }
     struct RMSNormParams { var rows, dim, inStride, outStride: UInt32; var eps: Float }
-    struct LinearParams { var rows, inDim, outDim, inStride, outStride, wStride: UInt32 }
+    struct LinearParams {
+        var rows, inDim, outDim, inStride, outStride, wStride: UInt32
+        /// log2 of the int4 group size (0 for float weights).
+        var groupShift: UInt32 = 0
+    }
+
+    /// Binds a weight's int4 scales at `index` (float weights: the weight
+    /// itself, never read), and returns its group shift.
+    func bindScales(_ enc: MTLComputeCommandEncoder, _ w: GPUTensor, index: Int) -> UInt32 {
+        if let q = w.int4 {
+            bind(enc, q.scales, index)
+            return UInt32(q.groupShift)
+        }
+        enc.setBuffer(w.buffer, offset: w.offset, index: index)
+        return 0
+    }
 
     static let normThreads = 256
 
@@ -281,9 +298,10 @@ public final class Ops: @unchecked Sendable {
         bind(enc, x, 0)
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
         bind(enc, out, 2)
+        let shift = bindScales(enc, w, index: 4)
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim),
                               inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
-                              wStride: UInt32(w.rowStride)), index: 3)
+                              wStride: UInt32(w.rowStride), groupShift: shift), index: 3)
         if large {
             let tile = 64   // kMM64 in core/linear_mm.metal
             enc.dispatchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
@@ -325,6 +343,7 @@ public final class Ops: @unchecked Sendable {
     public func linearSwiGLU(_ enc: MTLComputeCommandEncoder, x: BufferSlice, gate: GPUTensor, up: GPUTensor,
                              out: BufferSlice, rows: Int) throws {
         precondition(gate.shape == up.shape && gate.dtype == up.dtype && gate.rowStride == up.rowStride
+                     && gate.int4?.groupSize == up.int4?.groupSize
                      && fastLinearSupported(gate) && fastLinearSupported(up), "unsupported fused SwiGLU")
         let outDim = gate.shape[0], inDim = gate.shape[1]
         let r = Ops.linearFastBlockRows(rows)
@@ -334,8 +353,10 @@ public final class Ops: @unchecked Sendable {
         enc.setBuffer(gate.buffer, offset: gate.offset, index: 1)
         enc.setBuffer(up.buffer, offset: up.offset, index: 2)
         bind(enc, out, 3)
+        let shift = bindScales(enc, gate, index: 5)
+        _ = bindScales(enc, up, index: 6)
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim), inStride: UInt32(inDim),
-                              outStride: UInt32(outDim), wStride: UInt32(gate.rowStride)), index: 4)
+                              outStride: UInt32(outDim), wStride: UInt32(gate.rowStride), groupShift: shift), index: 4)
         let simdgroups = 4, outs = simdgroups * 4   // kLinOutsPerGroup, x kLinFastOuts in include/linear.h
         enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + r - 1) / r, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))

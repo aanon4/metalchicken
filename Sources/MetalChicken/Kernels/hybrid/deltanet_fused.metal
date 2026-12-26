@@ -31,10 +31,10 @@ kernel void deltanet_ba_gates(device const float *x                   [[buffer(0
     uint r0 = tg.y * kLinRows;
     uint nr = min(kLinRows, p.rows - r0);
     float acc[kLinRows];
-    lin_partials<L>(x, wb, h * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
+    lin_partials<L>(x, wb, nullptr, 0, h * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
     float b = lin_wide_reduce(acc, nr, partial, sg, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);   // partial is reused
-    lin_partials<L>(x, wa, h * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
+    lin_partials<L>(x, wa, nullptr, 0, h * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
     float a = lin_wide_reduce(acc, nr, partial, sg, lane);
     if (sg == 0 && lane < nr) {
         uint i = (r0 + lane) * p.outDim + h;

@@ -20,6 +20,7 @@ kernel void linear_mm(device const float *x                   [[buffer(0)]],
                       device const typename L::storage *w     [[buffer(1)]],
                       device float *y                         [[buffer(2)]],
                       constant LinearParams &p                [[buffer(3)]],
+                      device const ushort *s                  [[buffer(4)]],
                       uint2 tg   [[threadgroup_position_in_grid]],
                       uint tid   [[thread_index_in_threadgroup]],
                       uint sg    [[simdgroup_index_in_threadgroup]])
@@ -48,7 +49,7 @@ kernel void linear_mm(device const float *x                   [[buffer(0)]],
         uint k = k0 + kw;
         if (!lineOk || k >= p.inDim) { for (uint j = 0; j < 8; ++j) v[j] = 0.0f; }
         else if (isX) { for (uint j = 0; j < 8; ++j) v[j] = xr[k + j]; }
-        else L::load8(w, wrow + k, v);
+        else L::load8(w, s, wrow + k, p.groupShift, v);
     };
     fetch(0);
     for (uint k0 = 0; k0 < p.inDim; k0 += kLMK) {
@@ -89,7 +90,7 @@ constant uint kMM64LD = kLMK + 4;   // staged line stride (floats)
 
 template <typename L, bool Whole>
 static inline void mm64_products(device const float *x, device const typename L::storage *w,
-                                 constant LinearParams &p, uint o0, uint r0, uint tid, uint sr, uint so,
+                                 device const ushort *s, constant LinearParams &p, uint o0, uint r0, uint tid, uint sr, uint so,
                                  threadgroup float *As, threadgroup float *Bs, thread simdgroup_float8x8 *acc)
 {
     uint line = tid / 2, kw = 8 * (tid % 2);
@@ -102,7 +103,7 @@ static inline void mm64_products(device const float *x, device const typename L:
         bool kin = Whole || k0 + kw < p.inDim;
         if (okX && kin) { _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) vx[j] = xr[k0 + j]; }
         else { _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) vx[j] = 0.0f; }
-        if (okW && kin) L::load8(w, wr + k0, vw);
+        if (okW && kin) L::load8(w, s, wr + k0, p.groupShift, vw);
         else { _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) vw[j] = 0.0f; }
         _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) { ad[j] = vx[j]; bd[j] = vw[j]; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -124,6 +125,7 @@ kernel void linear_mm64(device const float *x                   [[buffer(0)]],
                         device const typename L::storage *w     [[buffer(1)]],
                         device float *y                         [[buffer(2)]],
                         constant LinearParams &p                [[buffer(3)]],
+                        device const ushort *s                  [[buffer(4)]],
                         uint2 tg   [[threadgroup_position_in_grid]],
                         uint tid   [[thread_index_in_threadgroup]],
                         uint sg    [[simdgroup_index_in_threadgroup]],
@@ -138,8 +140,8 @@ kernel void linear_mm64(device const float *x                   [[buffer(0)]],
     simdgroup_float8x8 acc[16];
     _Pragma("clang loop unroll(full)") for (uint i = 0; i < 16; ++i) acc[i] = simdgroup_float8x8(0.0f);
     bool whole = r0 + kMM64 <= p.rows && o0 + kMM64 <= p.outDim && p.inDim % kLMK == 0;
-    if (whole) mm64_products<L, true>(x, w, p, o0, r0, tid, sr, so, As, Bs, acc);
-    else mm64_products<L, false>(x, w, p, o0, r0, tid, sr, so, As, Bs, acc);
+    if (whole) mm64_products<L, true>(x, w, s, p, o0, r0, tid, sr, so, As, Bs, acc);
+    else mm64_products<L, false>(x, w, s, p, o0, r0, tid, sr, so, As, Bs, acc);
     threadgroup float *mine = edge + 64 * sg;
     _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; ++i)
         _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; ++j) {
@@ -231,11 +233,13 @@ INSTANTIATE_BMM("linear_mm_batched_bf16", Load8BF16, ushort, false)
 INSTANTIATE_BMM("linear_mm_batched_kmajor_f32", Load8F32, float, true)
 INSTANTIATE_BMM("linear_mm_batched_kmajor_bf16", Load8BF16, ushort, true)
 
-template [[host_name("linear_mm_f32")]] kernel void linear_mm<Load8F32>(
-    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_mm_bf16")]] kernel void linear_mm<Load8BF16>(
-    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint);
-template [[host_name("linear_mm64_f32")]] kernel void linear_mm64<Load8F32>(
-    device const float *, device const float *, device float *, constant LinearParams &, uint2, uint, uint, uint);
-template [[host_name("linear_mm64_bf16")]] kernel void linear_mm64<Load8BF16>(
-    device const float *, device const ushort *, device float *, constant LinearParams &, uint2, uint, uint, uint);
+#define INSTANTIATE_LINEAR_MM(SUFFIX, L, T)                                                                      \
+template [[host_name("linear_mm_" SUFFIX)]] kernel void linear_mm<L>(                                        \
+    device const float *, device const T *, device float *, constant LinearParams &, device const ushort *, \
+    uint2, uint, uint);                                                                                       \
+template [[host_name("linear_mm64_" SUFFIX)]] kernel void linear_mm64<L>(                                    \
+    device const float *, device const T *, device float *, constant LinearParams &, device const ushort *, \
+    uint2, uint, uint, uint);
+INSTANTIATE_LINEAR_MM("f32", Load8F32, float)
+INSTANTIATE_LINEAR_MM("bf16", Load8BF16, ushort)
+INSTANTIATE_LINEAR_MM("int4", Load8Int4, uint)

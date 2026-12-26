@@ -27,8 +27,8 @@ extension KernelLimitsTests {
     @Test func rowBlockKernelsAllowTheirThreadgroups() throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         for r in [1, 2, 4, 8] {
-            for d in ["f32", "bf16"] {
-                for base in ["linear_fast", "linear_swiglu_fast", "hc_up_mix"] {
+            for d in ["f32", "bf16", "int4"] {
+                for base in ["linear_fast", "linear_swiglu_fast", "hc_up_mix"] where !(base == "hc_up_mix" && d == "int4") {
                     let p = try ops.pipeline("\(base)_r\(r)_\(d)")
                     #expect(p.maxTotalThreadsPerThreadgroup >= 128, "\(base)_r\(r)_\(d)")
                 }

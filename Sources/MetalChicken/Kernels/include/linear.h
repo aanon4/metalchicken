@@ -13,13 +13,15 @@ constant uint kLinWideSimdgroups = kLinWideThreads / 32;
 
 // This thread's partial sums of w[base ..] . x[r0 + r] for rows r < nr, over
 // 8-element words first, first + step, ... (acc has kLinRows entries).
+// `s` / `gs`: int4 scales and log2 group size (float loaders ignore them).
 template <typename L>
-static inline void lin_partials(device const float *x, device const typename L::storage *w, uint base, uint words,
+static inline void lin_partials(device const float *x, device const typename L::storage *w,
+                                device const ushort *s, uint gs, uint base, uint words,
                                 uint inStride, uint r0, uint nr, uint first, uint step, thread float *acc) {
     for (uint r = 0; r < kLinRows; ++r) acc[r] = 0.0f;
     float wv[8];
     for (uint k = first; k < words; k += step) {
-        L::load8(w, base + 8 * k, wv);
+        L::load8(w, s, base + 8 * k, gs, wv);
         for (uint r = 0; r < nr; ++r) {
             device const float *xr = x + (r0 + r) * inStride + 8 * k;
             float a = acc[r];
@@ -39,13 +41,14 @@ static inline void lin_partials(device const float *x, device const typename L::
 // shapes: 8 rows of 8192 x 2048 626 -> 314 us, 65536 x 2048 5.7 -> 2.4 ms;
 // one row as fast or faster (512 x 2048 27 -> 8 us).
 template <typename L, uint OUTS, uint R>
-static inline void lin_partials_outs(device const float *x, device const typename L::storage *w, uint o0, uint outs,
+static inline void lin_partials_outs(device const float *x, device const typename L::storage *w,
+                                     device const ushort *s, uint gs, uint o0, uint outs,
                                      uint wStride, uint words, uint inStride, uint r0, uint nr, uint lane,
                                      thread float (*acc)[R]) {
     for (uint c = 0; c < OUTS; ++c) for (uint r = 0; r < R; ++r) acc[c][r] = 0.0f;
     for (uint k = lane; k < words; k += 32) {
         float wv[OUTS][8];
-        for (uint c = 0; c < OUTS; ++c) L::load8(w, (o0 + min(c, outs - 1)) * wStride + 8 * k, wv[c]);
+        for (uint c = 0; c < OUTS; ++c) L::load8(w, s, (o0 + min(c, outs - 1)) * wStride + 8 * k, gs, wv[c]);
         for (uint r = 0; r < R; ++r) {
             device const float *xr = x + (r0 + min(r, nr - 1)) * inStride + 8 * k;
             float xv[8];

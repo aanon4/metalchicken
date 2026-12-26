@@ -49,7 +49,8 @@ public final class MTPHead: @unchecked Sendable {
                                   rank: rank, inject: true))
         layer = Model.Layer(
             index: layerIndex,
-            mixer: .attention(try AttentionWeights(weights: w, prefix: "\(p).self_attn", spec: att, hidden: h)),
+            mixer: .attention(try AttentionWeights(weights: w, prefix: "\(p).self_attn", spec: att, hidden: h,
+                                                   quantization: quantization)),
             ffn: .moe(try MoEWeights(weights: w, layer: layerIndex, spec: moe, hidden: h, plan: plan,
                                      quantization: quantization, prefix: "\(p).mlp")),
             attnNorm: nil, ffnNorm: nil, hyper: pair)

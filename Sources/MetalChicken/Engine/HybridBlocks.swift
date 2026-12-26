@@ -514,14 +514,16 @@ public struct AttentionWeights: Sendable {
     /// Indexer: query rows and key row of index_qk_proj, and their norms.
     public let indexQ, indexK, indexQNorm, indexKNorm: GPUTensor?
 
-    init(weights w: ModelWeights, prefix p: String, spec a: AttentionSpec, hidden: Int) throws {
+    /// Projections may be int4 under an int4 `quantization` (`ModelWeights.linear`).
+    init(weights w: ModelWeights, prefix p: String, spec a: AttentionSpec, hidden: Int,
+         quantization: WeightQuantization? = nil) throws {
         spec = a
         let hd = a.headDim
         let qRows = a.numHeads * hd * (a.outputGate ? 2 : 1), kvRows = a.numKVHeads * hd
-        q = try w.tensor("\(p).q_proj.weight", shape: [qRows, hidden])
-        k = try w.tensor("\(p).k_proj.weight", shape: [kvRows, hidden])
-        v = try w.tensor("\(p).v_proj.weight", shape: [kvRows, hidden])
-        o = try w.tensor("\(p).o_proj.weight", shape: [hidden, a.numHeads * hd])
+        q = try w.linear("\(p).q_proj", out: qRows, in: hidden, quantization: quantization)
+        k = try w.linear("\(p).k_proj", out: kvRows, in: hidden, quantization: quantization)
+        v = try w.linear("\(p).v_proj", out: kvRows, in: hidden, quantization: quantization)
+        o = try w.linear("\(p).o_proj", out: hidden, in: a.numHeads * hd, quantization: quantization)
         qNorm = a.qkNorm ? try w.tensor("\(p).q_norm.weight", shape: [hd]) : nil
         kNorm = a.qkNorm ? try w.tensor("\(p).k_norm.weight", shape: [hd]) : nil
         qBias = a.qkvBias ? try w.tensor("\(p).q_proj.bias", shape: [qRows]) : nil

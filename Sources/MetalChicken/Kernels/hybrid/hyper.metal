@@ -77,8 +77,8 @@ kernel void hc_down_inject(device const float *xn                 [[buffer(0)]],
     uint r0 = tg.y * kLinRows;
     uint nr = min(kLinRows, p.rows - r0);
     float acc[kLinRows];
-    if (isDown) lin_partials<L>(xn, wd, o * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
-    else lin_partials<L>(xn, wi, (o - p.outDim) * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
+    if (isDown) lin_partials<L>(xn, wd, nullptr, 0, o * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
+    else lin_partials<L>(xn, wi, nullptr, 0, (o - p.outDim) * p.wStride, p.inDim / 8, p.inStride, r0, nr, tid, kLinWideThreads, acc);
     float s = lin_wide_reduce(acc, nr, partial, sg, lane);
     if (sg == 0 && lane < nr) {
         if (isDown) down[(r0 + lane) * p.outDim + o] = silu_f(s * scale);
@@ -117,7 +117,7 @@ kernel void hc_up_mix(device const float *down                 [[buffer(0)]],
     for (uint s = 0; s < hp.streams; ++s) {
         uint o0 = s * hp.hidden + j0;
         float acc[kHcUpOuts][R];
-        lin_partials_outs<L, kHcUpOuts, R>(down, wu, o0, outs, p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, acc);
+        lin_partials_outs<L, kHcUpOuts, R>(down, wu, nullptr, 0, o0, outs, p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, acc);
         for (uint c = 0; c < kHcUpOuts; ++c) {
             for (uint r = 0; r < R; ++r) {
                 float u = simd_sum(acc[c][r]);

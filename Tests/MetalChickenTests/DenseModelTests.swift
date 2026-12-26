@@ -21,26 +21,50 @@ import Testing
     static let id = "Qwen/Qwen3-1.7B@70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
     static var referenceURL: URL { TestPaths.models.appendingPathComponent("qwen3-1.7b/reference/reference.json") }
     static var directory: URL? { ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(id)?.directory }
+    /// The same model converted with `quantize_int4.py --linears --head`
+    /// into ~/Library/Application Support/MetalChicken/Models/Qwen3-1.7B-int4,
+    /// its reference from `dense_reference.py ... --int4 CONVERTED_DIR`.
+    static var int4Directory: URL {
+        ModelCatalog.defaultModelsDirectory.appendingPathComponent("Qwen3-1.7B-int4")
+    }
+    static var int4ReferenceURL: URL { TestPaths.models.appendingPathComponent("qwen3-1.7b-int4/reference/reference.json") }
     static var enabled: Bool {
         ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" && directory != nil
             && FileManager.default.fileExists(atPath: referenceURL.path)
     }
-    static func reference() throws -> Reference {
-        try JSONDecoder().decode(Reference.self, from: Data(contentsOf: referenceURL))
+    static var int4Enabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1"
+            && FileManager.default.fileExists(atPath: int4Directory.appendingPathComponent("config.json").path)
+            && FileManager.default.fileExists(atPath: int4ReferenceURL.path)
+    }
+    static func reference(_ url: URL = referenceURL) throws -> Reference {
+        try JSONDecoder().decode(Reference.self, from: Data(contentsOf: url))
     }
 
-    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B in the hub cache + dense_reference.py"))
-    func logitsAndGreedyMatchReference() throws {
-        let ref = try Self.reference()
-        let model = try MetalChicken.Model(directory: Self.directory!, context: MetalContext())
+    static func check(directory: URL, reference url: URL, atol: Float, name: String) throws {
+        let ref = try reference(url)
+        let model = try MetalChicken.Model(directory: directory, context: MetalContext())
         let logits = try model.makeSession(maxContext: 64).forward(ref.prompt_ids)
-        // Measured max abs error 7.8e-5, logits up to 26 (2026-12-25, M1 Pro).
-        let c = Comparison(logits, ref.last_logits, atol: 5e-4, rtol: 0)
-        #expect(c.passed, "Qwen3-1.7B last-token logits: \(c)")
+        let c = Comparison(logits, ref.last_logits, atol: atol, rtol: 0)
+        #expect(c.passed, "\(name) last-token logits: \(c)")
         #expect(argmax(logits) == argmax(ref.last_logits))
         let out = try model.makeSession(maxContext: 64)
             .generateGreedy(prompt: ref.prompt_ids, maxNewTokens: ref.generated.count, stopAtEOS: false)
         #expect(out == ref.generated)
+    }
+
+    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B in the hub cache + dense_reference.py"))
+    func logitsAndGreedyMatchReference() throws {
+        // Measured max abs error 7.8e-5, logits up to 26 (2026-12-25, M1 Pro).
+        try Self.check(directory: Self.directory!, reference: Self.referenceURL, atol: 5e-4, name: "Qwen3-1.7B")
+    }
+
+    /// Every Linear and the head int4, against transformers on the exactly
+    /// dequantised weights. Measured max abs error 5.5e-5 (2026-12-25, M1 Pro).
+    @Test(.enabled(if: int4Enabled, "set METALCHICKEN_SLOW_TESTS=1; needs the int4 conversion + its reference"))
+    func int4LogitsAndGreedyMatchReference() throws {
+        try Self.check(directory: Self.int4Directory, reference: Self.int4ReferenceURL, atol: 5e-4,
+                       name: "Qwen3-1.7B int4")
     }
 
     /// tokenizer.json with its NFC normalizer, as the tokenizers library.

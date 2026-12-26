@@ -472,7 +472,34 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   last-token logits (max abs err 7.8e-5), 16 greedy tokens and tokenizer
   cases. Decode 38.9 tok/s on M1 Pro (unoptimised: no dense-specific
   fusion); `chicken serve` chats with its own template and reasoning
-  split. Qwen4 and MLA models bit-identical through the change. DeepSeek-shaped models run
+  split. Qwen4 and MLA models bit-identical through the change.
+- Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
+  conversion): `quantize_int4.py --linears` also quantises attention
+  q / k / v / o (not in MLA models: their projections have own kernels),
+  dense MLP and shared-expert gate / up / down, the MTP head's likewise;
+  `--head` also lm_head (a tied head becomes its own int4 `lm_head`, the
+  config untied, the BF16 embedding kept for lookups; a stored copy of a
+  tied head is dropped). Routers, gates, DeltaNet, indexer, hyper-
+  connection and n-gram weights stay float. Same format and group (32) as
+  the experts; metalchicken.json records `"int4": "experts+linears+head"`.
+  Converted files now include tokenizer.json. Engine: `GPUTensor.int4`
+  (packed I32 values + BF16 scales, logical shape [out, in]; row and
+  whole-group column views move both), `ModelWeights.linear` loads either
+  form (attention, MLP, shared experts, head); every general linear kernel
+  (reference `linear`, `linear_fast` r1-8, `linear_wide`,
+  `linear_swiglu_fast`, `linear_mm`, `linear_mm64`) has an `_int4`
+  instantiation, scales at buffer 4 (SwiGLU 5 / 6) and
+  `LinearParams.groupShift`; float kernels get an unread binding (all
+  snapshots unchanged). Each int4 kernel is bit-identical to its float
+  twin on the dequantised weights (`Int4LinearTests`: q * scale is exact in
+  fp32). Fixtures `synthetic-llama-int4`, `synthetic-qwen2-int4` (tied
+  head untied) in the end-to-end list. Qwen3-1.7B int4 (1.59 GB, in
+  Application Support as Qwen3-1.7B-int4): logits 5.5e-5 from transformers
+  on the dequantised weights (`dense_reference.py --int4 DIR`), greedy
+  tokens equal; decode step 23.3 -> 11.2 ms GPU (generate 36.4 -> 62.0
+  tok/s, 0.97 GB locked vs 3.44), 512-token prefill 899 -> 846 tok/s
+  (compute-bound: int4 decode in the staging). Not yet: int4 embedding,
+  int4 in the MLA / DeltaNet / hyper kernels. DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
   `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference
   kernels in `Kernels/hybrid/` (linear layers and routed experts use the
@@ -1041,8 +1068,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   forced calls valid, thinking then JSON; warm 26.2 vs 29.5 tok/s
   unconstrained (masks are computed on the stepping thread before
   encoding).
-- Not yet: steps queued ahead in batched generation, int4 outside routed
-  experts, `language_model.` name prefix (K2.6), tool calls in Hermes /
+- Not yet: steps queued ahead in batched generation, int4 in the MLA /
+  DeltaNet / hyper kernels and the embedding, `language_model.` name prefix (K2.6), tool calls in Hermes /
   Qwen3 format (`ToolCallFormat` knows Qwen4's only).
 
 ## Cluster-readiness rules (apply from day one)
