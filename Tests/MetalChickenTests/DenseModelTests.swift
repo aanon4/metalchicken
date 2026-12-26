@@ -127,6 +127,37 @@ import Testing
         #expect(argmax(logits) == argmax(expected))
     }
 
+    /// Qwen3-30B-A3B (Qwen3-MoE: 128 experts top-8), converted with int4
+    /// routed experts by `tools/fetch_models.sh qwen3-30b` into
+    /// Models/qwen3-30b-a3b/int4; reference `dense_reference.py --layerwise
+    /// Models/qwen3-30b-a3b/int4 Models/qwen3-30b-a3b/reference --long`
+    /// (transformers, one layer in memory at a time, experts dequantised
+    /// exactly). The long prompt runs the batched (prefill) expert kernels.
+    static var qwen3MoEDirectory: URL { TestPaths.models.appendingPathComponent("qwen3-30b-a3b/int4") }
+    static var qwen3MoEReferenceURL: URL { TestPaths.models.appendingPathComponent("qwen3-30b-a3b/reference/reference.json") }
+    static var qwen3MoEEnabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1"
+            && FileManager.default.fileExists(atPath: qwen3MoEDirectory.appendingPathComponent("config.json").path)
+            && FileManager.default.fileExists(atPath: qwen3MoEReferenceURL.path)
+    }
+
+    @Test(.enabled(if: qwen3MoEEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs fetch_models.sh qwen3-30b + dense_reference.py --layerwise"))
+    func qwen3MoEMatchesReference() throws {
+        try Self.check(directory: Self.qwen3MoEDirectory, reference: Self.qwen3MoEReferenceURL, atol: 5e-4,
+                       name: "Qwen3-30B-A3B")
+        let ref = try Self.reference(Self.qwen3MoEReferenceURL)
+        let tok = try loadTokenizer(directory: Self.qwen3MoEDirectory)
+        for c in ref.tokenizer_cases {
+            #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
+        }
+        let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
+        let model = try MetalChicken.Model(directory: Self.qwen3MoEDirectory, context: MetalContext())
+        let logits = try model.makeSession(maxContext: 1024).forward(ids)
+        let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        #expect(c.passed, "Qwen3-30B-A3B long-prompt logits: \(c)")
+        #expect(argmax(logits) == argmax(expected))
+    }
+
     /// tokenizer.json with its NFC normalizer, as transformers' tokenizer.
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B in the hub cache + dense_reference.py"))
     func tokenizerMatchesReference() throws {

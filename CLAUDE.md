@@ -518,8 +518,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `synthetic-mixtral`, `synthetic-qwen3-moe`, `synthetic-qwen2-moe` and
   int4 `synthetic-mixtral-int4`, `synthetic-qwen2-moe-int4` (--linears
   --head) in the end-to-end list; widths chosen so greedy margins are >
-  0.01 (a near-tie at 3e-5 appeared at one width). Not yet checked on a
-  real checkpoint.
+  0.01 (a near-tie at 3e-5 appeared at one width). Real model:
+  Qwen/Qwen3-30B-A3B (revision ad44e777, Apache-2.0; 48 layers, 128
+  experts top-8), `fetch_models.sh qwen3-30b` (61 GB downloaded shard by
+  shard, int4 routed experts, 19.4 GB in Models/qwen3-30b-a3b/int4;
+  the Qwen4 loop is now `convert_by_shard`); reference `dense_reference.py
+  --layerwise Models/qwen3-30b-a3b/int4 Models/qwen3-30b-a3b/reference
+  --long` (transformers on the meta device, one layer loaded at a time,
+  per-expert weights stacked into its fused layout, int4 decoded exactly;
+  27 min, 23.8 GB peak; equal to the whole-model path on every MoE
+  fixture, float and int4). `DenseModelTests.qwen3MoEMatchesReference`:
+  logits 5.5e-5 (7-token prompt) and 3.4e-5 (799 tokens), 16 greedy
+  tokens and tokenizer cases equal. M1 Pro, 18.8 GB locked: decode 28
+  tok/s (step 30.3 ms GPU: attention 16.6, MoE 8.6, head 3.4; the
+  attention projections are the general path's, unoptimised), 512-token
+  prefill 295 tok/s (MoE 60%).
 - Gemma 3 text (2026-12-26, `Config/Families/Gemma.swift`, model type
   gemma3_text): sandwich placement (`WeightNames.gemma`: input /
   post_attention / pre_feedforward / post_feedforward norms; the block

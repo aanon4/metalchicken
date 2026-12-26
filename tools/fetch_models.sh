@@ -1,9 +1,11 @@
 #!/bin/bash
 # Downloads test models into Models/ (git-ignored) and verifies checksums.
-# Usage: tools/fetch_models.sh [tiny] [tokenizers] [moonlight] [qwen4]   (default: tiny)
+# Usage: tools/fetch_models.sh [tiny] [tokenizers] [moonlight] [qwen4] [qwen3-30b]   (default: tiny)
 #   tokenizers: Kimi K2.6, Moonlight, Qwen4-35B-A3B, TinyLlama and Mistral v0.3 tokenizer files.
 #   qwen4: Qwen4-35B-A3B converted shard by shard (~114 GB download, ~46 GB
 #   kept) into Models/qwen4-35b-a3b/int4.
+#   qwen3-30b: Qwen3-30B-A3B likewise (~61 GB download, ~17 GB kept) into
+#   Models/qwen3-30b-a3b/int4.
 #   moonlight: Moonlight-16B-A3B BF16 (~32 GB download) into
 #   Models/moonlight-16b-a3b/bf16, then INT4 experts (~11 GB, Kimi K2's
 #   compressed-tensors format) into Models/moonlight-16b-a3b/int4.
@@ -82,27 +84,27 @@ fetch_sentencepiece_tokenizers() {
         config.json:affafc6478ec0fd07a32f0ca57aa2fc57743f4d17d6730f86a96ac24d1507f99
 }
 
-# Qwen4-35B-A3B (BF16 113.6 GB) converted shard by shard: each source shard
-# is downloaded to Models/qwen4-35b-a3b/download, checked against the
-# revision's LFS SHA-256, converted into .../int4 (int4 routed experts,
+# A checkpoint converted shard by shard: each source shard is downloaded to
+# DEST/download, checked against the revision's LFS SHA-256, converted into
+# DEST/int4 by quantize_int4.py (int4 routed experts; Qwen4 also an
 # int8-per-row n-gram table in ngram-* files, vision dropped), then deleted.
-# Needs ~46 GB for the output plus one source shard; resumable. Qwen's .py
+# Needs the output plus one source shard on disk; resumable. The repo's .py
 # files are never downloaded.
-fetch_qwen4() {
-    local repo=Qwen/Qwen4-35B-A3B
-    local dest="$ROOT/Models/qwen4-35b-a3b"
+# Usage: convert_by_shard REPO REVISION DEST "SMALL FILES" [FILE:SHA256 ...]
+convert_by_shard() {
+    local repo=$1 revision=$2 dest=$3 files=$4
+    shift 4
     local src="$dest/download" out="$dest/int4"
-    local base="https://huggingface.co/$repo/resolve/$QWEN4_REVISION"
-    if [ -f "$out/model.safetensors.index.json" ]; then
-        echo "Qwen4 int4 model already at $out"
-        return
-    fi
+    local base="https://huggingface.co/$repo/resolve/$revision"
     mkdir -p "$src" "$out" "$dest/done"
-    curl -sfL -o "$dest/tree.json" "https://huggingface.co/api/models/$repo/tree/$QWEN4_REVISION"
-    for f in config.json generation_config.json model.safetensors.index.json tiktoken.model tokenizer_config.json; do
+    curl -sfL -o "$dest/tree.json" "https://huggingface.co/api/models/$repo/tree/$revision"
+    for f in $files; do
         [ -f "$src/$f" ] || curl -sfL -o "$src/$f" "$base/$f"
     done
-    echo "$QWEN4_TIKTOKEN_SHA256  $src/tiktoken.model" | shasum -a 256 -c - >/dev/null
+    local check
+    for check in "$@"; do
+        echo "${check#*:}  $src/${check%%:*}" | shasum -a 256 -c - >/dev/null
+    done
     python3 -I -c '
 import json, sys
 for e in json.load(open(sys.argv[1])):
@@ -128,8 +130,33 @@ for e in json.load(open(sys.argv[1])):
         touch "$dest/done/$name"
     done < "$dest/SHA256SUMS"
     "$ROOT/.venv/bin/python" -I "$ROOT/tools/quantize_int4.py" --finish "$src" "$out" \
-        --source "Qwen/Qwen4-35B-A3B@$QWEN4_REVISION"
-    echo "Qwen4 int4 model ready at $out"
+        --source "$repo@$revision"
+    echo "int4 model ready at $out"
+}
+
+# Qwen4-35B-A3B (BF16 113.6 GB): ~46 GB kept.
+fetch_qwen4() {
+    local dest="$ROOT/Models/qwen4-35b-a3b"
+    if [ -f "$dest/int4/model.safetensors.index.json" ]; then
+        echo "Qwen4 int4 model already at $dest/int4"
+        return
+    fi
+    convert_by_shard Qwen/Qwen4-35B-A3B "$QWEN4_REVISION" "$dest" \
+        "config.json generation_config.json model.safetensors.index.json tiktoken.model tokenizer_config.json" \
+        "tiktoken.model:$QWEN4_TIKTOKEN_SHA256"
+}
+
+# Qwen3-30B-A3B (Qwen3-MoE, Apache-2.0; BF16 61.1 GB): ~17 GB kept. Its
+# small files come from the pinned revision (no LFS checksums for them).
+QWEN3_30B_REVISION=ad44e777bcd18fa416d9da3bd8f70d33ebb85d39
+fetch_qwen3_30b() {
+    local dest="$ROOT/Models/qwen3-30b-a3b"
+    if [ -f "$dest/int4/model.safetensors.index.json" ]; then
+        echo "Qwen3-30B-A3B int4 model already at $dest/int4"
+        return
+    fi
+    convert_by_shard Qwen/Qwen3-30B-A3B "$QWEN3_30B_REVISION" "$dest" \
+        "config.json generation_config.json model.safetensors.index.json tokenizer.json tokenizer_config.json vocab.json merges.txt"
 }
 
 # Moonlight-16B-A3B at a pinned revision. Shards are checked against the
@@ -182,6 +209,7 @@ for what in "$@"; do
             fetch_sentencepiece_tokenizers ;;
         moonlight) fetch_moonlight ;;
         qwen4) fetch_qwen4 ;;
+        qwen3-30b) fetch_qwen3_30b ;;
         *) echo "unknown model '$what'" >&2; exit 2 ;;
     esac
 done

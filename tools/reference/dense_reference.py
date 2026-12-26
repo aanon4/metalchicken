@@ -4,6 +4,7 @@ transformers' built-in classes in float32 (no remote code).
 
 Usage (from the repo root; run with -I, paths as arguments):
   .venv/bin/python -I tools/reference/dense_reference.py MODEL_DIR OUT_DIR [--int4 CONVERTED_DIR] [--bos] [--long]
+  .venv/bin/python -I tools/reference/dense_reference.py --layerwise CONVERTED_DIR OUT_DIR [--bos] [--long]
 
 With --int4, every Linear that quantize_int4.py stored int4 in
 CONVERTED_DIR (`<p>.weight_packed` / `weight_scale`) replaces MODEL_DIR's
@@ -14,6 +15,15 @@ Writes OUT_DIR/reference.json: the prompt's token ids, the last token's
 logits (full vocabulary), 16 greedy tokens by full recomputation with the
 top-1 / top-2 margins, and tokenizer cases (text -> ids without special
 tokens, from transformers' AutoTokenizer).
+
+--layerwise is for models too big for float32 in memory (Qwen3-30B-A3B):
+the model is built on the meta device and each decoder layer's weights
+are loaded just before it runs and dropped after it (as
+moonlight_reference.py), BF16 -> float32 and int4 dequantised exactly;
+per-expert weights (`experts.J.gate_proj` / `up_proj` / `down_proj`, or
+Mixtral's `block_sparse_moe.experts.J.w1` / `w3` / `w2`) are stacked into
+transformers' fused `experts.gate_up_proj` / `down_proj`. The tokenizer
+comes from CONVERTED_DIR.
 
 --bos starts the prompts with the BOS token (Gemma expects it). --long
 adds `long_prompt_ids` (a prompt of ~700 tokens, past a 512-token sliding
@@ -71,15 +81,123 @@ def load_int4(model, converted):
     print(f"replaced {replaced} weights with their int4 values")
 
 
+class LazyWeights:
+    """Tensors of a (converted) checkpoint by name, read on demand."""
+
+    def __init__(self, directory):
+        self.dir = Path(directory)
+        index = self.dir / "model.safetensors.index.json"
+        if index.exists():
+            self.map = json.loads(index.read_text())["weight_map"]
+        else:
+            self.map = {}
+            for f in sorted(self.dir.glob("*.safetensors")):
+                with safe_open(str(f), framework="pt") as fh:
+                    self.map.update({k: f.name for k in fh.keys()})
+        self.files = {}
+
+    def has(self, name):
+        return name in self.map or name + "_packed" in self.map
+
+    def float(self, name):
+        """name's weight in float32: stored float, or int4 decoded."""
+        if name in self.map:
+            return self._get(name).to(torch.float32)
+        packed = self._get(name + "_packed")
+        out, inn = self._get(name + "_shape").tolist()
+        return dequantize_int4(packed, self._get(name + "_scale"), out, inn)
+
+    def _get(self, name):
+        f = self.map[name]
+        if f not in self.files:
+            self.files[f] = safe_open(str(self.dir / f), framework="pt")
+        return self.files[f].get_tensor(name)
+
+
+EXPERT_NAMES = [("mlp.experts.{}.", "gate_proj", "up_proj", "down_proj"),
+                ("block_sparse_moe.experts.{}.", "w1", "w3", "w2")]
+
+
+def module_state(w, prefix, module):
+    """The weights module (on the meta device) expects, from checkpoint names under prefix."""
+    sd = {}
+    for key, ref in module.state_dict().items():
+        name = prefix + key
+        if w.has(name):
+            sd[key] = w.float(name)
+        elif w.has(name.replace(".mlp.", ".block_sparse_moe.")):
+            sd[key] = w.float(name.replace(".mlp.", ".block_sparse_moe."))
+        elif key.endswith("experts.gate_up_proj") or key.endswith("experts.down_proj"):
+            base = prefix + key[: -len("experts.gate_up_proj" if "gate_up" in key else "experts.down_proj")]
+            base = base[: -len("mlp.")]
+            for pat, g, u, d in EXPERT_NAMES:
+                if w.has(base + pat.format(0) + g + ".weight"):
+                    break
+            else:
+                raise KeyError(f"no experts for {prefix + key}")
+            e = ref.shape[0]
+            if "gate_up" in key:
+                sd[key] = torch.stack([torch.cat([w.float(base + pat.format(j) + g + ".weight"),
+                                                  w.float(base + pat.format(j) + u + ".weight")]) for j in range(e)])
+            else:
+                sd[key] = torch.stack([w.float(base + pat.format(j) + d + ".weight") for j in range(e)])
+        else:
+            raise KeyError(f"{name} not in the checkpoint")
+        assert sd[key].shape == ref.shape, (name, sd[key].shape, ref.shape)
+    return sd
+
+
+def layerwise_model(directory):
+    from transformers import AutoConfig
+    cfg = AutoConfig.from_pretrained(directory, trust_remote_code=False)
+    cfg.quantization_config = None
+    if hasattr(cfg, "__dict__"):
+        cfg.__dict__.pop("quantization_config", None)
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=False)
+    model.eval()
+    w = LazyWeights(directory)
+    layers = model.model.layers
+    top = {}
+    for key, ref in model.state_dict().items():
+        if key.startswith("model.layers."):
+            continue
+        if key == "lm_head.weight" and not w.has(key):
+            continue   # tied: set below
+        top[key] = w.float(key)
+    missing, unexpected = model.load_state_dict(top, strict=False, assign=True)
+    assert not unexpected, unexpected
+    assert all(k.startswith("model.layers.") or k == "lm_head.weight" for k in missing), missing
+    if "lm_head.weight" not in top:
+        model.lm_head.weight = model.model.embed_tokens.weight
+    for name, mod in list(model.model.named_children()):
+        if "rotary" in name:   # computed buffers, not stored
+            setattr(model.model, name, type(mod)(config=cfg))
+
+    def load(layer, _args, i):
+        layer.load_state_dict(module_state(w, f"model.layers.{i}.", layer), strict=True, assign=True)
+
+    def unload(layer, _args, _out):
+        layer.to("meta")   # returns None: a hook's return value replaces the output
+
+    for i, layer in enumerate(layers):
+        layer.register_forward_pre_hook(lambda m, a, i=i: load(m, a, i))
+        layer.register_forward_hook(unload)
+    return model
+
+
 LONG_TEXT = ("In the village by the river, every morning began with the miller opening the sluice gate, "
              "and the wheel turning slowly as the water found its way through. ")
 
 
-def main(model_dir, out_dir, int4=None, bos=False, long=False):
+def main(model_dir, out_dir, int4=None, bos=False, long=False, layerwise=False):
     torch.set_grad_enabled(False)
     model_dir, out_dir = Path(model_dir), Path(out_dir)
     tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
-    model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32, trust_remote_code=False)
+    if layerwise:
+        model = layerwise_model(model_dir)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32, trust_remote_code=False)
     if int4:
         load_int4(model, int4)
     model.eval()
@@ -122,9 +240,11 @@ def main(model_dir, out_dir, int4=None, bos=False, long=False):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    flags = {f for f in ("--bos", "--long") if f in a}
+    flags = {f for f in ("--bos", "--long", "--layerwise") if f in a}
     a = [x for x in a if x not in flags]
-    kw = {"bos": "--bos" in flags, "long": "--long" in flags}
+    kw = {"bos": "--bos" in flags, "long": "--long" in flags, "layerwise": "--layerwise" in flags}
+    if kw["layerwise"] and len(a) != 2:
+        sys.exit(__doc__)
     if len(a) == 4 and a[2] == "--int4":
         main(a[0], a[1], a[3], **kw)
     elif len(a) == 2:
