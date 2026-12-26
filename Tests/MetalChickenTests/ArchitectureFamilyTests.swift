@@ -48,7 +48,7 @@ import Testing
         var cases: [(ModelArchitecture, String)] = [
             (attention(qwen) { $0.slidingWindow = 64 }, "sliding-window attention with an indexer"),
             (attention(qwen) { $0.logitSoftcap = 50 }, "attention logit softcapping"),
-            (attention(qwen) { $0.sinks = true }, "attention sinks"),
+            (attention(qwen) { $0.sinks = true }, "attention sinks with MLA or hyper-connections"),
             (attention(qwen) { $0.qkNorm = false }, "attention output gate without q/k norms"),
             (attention(qwen) { $0.rope = nil }, "attention layers without rope"),
             (attention(qwen) { $0.rope = otherRope }, "per-layer rope settings"),
@@ -64,11 +64,27 @@ import Testing
         q = qwen; q.norm.placement = .post; cases.append((q, "post norm placement; post norm placement with hyper-connections"))
         q = qwen; q.norm.kind = .layer; cases.append((q, "layer norms"))
         var l = llama; l.norm.placement = .sandwich; cases.append((l, "sandwich norms without their names"))
-        l = llama
-        l.rope.kind = .yarn(YarnSpec(factor: 2, originalMaxPositionEmbeddings: 64, betaFast: 32, betaSlow: 1, mscale: 0,
+        q = qwen
+        q.rope.kind = .yarn(YarnSpec(factor: 2, originalMaxPositionEmbeddings: 64, betaFast: 32, betaSlow: 1, mscale: 0,
                                      mscaleAllDim: 0, attentionFactor: 1, truncate: true))
-        l = attention(l) { $0.rope = l.rope }
-        cases.append((l, "YaRN rope outside MLA models"))
+        q = attention(q) { $0.rope = q.rope }
+        // (The MTP head's attention keeps the old rope: per-layer settings too.)
+        cases.append((q, "YaRN rope with hyper-connections; per-layer rope settings"))
+        func moe(_ a: ModelArchitecture, _ change: (inout MoESpec) -> Void) -> ModelArchitecture {
+            var a = a
+            a.layers = a.layers.map { l in
+                var l = l
+                if case .moe(var s) = l.ffn { change(&s); l.ffn = .moe(s) }
+                return l
+            }
+            return a
+        }
+        cases.append((moe(qwen) { $0.expertBias = true },
+                      "expert biases, clamped experts or router logit bias with hyper-connections"))
+        cases.append((moe(mla) { $0.expertActivation = .clampedSwiGLU(alpha: 1.702, limit: 7) },
+                      "expert biases, clamped experts or router logit bias with MLA"))
+        cases.append((moe(mla) { $0.router.logitBias = true },
+                      "router logit bias with sigmoid scoring; expert biases, clamped experts or router logit bias with MLA"))
         var m = mla; m.norm.weightOffset = 1; cases.append((m, "(1 + w) norms with MLA"))
         m = mla; m.residual = .hyper(streams: 2, rank: 4)
         cases.append((m, "MLA layers alongside other mixers or with hyper-connections"))

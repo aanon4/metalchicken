@@ -50,6 +50,15 @@ Models:
                      (every Linear and the head int4; Qwen2's tied head
                      becomes its own int4 lm_head); reference as
                      synthetic-int4 (exactly dequantised weights).
+  synthetic-gpt-oss, synthetic-gpt-oss-mxfp4
+                     a random gpt-oss (sinks, YaRN, sliding / full layers,
+                     biased router and experts, clamped GLU with a limit
+                     that bites), its experts converted by quantize_int4.py
+                     from transformers' fused float layout to int4, and from
+                     an MXFP4 checkpoint in OpenAI's layout (quantised here)
+                     to our FP4; references: transformers with the experts
+                     dequantised (int4 by dequantize_int4; MXFP4 by
+                     transformers' own MXFP4 decoder).
   tokenizers         Kimi K2.6 and Moonlight tiktoken tokenizers, TinyLlama and
                      Mistral v0.3 byte-fallback tokenizers (cases only;
                      the rank file is not committed). Reference IDs come from
@@ -72,7 +81,7 @@ from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM
 from transformers import MistralConfig, MistralForCausalLM, Gemma3TextConfig, Gemma3ForCausalLM
 from transformers import MixtralConfig, MixtralForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
-from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM
+from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM, GptOssConfig, GptOssForCausalLM
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "Tests" / "MetalChickenTests" / "Fixtures"
@@ -199,7 +208,7 @@ def capture_forward(model, input_ids):
         for name, sub in layer.self_attn.named_children():
             if isinstance(sub, torch.nn.Linear) or "norm" in name:
                 hooks.append(sub.register_forward_hook(hook_out(f"{p}.self_attn.{name}")))
-        gate = getattr(layer.mlp, "gate", None)
+        gate = getattr(layer.mlp, "gate", None) or getattr(layer.mlp, "router", None)   # gpt-oss: router
         if gate is not None:
             def gate_hook(_m, _inp, out, p=p):
                 logits, weights, indices = out
@@ -778,6 +787,126 @@ def int4_fixture(src_name, dst_name, flags, what):
     write_greedy(dst_name, model, ids[0, :6].tolist(), 32)
 
 
+FP4_VALUES = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+
+
+def quantize_mxfp4(w):
+    """w [E, out, in] -> (blocks [E, out, in/32, 16] U8, scales [E, out, in/32] U8)
+    in OpenAI's gpt-oss layout: group exponent e8m0 with 2^(e - 127) * 6 >=
+    the group's max |w|, codes the nearest e2m1 value (ties to the lower
+    code), element 2b of a group in byte b's low nibble."""
+    E, out, inn = w.shape
+    g = w.float().reshape(E, out, inn // 32, 32)
+    amax = g.abs().amax(dim=3).clamp(min=1e-30)
+    e = torch.ceil(torch.log2(amax / 6)).clamp(-125, 125).to(torch.int32) + 127
+    scaled = g / torch.ldexp(torch.ones_like(amax), e - 127).unsqueeze(3)
+    lut = torch.tensor(FP4_VALUES)
+    codes = (scaled.unsqueeze(4) - lut).abs().argmin(dim=4)          # [E, out, G, 32]
+    lo, hi = codes[..., 0::2], codes[..., 1::2]
+    blocks = (lo | (hi << 4)).to(torch.uint8)
+    return blocks.contiguous(), e.to(torch.uint8).contiguous()
+
+
+def gpt_oss_fixtures():
+    """synthetic-gpt-oss (int4 experts) and synthetic-gpt-oss-mxfp4 (FP4
+    experts) from one random gpt-oss; see the module docstring."""
+    import subprocess
+    import tempfile
+    from safetensors import safe_open
+    from transformers.integrations.mxfp4 import convert_moe_packed_tensors
+    cfg = GptOssConfig(vocab_size=256, hidden_size=64, intermediate_size=64, num_hidden_layers=3,
+                       num_attention_heads=4, num_key_value_heads=2, head_dim=32, num_local_experts=6,
+                       num_experts_per_tok=2, sliding_window=4,
+                       layer_types=["sliding_attention", "full_attention", "sliding_attention"],
+                       swiglu_limit=1.0, max_position_embeddings=256, rms_norm_eps=1e-5,
+                       bos_token_id=0, eos_token_id=1, pad_token_id=0, tie_word_embeddings=False,
+                       rope_parameters={"rope_type": "yarn", "rope_theta": 150000.0, "factor": 32.0,
+                                        "beta_fast": 32.0, "beta_slow": 1.0, "truncate": False,
+                                        "original_max_position_embeddings": 4096})
+    torch.manual_seed(2472)
+    model = GptOssForCausalLM(cfg).to(torch.float32)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if n.endswith("sinks"):
+                p.copy_(torch.randn_like(p))                       # around the scores, so they matter
+            elif n.endswith("bias"):
+                p.copy_(0.1 * torch.randn_like(p))
+            elif p.dim() == 1:
+                p.copy_(1.0 + 0.1 * torch.randn_like(p))
+            elif p.dim() == 3:                                     # experts: [E, in, out]
+                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[1]))
+            else:
+                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
+            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+    model.eval()
+    g = torch.Generator().manual_seed(99)
+    ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
+    state = {k: v.to(torch.bfloat16) for k, v in model.state_dict().items()}
+    expert_keys = [k for k in state if ".mlp.experts." in k and not k.endswith("_bias")]
+
+    def convert(src, dst):
+        if dst.exists():
+            shutil.rmtree(dst)
+        subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), str(src), str(dst)],
+                       check=True)
+
+    def finish(name, experts, what):
+        ref = GptOssForCausalLM(cfg).to(torch.float32)
+        sd = {k: v.to(torch.float32) for k, v in state.items()}
+        sd.update(experts)
+        ref.load_state_dict(sd, strict=True)
+        ref.eval()
+        write_reference(name, ref, ids, {"prompt": None, "prompt_prefixed_with_bos": False, "weights": what})
+        write_greedy(name, ref, ids[0, :6].tolist(), 32)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # int4: transformers' fused float layout through the converter.
+        src = Path(tmp) / "float"
+        src.mkdir()
+        model.to(torch.bfloat16).save_pretrained(src, safe_serialization=True)
+        model.to(torch.float32)
+        dst = FIXTURES / "models" / "synthetic-gpt-oss"
+        convert(src, dst)
+        t = {}
+        for f in sorted(dst.glob("*.safetensors")):
+            with safe_open(str(f), framework="pt") as fh:
+                t.update({n: fh.get_tensor(n) for n in fh.keys()})
+        experts = {}
+        for i in range(cfg.num_hidden_layers):
+            p = f"model.layers.{i}.mlp.experts."
+            def deq(e, m):
+                b = f"{p}{e}.{m}.weight"
+                return dequantize_int4(t[b + "_packed"], t[b + "_scale"], t[b + "_shape"].tolist(), 32)
+            gu = torch.empty(cfg.num_local_experts, cfg.hidden_size, 2 * cfg.intermediate_size)
+            for e in range(cfg.num_local_experts):
+                gu[e][:, 0::2] = deq(e, "gate_proj").T
+                gu[e][:, 1::2] = deq(e, "up_proj").T
+            experts[p + "gate_up_proj"] = gu
+            experts[p + "down_proj"] = torch.stack([deq(e, "down_proj").T for e in range(cfg.num_local_experts)])
+        finish("synthetic-gpt-oss", experts, "routed experts int4 (group 32), dequantised exactly to float32")
+
+        # MXFP4: an OpenAI-layout checkpoint (blocks [E, out, in/32, 16]).
+        src = Path(tmp) / "mxfp4"
+        src.mkdir()
+        tensors = {k: v for k, v in state.items() if k not in expert_keys}
+        experts = {}
+        for k in expert_keys:
+            w = state[k].to(torch.float32).transpose(1, 2)            # [E, out, in]
+            blocks, scales = quantize_mxfp4(w)
+            tensors[k + "_blocks"], tensors[k + "_scales"] = blocks, scales
+            experts[k] = convert_moe_packed_tensors(blocks, scales, dtype=torch.float32)
+        save_file({k: v.contiguous() for k, v in tensors.items()}, str(src / "model.safetensors"),
+                  metadata={"format": "pt"})
+        c = json.loads((Path(tmp) / "float" / "config.json").read_text())
+        c["quantization_config"] = {"quant_method": "mxfp4",
+                                    "modules_to_not_convert": ["model.layers.*.self_attn", "model.layers.*.mlp.router",
+                                                               "model.embed_tokens", "lm_head"]}
+        (src / "config.json").write_text(json.dumps(c, indent=2) + "\n")
+        convert(src, FIXTURES / "models" / "synthetic-gpt-oss-mxfp4")
+        finish("synthetic-gpt-oss-mxfp4", experts,
+               "routed experts MXFP4, dequantised by transformers' convert_moe_packed_tensors")
+
+
 def check_fused_experts(src, converted):
     """The published Qwen4 checkpoint fuses experts (gate_up_proj [E, 2I, H],
     down_proj [E, H, I]); save_pretrained writes them per expert. Builds the
@@ -1038,7 +1167,7 @@ if __name__ == "__main__":
                              "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
                  "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
-                             "synthetic-qwen2-int4", "tokenizers"]
+                             "synthetic-qwen2-int4", "synthetic-gpt-oss", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -1057,6 +1186,8 @@ if __name__ == "__main__":
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-mixtral", "synthetic-qwen2-moe"]:
         if name + "-int4" in parts:
             int4_fixture(name, name + "-int4", ["--linears", "--head"], "every Linear and the head")
+    if "synthetic-gpt-oss" in parts:
+        gpt_oss_fixtures()
     if "tokenizers" in parts:
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")

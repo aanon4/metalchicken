@@ -186,7 +186,7 @@ import Testing
     @Test func int8TableStaysOffTheGPU() throws {
         let dir = TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4")
         let model = try MetalChicken.Model(directory: dir, context: MetalContext())
-        guard case .int4Grouped(_, _, let rows) = model.arch.quantization else { Issue.record("not int4"); return }
+        guard case .int4Grouped(_, _, let rows, _) = model.arch.quantization else { Issue.record("not int4"); return }
         #expect(!rows.isEmpty)
         _ = try model.makeSession(maxContext: 64).forward(try ReferenceFixture("synthetic-qwen4-int4").inputIDs)
         #expect(Set(model.weights.gpuFileNames) == ["model.safetensors", "embed-model.safetensors", "mtp-mtp.safetensors"])

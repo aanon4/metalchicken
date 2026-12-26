@@ -28,6 +28,8 @@ import Testing
         func w(_ name: String) throws -> GPUTensor { try weights.tensor(name) }
 
         var mla: MLASpec { guard let m = arch.mla else { fatalError() }; return m }
+        /// Weight prefix of layer i's MoE block (Mixtral: block_sparse_moe).
+        func moePrefix(_ i: Int) -> String { "model.layers.\(i).\(arch.names.moeBlock)" }
 
         /// Runs gate/up/down SwiGLU MLP with the given weight prefix.
         func mlp(_ prefix: String, x: MTLBuffer) throws -> [Float] {
@@ -51,6 +53,12 @@ import Testing
     }
 
     static let models = ReferenceHarnessTests.models
+    /// The MLA models plus the general path's MoE fixtures (MoE kernel tests).
+    static let moeModels = models + ["synthetic-mixtral", "synthetic-qwen3-moe", "synthetic-qwen2-moe",
+                                     "synthetic-qwen2-moe-int4", "synthetic-gpt-oss", "synthetic-gpt-oss-mxfp4"].map {
+        ReferenceHarnessTests.Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"),
+                                    available: true)
+    }
 
     @Test(arguments: models)
     func embedding(_ model: ReferenceHarnessTests.Model) throws {

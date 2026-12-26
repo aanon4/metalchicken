@@ -54,6 +54,17 @@ struct Dot8Int4 {
     }
 };
 
+// FP4: the same with twice-values and half the scale (exact, as Load8FP4).
+struct Dot8FP4 {
+    typedef uint storage;
+    static float dot8(device const uint *p, device const ushort *s, uint e, thread const float *x, uint groupShift) {
+        uint w = p[e >> 3];
+        float a = 0.0f;
+        for (uint j = 0; j < 8; ++j) a = fma(fp4_value2(w, j), x[j], a);
+        return a * (0.5f * bf16(s[e >> groupShift]));
+    }
+};
+
 static inline void load8(device const float *v, thread float *x) {
     for (uint j = 0; j < 8; ++j) x[j] = v[j];
 }

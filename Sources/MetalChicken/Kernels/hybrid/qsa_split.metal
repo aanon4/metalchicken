@@ -28,6 +28,7 @@ struct QSASplitParams {
     uint maxBlocks;      // partial stride: blocks per (token, head)
     float scale;
     uint window;         // sliding window (positions a query sees, its own included); 0: none
+    uint sinks;          // 1: a logit per head joins each softmax (merged as a block with o = 0)
 };
 
 // The first position a query at `pos` sees (0 without a window).
@@ -180,11 +181,13 @@ kernel void qsa_attention_split_multi(device const float *q          [[buffer(0)
 // out[t, h*hd + d] = (sum_b o_b[d] w_b) / (sum_b l_b w_b), w_b = exp(m_b - M),
 // M = max_b m_b, over the blocks up to the token's position, in block
 // order. Block weights are computed once per chunk of kQSAMergeThreads
-// blocks into threadgroup memory. One token (partials at tokenRow, output
-// row dst) at position pos.
+// blocks into threadgroup memory. With sinks, head h's sink logit joins M
+// and adds exp(sink - M) to the denominator after the blocks (a block with
+// m = sink, l = 1, o = 0). One token (partials at tokenRow, output row dst)
+// at position pos.
 static inline void qsa_merge_token(device const float *partO, device const float *partML, device float *dst,
                                    uint tokenRow, uint pos, uint h, constant QSASplitParams &p,
-                                   threadgroup float *weights, uint tid)
+                                   device const float *sinks, threadgroup float *weights, uint tid)
 {
     uint blocks = pos / kQSASplitKeys + 1;
     uint first = qsa_window_start(pos, p) / kQSASplitKeys;   // blocks before the window were not written
@@ -192,6 +195,8 @@ static inline void qsa_merge_token(device const float *partO, device const float
     device const float *ml = partML + 2 * base;
     float M = -INFINITY;
     for (uint b = first; b < blocks; ++b) M = max(M, ml[2 * b]);
+    float sink = p.sinks ? sinks[h] : -INFINITY;
+    if (p.sinks) M = max(M, sink);
 
     float acc[2] = {0.0f, 0.0f};
     float L = 0.0f;
@@ -213,6 +218,7 @@ static inline void qsa_merge_token(device const float *partO, device const float
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (p.sinks) L += exp(sink - M);
     dst += h * p.headDim;
     for (uint m = 0; m < 2; ++m) {
         uint d = tid + kQSAMergeThreads * m;
@@ -225,13 +231,14 @@ kernel void qsa_attention_merge(device const float *partO      [[buffer(0)]],
                                 device const float *partML     [[buffer(1)]],
                                 device float *out              [[buffer(2)]],
                                 constant QSASplitParams &p     [[buffer(3)]],
+                                device const float *sinks      [[buffer(4)]],
                                 uint3 tg   [[threadgroup_position_in_grid]],
                                 uint3 tid3 [[thread_position_in_threadgroup]])
 {
     threadgroup float weights[kQSAMergeThreads];
     uint h = tg.x, t = tg.y;
     if (h >= p.heads || t >= p.tokens) return;
-    qsa_merge_token(partO, partML, out + t * p.heads * p.headDim, t, p.startPos + t, h, p, weights, tid3.x);
+    qsa_merge_token(partO, partML, out + t * p.heads * p.headDim, t, p.startPos + t, h, p, sinks, weights, tid3.x);
 }
 
 // The merge for qsa_attention_split_multi's partials: output row r.
@@ -242,6 +249,7 @@ kernel void qsa_attention_merge_multi(device const float *partO      [[buffer(0)
                                       constant QSASplitParams &p     [[buffer(3)]],
                                       constant QSASequence *seqs     [[buffer(4)]],
                                       constant uint &count           [[buffer(5)]],
+                                      device const float *sinks      [[buffer(6)]],
                                       uint3 tg   [[threadgroup_position_in_grid]],
                                       uint3 tid3 [[thread_position_in_threadgroup]])
 {
@@ -251,7 +259,7 @@ kernel void qsa_attention_merge_multi(device const float *partO      [[buffer(0)
     uint i = qsa_find_sequence(seqs, count, r);
     if (i >= count) return;
     qsa_merge_token(partO, partML, out + r * p.heads * p.headDim, r, seqs[i].startPos + (r - seqs[i].row0), h, p,
-                    weights, tid3.x);
+                    sinks, weights, tid3.x);
 }
 
 // ---- prefill: the same partials on simdgroup matrices ------------------------------------

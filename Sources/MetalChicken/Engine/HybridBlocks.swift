@@ -22,11 +22,13 @@ extension Ops {
         var tokens, heads, kvHeads, headDim, startPos, ratio, hasIndexer, groups: UInt32
         var scale: Float
         var window: UInt32 = 0
+        var sinks: UInt32 = 0
     }
     struct QSASplitParams {
         var tokens, heads, kvHeads, headDim, startPos, ratio, hasIndexer, groups, maxBlocks: UInt32
         var scale: Float
         var window: UInt32 = 0
+        var sinks: UInt32 = 0
     }
     struct RopeParams {
         var rows, heads, dim, inStride, inHeadStride, outStride, outHeadStride, interleaved: UInt32
@@ -129,15 +131,17 @@ extension Ops {
         grid(enc, p, count * hidden, tokens)
     }
 
-    /// Rotates the first `dim` dims of each head (half-split) in place or into `out`.
+    /// Rotates the first `dim` dims of each head (half-split) in place or
+    /// into `out`, cos / sin times `attnFactor` (YaRN's attention factor).
     public func ropeHalf(_ enc: MTLComputeCommandEncoder, x: BufferSlice, out: BufferSlice? = nil, positions: BufferSlice,
-                         invFreq: MTLBuffer, rows: Int, heads: Int, headStride: Int, dim: Int, rowStride: Int) throws {
+                         invFreq: MTLBuffer, rows: Int, heads: Int, headStride: Int, dim: Int, rowStride: Int,
+                         attnFactor: Float = 1) throws {
         let p = try pipeline("rope")
         enc.setComputePipelineState(p)
         bind(enc, x, 0); bind(enc, out ?? x, 1); bind(enc, positions, 2); enc.setBuffer(invFreq, offset: 0, index: 3)
         set(enc, RopeParams(rows: UInt32(rows), heads: UInt32(heads), dim: UInt32(dim), inStride: UInt32(rowStride),
                             inHeadStride: UInt32(headStride), outStride: UInt32(rowStride),
-                            outHeadStride: UInt32(headStride), interleaved: 0, attnFactor: 1), index: 4)
+                            outHeadStride: UInt32(headStride), interleaved: 0, attnFactor: attnFactor), index: 4)
         let tw = min(p.threadExecutionWidth, max(dim / 2, 1))
         enc.dispatchThreads(MTLSize(width: dim / 2, height: heads, depth: rows),
                             threadsPerThreadgroup: MTLSize(width: tw, height: 1, depth: 1))
@@ -518,6 +522,8 @@ public struct AttentionWeights: Sendable {
     public let qBias, kBias, vBias, oBias: GPUTensor?
     /// Indexer: query rows and key row of index_qk_proj, and their norms.
     public let indexQ, indexK, indexQNorm, indexKNorm: GPUTensor?
+    /// `spec.sinks`: one softmax logit per head (`<p>.sinks`), as F32.
+    public let sinks: BufferSlice?
 
     /// Projections may be int4 under an int4 `quantization` (`ModelWeights.linear`).
     init(weights w: ModelWeights, prefix p: String, spec a: AttentionSpec, hidden: Int,
@@ -535,6 +541,18 @@ public struct AttentionWeights: Sendable {
         kBias = a.qkvBias ? try w.tensor("\(p).k_proj.bias", shape: [kvRows]) : nil
         vBias = a.qkvBias ? try w.tensor("\(p).v_proj.bias", shape: [kvRows]) : nil
         oBias = a.outputBias ? try w.tensor("\(p).o_proj.bias", shape: [hidden]) : nil
+        if a.sinks {
+            let v = try w.store.floats("\(p).sinks")
+            guard v.count == a.numHeads else {
+                throw EngineError.shapeMismatch("\(p).sinks", expected: [a.numHeads], actual: [v.count])
+            }
+            guard let b = w.device.makeBuffer(bytes: v, length: v.count * 4, options: .storageModeShared) else {
+                throw EngineError.bufferCreationFailed("\(p).sinks")
+            }
+            sinks = BufferSlice(b)
+        } else {
+            sinks = nil
+        }
         if let ix = a.indexer {
             let qk = try w.tensor("\(p).indexer.index_qk_proj.weight", shape: [(ix.numHeads + 1) * ix.headDim, hidden])
             indexQ = qk.rows(0..<(ix.numHeads * ix.headDim))
@@ -664,6 +682,7 @@ extension Ops {
                           invFreq: MTLBuffer, ropeDim: Int, norm: NormSpec, scratch s: AttentionScratch) throws {
         let a = w.spec, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let row = kvh * hd
+        let af = Float(a.rope?.attentionFactor ?? 1)   // YaRN: cos / sin scaled, as transformers
         // q = q_proj(x) (+ bias), then the per-head norm (from the gated
         // projection's q halves, or in place), then rope.
         let qOut = a.qkNorm ? s.qg : s.q
@@ -674,7 +693,7 @@ extension Ops {
                          eps: norm.eps, offset: norm.weightOffset, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
         }
         try ropeHalf(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
-                     headStride: hd, dim: ropeDim, rowStride: heads * hd)
+                     headStride: hd, dim: ropeDim, rowStride: heads * hd, attnFactor: af)
         // Keys and values: k_proj (+ bias), [norm], rope; v_proj (+ bias).
         // One sequence: straight into its cache. Several: computed for all
         // rows in s.out (the same per-row operations), then scattered to
@@ -696,7 +715,7 @@ extension Ops {
                 if let b = w.kBias { try addBias(enc, x: kSlot, bias: b, rows: n) }
             }
             try ropeHalf(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
-                         rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row)
+                         rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af)
             let vSlot = BufferSlice(q.cache.values, offset: q.start * row * 4)
             try linear(enc, x: x, weight: w.v, out: vSlot, rows: n)
             if let b = w.vBias { try addBias(enc, x: vSlot, bias: b, rows: n) }
@@ -708,7 +727,7 @@ extension Ops {
                              eps: norm.eps, offset: norm.weightOffset)
             }
             try ropeHalf(enc, x: BufferSlice(s.out), positions: positions, invFreq: invFreq, rows: n, heads: kvh,
-                         headStride: hd, dim: ropeDim, rowStride: row)
+                         headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af)
             try scatter(row) { $0.keys }
             try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n)
             if let b = w.vBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
@@ -776,13 +795,14 @@ extension Ops {
             selections.append((ratio, indexer != nil ? groups : 0))
         }
         if canBatchQSA(sequences, rows: n, spec: a, scratch: s) {
-            try qsaAttentionMulti(enc, sequences: sequences, selections: selections, rows: n, spec: a, scratch: s)
+            try qsaAttentionMulti(enc, sequences: sequences, selections: selections, rows: n, spec: a, scratch: s,
+                                  sinks: w.sinks?.buffer)
         } else {
             for (q, sel) in zip(sequences, selections) {
                 try qsaAttention(enc, q: BufferSlice(s.q, offset: q.row * heads * hd * 4), keys: q.cache.keys,
                                  values: q.cache.values, selected: s.selected, out: s.out, tokens: q.tokens,
                                  start: q.start, spec: a, ratio: sel.ratio, groups: sel.groups, scratch: s,
-                                 outRow: q.row, selectedOffset: q.row * s.maxGroups)
+                                 outRow: q.row, selectedOffset: q.row * s.maxGroups, sinks: w.sinks?.buffer)
             }
         }
         if a.outputGate {
@@ -806,7 +826,8 @@ extension Ops {
     func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                       selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: AttentionSpec,
                       ratio: Int, groups: Int, scratch s: AttentionScratch, outRow: Int = 0,
-                      selectedOffset: Int = 0) throws {
+                      selectedOffset: Int = 0, sinks: MTLBuffer? = nil) throws {
+        precondition(a.sinks == (sinks != nil), "attention sinks: spec and weights disagree")
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let outBase = outRow * heads * hd * 4
         let useIndexer: UInt32 = selected != nil && groups > 0 ? 1 : 0
@@ -832,7 +853,7 @@ extension Ops {
                                             headDim: UInt32(hd), startPos: UInt32(start + t0), ratio: UInt32(ratio),
                                             hasIndexer: useIndexer, groups: UInt32(max(groups, 1)),
                                             maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale,
-                                            window: UInt32(a.slidingWindow ?? 0))
+                                            window: UInt32(a.slidingWindow ?? 0), sinks: sinks != nil ? 1 : 0)
                 enc.setComputePipelineState(ps)
                 bind(enc, q.advanced(byBytes: t0 * heads * hd * 4), 0)
                 bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(values), 2)
@@ -853,6 +874,7 @@ extension Ops {
                 bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1)
                 bind(enc, BufferSlice(out, offset: outBase + t0 * heads * hd * 4), 2)
                 set(enc, params, index: 3)
+                enc.setBuffer(sinks ?? partML, offset: 0, index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: heads, height: g, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 t0 += g
@@ -866,7 +888,8 @@ extension Ops {
             set(enc, QSAParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
                                startPos: UInt32(start), ratio: UInt32(ratio), hasIndexer: useIndexer,
                                groups: UInt32(max(groups, 1)), scale: a.softmaxScale,
-                               window: UInt32(a.slidingWindow ?? 0)), index: 5)
+                               window: UInt32(a.slidingWindow ?? 0), sinks: sinks != nil ? 1 : 0), index: 5)
+            enc.setBuffer(sinks ?? keys, offset: 0, index: 6)
             simdgroups(enc, heads, n)
         }
     }
@@ -900,7 +923,8 @@ extension Ops {
     /// fill the GPU.
     func qsaAttentionMulti(_ enc: MTLComputeCommandEncoder, sequences: [AttentionSequence],
                            selections: [(ratio: Int, groups: Int)], rows n: Int, spec a: AttentionSpec,
-                           scratch s: AttentionScratch) throws {
+                           scratch s: AttentionScratch, sinks: MTLBuffer? = nil) throws {
+        precondition(a.sinks == (sinks != nil), "attention sinks: spec and weights disagree")
         guard let partO = s.partO, let partML = s.partML else { return }
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let sel = s.selected
@@ -922,7 +946,7 @@ extension Ops {
         let params = QSASplitParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
                                     startPos: 0, ratio: UInt32(selections.first?.ratio ?? 1), hasIndexer: 0, groups: 1,
                                     maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale,
-                                    window: UInt32(a.slidingWindow ?? 0))
+                                    window: UInt32(a.slidingWindow ?? 0), sinks: sinks != nil ? 1 : 0)
         let r = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
         let ps = try hybridPipeline("qsa_attention_split_multi_r\(r)")
         enc.setComputePipelineState(ps)
@@ -940,6 +964,7 @@ extension Ops {
         set(enc, params, index: 3)
         enc.setBytes(&table, length: table.count * MemoryLayout<QSASequence>.stride, index: 4)
         enc.setBytes(&count, length: 4, index: 5)
+        enc.setBuffer(sinks ?? partML, offset: 0, index: 6)
         enc.dispatchThreadgroups(MTLSize(width: heads, height: n, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
@@ -1212,7 +1237,7 @@ extension MoEWeights {
         switch expertFormat {
         case .f32: perValue = 4
         case .bf16: perValue = 2
-        case .int4(let g): perValue = 0.5 + 2 / Double(g)
+        case .int4(let g), .fp4(let g): perValue = 0.5 + 2 / Double(g)
         }
         return Int(Double(spec.topK * 3 * router.shape[1] * spec.expertIntermediateSize) * perValue)
     }

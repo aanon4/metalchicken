@@ -10,6 +10,13 @@ import Testing
         var heads, kvHeads, headDim: Int
         var ratio: Int?          // indexer group size; nil: no indexer
         var window: Int? = nil   // sliding window
+        var sinks = false        // a softmax sink logit per head (gpt-oss)
+        var sinkOffset: Float = 0  // added to every sink
+    }
+
+    /// Sink logits per head: around and above typical scores, so they matter.
+    static func sinkValues(_ sh: Shape) -> [Float] {
+        (0..<sh.heads).map { Float($0 % 5) - 1.5 + 0.37 * Float($0 % 3) + sh.sinkOffset }
     }
 
     /// Selection flag of complete group g for the token at position `pos`:
@@ -29,7 +36,8 @@ import Testing
         if let m = matrixRows { ops.matmulMinRows = m }
         let spec = AttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
                                         softmaxScale: 1 / Float(sh.headDim).squareRoot(), outputGate: false,
-                                        slidingWindow: sh.window, rope: nil, indexer: nil)
+                                        slidingWindow: sh.window, sinks: sh.sinks, rope: nil, indexer: nil)
+        let sinks = sh.sinks ? try ctx.floatBuffer(sinkValues(sh)) : nil
         let maxChunk = chunks.max()!
         let scratch = try AttentionScratch(context: ctx, spec: spec, maxTokens: maxChunk,
                                                   maxPositions: positions, splitTokens: splitTokens)
@@ -58,7 +66,8 @@ import Testing
             try ctx.run { enc in
                 try ops.qsaAttention(enc, q: BufferSlice(q), keys: keys, values: values,
                                      selected: sh.ratio == nil ? nil : sel, out: out, tokens: n, start: start,
-                                     spec: spec, ratio: sh.ratio ?? 1, groups: groups, scratch: scratch)
+                                     spec: spec, ratio: sh.ratio ?? 1, groups: groups, scratch: scratch,
+                                     sinks: sinks)
             }
             result += out.floats(count: n * qRow)
             start += n
@@ -79,9 +88,11 @@ import Testing
     }
 
     /// Plain attention in double precision (no indexer): each token sees
-    /// positions p - window < j <= p, as transformers' sliding mask.
+    /// positions p - window < j <= p, as transformers' sliding mask; a
+    /// sink adds exp(sink) to the softmax denominator only.
     static func oracle(_ sh: Shape, positions: Int) -> [Float] {
         let (k, v, q) = inputs(sh, positions: positions)
+        let sinks = sinkValues(sh)
         let hd = sh.headDim, row = sh.kvHeads * hd, per = sh.heads / sh.kvHeads
         let scale = Double(1 / Float(hd).squareRoot())
         var out = [Float](repeating: 0, count: positions * sh.heads * hd)
@@ -93,8 +104,9 @@ import Testing
                 let s = (lo...p).map { j -> Double in
                     (0..<hd).reduce(0.0) { $0 + Double(q[qh + $1]) * Double(k[j * row + kvh * hd + $1]) } * scale
                 }
-                let m = s.max()!
-                let e = s.map { exp($0 - m) }, z = e.reduce(0, +)
+                let m = max(s.max()!, sh.sinks ? Double(sinks[h]) : -.infinity)
+                let e = s.map { exp($0 - m) }
+                let z = e.reduce(0, +) + (sh.sinks ? exp(Double(sinks[h]) - m) : 0)
                 for d in 0..<hd {
                     var acc = 0.0
                     for (i, j) in (lo...p).enumerated() { acc += e[i] * Double(v[j * row + kvh * hd + d]) }
@@ -131,6 +143,33 @@ import Testing
         none.window = nil
         #expect(try Self.run(wide, positions: n, chunks: [n], fast: true) == Self.run(none, positions: n, chunks: [n], fast: true))
         #expect(try Self.run(wide, positions: n, chunks: [n], fast: false) == Self.run(none, positions: n, chunks: [n], fast: false))
+    }
+
+    /// Sinks on every kernel (with and without a window) against the
+    /// oracle; chunkings and pass sizes still change no bit.
+    @Test(arguments: [Shape(heads: 8, kvHeads: 2, headDim: 64, ratio: nil, window: nil, sinks: true),
+                      Shape(heads: 8, kvHeads: 2, headDim: 64, ratio: nil, window: 70, sinks: true),
+                      Shape(heads: 6, kvHeads: 2, headDim: 40, ratio: nil, window: 5, sinks: true),
+                      // Sinks of ~100 dominate: outputs ~0, never NaN or inf. (Leaving the
+                      // sink out of the merge's maximum is not detectable: it overflows only
+                      // when the true output is below float precision.)
+                      Shape(heads: 8, kvHeads: 2, headDim: 64, ratio: nil, window: 70, sinks: true, sinkOffset: 100)])
+    func sinksMatchOracle(_ sh: Shape) throws {
+        let n = 150
+        let want = Self.oracle(sh, positions: n)
+        var plain = sh
+        plain.sinks = false
+        let without = Self.oracle(plain, positions: n)
+        #expect(zip(want, without).map { abs($0 - $1) }.max()! > 1e-2, "sinks should change the result")
+        let ref = try Self.run(sh, positions: n, chunks: [n], fast: false)
+        expectClose(ref, want, atol: 2e-5, rtol: 1e-4, "reference, sinks")
+        let split = try Self.run(sh, positions: n, chunks: [n], fast: true, matrixRows: .max)
+        expectClose(split, want, atol: 2e-5, rtol: 1e-4, "split, sinks")
+        let matrix = try Self.run(sh, positions: n, chunks: [n], fast: true)
+        expectClose(matrix, want, atol: 2e-5, rtol: 1e-4, "matrix, sinks")
+        #expect(try Self.run(sh, positions: n, chunks: [65, 1, 63, 21], fast: true, splitTokens: 3,
+                             matrixRows: .max) == split)
+        #expect(try Self.run(sh, positions: n, chunks: [65, 16, 48, 21], fast: true, splitTokens: 5) == matrix)
     }
 
     static let shapes: [Shape] = [

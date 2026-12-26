@@ -23,6 +23,11 @@ extension ModelArchitecture {
         if finalLogitSoftcap != nil { add("final logit softcapping") }
         let hasMoE = layers.contains { if case .moe = $0.ffn { true } else { false } }
         if activation != .silu && (hasMoE || mtp != nil) { add("activation \(activation.rawValue) in experts") }
+        let moes = layers.compactMap { if case .moe(let m) = $0.ffn { m } else { nil } }
+        let gptOssMoE = moes.contains { $0.expertBias || $0.expertActivation != .silu || $0.router.logitBias }
+        if moes.contains(where: { $0.router.logitBias && $0.router.scoring != .softmax }) {
+            add("router logit bias with sigmoid scoring")
+        }
 
         let mixers = layers.map(\.mixer) + (mtp?.mixers ?? [])
         let hasMLA = mixers.contains { if case .mla = $0 { true } else { false } }
@@ -34,6 +39,7 @@ extension ModelArchitecture {
             if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement with MLA") }
             if activation != .silu { add("activation \(activation.rawValue) with MLA") }
             if embeddingScale != nil { add("scaled token embeddings with MLA") }
+            if gptOssMoE { add("expert biases, clamped experts or router logit bias with MLA") }
         } else {
             // The general path, as checked so far (Qwen4, Llama / Qwen2 / Qwen3 /
             // Mistral, Gemma 3).
@@ -45,8 +51,9 @@ extension ModelArchitecture {
                 if ngram != nil { add("n-gram embedding without hyper-connections") }
             }
             if rope.interleaved { add("interleaved rope outside MLA models") }
-            if case .yarn = rope.kind { add("YaRN rope outside MLA models") }
+            if case .yarn = rope.kind, residual != .single { add("YaRN rope with hyper-connections") }
             if residual != .single {
+                if gptOssMoE { add("expert biases, clamped experts or router logit bias with hyper-connections") }
                 if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement with hyper-connections") }
                 if embeddingScale != nil { add("scaled token embeddings with hyper-connections") }
                 if activation != .silu { add("activation \(activation.rawValue) with hyper-connections") }
@@ -57,12 +64,12 @@ extension ModelArchitecture {
             if a.outputGate && !a.qkNorm { add("attention output gate without q/k norms") }
             if a.slidingWindow != nil && a.indexer != nil { add("sliding-window attention with an indexer") }
             if a.logitSoftcap != nil { add("attention logit softcapping") }
-            if a.sinks { add("attention sinks") }
+            if a.sinks && (hasMLA || residual != .single) { add("attention sinks with MLA or hyper-connections") }
             if a.rope == nil { add("attention layers without rope") }
             else if a.rope != rope && (hasMLA || residual != .single) { add("per-layer rope settings") }
             if let r = a.rope {
                 if r.interleaved && !hasMLA { add("interleaved rope outside MLA models") }
-                if case .yarn = r.kind, !hasMLA { add("YaRN rope outside MLA models") }
+                if case .yarn = r.kind, !hasMLA, residual != .single { add("YaRN rope with hyper-connections") }
             }
         }
         if case .unsupported(let q) = quantization { add("quantization \(q)") }

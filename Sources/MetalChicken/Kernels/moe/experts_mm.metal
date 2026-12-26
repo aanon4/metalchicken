@@ -277,7 +277,7 @@ kernel void moe_gate_up_mm(device const float *x                                
         uint rr = c / kEMMOuts, oo = c % kEMMOuts;
         if (rr < n && o0 + oo < p.inter) {
             float gv = Gc[c], uv = Uc[c];
-            h[uint(slotList[tile.y + rr]) * p.inter + o0 + oo] = (gv / (1.0f + exp(-gv))) * uv;
+            h[uint(slotList[tile.y + rr]) * p.inter + o0 + oo] = expert_glu(e, o0 + oo, gv, uv, p);
         }
     }
 }
@@ -324,7 +324,7 @@ kernel void moe_down_mm(device const float *h                                   
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c = tid; c < kEMMRows * kEMMOuts; c += kEMMThreads) {
         uint rr = c / kEMMOuts, oo = c % kEMMOuts;
-        if (rr < n && o0 + oo < p.hidden) y[uint(slotList[tile.y + rr]) * p.hidden + o0 + oo] = Cs[c];
+        if (rr < n && o0 + oo < p.hidden) y[uint(slotList[tile.y + rr]) * p.hidden + o0 + oo] = expert_down(e, o0 + oo, Cs[c]);
     }
 }
 
@@ -412,7 +412,7 @@ kernel void moe_gate_up_thin(device const float *x                              
         uint rr = c / outs, oo = c % outs;
         if (rr < n && o0 + oo < p.inter) {
             float gv = Gc[c], uv = Uc[c];
-            h[uint(slotList[tile.y + rr]) * p.inter + o0 + oo] = (gv / (1.0f + exp(-gv))) * uv;
+            h[uint(slotList[tile.y + rr]) * p.inter + o0 + oo] = expert_glu(e, o0 + oo, gv, uv, p);
         }
     }
 }
@@ -462,7 +462,7 @@ kernel void moe_down_thin(device const float *h                                 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c = tid; c < kETRows * outs; c += kETThreads) {
         uint rr = c / outs, oo = c % outs;
-        if (rr < n && o0 + oo < p.hidden) y[uint(slotList[tile.y + rr]) * p.hidden + o0 + oo] = Cs[c];
+        if (rr < n && o0 + oo < p.hidden) y[uint(slotList[tile.y + rr]) * p.hidden + o0 + oo] = expert_down(e, o0 + oo, Cs[c]);
     }
 }
 
@@ -488,4 +488,6 @@ INSTANTIATE_MM("int4", Load8Int4, uint)
 INSTANTIATE_THIN("thin_f32", Load8F32, float, float)
 INSTANTIATE_THIN("thin_bf16", Load8BF16, ushort, float)
 INSTANTIATE_THIN("thin_int4", Load8Int4, uint, float)
+INSTANTIATE_MM("fp4", Load8FP4, uint)
+INSTANTIATE_THIN("thin_fp4", Load8FP4, uint, float)
 INSTANTIATE_THIN("thinh_int4", Load8Int4, uint, half)   // half staging: exact int4 scales only

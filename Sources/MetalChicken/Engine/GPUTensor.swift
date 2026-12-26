@@ -183,6 +183,7 @@ public final class ModelWeights: @unchecked Sendable {
     /// `weight_shape` when present) under an int4 quantization_config.
     public func linear(_ prefix: String, out: Int, in inn: Int, quantization: WeightQuantization?) throws -> GPUTensor {
         let m = try ExpertMatrix.load(self, prefix: prefix, out: out, in: inn, quantization: quantization)
+        if case .fp4 = m.format { throw ConfigError.unsupported("fp4 '\(prefix)': only routed experts may be fp4") }
         guard let scales = m.scales, case .int4(let group) = m.format else { return m.values }
         guard group > 0, group & (group - 1) == 0 else {
             throw ConfigError.unsupported("int4 '\(prefix)': group size \(group) is not a power of two")

@@ -28,7 +28,7 @@ kernel void moe_gate_up_fast(device const float *x                              
     }
     g = simd_sum(g);
     u = simd_sum(u);
-    if (lane == 0) h[slot * p.inter + i] = (g / (1.0f + exp(-g))) * u;
+    if (lane == 0) h[slot * p.inter + i] = expert_glu(e, i, g, u, p);
 }
 
 // y[t, k, o] = h[t, k, :] . down_e[o, :].
@@ -57,7 +57,7 @@ kernel void moe_down_fast(device const float *h                                 
         a += L::dot8(e.down, e.downScale, row + 8 * w, hv, ctz(p.group));
     }
     a = simd_sum(a);
-    if (lane == 0) y[slot * p.hidden + o] = a;
+    if (lane == 0) y[slot * p.hidden + o] = expert_down(e, o, a);
 }
 
 #define INSTANTIATE_FAST(SUFFIX, L, T)                                                           \
@@ -71,3 +71,4 @@ template [[host_name("moe_down_fast_" SUFFIX)]] kernel void moe_down_fast<L>(   
 INSTANTIATE_FAST("f32", Dot8F32, float)
 INSTANTIATE_FAST("bf16", Dot8BF16, ushort)
 INSTANTIATE_FAST("int4", Dot8Int4, uint)
+INSTANTIATE_FAST("fp4", Dot8FP4, uint)

@@ -138,6 +138,7 @@ struct QSAParams {
     uint groups;         // row width of `selected`
     float scale;
     uint window;         // sliding window (positions a query sees, its own included); 0: none
+    uint sinks;          // 1: `sinks` holds a logit per head that joins each softmax (gpt-oss)
 };
 
 constant uint kQSAMaxDimPerLane = 16;   // headDim <= 512
@@ -146,14 +147,17 @@ constant uint kQSAMaxDimPerLane = 16;   // headDim <= 512
 // attends to: every position <= its own when there is no indexer, else
 // those in selected groups plus the unfinished group; with a window only
 // the last `window` of them (position > pos - window, as transformers). Online softmax in
-// position order. One simdgroup per (head, token); lane i owns dims
-// i, i + 32, ...
+// position order. With sinks, head h's sink logit is one more softmax
+// term with a zero value (as transformers: it only adds to the
+// denominator), taken first. One simdgroup per (head, token); lane i owns
+// dims i, i + 32, ...
 kernel void qsa_attention(device const float *q          [[buffer(0)]],
                           device const float *kCache     [[buffer(1)]],
                           device const float *vCache     [[buffer(2)]],
                           device const uchar *selected   [[buffer(3)]],
                           device float *out              [[buffer(4)]],
                           constant QSAParams &p          [[buffer(5)]],
+                          device const float *sinks      [[buffer(6)]],
                           uint2 tg  [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]])
 {
@@ -171,6 +175,7 @@ kernel void qsa_attention(device const float *q          [[buffer(0)]],
         acc[m] = 0.0f;
     }
     float runMax = -INFINITY, runSum = 0.0f;
+    if (p.sinks) { runMax = sinks[h]; runSum = 1.0f; }
     uint row = p.kvHeads * p.headDim;
     uint lo = p.window != 0 && pos + 1 > p.window ? pos + 1 - p.window : 0;
     for (uint j = lo; j <= pos; ++j) {

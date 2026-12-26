@@ -179,7 +179,7 @@ public struct ModelCatalog: Sendable {
             let arch = try ModelArchitecture.load(directory: dir)
             switch arch.quantization {
             case nil: break
-            case .int4Grouped: format = "int4"
+            case .int4Grouped(_, _, _, let fp4): format = fp4 ? "mxfp4" : "int4"
             case .unsupported(let scheme):
                 format = scheme
                 reasons.append("weights are \(scheme), which this engine does not read")

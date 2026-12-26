@@ -36,6 +36,21 @@ By default which tensors are quantised follows K2.6's `ignore` list: only
 routed experts (attention, shared experts, dense MLPs, router, head stay
 float); --linears / --head widen it (above).
 
+gpt-oss (model_type gpt_oss) stores its experts fused and transposed:
+`<p>.experts.gate_up_proj` [E, H, 2I] (gate and up columns interleaved,
+gate first), `down_proj` [E, I, H], each with a `_bias` ([E, 2I] / [E, H]);
+they are written per expert like the others (int4), with the biases split
+to `<p>.experts.J.{gate,up,down}_proj.bias` (kept float). OpenAI's MXFP4
+checkpoints store instead `<p>.experts.gate_up_proj_blocks` [E, 2I, in/32,
+16] U8 (e2m1 codes, the low nibble first: element 2b of a group in byte b's
+low nibble) and `_scales` [E, 2I, in/32] U8 (e8m0: 2^(s - 127)), rows in
+[out, in] order, gate and up rows interleaved; those are rewritten exactly,
+not requantised: the code bytes become `weight_packed` I32 [out, in/8] (the
+same nibble order as int4), the scales BF16 2^(s - 127) (exact), under a
+config group of format "mxfp4-bf16-pack-quantized" (weights type "float").
+--linears / --head are refused for MXFP4 sources (one 4-bit format per
+model).
+
 N-gram table shards `...ngram_embedding.shard_K.weight` [rows, d] become
   ...shard_K.weight        I8  [rows, d]   q = round(w / scale), |q| <= 127
   ...shard_K.weight_scale  F32 [rows]      scale = max|w| / 127 over the row
@@ -70,7 +85,9 @@ MLP = re.compile(r"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$")
 HEAD = re.compile(r"^lm_head\.weight$")
 MLA_TYPES = {"deepseek_v3", "kimi_k2", "kimi_k25"}
 # --linears / --head, and what the source config says (set_options).
-OPTIONS = {"linears": False, "head": False, "attention": True, "tied": False}
+OPTIONS = {"linears": False, "head": False, "attention": True, "tied": False, "gpt_oss": False, "mxfp4": False}
+GPT_OSS = re.compile(r"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)(_bias|_blocks|_scales)?$")
+FP4_FORMAT = "mxfp4-bf16-pack-quantized"
 COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]
 # Chat templates we keep for models whose chat format is code, not a template
 # (Qwen4: encoding_qwen4.py, translated in tools/chat_templates/qwen4.jinja).
@@ -121,9 +138,14 @@ def set_options(config_dir: Path, linears: bool, head: bool):
     cfg_path = config_dir / "config.json"
     cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
     text = cfg.get("text_config", cfg)
+    model_type = text.get("model_type", cfg.get("model_type"))
+    mxfp4 = (cfg.get("quantization_config") or {}).get("quant_method") == "mxfp4"
+    if mxfp4 and (linears or head):
+        sys.exit("--linears / --head: not for MXFP4 checkpoints (their experts stay FP4)")
     OPTIONS.update(linears=linears, head=head,
-                   attention=text.get("model_type", cfg.get("model_type")) not in MLA_TYPES,
-                   tied=bool(text.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False))))
+                   attention=model_type not in MLA_TYPES,
+                   tied=bool(text.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False))),
+                   gpt_oss=model_type == "gpt_oss", mxfp4=mxfp4)
 
 
 def quantize(w: torch.Tensor):
@@ -171,6 +193,13 @@ def selftest():
     p, s = quantize(w)
     err = (dequantize(p, s) - w).abs().reshape(64, 8, 32).amax(dim=2)
     assert (err <= s.float() * 0.55).all(), (err / s.float()).max()
+    # MXFP4 rewrite: codes kept, element 2b in byte b's low nibble; scales exact.
+    blocks = torch.zeros(1, 1, 16, dtype=torch.uint8)
+    blocks[0, 0, 0] = 0x91          # element 0: code 1 (+0.5); element 1: code 9 (-0.5)
+    blocks[0, 0, 1] = 0x7F          # element 2: code 15 (-6); element 3: code 7 (+6)
+    o = fp4_outputs("x.", blocks, torch.tensor([[130]], dtype=torch.uint8), new_stats())
+    w = dequantize_fp4(o[0][1], o[1][1])[0, :4].tolist()
+    assert w == [4.0, -4.0, -48.0, 48.0], w   # 2^(130 - 127) = 8
     print("selftest ok")
 
 
@@ -221,11 +250,69 @@ def file_group(name: str) -> str:
     return ""
 
 
-def transform(name: str, t: torch.Tensor, stats):
-    """-> (main tensors, table tensors) to write for source tensor `name`."""
+def fp4_outputs(base: str, blocks: torch.Tensor, scales: torch.Tensor, stats):
+    """`base` + weight_{packed,scale,shape} for one MXFP4 matrix: blocks
+    [out, in/32, 16] U8, scales [out, in/32] U8 (e8m0)."""
+    out, groups, nb = blocks.shape
+    assert nb == 16 and tuple(scales.shape) == (out, groups), (base, blocks.shape, scales.shape)
+    e = scales.to(torch.int32)
+    # 2^(e - 127) is exact in BF16 for every finite e; the engine halves the
+    # scale and needs every product normal and finite: 2 <= e <= 252.
+    assert int(e.min()) >= 2 and int(e.max()) <= 252, (base, int(e.min()), int(e.max()))
+    packed = blocks.to(torch.uint8).contiguous().reshape(out, groups * 16).view(torch.int32)
+    scale = torch.ldexp(torch.ones(out, groups), e - 127).to(torch.bfloat16)
+    stats["fp4"] += 1
+    return [(base + "weight_packed", packed.contiguous()), (base + "weight_scale", scale.contiguous()),
+            (base + "weight_shape", torch.tensor([out, groups * 32], dtype=torch.int32))]
+
+
+def dequantize_fp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """packed I32 [out, in/8] + BF16 scale [out, in/32] -> float [out, in] (as the engine reads them)."""
+    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+    out, words = packed.shape
+    p = packed.to(torch.int64) & 0xFFFFFFFF
+    codes = (p.unsqueeze(2) >> (torch.arange(8, dtype=torch.int64) * 4)) & 0xF
+    return lut[codes.reshape(out, words * 8)] * scale.float().repeat_interleave(GROUP, dim=1)
+
+
+def gpt_oss_experts(name: str, kind: str, suffix: str, t: torch.Tensor, get, stats):
+    """Per-expert tensors from one fused gpt-oss expert tensor (see the docstring)."""
+    prefix = name[: -len(kind + suffix)]                 # "...mlp.experts."
+    out = []
+    if suffix == "_scales":
+        return out                                       # written with the blocks
+    for e in range(t.shape[0]):
+        q = f"{prefix}{e}."
+        if suffix == "_bias":
+            if kind == "gate_up_proj":
+                out += [(q + "gate_proj.bias", t[e, 0::2].contiguous()), (q + "up_proj.bias", t[e, 1::2].contiguous())]
+            else:
+                out.append((q + "down_proj.bias", t[e].contiguous()))
+            stats["copied"] += 1
+        elif suffix == "_blocks":
+            scales = get(name[: -len("_blocks")] + "_scales")
+            if kind == "gate_up_proj":
+                out += fp4_outputs(q + "gate_proj.", t[e, 0::2], scales[e, 0::2], stats)
+                out += fp4_outputs(q + "up_proj.", t[e, 1::2], scales[e, 1::2], stats)
+            else:
+                out += fp4_outputs(q + "down_proj.", t[e], scales[e], stats)
+        elif kind == "gate_up_proj":                     # float [E, H, 2I]
+            out += int4_outputs(q + "gate_proj.", t[e][:, 0::2].T.contiguous(), stats)
+            out += int4_outputs(q + "up_proj.", t[e][:, 1::2].T.contiguous(), stats)
+        else:                                            # float [E, I, H]
+            out += int4_outputs(q + "down_proj.", t[e].T.contiguous(), stats)
+    return out
+
+
+def transform(name: str, t: torch.Tensor, stats, get=None):
+    """-> (main tensors, table tensors) to write for source tensor `name`
+    (`get` reads another tensor of the same source file)."""
     if VISION.search(name):
         stats["dropped"] += 1
         return [], []
+    g = GPT_OSS.search(name) if OPTIONS["gpt_oss"] else None
+    if g:
+        return gpt_oss_experts(name, g.group(2), g.group(3) or "", t, get, stats), []
     if ROUTED.search(name):
         assert t.ndim == 2, name
         return int4_outputs(name[: -len("weight")], t, stats), []
@@ -267,7 +354,7 @@ def transform(name: str, t: torch.Tensor, stats):
 
 
 def new_stats():
-    return {"quantized": 0, "copied": 0, "dropped": 0, "table_rows": 0, "max_rel_err": 0.0}
+    return {"quantized": 0, "copied": 0, "dropped": 0, "table_rows": 0, "max_rel_err": 0.0, "fp4": 0}
 
 
 def convert_shard(src_file: Path, dst: Path, stats=None):
@@ -277,7 +364,7 @@ def convert_shard(src_file: Path, dst: Path, stats=None):
     groups = {}
     with safe_open(str(src_file), framework="pt") as fh:
         for name in fh.keys():
-            a, b = transform(name, fh.get_tensor(name), stats)
+            a, b = transform(name, fh.get_tensor(name), stats, get=fh.get_tensor)
             for n, t in a + b:
                 groups.setdefault(file_group(n), {})[n] = t
     for prefix, tensors in sorted(groups.items()):
@@ -304,6 +391,10 @@ def finish(src: Path, dst: Path):
                 has_table |= bool(TABLE.search(k))
         total += f.stat().st_size
     quant = json.loads(json.dumps(QUANT_CONFIG))
+    if OPTIONS["mxfp4"]:
+        g0 = quant["config_groups"]["group_0"]
+        g0["format"] = FP4_FORMAT
+        g0["weights"]["type"] = "float"
     if OPTIONS["linears"] or OPTIONS["head"]:
         # The Linears left float.
         ignore = ["re:.*mlp\\.gate$", "re:.*block_sparse_moe\\.gate$", "re:.*shared_expert_gate.*", "re:.*linear_attn.*", "re:.*indexer.*",
@@ -332,7 +423,8 @@ def finish(src: Path, dst: Path):
     if SOURCE:
         repo, _, rev = SOURCE.partition("@")
         scope = "+".join(["experts"] + (["linears"] if OPTIONS["linears"] else []) + (["head"] if OPTIONS["head"] else []))
-        info = {"source": repo, "revision": rev or None, "format": "int4", "int4": scope}
+        info = {"source": repo, "revision": rev or None, "format": "mxfp4" if OPTIONS["mxfp4"] else "int4",
+                "int4": "experts-mxfp4" if OPTIONS["mxfp4"] else scope}
         (dst / "metalchicken.json").write_text(json.dumps(info, indent=2) + "\n")
     return total
 
@@ -368,7 +460,7 @@ def main(src: Path, dst: Path):
         src_bytes += (src / f).stat().st_size
         print(f"[{i + 1}/{len(files)}] {f}  ({time.time() - t0:.0f}s)", flush=True)
     total = finish(src, dst)
-    print(f"quantised {stats['quantized']} matrices, {stats['table_rows']} table rows; "
+    print(f"quantised {stats["quantized"]} matrices, rewrote {stats["fp4"]} MXFP4, {stats["table_rows"]} table rows; "
           f"copied {stats['copied']} tensors, dropped {stats['dropped']}; "
           f"{src_bytes / 1e9:.2f} GB -> {total / 1e9:.2f} GB; "
           f"spot-check max relative error {stats['max_rel_err']:.4f}")

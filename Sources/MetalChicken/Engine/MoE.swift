@@ -74,12 +74,23 @@ public enum ExpertFormat: Sendable, Equatable {
     case f32, bf16
     /// Packed int4 with BF16 scales per `groupSize` inputs (`WeightQuantization`).
     case int4(groupSize: Int)
+    /// Packed e2m1 (MXFP4 codes, same packing) with BF16 scales per `groupSize` inputs.
+    case fp4(groupSize: Int)
 
     var kernelSuffix: String {
         switch self {
         case .f32: "f32"
         case .bf16: "bf16"
         case .int4: "int4"
+        case .fp4: "fp4"
+        }
+    }
+
+    /// The scale group of a packed format (nil for float formats).
+    var groupSize: Int? {
+        switch self {
+        case .int4(let g), .fp4(let g): g
+        case .f32, .bf16: nil
         }
     }
 }
@@ -104,7 +115,7 @@ struct ExpertMatrix {
             default: throw EngineError.unsupportedDType(t.name, t.dtype)
             }
         }
-        guard case .int4Grouped(let group, _, _) = quantization else {
+        guard case .int4Grouped(let group, _, _, let fp4) = quantization else {
             throw ConfigError.unsupported("'\(packedName)' present but config has no int4 quantization_config")
         }
         guard inn % 8 == 0, inn % group == 0 else {
@@ -127,7 +138,7 @@ struct ExpertMatrix {
             }
             guard stored == [out, inn] else { throw EngineError.shapeMismatch(shapeName, expected: [out, inn], actual: stored) }
         }
-        return ExpertMatrix(values: packed, scales: scale, format: .int4(groupSize: group))
+        return ExpertMatrix(values: packed, scales: scale, format: fp4 ? .fp4(groupSize: group) : .int4(groupSize: group))
     }
 
     /// Whether every BF16 scale s makes q * s exact in half precision for
@@ -162,13 +173,19 @@ public final class MoEWeights: @unchecked Sendable {
     public let spec: MoESpec
     public let router: GPUTensor           // [experts, hidden]
     public let bias: GPUTensor?            // [experts] e_score_correction_bias
+    /// [experts]: added to the router logits (`spec.router.logitBias`).
+    public let routerBias: GPUTensor?
     public let expertFormat: ExpertFormat
     public let shared: SwiGLUWeights?
     /// [1, hidden]: the shared expert output is scaled by sigmoid(gate . x).
     public let sharedGate: GPUTensor?
-    /// experts x 6 UInt64 addresses: (values, scales) for gate, up, down;
-    /// 0 = not owned / no scales.
+    /// experts x 9 UInt64 addresses: (values, scales) for gate, up, down,
+    /// then the gate / up / down biases (`spec.expertBias`, F32 copies in
+    /// `expertBiases`); 0 = not owned / no scales / no biases.
     let expertTable: MTLBuffer
+    static let tableEntries = 9   // ExpertPtrs in include/moe.h
+    /// The owned experts' biases as F32: per expert gate [inter], up [inter], down [hidden].
+    let expertBiases: MTLBuffer?
     let expertBuffers: [MTLBuffer]         // buffers the table points into (made resident)
     /// Intermediate units computed per routed expert: the full size, or 0 if
     /// this node owns no routed experts.
@@ -214,9 +231,10 @@ public final class MoEWeights: @unchecked Sendable {
         self.plan = plan
         let p = prefix ?? "model.layers.\(layer).mlp"
         let e = spec.numRoutedExperts, inter = spec.expertIntermediateSize
-        router = try weights.tensor("\(p).gate.weight", shape: [e, hidden])
+        router = try weights.tensor("\(p).\(names.router).weight", shape: [e, hidden])
         bias = spec.router.usesCorrectionBias
-            ? try weights.tensor("\(p).gate.e_score_correction_bias", shape: [e]) : nil
+            ? try weights.tensor("\(p).\(names.router).e_score_correction_bias", shape: [e]) : nil
+        routerBias = spec.router.logitBias ? try weights.tensor("\(p).\(names.router).bias", shape: [e]) : nil
         // DeepSeek: "shared_experts"; Qwen: "shared_expert" with a sigmoid gate.
         // (Either stored form: float `weight`, or int4 `weight_packed`.)
         let single = ["weight", "weight_packed"].contains { weights.contains("\(p).shared_expert.gate_proj.\($0)") }
@@ -228,11 +246,30 @@ public final class MoEWeights: @unchecked Sendable {
             ? try weights.tensor("\(p).shared_expert_gate.weight", shape: [1, hidden]) : nil
 
         var addresses: [UInt64] = []
-        addresses.reserveCapacity(e * 6)
+        addresses.reserveCapacity(e * Self.tableEntries)
+        let owned = plan.experts(e)
+        // Biases: read as floats into one buffer (they are small), owned experts in order.
+        let biasPer = 2 * inter + hidden
+        var biasBuffer: MTLBuffer? = nil
+        if spec.expertBias, !owned.isEmpty {
+            var values: [Float] = []
+            values.reserveCapacity(owned.count * biasPer)
+            for i in owned {
+                let q = "\(p).experts.\(i)"
+                for (name, n) in [(names.expertGate, inter), (names.expertUp, inter), (names.expertDown, hidden)] {
+                    let v = try weights.store.floats("\(q).\(name).bias")
+                    guard v.count == n else { throw EngineError.shapeMismatch("\(q).\(name).bias", expected: [n], actual: [v.count]) }
+                    values += v
+                }
+            }
+            guard let b = weights.device.makeBuffer(bytes: values, length: values.count * 4, options: .storageModeShared)
+            else { throw EngineError.bufferCreationFailed("expert biases") }
+            biasBuffer = b
+        }
+        expertBiases = biasBuffer
         var buffers: [ObjectIdentifier: MTLBuffer] = [:]
         var format: ExpertFormat? = nil
         var int4: [ExpertMatrix] = []
-        let owned = plan.experts(e)
         for i in 0..<e {
             let q = "\(p).experts.\(i)"
             let mats = [
@@ -248,7 +285,7 @@ public final class MoEWeights: @unchecked Sendable {
                 throw ConfigError.unsupported("expert '\(m.values.name)' stored as \(m.format), others as \(format!)")
             }
             guard owned.contains(i) else {
-                addresses += [0, 0, 0, 0, 0, 0]
+                addresses += [UInt64](repeating: 0, count: Self.tableEntries)
                 continue
             }
             for m in mats {
@@ -259,11 +296,21 @@ public final class MoEWeights: @unchecked Sendable {
                     buffers[ObjectIdentifier(t.buffer)] = t.buffer
                 }
             }
+            if let b = biasBuffer {
+                let base = b.gpuAddress + UInt64((i - owned.lowerBound) * biasPer * 4)
+                addresses += [base, base + UInt64(inter * 4), base + UInt64(2 * inter * 4)]
+                buffers[ObjectIdentifier(b)] = b
+            } else {
+                addresses += [0, 0, 0]
+            }
         }
         expertFormat = format!
         int4Matrices = int4
         localExpertIntermediate = owned.isEmpty ? 0 : inter
         sharedIntermediate = plan.intermediate(spec.sharedIntermediateSize)
+        if let g = shared?.down.int4?.groupSize, sharedIntermediate.lowerBound % g != 0 || sharedIntermediate.count % g != 0 {
+            throw ConfigError.unsupported("int4 shared experts split \(sharedIntermediate) across ranks: not whole groups of \(g)")
+        }
         guard let table = weights.device.makeBuffer(bytes: addresses, length: addresses.count * 8,
                                                     options: .storageModeShared)
         else { throw EngineError.bufferCreationFailed("expert table") }
@@ -316,7 +363,11 @@ public final class MoEFFN: @unchecked Sendable {
         var scaling: Float
         var softmax: UInt32 = 0
     }
-    struct ExpertParams { var tokens, topK, hidden, inter, group: UInt32 }
+    struct ExpertParams {
+        var tokens, topK, hidden, inter, group: UInt32
+        var act: UInt32 = 0          // ExpertParams in include/moe.h: 0 SiLU GLU, 1 gpt-oss clamped
+        var alpha: Float = 0, limit: Float = 0
+    }
 
     static let maxTopK = 16, maxGroups = 64
 
@@ -351,7 +402,7 @@ public final class MoEFFN: @unchecked Sendable {
     /// are a power of two (the kernels index scales by shift).
     func fastSupported(_ format: ExpertFormat, inter: Int) -> Bool {
         guard hidden % 8 == 0, inter % 8 == 0 else { return false }
-        if case .int4(let g) = format { return g >= 8 && g & (g - 1) == 0 }
+        if let g = format.groupSize { return g >= 8 && g & (g - 1) == 0 }
         return true
     }
 
@@ -374,13 +425,17 @@ public final class MoEFFN: @unchecked Sendable {
                        out: BufferSlice, tokens: Int, scratch s: MoEScratch) throws {
         precondition(tokens <= s.maxTokens, "MoE scratch too small")
         try ops.linear(enc, x: x, weight: w.router, out: BufferSlice(s.logits), rows: tokens)
+        if let b = w.routerBias { try ops.addBias(enc, x: BufferSlice(s.logits), bias: b, rows: tokens) }
         try encodeSelect(enc, ops: ops, logits: BufferSlice(s.logits), bias: w.bias,
                          indices: BufferSlice(s.indices), weights: BufferSlice(s.weights), tokens: tokens)
 
         let ep = ExpertParams(tokens: UInt32(tokens), topK: UInt32(spec.topK), hidden: UInt32(hidden),
                               inter: UInt32(w.localExpertIntermediate), group: 0)
         var groupParams = ep
-        if case .int4(let g) = w.expertFormat { groupParams.group = UInt32(g) }
+        if let g = w.expertFormat.groupSize { groupParams.group = UInt32(g) }
+        if case .clampedSwiGLU(let alpha, let limit) = spec.expertActivation {
+            (groupParams.act, groupParams.alpha, groupParams.limit) = (1, alpha, limit)
+        }
         let suffix = w.expertFormat.kernelSuffix
         enc.useResources(w.expertBuffers, usage: .read)
         let fast: Bool

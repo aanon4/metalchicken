@@ -18,6 +18,17 @@ static inline float int4_value(uint w, uint j) {
     return as_type<float>(0x4B000000u | ((w >> (4 * j)) & 0xFu)) - 8388616.0f;
 }
 
+// Code j (0..7) of a packed FP4 word as twice its e2m1 value (an integer
+// 0, 1, 2, 3, 4, 6, 8 or 12 with the code's sign), built from bits: the
+// magnitudes are the nibbles of 0xC8643210, made float by the 2^23 trick
+// above. Scaled by half the group scale (Load8FP4), the product is the
+// value exactly.
+static inline float fp4_value2(uint w, uint j) {
+    uint n = (w >> (4 * j)) & 0xFu;
+    float m = as_type<float>(0x4B000000u | ((0xC8643210u >> (4 * (n & 7u))) & 0xFu)) - 8388608.0f;
+    return as_type<float>(as_type<uint>(m) | ((n & 8u) << 28));
+}
+
 struct Load8F32 {
     typedef float storage;
     static void load8(device const float *p, uint e, thread float *o) {
@@ -66,6 +77,21 @@ struct Load8Int4 {
     }
     static void decode(thread const Raw &r, thread float *o) {
         for (uint j = 0; j < 8; ++j) o[j] = int4_value(r.w, j) * r.sc;
+    }
+    static void load8(device const uint *p, device const ushort *s, uint e, uint groupShift, thread float *o) {
+        decode(fetch(p, s, e, groupShift), o);
+    }
+};
+// FP4 (format as LoadFP4): twice each value times half its group's scale
+// (exact: halving a BF16 scale of at least 2^-125 stays a normal float).
+struct Load8FP4 {
+    typedef uint storage;
+    struct Raw { uint w; float sc; };
+    static Raw fetch(device const uint *p, device const ushort *s, uint e, uint groupShift) {
+        return Raw{p[e >> 3], 0.5f * bf16(s[e >> groupShift])};
+    }
+    static void decode(thread const Raw &r, thread float *o) {
+        for (uint j = 0; j < 8; ++j) o[j] = fp4_value2(r.w, j) * r.sc;
     }
     static void load8(device const uint *p, device const ushort *s, uint e, uint groupShift, thread float *o) {
         decode(fetch(p, s, e, groupShift), o);

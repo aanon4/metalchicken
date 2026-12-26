@@ -6,7 +6,7 @@ import Testing
 @Suite struct MoETests {
     typealias Model = ReferenceHarnessTests.Model
 
-    @Test(arguments: GPUOpsTests.models)
+    @Test(arguments: GPUOpsTests.moeModels)
     func moeLayersMatchReference(_ model: Model) throws {
         try #require(model.available, "model weights not downloaded")
         let s = try GPUOpsTests.Setup(model)
@@ -16,7 +16,7 @@ import Testing
             let p = "layers.\(layer.index)"
             let moe = try MoEFFN(spec: spec, hidden: s.hidden)
             let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
-                                   quantization: s.arch.quantization)
+                                   quantization: s.arch.quantization, prefix: s.moePrefix(layer.index), names: s.arch.names)
             let scratch = try MoEScratch(context: s.ctx, spec: spec, hidden: s.hidden, maxTokens: t)
             let x = try s.input("\(p).ffn_norm")
             let out = try s.ctx.floatBuffer(count: t * s.hidden)
@@ -126,7 +126,7 @@ import Testing
         return out.floats(count: t * moe.hidden)
     }
 
-    @Test(arguments: GPUOpsTests.models)
+    @Test(arguments: GPUOpsTests.moeModels)
     func fastMatchesReference(_ model: ReferenceHarnessTests.Model) throws {
         try #require(model.available, "model weights not downloaded")
         let s = try GPUOpsTests.Setup(model)
@@ -134,7 +134,7 @@ import Testing
             guard case .moe(let spec) = layer.ffn else { continue }
             let moe = try MoEFFN(spec: spec, hidden: s.hidden)
             let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
-                                   quantization: s.arch.quantization)
+                                   quantization: s.arch.quantization, prefix: s.moePrefix(layer.index), names: s.arch.names)
             #expect(moe.fastSupported(w.expertFormat, inter: w.localExpertIntermediate), "\(model.name): fast path not used")
             let x = try s.input("layers.\(layer.index).ffn_norm").floats(count: s.tokens * s.hidden)
             let ref = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: s.tokens, kernels: .reference)
@@ -245,7 +245,7 @@ import Testing
     }
 
     /// Many tokens, so experts get several rows and some get more than one tile.
-    @Test(arguments: GPUOpsTests.models)
+    @Test(arguments: GPUOpsTests.moeModels)
     func batchedMatchesReference(_ model: ReferenceHarnessTests.Model) throws {
         try #require(model.available, "model weights not downloaded")
         let s = try GPUOpsTests.Setup(model)
@@ -254,17 +254,22 @@ import Testing
             guard case .moe(let spec) = layer.ffn else { continue }
             let moe = try MoEFFN(spec: spec, hidden: s.hidden)
             let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
-                                   quantization: s.arch.quantization)
+                                   quantization: s.arch.quantization, prefix: s.moePrefix(layer.index), names: s.arch.names)
             let x = Self.input(t, s.hidden, seed: UInt64(layer.index))
             let ref = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .reference, batchMin: 16)
+            // Default tiles and thin tiles (bit-identical to each other).
+            moe.thinBelow = 0
             let batched = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .fast, batchMin: 16)
+            moe.thinBelow = .max / 1024
+            let thin = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .fast, batchMin: 16)
             let c = Comparison(batched, ref, atol: 1e-5, rtol: 1e-4)
             #expect(c.passed, "\(model.name) layer \(layer.index): \(c)")
+            #expect(thin == batched, "\(model.name) layer \(layer.index): thin tiles differ from default tiles")
         }
     }
 
     /// A token's result does not depend on which other tokens share its tiles.
-    @Test(arguments: GPUOpsTests.models)
+    @Test(arguments: GPUOpsTests.moeModels)
     func rowsAreIndependent(_ model: ReferenceHarnessTests.Model) throws {
         try #require(model.available, "model weights not downloaded")
         let s = try GPUOpsTests.Setup(model)
@@ -273,7 +278,7 @@ import Testing
               case .moe(let spec) = layer.ffn else { return }
         let moe = try MoEFFN(spec: spec, hidden: s.hidden)
         let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
-                               quantization: s.arch.quantization)
+                               quantization: s.arch.quantization, prefix: s.moePrefix(layer.index), names: s.arch.names)
         let t = 70, h = s.hidden
         let x = Self.input(t, h, seed: 3)
         let all = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .fast, batchMin: 1)
@@ -285,7 +290,7 @@ import Testing
     }
 
     /// Under a partition, slots routed to experts this rank does not own add zero.
-    @Test(arguments: GPUOpsTests.models)
+    @Test(arguments: GPUOpsTests.moeModels)
     func partitionedRanksMatch(_ model: ReferenceHarnessTests.Model) throws {
         try #require(model.available, "model weights not downloaded")
         let s = try GPUOpsTests.Setup(model)
@@ -295,8 +300,20 @@ import Testing
         let t = 40
         let x = Self.input(t, s.hidden, seed: 5)
         for rank in 0..<2 {
+            // An int4 shared expert splits only at whole scale groups
+            // (synthetic-qwen2-moe-int4: 96 units, groups of 32): refused at load.
+            if let q = s.arch.quantization, case .int4Grouped(let g, _, _, _) = q, spec.numSharedExperts > 0,
+               (spec.sharedIntermediateSize / 2) % g != 0, s.weights.contains("\(s.moePrefix(layer.index)).shared_expert.down_proj.weight_packed") {
+                #expect(throws: ConfigError.self) {
+                    _ = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
+                                       plan: PartitionPlan(rank: rank, worldSize: 2), quantization: q,
+                                       prefix: s.moePrefix(layer.index), names: s.arch.names)
+                }
+                continue
+            }
             let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
-                                   plan: PartitionPlan(rank: rank, worldSize: 2), quantization: s.arch.quantization)
+                                   plan: PartitionPlan(rank: rank, worldSize: 2), quantization: s.arch.quantization,
+                                   prefix: s.moePrefix(layer.index), names: s.arch.names)
             let ref = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .reference, batchMin: 16)
             let batched = try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .fast, batchMin: 16)
             let c = Comparison(batched, ref, atol: 1e-5, rtol: 1e-4)

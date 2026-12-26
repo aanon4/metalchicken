@@ -569,6 +569,50 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   with `JSONObject.parseDictionaries` (our parser, strings decoded by
   us; an object whose keys collide canonically comes back as a
   JSONObject so nothing is lost); JSONObject keys compare exactly.
+- gpt-oss (2026-12-26, `Config/Families/GptOss.swift`, model type
+  gpt_oss) on the general path, one stream: attention sinks (a learned
+  logit per head in each softmax, value zero: `AttentionSpec.sinks`,
+  `<attn>.sinks` read as F32 into `AttentionWeights.sinks`; the reference
+  kernel starts its online softmax at (sink, 1), the split / matrix
+  merge adds the sink to M and exp(sink - M) to the denominator after
+  the blocks; multi-sequence merge likewise; without sinks the same
+  code runs: all snapshots unchanged), YaRN rope outside MLA (the q / k
+  rope's cos / sin times the attention factor, as transformers; still
+  refused with hyper-connections), q / k / v / o biases, alternating
+  window-128 / full layers. MoE: `RouterSpec.logitBias` (`<router>.bias`
+  added after the router projection; transformers' top-k then softmax
+  of the selected equals our softmax renormalized), `WeightNames.router`
+  ("router"), `MoESpec.expertBias` (per-expert gate / up / down biases,
+  copied to one F32 buffer per layer; three more addresses per expert in
+  the table, `ExpertPtrs` in include/moe.h, null when absent) and
+  `expertActivation` `.clampedSwiGLU(alpha, limit)` (`ExpertParams.act`;
+  `expert_glu` / `expert_down` in moe.h used by every expert kernel:
+  reference, fast, default and thin tiles; the SiLU expression is
+  unchanged, so other models keep their bits). Experts in MXFP4
+  (`ExpertFormat.fp4`, `WeightQuantization.int4Grouped(fp4: true)` from a
+  config group of format "mxfp4-bf16-pack-quantized", ours): OpenAI's
+  e2m1 codes keep their bytes (the same nibble order as our int4 words),
+  scales become BF16 2^(e - 127) (exact); `fp4_value2` (load8.h) builds
+  twice the value from bits (magnitudes are the nibbles of 0xC8643210)
+  and the fetch halves the scale, so every product is exact; the
+  reference `LoadFP4` reads a table. Kernels `*_fp4` for reference, fast,
+  default and thin tiles (no half staging); linears refuse fp4. The
+  converter (quantize_int4.py, gpt_oss) splits transformers' fused
+  transposed float experts (gate_up_proj [E, H, 2I], gate / up columns
+  interleaved; down_proj [E, I, H]; biases) per expert into int4, and
+  rewrites MXFP4 `_blocks` [E, out, in/32, 16] / `_scales` (rows
+  interleaved likewise) without requantising (--linears / --head refused
+  there). Fixtures `synthetic-gpt-oss` (int4 experts) and
+  `synthetic-gpt-oss-mxfp4` (an OpenAI-layout MXFP4 checkpoint quantised
+  by make_fixtures, converted; reference decoded by transformers'
+  convert_moe_packed_tensors) in the end-to-end list: sinks random N(0, 1),
+  swiglu_limit 1 so the clamps act, YaRN factor 32. MoE kernel tests
+  (`GPUOpsTests.moeModels`) now run on every MoE fixture of the general
+  path too, the batched one with default and thin tiles (equal bits).
+  Found there: splitting an int4 shared expert across ranks at a
+  non-group boundary hit a precondition; MoEWeights now refuses it.
+  Not yet checked on the real checkpoint (openai/gpt-oss-20b) or its
+  harmony tokenizer and chat template.
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

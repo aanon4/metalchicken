@@ -168,7 +168,7 @@ extension Model {
                 switch w.expertFormat {
                 case .f32: perMatrix = 4
                 case .bf16: perMatrix = 2
-                case .int4(let g): perMatrix = 0.5 + 2 / Double(g)
+                case .int4(let g), .fp4(let g): perMatrix = 0.5 + 2 / Double(g)
                 }
                 let expertBytes = Int(Double(w.spec.topK * 3 * h * w.spec.expertIntermediateSize) * perMatrix)
                 entries.append(.init(name: "MoE routed experts (rest)", seconds: max(moeTime - router - shared, 0),

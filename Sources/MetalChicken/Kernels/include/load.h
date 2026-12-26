@@ -27,3 +27,14 @@ struct LoadInt4 {
         return float(q) * bf16(s[i / group]);
     }
 };
+// Packed FP4 (MXFP4's e2m1 codes, the same packing as LoadInt4: code k of a
+// word at bits 4k; bit 3 the sign) with one BF16 scale per `group` inputs.
+// The straightforward decode by table, for the reference kernels.
+constant float kFP4Values[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                 -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+struct LoadFP4 {
+    typedef uint storage;
+    static float load(device const uint *p, device const ushort *s, uint i, uint group) {
+        return kFP4Values[(p[i >> 3] >> ((i & 7u) * 4u)) & 0xFu] * bf16(s[i / group]);
+    }
+};

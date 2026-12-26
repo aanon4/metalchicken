@@ -2,7 +2,8 @@
 
 // ---- routed experts ---------------------------------------------------------
 
-// h[t, k, i] = silu(x[t] . gate_e[i]) * (x[t] . up_e[i]), e = indices[t, k].
+// h[t, k, i] = silu(x[t] . gate_e[i]) * (x[t] . up_e[i]), e = indices[t, k]
+// (or the activation and biases ExpertParams / ExpertPtrs name: expert_glu).
 // Grid: (inter, topK, tokens).
 template <typename L>
 kernel void moe_gate_up(device const float *x                                  [[buffer(0)]],
@@ -22,7 +23,7 @@ kernel void moe_gate_up(device const float *x                                  [
         g = fma(xt[j], L::load(e.gate, e.gateScale, i * p.hidden + j, p.group), g);
         u = fma(xt[j], L::load(e.up, e.upScale, i * p.hidden + j, p.group), u);
     }
-    h[(t * p.topK + k) * p.inter + i] = (g / (1.0f + exp(-g))) * u;
+    h[(t * p.topK + k) * p.inter + i] = expert_glu(e, i, g, u, p);
 }
 
 // y[t, k, o] = h[t, k, :] . down_e[o, :]. Grid: (hidden, topK, tokens).
@@ -41,7 +42,7 @@ kernel void moe_down(device const float *h                                    [[
     device const float *ht = h + (t * p.topK + k) * p.inter;
     float acc = 0.0f;
     for (uint i = 0; i < p.inter; ++i) acc = fma(ht[i], L::load(e.down, e.downScale, o * p.inter + i, p.group), acc);
-    y[(t * p.topK + k) * p.hidden + o] = acc;
+    y[(t * p.topK + k) * p.hidden + o] = expert_down(e, o, acc);
 }
 
 #define INSTANTIATE_EXPERTS(SUFFIX, L, T)                                                        \
@@ -55,6 +56,7 @@ template [[host_name("moe_down_" SUFFIX)]] kernel void moe_down<L>(             
 INSTANTIATE_EXPERTS("f32", LoadF32, float)
 INSTANTIATE_EXPERTS("bf16", LoadBF16, ushort)
 INSTANTIATE_EXPERTS("int4", LoadInt4, uint)
+INSTANTIATE_EXPERTS("fp4", LoadFP4, uint)
 
 // out[t, o] = (sum over k, in expert-index order, of w[t, k] * y[t, k, o]) + shared[t, o],
 // the shared term scaled by sigmoid(sharedGate[t]) when gated.

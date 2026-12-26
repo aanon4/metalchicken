@@ -14,7 +14,8 @@ struct RouterParams {
 };
 
 // Per expert: GPU addresses of its gate [inter, hidden], up [inter, hidden]
-// and down [hidden, inter] weights.
+// and down [hidden, inter] weights, and of its float biases (gpt-oss; null
+// when the experts have none: then nothing is added).
 template <typename T>
 struct ExpertPtrs {
     device const T *gate;
@@ -23,6 +24,9 @@ struct ExpertPtrs {
     device const ushort *upScale;
     device const T *down;
     device const ushort *downScale;
+    device const float *gateBias;     // [inter]; null: no biases (all three)
+    device const float *upBias;       // [inter]
+    device const float *downBias;     // [hidden]
 };
 
 struct ExpertParams {
@@ -31,4 +35,26 @@ struct ExpertParams {
     uint hidden;
     uint inter;
     uint group;   // int4 scale group size (0 for float formats)
+    uint act;     // 0: silu(g) * u; 1: gpt-oss clamped GLU (alpha, limit)
+    float alpha;
+    float limit;
 };
+
+// The routed experts' activation of unit i from its gate and up products
+// (biases added first, as transformers adds them to the products): SiLU
+// GLU, or gpt-oss's g = min(g, limit), u = clamp(u, -limit, limit),
+// g * sigmoid(alpha g) * (u + 1).
+template <typename T>
+static inline float expert_glu(thread const ExpertPtrs<T> &e, uint i, float g, float u, constant ExpertParams &p) {
+    if (e.gateBias != nullptr) { g += e.gateBias[i]; u += e.upBias[i]; }
+    if (p.act == 0) return (g / (1.0f + exp(-g))) * u;
+    g = min(g, p.limit);
+    u = clamp(u, -p.limit, p.limit);
+    return (g / (1.0f + exp(-p.alpha * g))) * (u + 1.0f);
+}
+
+// A down product of output o, plus its bias.
+template <typename T>
+static inline float expert_down(thread const ExpertPtrs<T> &e, uint o, float a) {
+    return e.downBias != nullptr ? a + e.downBias[o] : a;
+}

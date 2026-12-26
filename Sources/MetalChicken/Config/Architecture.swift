@@ -83,7 +83,12 @@ public enum WeightQuantization: Sendable, Equatable {
     /// the targets of int8 per-row groups (symmetric, F32 scale per row:
     /// `<p>.weight` I8 [rows, d] and `<p>.weight_scale` F32 [rows]); the
     /// converter uses one for Qwen4's n-gram table, which is read on the CPU.
-    case int4Grouped(groupSize: Int, ignore: [String], int8Rows: [String] = [])
+    /// `fp4`: the 4-bit values are e2m1 floats instead of integers (gpt-oss's
+    /// MXFP4 experts as quantize_int4.py rewrites them: the same packing,
+    /// code k of a word at bits 4k as OpenAI's blocks store them (low nibble
+    /// first), and a BF16 scale per group, 2^(e - 127) from the checkpoint's
+    /// e8m0 exponent byte, exact). Routed experts only.
+    case int4Grouped(groupSize: Int, ignore: [String], int8Rows: [String] = [], fp4: Bool = false)
     /// A scheme this engine does not read yet (e.g. "fp8").
     case unsupported(String)
 
@@ -95,13 +100,19 @@ public enum WeightQuantization: Sendable, Equatable {
         // One int4 group (the routed experts), plus any int8 per-row groups.
         var groupSize: Int? = nil
         var int8Rows: [String] = []
+        var fp4 = false
         for key in groups.dict.keys.sorted() {
             guard let g = groups.optObject(key), let w = g.optObject("weights"),
-                  w.optString("type") == "int", w.optBool("symmetric") == true, w.optBool("dynamic") != true
+                  w.optString("type") == (g.optString("format") == Self.fp4Format ? "float" : "int"),
+                  w.optBool("symmetric") == true, w.optBool("dynamic") != true
             else { return unsupported }
             if w.optInt("num_bits") == 4, w.optString("strategy") == "group", let size = w.optInt("group_size"),
                size > 0, groupSize == nil, (g.optString("format") ?? "pack-quantized") == "pack-quantized" {
                 groupSize = size
+            } else if w.optInt("num_bits") == 4, w.optString("strategy") == "group", let size = w.optInt("group_size"),
+                      size > 0, groupSize == nil, g.optString("format") == Self.fp4Format {
+                groupSize = size
+                fp4 = true
             } else if w.optInt("num_bits") == 8, w.optString("strategy") == "channel",
                       g.optString("format") == "int-quantized", (w.optString("scale_dtype") ?? "float32") == "float32",
                       let targets = g.dict["targets"] as? [String] {
@@ -112,8 +123,12 @@ public enum WeightQuantization: Sendable, Equatable {
         }
         guard let size = groupSize else { return unsupported }
         let ignore = (q.dict["ignore"] as? [String]) ?? []
-        return .int4Grouped(groupSize: size, ignore: ignore, int8Rows: int8Rows)
+        return .int4Grouped(groupSize: size, ignore: ignore, int8Rows: int8Rows, fp4: fp4)
     }
+
+    /// The config group format quantize_int4.py writes for rewritten MXFP4
+    /// experts (ours: compressed-tensors has no BF16-scaled FP4 format).
+    static let fp4Format = "mxfp4-bf16-pack-quantized"
 }
 
 /// FFN activation, named as config.json's `hidden_act`.
@@ -191,6 +206,8 @@ public struct WeightNames: Sendable, Equatable {
     public var moe: String? = nil
     /// A routed expert's gate / up / down projections (Mixtral: w1 / w3 / w2).
     public var expertGate = "gate_proj", expertUp = "up_proj", expertDown = "down_proj"
+    /// The router inside the MoE block (gpt-oss: "router").
+    public var router = "gate"
     public var moeBlock: String { moe ?? mlp }
 
     /// Hugging Face's usual decoder names (Llama, DeepSeek, Qwen).
@@ -462,9 +479,13 @@ public struct MoESpec: Sendable, Equatable {
     public var sharedIntermediateSize: Int
     /// The shared expert's output is scaled by sigmoid(gate . x) (Qwen).
     public var sharedExpertGate: Bool
+    /// Routed experts' gate / up / down projections have biases (gpt-oss).
+    public var expertBias: Bool
+    public var expertActivation: ExpertActivation
 
     public init(numRoutedExperts: Int, numSharedExperts: Int, topK: Int, expertIntermediateSize: Int,
-                router: RouterSpec, sharedIntermediateSize: Int? = nil, sharedExpertGate: Bool = false) {
+                router: RouterSpec, sharedIntermediateSize: Int? = nil, sharedExpertGate: Bool = false,
+                expertBias: Bool = false, expertActivation: ExpertActivation = .silu) {
         self.numRoutedExperts = numRoutedExperts
         self.numSharedExperts = numSharedExperts
         self.topK = topK
@@ -472,7 +493,18 @@ public struct MoESpec: Sendable, Equatable {
         self.router = router
         self.sharedIntermediateSize = sharedIntermediateSize ?? numSharedExperts * expertIntermediateSize
         self.sharedExpertGate = sharedExpertGate
+        self.expertBias = expertBias
+        self.expertActivation = expertActivation
     }
+}
+
+/// How a routed expert combines its gate and up products.
+public enum ExpertActivation: Sendable, Equatable {
+    /// silu(g) * u (the model's activation; SiLU is all the experts run).
+    case silu
+    /// gpt-oss: g = min(g, limit), u = clamp(u, -limit, limit),
+    /// g * sigmoid(alpha g) * (u + 1).
+    case clampedSwiGLU(alpha: Float, limit: Float)
 }
 
 public struct RouterSpec: Sendable, Equatable {
@@ -484,5 +516,8 @@ public struct RouterSpec: Sendable, Equatable {
     public var routedScalingFactor: Float
     public var numGroups: Int
     public var topKGroups: Int
+    /// A bias added to the router logits (`<router>.bias`; gpt-oss), before
+    /// scoring: it changes the weights as well as the selection.
+    public var logitBias = false
 }
 
