@@ -1,0 +1,33 @@
+#!/bin/bash
+# Builds MetalChicken.app (menu + helper) and installs it in ~/Applications,
+# re-registering the helper (a replaced app needs the old registration
+# cleared first). DEVELOPMENT_TEAM=XXXXXXXXXX signs with your team;
+# otherwise the build is signed to run locally (ad hoc).
+set -euo pipefail
+cd "$(dirname "$0")"
+xcodegen --quiet
+sign=(CODE_SIGN_IDENTITY=-)
+if [ -n "${DEVELOPMENT_TEAM:-}" ]; then sign=(DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" -allowProvisioningUpdates); fi
+xcodebuild -project MetalChicken.xcodeproj -scheme MetalChickenMenu -configuration Release \
+    -derivedDataPath build "${sign[@]}" build -quiet
+app="$HOME/Applications/MetalChicken.app"
+if [ -d "$app" ]; then
+    osascript -e 'quit app id "dev.metalchicken.MetalChicken"' 2>/dev/null || true
+    "$app/Contents/MacOS/MetalChicken" --unregister || true
+    sleep 3
+    rm -rf "$app"
+fi
+mkdir -p "$HOME/Applications"
+ditto build/Build/Products/Release/MetalChicken.app "$app"
+# An ad hoc build is known by its code hash: the first registration after a
+# replace can still meet the old one (launch constraint violation), so
+# clear and register with the new build until the helper answers.
+for attempt in 1 2 3; do
+    "$app/Contents/MacOS/MetalChicken" --unregister >/dev/null 2>&1 || true
+    sleep 3
+    "$app/Contents/MacOS/MetalChicken" --register
+    sleep 3
+    if "$app/Contents/MacOS/MetalChicken" --snapshot | grep -q '"pid"'; then break; fi
+    if [ "$attempt" = 3 ]; then echo "the helper did not start: see Console for chickend" >&2; exit 1; fi
+done
+echo "installed $app (open it for the menu; the helper logs to ~/Library/Logs/MetalChicken/helper.log)"

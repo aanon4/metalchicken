@@ -1,27 +1,52 @@
 import Foundation
 import MetalChicken
 
-/// Background helper (spike): answers the menu app over XPC.
+// Background helper: serves the selected model over HTTP (127.0.0.1) and
+// answers the menu app over XPC. Started by launchd (see the app's launch
+// agent); logs to ~/Library/Logs/MetalChicken/helper.log.
+
+let logURL = Control.logFile
+try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+if isatty(STDERR_FILENO) == 0 { freopen(logURL.path, "a", stderr) }
+setvbuf(stderr, nil, _IOLBF, 0)
+
+@Sendable func log(_ line: String) {
+    let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withInternetDateTime])
+    FileHandle.standardError.write(Data("\(stamp) \(line)\n".utf8))
+}
+
 final class Service: NSObject, ChickenControl {
-    func ping(reply: @escaping @Sendable (String) -> Void) {
-        var parts = ["pid \(getpid())"]
+    let host: ModelHost
+    init(host: ModelHost) { self.host = host }
+
+    static func json<T: Encodable>(_ v: T) -> Data { (try? JSONEncoder().encode(v)) ?? Data() }
+
+    func snapshot(reply: @escaping @Sendable (Data) -> Void) { reply(Self.json(host.snapshot())) }
+
+    func catalog(reply: @escaping @Sendable (Data) -> Void) { reply(Self.json(host.catalog().entries)) }
+
+    func select(_ id: String, reply: @escaping @Sendable (String?) -> Void) {
+        do { try host.select(id); reply(nil) } catch { reply("\(error)") }
+    }
+
+    func unload(reply: @escaping @Sendable () -> Void) { host.unload(); reply() }
+
+    func freeMemory(reply: @escaping @Sendable (Bool) -> Void) { reply(host.freeMemory()) }
+
+    func update(settings: Data, reply: @escaping @Sendable (String?) -> Void) {
         do {
-            let ctx = try MetalContext()
-            parts.append(ctx.deviceSummary.split(separator: "\n").first.map(String.init) ?? "?")
-            parts.append("kernels: \(MetalContext.kernelIndex.count) functions")
-        } catch {
-            parts.append("Metal failed: \(error)")
-        }
-        parts.append("bundle \(Bundle.main.bundleURL.lastPathComponent)")
-        reply(parts.joined(separator: "; "))
+            try host.update(try JSONDecoder().decode(ModelHost.Settings.self, from: settings))
+            reply(nil)
+        } catch { reply("\(error)") }
     }
 }
 
 final class Delegate: NSObject, NSXPCListenerDelegate {
-    let service = Service()
+    let service: Service
+    init(service: Service) { self.service = service }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection c: NSXPCConnection) -> Bool {
         // Only the menu app. Ad hoc signing can only name its identifier;
-        // with a team certificate this also pins the team.
+        // with a team certificate this should also pin the team.
         c.setCodeSigningRequirement("identifier \"\(Control.appIdentifier)\"")
         c.exportedInterface = NSXPCInterface(with: ChickenControl.self)
         c.exportedObject = service
@@ -30,9 +55,12 @@ final class Delegate: NSObject, NSXPCListenerDelegate {
     }
 }
 
-let delegate = Delegate()
+let host = ModelHost()
+host.log = log
+log("chickend \(getpid()) starting; settings \(host.settingsFile.path)")
+let delegate = Delegate(service: Service(host: host))
 let listener = NSXPCListener(machServiceName: Control.machService)
 listener.delegate = delegate
 listener.resume()
-FileHandle.standardError.write(Data("chickend \(getpid()) listening on \(Control.machService)\n".utf8))
+host.start()
 dispatchMain()

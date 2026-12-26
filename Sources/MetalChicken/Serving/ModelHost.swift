@@ -1,0 +1,253 @@
+import Foundation
+import Metal
+
+/// What the background helper runs: saved settings, the model catalog and
+/// one `ModelService`, driven by a front end (the menu app over XPC) with
+/// catalog ids. Loads run on a queue of their own: `select` returns at
+/// once and `snapshot` shows the progress.
+public final class ModelHost: @unchecked Sendable {
+    /// Saved as JSON (unknown keys ignored, missing ones defaulted).
+    public struct Settings: Codable, Equatable, Sendable {
+        /// 0: any free port.
+        public var port: UInt16 = 8080
+        public var context: Int = 4096
+        public var chunk: Int = 256
+        /// nil: as many as fit in memory.
+        public var sessions: Int?
+        public var lockWeights = true
+        /// 0: never.
+        public var idleUnlockMinutes: Double = 5
+        public var speculative = true
+        public var prefixCache = true
+        public var preemption = true
+        /// Catalog id of the model to serve (kept across restarts).
+        public var model: String?
+        /// Load `model` when the helper starts.
+        public var loadAtStart = true
+
+        public init() {}
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let d = Settings()
+            port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? d.port
+            context = try c.decodeIfPresent(Int.self, forKey: .context) ?? d.context
+            chunk = try c.decodeIfPresent(Int.self, forKey: .chunk) ?? d.chunk
+            sessions = try c.decodeIfPresent(Int.self, forKey: .sessions)
+            lockWeights = try c.decodeIfPresent(Bool.self, forKey: .lockWeights) ?? d.lockWeights
+            idleUnlockMinutes = try c.decodeIfPresent(Double.self, forKey: .idleUnlockMinutes) ?? d.idleUnlockMinutes
+            speculative = try c.decodeIfPresent(Bool.self, forKey: .speculative) ?? d.speculative
+            prefixCache = try c.decodeIfPresent(Bool.self, forKey: .prefixCache) ?? d.prefixCache
+            preemption = try c.decodeIfPresent(Bool.self, forKey: .preemption) ?? d.preemption
+            model = try c.decodeIfPresent(String.self, forKey: .model)
+            loadAtStart = try c.decodeIfPresent(Bool.self, forKey: .loadAtStart) ?? d.loadAtStart
+        }
+
+        /// Problems that make these settings unusable (empty: fine).
+        public var problems: [String] {
+            var p: [String] = []
+            if context < 16 { p.append("context must be at least 16 tokens") }
+            if chunk < 1 || chunk > context { p.append("chunk must be 1 to the context") }
+            if let s = sessions, s < 1 { p.append("sessions must be at least 1") }
+            if idleUnlockMinutes < 0 { p.append("idle unlock minutes must not be negative") }
+            return p
+        }
+
+        /// Settings that need the model reloaded when they change.
+        func servingKey() -> [String] {
+            ["\(port)", "\(context)", "\(chunk)", "\(sessions ?? 0)", "\(lockWeights)", "\(idleUnlockMinutes)",
+             "\(speculative)", "\(prefixCache)", "\(preemption)"]
+        }
+
+        public func serviceConfig() -> ModelService.Config {
+            let store = PrefixCache.Config(directory: PrefixCache.defaultDirectory)
+            return .init(host: "127.0.0.1", port: port,
+                         scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
+                                          speculative: speculative,
+                                          prefixCache: prefixCache ? store : nil,
+                                          preemption: preemption ? .init(store: store) : nil),
+                         lockWeights: lockWeights,
+                         idleUnlockAfter: idleUnlockMinutes > 0 ? idleUnlockMinutes * 60 : nil)
+        }
+    }
+
+    public struct Snapshot: Codable, Equatable, Sendable {
+        public var status: ModelService.Status
+        public var settings: Settings
+        /// Catalog id being served or loaded.
+        public var modelID: String?
+        /// The OpenAI-style base URL while serving.
+        public var endpoint: String?
+        /// A load or unload is queued or running (before the service's own
+        /// phase shows it).
+        public var pending: Bool
+        public var pid: Int32
+    }
+
+    public enum HostError: Error, CustomStringConvertible, Equatable {
+        case unknownModel(String)
+        case unsupported(String, String)
+        case badSettings([String])
+
+        public var description: String {
+            switch self {
+            case .unknownModel(let id): "no model '\(id)' in the catalog"
+            case .unsupported(let id, let why): "\(id) cannot run here: \(why)"
+            case .badSettings(let p): p.joined(separator: "; ")
+            }
+        }
+    }
+
+    public static var defaultSettingsFile: URL {
+        ModelCatalog.defaultModelsDirectory.deletingLastPathComponent().appendingPathComponent("settings.json")
+    }
+
+    public let settingsFile: URL
+    /// Builds the catalog (default: hub cache and models folder, this GPU's budget).
+    let makeCatalog: @Sendable () -> ModelCatalog
+    /// Instead of each model folder's tokenizer (tests).
+    let tokenizerFor: (@Sendable (URL) -> (any Tokenizer)?)?
+    public var log: (@Sendable (String) -> Void)?
+
+    private let lock = NSLock()
+    private var settings: Settings
+    private var service: ModelService
+    private var modelID: String?
+    private var pendingWork = 0
+    private let loads = DispatchQueue(label: "chicken.host.loads")
+
+    public init(settingsFile: URL = ModelHost.defaultSettingsFile,
+                catalog: (@Sendable () -> ModelCatalog)? = nil,
+                tokenizer: (@Sendable (URL) -> (any Tokenizer)?)? = nil) {
+        self.settingsFile = settingsFile
+        let budget = Int(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0)
+        makeCatalog = catalog ?? { ModelCatalog(gpuBudget: budget) }
+        tokenizerFor = tokenizer
+        var s = Settings()
+        if let data = try? Data(contentsOf: settingsFile), let saved = try? JSONDecoder().decode(Settings.self, from: data),
+           saved.problems.isEmpty {
+            s = saved
+        }
+        settings = s
+        service = ModelService(config: s.serviceConfig())
+    }
+
+    /// Loads the saved model if configured (in the background).
+    public func start() {
+        let s = lock.withLock { settings }
+        guard s.loadAtStart, let id = s.model else { return }
+        do { try select(id) } catch { log?("not loading \(id): \(error)") }
+    }
+
+    public func snapshot() -> Snapshot {
+        lock.withLock {
+            let st = service.status
+            return Snapshot(status: st, settings: settings, modelID: modelID,
+                            endpoint: st.port.map { "http://127.0.0.1:\($0)/v1" }, pending: pendingWork > 0,
+                            pid: getpid())
+        }
+    }
+
+    public func catalog() -> ModelCatalog { makeCatalog() }
+
+    /// Starts serving the catalog entry `id` (replacing any model); returns
+    /// once the load is queued. Throws if it is unknown or cannot run here.
+    public func select(_ id: String) throws {
+        guard let entry = makeCatalog().resolve(id) else { throw HostError.unknownModel(id) }
+        if let why = entry.support.reason { throw HostError.unsupported(entry.id, why) }
+        lock.withLock {
+            modelID = entry.id
+            settings.model = entry.id
+        }
+        save()
+        queueLoad(entry)
+    }
+
+    /// Stops serving; the model is not loaded at the next start.
+    public func unload() {
+        let s = lock.withLock {
+            modelID = nil
+            settings.model = nil
+            return service
+        }
+        save()
+        queue { [weak self] in
+            s.unload()
+            self?.log?("unloaded")
+        }
+    }
+
+    @discardableResult
+    public func freeMemory() -> Bool {
+        lock.withLock { service }.freeMemory()
+    }
+
+    /// Saves new settings; a change to a serving setting reloads the model.
+    /// (`model` in the argument is ignored: use `select` / `unload`.)
+    public func update(_ new: Settings) throws {
+        guard new.problems.isEmpty else { throw HostError.badSettings(new.problems) }
+        let (reload, old) = lock.withLock { () -> (Bool, ModelService?) in
+            var n = new
+            n.model = settings.model
+            let changed = n.servingKey() != settings.servingKey()
+            settings = n
+            guard changed else { return (false, nil) }
+            let old = service
+            service = ModelService(config: n.serviceConfig())
+            return (modelID != nil, old)
+        }
+        save()
+        guard let old else { return }
+        queue { old.unload() }
+        if reload, let id = lock.withLock({ modelID }), let entry = makeCatalog().resolve(id) {
+            queueLoad(entry)
+        }
+    }
+
+    /// Blocks until queued loads and unloads are done (tests).
+    public func waitForLoads() {
+        loads.sync {}
+    }
+
+    // MARK: internals
+
+    /// Runs `work` on the load queue, counted in `pending`.
+    private func queue(_ work: @escaping @Sendable () -> Void) {
+        lock.withLock { pendingWork += 1 }
+        loads.async { [weak self] in
+            work()
+            if let self { self.lock.withLock { self.pendingWork -= 1 } }
+        }
+    }
+
+    private func queueLoad(_ entry: ModelCatalog.Entry) {
+        queue { [weak self] in
+            guard let self else { return }
+            let (service, current) = self.lock.withLock { (self.service, self.modelID) }
+            // A later select or unload supersedes this one.
+            guard current == entry.id else { return }
+            self.log?("loading \(entry.id)")
+            service.log = self.log
+            do {
+                try service.load(directory: entry.directory, name: entry.name,
+                                 tokenizer: self.tokenizerFor?(entry.directory))
+                self.log?("serving \(entry.name) on port \(service.status.port ?? 0)")
+            } catch {
+                self.log?("loading \(entry.id) failed: \(error)")
+            }
+        }
+    }
+
+    private func save() {
+        let s = lock.withLock { settings }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            try FileManager.default.createDirectory(at: settingsFile.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try enc.encode(s).write(to: settingsFile, options: .atomic)
+        } catch {
+            log?("saving settings failed: \(error)")
+        }
+    }
+}
