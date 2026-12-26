@@ -8,7 +8,8 @@ extension ModelArchitecture {
     ///
     /// Two step paths exist today: the MLA path (DeepSeek-shaped: every
     /// layer MLA, one residual stream) and the general path (attention /
-    /// DeltaNet layers, hyper-connections, MoE FFNs).
+    /// DeltaNet layers, one residual stream or hyper-connections, dense or
+    /// MoE FFNs).
     public var unsupportedFeatures: [String] {
         var out: [String] = []
         func add(_ s: String) { if !out.contains(s) { out.append(s) } }
@@ -27,19 +28,20 @@ extension ModelArchitecture {
         if hasMLA {
             if !isDeepseekShaped { add("MLA layers alongside other mixers or with hyper-connections") }
             if norm.weightOffset != 0 { add("(1 + w) norms with MLA") }
+            if case .llama3 = rope.kind { add("llama3 rope with MLA") }
         } else {
-            // The general path, as checked so far (Qwen4).
-            if residual == .single { add("a single residual stream outside MLA models (no hyper-connections)") }
-            if layers.contains(where: { !$0.ffn.isMoE }) { add("dense FFN layers outside MLA models") }
+            // The general path, as checked so far (Qwen4, Llama / Qwen2 / Qwen3).
+            if residual == .single {
+                if norm.weightOffset != 0 { add("(1 + w) norms on a single residual stream") }
+                if mtp != nil { add("an MTP head without hyper-connections") }
+                if ngram != nil { add("n-gram embedding without hyper-connections") }
+            }
             if rope.interleaved { add("interleaved rope outside MLA models") }
             if case .yarn = rope.kind { add("YaRN rope outside MLA models") }
         }
         for m in mixers {
             guard case .attention(let a) = m else { continue }
-            if !a.qkNorm { add("attention without q/k norms") }
-            if !a.outputGate { add("attention without an output gate") }
-            if a.qkvBias { add("attention q/k/v biases") }
-            if a.outputBias { add("attention output bias") }
+            if a.outputGate && !a.qkNorm { add("attention output gate without q/k norms") }
             if a.slidingWindow != nil { add("sliding-window attention") }
             if a.logitSoftcap != nil { add("attention logit softcapping") }
             if a.sinks { add("attention sinks") }

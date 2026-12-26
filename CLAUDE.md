@@ -445,7 +445,34 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   only once checked against transformers. The norm offset and the names
   now drive the engine (the (1 + w) norms were hard-coded `offset: 1`).
   Restructure bit-identical on every model and kernel setting (logit
-  snapshots, Moonlight and Qwen4 included). DeepSeek-shaped models run
+  snapshots, Moonlight and Qwen4 included).
+  Llama-shaped dense family (2026-12-25, `Config/Families/Llama.swift`:
+  llama, mistral, qwen2, qwen3; covers Llama 2 / 3.x, SmolLM, Mistral,
+  Qwen2 / 2.5, Qwen3) runs on the general path: one residual stream
+  (pre-norms, the pending block output added by the next norm as in the
+  MLA step; `layer.attnNorm` / `ffnNorm`, `finalNorm`), dense SwiGLU FFNs,
+  attention without gate or q/k norm, q / k / v / o biases (`add_bias`
+  kernel after the product), llama3 rope frequency smoothing
+  (`Llama3RopeSpec`), NFC normalizer in `BPETokenizer` (Qwen2 / 3).
+  Switches as transformers' modeling files set them (llama:
+  attention_bias on q/k/v/o, mlp_bias; mistral: no biases, sliding_window
+  on every layer; qwen2: q/k/v biases always; qwen2 / 3 sliding layers by
+  layer_types or use_sliding_window + max_window_layers; qwen3: q/k norms).
+  Still refused: sliding windows, FFN biases, (1 + w) norms on one
+  stream, YaRN outside MLA, fused-name families (Phi-3), byte-fallback
+  tokenizers (Mistral / Llama 2 sentencepiece). Fixtures
+  `synthetic-llama` (llama3 rope, untied), `synthetic-qwen2` (biases,
+  tied), `synthetic-qwen3` (q/k norms, head_dim 32 != hidden / heads,
+  attention_bias) from transformers' own classes are in the end-to-end
+  model list (`ReferenceHarnessTests.denseModels`): logits ~3e-6.
+  Real model: Qwen/Qwen3-1.7B (revision 70d244cc, BF16, from the Hugging
+  Face cache, `hf download ... --exclude "*.py"`); reference by
+  `tools/reference/dense_reference.py MODEL_DIR Models/qwen3-1.7b/reference`
+  (transformers float32, 10 s); `DenseModelTests` (opt-in) check
+  last-token logits (max abs err 7.8e-5), 16 greedy tokens and tokenizer
+  cases. Decode 38.9 tok/s on M1 Pro (unoptimised: no dense-specific
+  fusion); `chicken serve` chats with its own template and reasoning
+  split. Qwen4 and MLA models bit-identical through the change. DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
   `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference
   kernels in `Kernels/hybrid/` (linear layers and routed experts use the
@@ -1015,7 +1042,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   unconstrained (masks are computed on the stepping thread before
   encoding).
 - Not yet: steps queued ahead in batched generation, int4 outside routed
-  experts, `language_model.` name prefix (K2.6).
+  experts, `language_model.` name prefix (K2.6), tool calls in Hermes /
+  Qwen3 format (`ToolCallFormat` knows Qwen4's only).
 
 ## Cluster-readiness rules (apply from day one)
 

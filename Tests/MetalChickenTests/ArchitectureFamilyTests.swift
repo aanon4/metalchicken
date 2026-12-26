@@ -13,17 +13,19 @@ import Testing
         let types = ModelArchitecture.supportedFamilies.flatMap(\.modelTypes)
         #expect(Set(types).count == types.count, "a model_type in two families")
         for (name, family) in [("synthetic-mla", "DeepSeek-V3"), ("synthetic-int4", "DeepSeek-V3"),
-                               ("synthetic-qwen4", "Qwen4"), ("synthetic-qwen4-int4", "Qwen4")] {
+                               ("synthetic-qwen4", "Qwen4"), ("synthetic-qwen4-int4", "Qwen4"),
+                               ("synthetic-llama", "Llama"), ("synthetic-qwen2", "Llama"), ("synthetic-qwen3", "Llama")] {
             let a = try ModelArchitecture.load(directory: Self.fixture(name))
             #expect(a.family == family && a.unsupportedFeatures.isEmpty, "\(name): \(a.unsupportedFeatures)")
             #expect(a.summary.contains("engine         supported"))
         }
         // An unknown family names the ones there are.
         do {
-            _ = try ModelArchitecture.parse(json: Data(#"{"model_type": "llama"}"#.utf8))
+            _ = try ModelArchitecture.parse(json: Data(#"{"model_type": "falcon"}"#.utf8))
             Issue.record("parsed an unknown family")
         } catch let e as ConfigError {
-            #expect(e.description.contains("model_type 'llama'") && e.description.contains("Qwen4: qwen4_moe_text"))
+            #expect(e.description.contains("model_type 'falcon'") && e.description.contains("Qwen4: qwen4_moe_text")
+                    && e.description.contains("Llama: llama, mistral, qwen2, qwen3"))
         }
     }
 
@@ -31,6 +33,7 @@ import Testing
     @Test func unsupportedSwitchesAreNamed() throws {
         let qwen = try ModelArchitecture.load(directory: Self.fixture("synthetic-qwen4"))
         let mla = try ModelArchitecture.load(directory: Self.fixture("synthetic-mla"))
+        let llama = try ModelArchitecture.load(directory: Self.fixture("synthetic-llama"))
         func attention(_ a: ModelArchitecture, _ change: (inout AttentionSpec) -> Void) -> ModelArchitecture {
             var a = a
             a.layers = a.layers.map { l in
@@ -43,13 +46,11 @@ import Testing
         var otherRope = qwen.rope
         otherRope.theta *= 2
         var cases: [(ModelArchitecture, String)] = [
-            (attention(qwen) { $0.qkvBias = true }, "attention q/k/v biases"),
-            (attention(qwen) { $0.outputBias = true }, "attention output bias"),
             (attention(qwen) { $0.slidingWindow = 64 }, "sliding-window attention"),
             (attention(qwen) { $0.logitSoftcap = 50 }, "attention logit softcapping"),
             (attention(qwen) { $0.sinks = true }, "attention sinks"),
-            (attention(qwen) { $0.qkNorm = false }, "attention without q/k norms"),
-            (attention(qwen) { $0.outputGate = false }, "attention without an output gate"),
+            (attention(qwen) { $0.qkNorm = false }, "attention output gate without q/k norms"),
+            (attention(llama) { $0.slidingWindow = 8 }, "sliding-window attention"),
             (attention(qwen) { $0.rope = nil }, "attention layers without rope"),
             (attention(qwen) { $0.rope = otherRope }, "per-layer rope settings"),
         ]
@@ -60,16 +61,23 @@ import Testing
         q = qwen; q.finalLogitSoftcap = 30; cases.append((q, "final logit softcapping"))
         q = qwen; q.norm.placement = .sandwich; cases.append((q, "sandwich norm placement"))
         q = qwen; q.norm.kind = .layer; cases.append((q, "layer norms"))
-        q = qwen; q.residual = .single; cases.append((q, "a single residual stream outside MLA models (no hyper-connections)"))
-        q = qwen; q.layers[0].ffn = .dense(intermediateSize: 64); cases.append((q, "dense FFN layers outside MLA models"))
+        var l = llama; l.norm.weightOffset = 1; cases.append((l, "(1 + w) norms on a single residual stream"))
+        l = llama
+        l.rope.kind = .yarn(YarnSpec(factor: 2, originalMaxPositionEmbeddings: 64, betaFast: 32, betaSlow: 1, mscale: 0,
+                                     mscaleAllDim: 0, attentionFactor: 1, truncate: true))
+        l = attention(l) { $0.rope = l.rope }
+        cases.append((l, "YaRN rope outside MLA models"))
         var m = mla; m.norm.weightOffset = 1; cases.append((m, "(1 + w) norms with MLA"))
         m = mla; m.residual = .hyper(streams: 2, rank: 4)
         cases.append((m, "MLA layers alongside other mixers or with hyper-connections"))
+        m = mla
+        m.rope.kind = .llama3(Llama3RopeSpec(factor: 8, lowFreqFactor: 1, highFreqFactor: 4, originalMaxPositionEmbeddings: 32))
+        cases.append((m, "llama3 rope with MLA"))
 
         let ctx = try MetalContext()
         for (arch, reason) in cases {
             #expect(arch.unsupportedFeatures == [reason], "\(reason): \(arch.unsupportedFeatures)")
-            let dir = arch.family == "Qwen4" ? Self.fixture("synthetic-qwen4") : Self.fixture("synthetic-mla")
+            let dir = Self.fixture(["Qwen4": "synthetic-qwen4", "Llama": "synthetic-llama"][arch.family] ?? "synthetic-mla")
             #expect {
                 _ = try MetalChicken.Model(arch: arch, store: WeightStore(directory: dir), context: ctx)
             } throws: { e in
@@ -78,20 +86,68 @@ import Testing
         }
     }
 
+    /// The Llama-family adapter sets each member's switches as transformers'
+    /// modeling files do.
+    @Test func llamaFamilySwitches() throws {
+        func parse(_ type: String, _ extra: [String: Any] = [:]) throws -> ModelArchitecture {
+            var c: [String: Any] = ["model_type": type, "hidden_size": 64, "num_hidden_layers": 4,
+                                    "num_attention_heads": 4, "num_key_value_heads": 2, "intermediate_size": 96,
+                                    "vocab_size": 256, "rms_norm_eps": 1e-5]
+            c.merge(extra) { $1 }
+            return try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: c))
+        }
+        func attn(_ a: ModelArchitecture, _ i: Int = 0) -> AttentionSpec {
+            guard case .attention(let s) = a.layers[i].mixer else { fatalError("not attention") }
+            return s
+        }
+        let llama = try parse("llama", ["attention_bias": true, "mlp_bias": true])
+        #expect(attn(llama).qkvBias && attn(llama).outputBias && llama.mlpBias && !attn(llama).qkNorm)
+        #expect(attn(llama).headDim == 16 && attn(llama).numKVHeads == 2 && llama.residual == .single)
+        #expect(!llama.layers.contains { $0.ffn.isMoE } && llama.family == "Llama")
+        let qwen2 = try parse("qwen2", ["attention_bias": false])
+        #expect(attn(qwen2).qkvBias && !attn(qwen2).outputBias && qwen2.unsupportedFeatures.isEmpty)
+        let qwen3 = try parse("qwen3", ["head_dim": 32])
+        #expect(attn(qwen3).qkNorm && attn(qwen3).headDim == 32 && !attn(qwen3).qkvBias)
+        #expect(attn(qwen3).softmaxScale == Float(1 / Double(32).squareRoot()))
+        // Sliding windows: Mistral on every layer when set; Qwen by layer.
+        let mistral = try parse("mistral", ["sliding_window": 16, "attention_bias": true])
+        #expect((0..<4).allSatisfy { attn(mistral, $0).slidingWindow == 16 } && !attn(mistral).qkvBias)
+        #expect((0..<4).allSatisfy { attn(try! parse("mistral"), $0).slidingWindow == nil })
+        let q2w = try parse("qwen2", ["sliding_window": 8, "use_sliding_window": true, "max_window_layers": 2])
+        #expect((0..<4).map { attn(q2w, $0).slidingWindow } == [nil, nil, 8, 8])
+        let q3t = try parse("qwen3", ["sliding_window": 8, "layer_types": ["sliding_attention", "full_attention",
+                                                                          "full_attention", "sliding_attention"]])
+        #expect((0..<4).map { attn(q3t, $0).slidingWindow } == [8, nil, nil, 8])
+        #expect((0..<4).allSatisfy { attn(try! parse("qwen2", ["sliding_window": 8]), $0).slidingWindow == nil })
+        // Rope: llama3 scaling, partial rotary; unknown types refused.
+        let scaled = try parse("llama", ["rope_scaling": ["rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
+                                                          "high_freq_factor": 4.0,
+                                                          "original_max_position_embeddings": 32],
+                                         "rope_theta": 500000.0])
+        guard case .llama3(let l) = scaled.rope.kind else { Issue.record("llama3 rope"); return }
+        #expect(l.factor == 8 && scaled.rope.theta == 500000 && attn(scaled).rope == scaled.rope)
+        #expect(throws: ConfigError.unsupported("rope type 'dynamic'")) {
+            try parse("llama", ["rope_scaling": ["rope_type": "dynamic", "factor": 2.0]])
+        }
+        #expect(throws: ConfigError.badField("num_key_value_heads")) { try parse("llama", ["num_key_value_heads": 3]) }
+    }
+
     /// The catalog shows the engine's reasons.
     @Test func catalogNamesMissingSwitches() throws {
         let root = PrefixCacheTests.tempDir()
         defer { try? FileManager.default.removeItem(at: root) }
-        let dir = root.appendingPathComponent("biased")
+        let dir = root.appendingPathComponent("windowed")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try FileManager.default.copyItem(at: Self.fixture("synthetic-qwen4"), to: dir)
+        try FileManager.default.copyItem(at: Self.fixture("synthetic-llama"), to: dir)
         try Data("{}".utf8).write(to: dir.appendingPathComponent("tokenizer.json"))
         let url = dir.appendingPathComponent("config.json")
         var config = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
-        config["attention_bias"] = true
+        config["model_type"] = "mistral"
+        config["sliding_window"] = 16
+        config["rope_parameters"] = ["rope_type": "default", "rope_theta": 10000.0]
         try JSONSerialization.data(withJSONObject: config).write(to: url)
         let c = ModelCatalog(huggingFaceCache: nil, modelsDirectories: [root], gpuBudget: 64 << 30)
-        #expect(c.entries.first?.support.reason == "not supported yet: attention q/k/v biases, attention output bias")
+        #expect(c.entries.first?.support.reason == "not supported yet: sliding-window attention")
     }
 
     /// The norm offset comes from the description (it was hard-coded): the

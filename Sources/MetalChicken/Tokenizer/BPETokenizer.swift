@@ -36,6 +36,8 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     private let byteIDs: [Int?]
     private let preTokenizer: NSRegularExpression
     private let ignoreMerges: Bool
+    /// The NFC normalizer (Qwen2 / Qwen3): applied to text outside added tokens.
+    private let nfc: Bool
     private let addedSplitter: SpecialTokenSplitter
     private let addedIDs: [Int: AddedToken]
     private let cache = EncodeCache()
@@ -67,7 +69,12 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
             throw TokenizerError.unsupported("model type \(model["type"] ?? "nil")")
         }
         if let norm = root["normalizer"], !(norm is NSNull) {
-            throw TokenizerError.unsupported("normalizer")
+            guard let n = norm as? [String: Any], (n["type"] as? String) == "NFC" else {
+                throw TokenizerError.unsupported("normalizer")
+            }
+            nfc = true
+        } else {
+            nfc = false
         }
         if (model["byte_fallback"] as? Bool) == true {
             throw TokenizerError.unsupported("byte_fallback")
@@ -191,7 +198,8 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         var out: [Int] = []
         if addBOS, let bos = bosTokenID { out.append(bos) }
         let ordinary = { (part: String) throws in
-            try regexPieces(self.preTokenizer, part) { try self.encodeWord($0, into: &out) }
+            let text = self.nfc ? part.precomposedStringWithCanonicalMapping : part
+            try regexPieces(self.preTokenizer, text) { try self.encodeWord($0, into: &out) }
         }
         if allowSpecial {
             try addedSplitter.split(text, ordinary: ordinary, special: { out.append($0) })

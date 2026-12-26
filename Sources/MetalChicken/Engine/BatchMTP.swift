@@ -114,7 +114,7 @@ extension Batch {
         seg.add("mtp attention", bytes: (hp.attn.byteCount + att.byteCount) * all.count) { enc in
             for run in all {
                 try run.ops.hyperRead(enc, w: hp.attn, streams: streamRows(B, run.row0), mixed: rows(mixed, run.row0),
-                                      tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper,
+                                      tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper!,
                                       injectRow: run.row0)
             }
             for run in all {
@@ -127,27 +127,27 @@ extension Batch {
                                              ropeDim: a.rope.dim, norm: norm, scratch: r.attn!)
             }
             if draftRows > 0 {
-                try ops.hyperWrite(enc, streams: B, y: y, tokens: draftRows, hidden: h, count: sN, scratch: r.hyper)
+                try ops.hyperWrite(enc, streams: B, y: y, tokens: draftRows, hidden: h, count: sN, scratch: r.hyper!)
             }
         }
         guard draftRows > 0 else { return seg.work }
         seg.add("mtp MoE", bytes: drafted.reduce(hp.ffn.byteCount * drafted.count) { $0 + moe.bytesRead(tokens: $1.tokens) }) { enc in
             for run in drafted {
                 try run.ops.hyperRead(enc, w: hp.ffn, streams: streamRows(B, run.row0), mixed: rows(mixed, run.row0),
-                                      tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper,
+                                      tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper!,
                                       injectRow: run.row0)
             }
             for run in drafted {
                 try m.moe!.encode(enc, ops: run.ops, weights: moe, x: rows(mixed, run.row0), out: rows(y, run.row0),
                                   tokens: run.tokens, scratch: self.moeScratch!)
             }
-            try ops.hyperWrite(enc, streams: B, y: y, tokens: draftRows, hidden: h, count: sN, scratch: r.hyper)
+            try ops.hyperWrite(enc, streams: B, y: y, tokens: draftRows, hidden: h, count: sN, scratch: r.hyper!)
         }
         seg.add("mtp head", bytes: head.mixer.byteCount + headWeight.byteCount) { enc in
             for e in draftEntries {
                 try ops.hyperRead(enc, w: head.mixer, streams: streamRows(B, e.row + e.tokens - e.headRows),
                                   mixed: rows(self.normed, e.logitRow), tokens: e.headRows, hidden: h, count: sN,
-                                  norm: norm, scratch: r.hyper)
+                                  norm: norm, scratch: r.hyper!)
             }
             try self.encodeHead(enc, draftEntries, weight: headWeight, firstLogitRow: firstLogitRow)
             var sampled: [SampleRow] = []

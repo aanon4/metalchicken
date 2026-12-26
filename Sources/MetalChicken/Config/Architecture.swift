@@ -324,6 +324,8 @@ public struct RopeSpec: Sendable, Equatable {
     public enum Kind: Sendable, Equatable {
         case standard
         case yarn(YarnSpec)
+        /// Llama 3.1+ frequency smoothing (only the frequencies change).
+        case llama3(Llama3RopeSpec)
     }
     public var theta: Double
     /// Rotary dimension (the rope part of each head).
@@ -343,6 +345,7 @@ public struct RopeSpec: Sendable, Equatable {
     public func inverseFrequencies() -> [Double] {
         let half = dim / 2
         let ext = (0..<half).map { 1.0 / pow(theta, Double(2 * $0) / Double(dim)) }
+        if case .llama3(let l) = kind { return ext.map(l.adjust) }
         guard case .yarn(let y) = kind else { return ext }
         func correctionDim(_ rotations: Double) -> Double {
             Double(dim) * log(Double(y.originalMaxPositionEmbeddings) / (rotations * 2 * .pi)) / (2 * log(theta))
@@ -357,6 +360,25 @@ public struct RopeSpec: Sendable, Equatable {
             let interp = ext[i] / y.factor
             return interp * (1 - extrapolationWeight) + ext[i] * extrapolationWeight
         }
+    }
+}
+
+/// transformers' `_compute_llama3_parameters`: wavelengths longer than
+/// original / lowFreqFactor are divided by `factor`, shorter than
+/// original / highFreqFactor kept, and those between blended.
+public struct Llama3RopeSpec: Sendable, Equatable {
+    public var factor: Double
+    public var lowFreqFactor: Double
+    public var highFreqFactor: Double
+    public var originalMaxPositionEmbeddings: Int
+
+    func adjust(_ invFreq: Double) -> Double {
+        let old = Double(originalMaxPositionEmbeddings)
+        let wavelen = 2 * Double.pi / invFreq
+        if wavelen < old / highFreqFactor { return invFreq }
+        if wavelen > old / lowFreqFactor { return invFreq / factor }
+        let smooth = (old / wavelen - lowFreqFactor) / (highFreqFactor - lowFreqFactor)
+        return (1 - smooth) * invFreq / factor + smooth * invFreq
     }
 }
 

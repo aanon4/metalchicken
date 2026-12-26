@@ -59,9 +59,10 @@ public final class Model: @unchecked Sendable {
     public let head: GPUTensor
     let attention: MLAAttention!
     let moe: MoEFFN?
-    /// Rope inverse frequencies (hybrid models; MLA keeps its own).
+    /// Rope inverse frequencies (general path; MLA keeps its own).
     let invFreq: MTLBuffer?
-    /// Whether this model runs the hyper-connection (Qwen4-style) step.
+    /// Whether this model runs the general step (`HybridSession.swift`:
+    /// attention / DeltaNet layers) rather than the MLA step.
     public var isHybrid: Bool { !arch.isDeepseekShaped }
 
     public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single) throws {
@@ -83,32 +84,43 @@ public final class Model: @unchecked Sendable {
         let names = arch.names
         let root = names.root(w.contains)
         guard arch.isDeepseekShaped, let mla = arch.mla else {
-            // Hyper-connection models (Qwen4): DeltaNet / indexed-attention
-            // layers, MoE FFNs, n-gram embedding. Single node only for now.
-            guard case .hyper(let streams, let rank) = arch.residual else {
-                throw ConfigError.unsupported("\(arch.modelType): non-MLA layers need hyper-connections so far")
-            }
+            // The general path: attention / DeltaNet layers, dense or MoE
+            // FFNs, one residual stream (pre-norms) or hyper-connections
+            // (Qwen4, with the n-gram embedding and MTP head). Single node
+            // only for now.
             guard plan.worldSize == 1 else {
                 throw ConfigError.unsupported("\(arch.modelType) on several nodes (partitioning not designed yet)")
             }
+            var hyperShape: (streams: Int, rank: Int)? = nil
+            if case .hyper(let n, let r) = arch.residual { hyperShape = (n, r) }
             mla = nil
             attention = nil
-            finalNorm = nil
             embedding = try w.tensor("\(root)\(names.embed).weight", shape: [arch.vocabSize, h])
             layers = try arch.layers.map { l in
                 let p = names.layer(root, l.index)
                 let mixer: Mixer
                 switch l.mixer {
-                case .mla: throw ConfigError.unsupported("MLA layers in a hyper-connection model")
+                case .mla: throw ConfigError.unsupported("MLA layers on the general path")
                 case .attention(let a):
                     mixer = .attention(try AttentionWeights(weights: w, prefix: "\(p).\(names.attention)", spec: a, hidden: h))
                 case .gatedDeltaNet(let d):
                     mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).\(names.linearAttention)", spec: d,
                                                                hidden: h))
                 }
-                guard case .moe(let spec) = l.ffn else { throw ConfigError.unsupported("dense FFN in a hyper-connection model") }
-                let ffn = FFN.moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
-                                                 quantization: arch.quantization, prefix: "\(p).\(names.mlp)"))
+                let ffn: FFN
+                switch l.ffn {
+                case .dense(let inter):
+                    ffn = .dense(try SwiGLUWeights(weights: w, prefix: "\(p).\(names.mlp)", hidden: h, intermediate: inter))
+                case .moe(let spec):
+                    ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
+                                              quantization: arch.quantization, prefix: "\(p).\(names.mlp)"))
+                }
+                guard let (streams, rank) = hyperShape else {
+                    return Layer(index: l.index, mixer: mixer, ffn: ffn,
+                                 attnNorm: try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
+                                 ffnNorm: try w.tensor("\(p).\(names.postAttentionNorm).weight", shape: [h]),
+                                 hyper: nil)
+                }
                 let pair = HyperPair(
                     attn: try HyperWeights(weights: w, prefix: "\(p).attn_hyper_connection", hidden: h, streams: streams,
                                            rank: rank, inject: true),
@@ -116,14 +128,23 @@ public final class Model: @unchecked Sendable {
                                           rank: rank, inject: true))
                 return Layer(index: l.index, mixer: mixer, ffn: ffn, attnNorm: nil, ffnNorm: nil, hyper: pair)
             }
-            finalMixer = try HyperWeights(weights: w, prefix: "\(root)hyper_connection_mixer", hidden: h, streams: streams,
-                                          rank: rank, inject: false)
-            mtp = try MTPHead.load(weights: w, arch: arch, plan: plan)
-            if let g = arch.ngram {
-                let p = "\(root)layers.\(g.layer).ple"
-                ngram = NGram(spec: g, weights: try NGramWeights(weights: w, prefix: p, spec: g, hidden: h, streams: streams),
-                              table: try NGramTable(store: w.store, prefix: p, spec: g))
+            if let (streams, rank) = hyperShape {
+                finalMixer = try HyperWeights(weights: w, prefix: "\(root)hyper_connection_mixer", hidden: h,
+                                              streams: streams, rank: rank, inject: false)
+                finalNorm = nil
+                mtp = try MTPHead.load(weights: w, arch: arch, plan: plan)
+                if let g = arch.ngram {
+                    let p = "\(root)layers.\(g.layer).ple"
+                    ngram = NGram(spec: g, weights: try NGramWeights(weights: w, prefix: p, spec: g, hidden: h,
+                                                                    streams: streams),
+                                  table: try NGramTable(store: w.store, prefix: p, spec: g))
+                } else {
+                    ngram = nil
+                }
             } else {
+                finalMixer = nil
+                finalNorm = try w.tensor("\(root)\(names.finalNorm).weight", shape: [h])
+                mtp = nil
                 ngram = nil
             }
             head = arch.tieWordEmbeddings ? embedding : try w.tensor("\(names.head).weight", shape: [arch.vocabSize, h])
@@ -131,7 +152,7 @@ public final class Model: @unchecked Sendable {
                 if case .moe(let s) = l.ffn { return s } else { return nil }
             }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
             invFreq = try context.floatBuffer(arch.rope.inverseFrequencies().map(Float.init))
-                return
+            return
         }
         self.mla = mla
         finalMixer = nil

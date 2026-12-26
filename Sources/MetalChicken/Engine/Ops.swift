@@ -416,6 +416,20 @@ public final class Ops: @unchecked Sendable {
     }
 
     /// out = a + b, element-wise over `count` floats.
+    struct BiasParams { var cols, rows, stride: UInt32 }
+
+    /// x[r, c] += bias[c] for `rows` rows of the bias's width (row stride
+    /// `stride`, default the width): a Linear's bias after its product.
+    func addBias(_ enc: MTLComputeCommandEncoder, x: BufferSlice, bias: GPUTensor, rows: Int,
+                 stride: Int? = nil) throws {
+        let cols = bias.elementCount
+        let p = try weightPipeline("add_bias", bias)
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); enc.setBuffer(bias.buffer, offset: bias.offset, index: 1)
+        set(enc, BiasParams(cols: UInt32(cols), rows: UInt32(rows), stride: UInt32(stride ?? cols)), index: 2)
+        dispatch2D(enc, p, width: cols, height: rows)
+    }
+
     public func add(_ enc: MTLComputeCommandEncoder, _ a: BufferSlice, _ b: BufferSlice,
                     out: BufferSlice, count: Int) throws {
         let p = try pipeline("add")

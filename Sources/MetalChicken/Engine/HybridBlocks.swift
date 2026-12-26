@@ -507,19 +507,27 @@ extension Ops {
 public struct AttentionWeights: Sendable {
     public let spec: AttentionSpec
     public let q, k, v, o: GPUTensor
-    public let qNorm, kNorm: GPUTensor
+    /// Per-head q / k norms (`spec.qkNorm`).
+    public let qNorm, kNorm: GPUTensor?
+    /// Biases (`spec.qkvBias`, `spec.outputBias`).
+    public let qBias, kBias, vBias, oBias: GPUTensor?
     /// Indexer: query rows and key row of index_qk_proj, and their norms.
     public let indexQ, indexK, indexQNorm, indexKNorm: GPUTensor?
 
     init(weights w: ModelWeights, prefix p: String, spec a: AttentionSpec, hidden: Int) throws {
         spec = a
         let hd = a.headDim
-        q = try w.tensor("\(p).q_proj.weight", shape: [a.numHeads * hd * (a.outputGate ? 2 : 1), hidden])
-        k = try w.tensor("\(p).k_proj.weight", shape: [a.numKVHeads * hd, hidden])
-        v = try w.tensor("\(p).v_proj.weight", shape: [a.numKVHeads * hd, hidden])
+        let qRows = a.numHeads * hd * (a.outputGate ? 2 : 1), kvRows = a.numKVHeads * hd
+        q = try w.tensor("\(p).q_proj.weight", shape: [qRows, hidden])
+        k = try w.tensor("\(p).k_proj.weight", shape: [kvRows, hidden])
+        v = try w.tensor("\(p).v_proj.weight", shape: [kvRows, hidden])
         o = try w.tensor("\(p).o_proj.weight", shape: [hidden, a.numHeads * hd])
-        qNorm = try w.tensor("\(p).q_norm.weight", shape: [hd])
-        kNorm = try w.tensor("\(p).k_norm.weight", shape: [hd])
+        qNorm = a.qkNorm ? try w.tensor("\(p).q_norm.weight", shape: [hd]) : nil
+        kNorm = a.qkNorm ? try w.tensor("\(p).k_norm.weight", shape: [hd]) : nil
+        qBias = a.qkvBias ? try w.tensor("\(p).q_proj.bias", shape: [qRows]) : nil
+        kBias = a.qkvBias ? try w.tensor("\(p).k_proj.bias", shape: [kvRows]) : nil
+        vBias = a.qkvBias ? try w.tensor("\(p).v_proj.bias", shape: [kvRows]) : nil
+        oBias = a.outputBias ? try w.tensor("\(p).o_proj.bias", shape: [hidden]) : nil
         if let ix = a.indexer {
             let qk = try w.tensor("\(p).indexer.index_qk_proj.weight", shape: [(ix.numHeads + 1) * ix.headDim, hidden])
             indexQ = qk.rows(0..<(ix.numHeads * ix.headDim))
@@ -649,34 +657,54 @@ extension Ops {
                           invFreq: MTLBuffer, ropeDim: Int, norm: NormSpec, scratch s: AttentionScratch) throws {
         let a = w.spec, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let row = kvh * hd
-        try linear(enc, x: x, weight: w.q, out: BufferSlice(s.qg), rows: n)
-        try normRows(enc, x: BufferSlice(s.qg), weight: w.qNorm, out: BufferSlice(s.q), rows: n * heads, dim: hd,
-                     eps: norm.eps, offset: norm.weightOffset, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
+        // q = q_proj(x) (+ bias), then the per-head norm (from the gated
+        // projection's q halves, or in place), then rope.
+        let qOut = a.qkNorm ? s.qg : s.q
+        try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n)
+        if let b = w.qBias { try addBias(enc, x: BufferSlice(qOut), bias: b, rows: n) }
+        if let qn = w.qNorm {
+            try normRows(enc, x: BufferSlice(s.qg), weight: qn, out: BufferSlice(s.q), rows: n * heads, dim: hd,
+                         eps: norm.eps, offset: norm.weightOffset, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
+        }
         try ropeHalf(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
                      headStride: hd, dim: ropeDim, rowStride: heads * hd)
-        // Keys and values. One sequence: normed / roped / projected straight
-        // into its cache. Several: computed for all rows in s.out (the same
-        // per-row operations), then scattered to each cache in one dispatch.
+        // Keys and values: k_proj (+ bias), [norm], rope; v_proj (+ bias).
+        // One sequence: straight into its cache. Several: computed for all
+        // rows in s.out (the same per-row operations), then scattered to
+        // each cache in one dispatch.
         func scatter(_ width: Int, _ cache: (AttentionCache) -> MTLBuffer) throws {
             try scatterRows(enc, BufferSlice(s.out), width: width, rows: n, targets: sequences.map {
                 ($0.row, $0.tokens, BufferSlice(cache($0.cache), offset: $0.start * width * 4))
             })
         }
-        try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
         if sequences.count == 1, let q = sequences.first {
             let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
-            try normRows(enc, x: BufferSlice(s.out, offset: q.row * row * 4), weight: w.kNorm, out: kSlot,
-                         rows: q.tokens * kvh, dim: hd, eps: norm.eps, offset: norm.weightOffset)
+            if let kn = w.kNorm {
+                try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
+                if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
+                try normRows(enc, x: BufferSlice(s.out, offset: q.row * row * 4), weight: kn, out: kSlot,
+                             rows: q.tokens * kvh, dim: hd, eps: norm.eps, offset: norm.weightOffset)
+            } else {
+                try linear(enc, x: x, weight: w.k, out: kSlot, rows: n)
+                if let b = w.kBias { try addBias(enc, x: kSlot, bias: b, rows: n) }
+            }
             try ropeHalf(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
                          rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row)
-            try linear(enc, x: x, weight: w.v, out: BufferSlice(q.cache.values, offset: q.start * row * 4), rows: n)
+            let vSlot = BufferSlice(q.cache.values, offset: q.start * row * 4)
+            try linear(enc, x: x, weight: w.v, out: vSlot, rows: n)
+            if let b = w.vBias { try addBias(enc, x: vSlot, bias: b, rows: n) }
         } else {
-            try normRows(enc, x: BufferSlice(s.out), weight: w.kNorm, out: BufferSlice(s.out), rows: n * kvh, dim: hd,
-                         eps: norm.eps, offset: norm.weightOffset)
+            try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
+            if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
+            if let kn = w.kNorm {
+                try normRows(enc, x: BufferSlice(s.out), weight: kn, out: BufferSlice(s.out), rows: n * kvh, dim: hd,
+                             eps: norm.eps, offset: norm.weightOffset)
+            }
             try ropeHalf(enc, x: BufferSlice(s.out), positions: positions, invFreq: invFreq, rows: n, heads: kvh,
                          headStride: hd, dim: ropeDim, rowStride: row)
             try scatter(row) { $0.keys }
             try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n)
+            if let b = w.vBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
             try scatter(row) { $0.values }
         }
 
@@ -755,6 +783,7 @@ extension Ops {
                            xStride: hd, gateStride: 2 * hd)
         }
         try linear(enc, x: BufferSlice(s.out), weight: w.o, out: out, rows: n)
+        if let b = w.oBias { try addBias(enc, x: out, bias: b, rows: n) }
     }
 
     /// Attention of `tokens` queries (`q`: [tokens, heads, headDim], roped)
@@ -1156,7 +1185,12 @@ extension DeltaNetWeights {
     var byteCount: Int { totalBytes([qkv, z, b, a, conv, aLog, dtBias, norm, out]) }
 }
 extension AttentionWeights {
-    var byteCount: Int { totalBytes([q, k, v, o, qNorm, kNorm, indexQ, indexK, indexQNorm, indexKNorm]) }
+    var byteCount: Int {
+        totalBytes([q, k, v, o, qNorm, kNorm, qBias, kBias, vBias, oBias, indexQ, indexK, indexQNorm, indexKNorm])
+    }
+}
+extension SwiGLUWeights {
+    var byteCount: Int { totalBytes([gate, up, down]) }
 }
 extension NGramWeights {
     var byteCount: Int { totalBytes([keyProj, valueProj, normKey, normQuery, normConv, conv]) }

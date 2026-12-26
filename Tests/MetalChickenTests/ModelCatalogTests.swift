@@ -71,7 +71,7 @@ import Testing
         let t = Tree()
         try t.snapshot("test/mla", rev: "aaa111", fixture: "synthetic-mla")
         try t.snapshot("test/mla", rev: "old999", main: false, fixture: "synthetic-mla")
-        try t.snapshot("meta/llama-like", rev: "bbb", files: ["config.json": #"{"model_type": "llama"}"#, "model.safetensors": "x"])
+        try t.snapshot("tii/falcon-like", rev: "bbb", files: ["config.json": #"{"model_type": "falcon"}"#, "model.safetensors": "x"])
         var fp8 = try JSONSerialization.jsonObject(with: Data(contentsOf: TestPaths.fixtures
             .appendingPathComponent("models/synthetic-mla/config.json"))) as! [String: Any]
         fp8["quantization_config"] = ["quant_method": "fp8"]
@@ -93,7 +93,7 @@ import Testing
         #expect(mla.support == .supported && mla.isMain && mla.source == .huggingFace)
         #expect(mla.format == "BF16" && mla.modelType == "deepseek_v3" && mla.gpuBytes == mla.diskBytes && mla.diskBytes > 0)
         #expect(entry("test/mla@old999")?.isMain == false)
-        #expect(entry("meta/llama-like@bbb")?.support.reason?.contains("model family 'llama' is not supported yet") == true)
+        #expect(entry("tii/falcon-like@bbb")?.support.reason?.contains("model family 'falcon' is not supported yet") == true)
         #expect(entry("test/fp8@ccc")?.support.reason?.contains("fp8") == true)
         #expect(entry("test/partial@ddd")?.support.reason == "download incomplete: 1 of 2 weight files missing")
         #expect(entry("test/notok@eee")?.support.reason?.contains("no tokenizer") == true)

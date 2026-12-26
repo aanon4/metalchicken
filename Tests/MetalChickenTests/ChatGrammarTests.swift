@@ -287,10 +287,13 @@ import Testing
         var called = 0
         for (choice, parallel) in [("required" as Any, true), ("required", false),
                                    (["type": "function", "function": ["name": "add"]], true)] {
-            for stream in [false, true] {
-                let body: [String: Any] = ["messages": [user], "tools": toolJSON, "tool_choice": choice,
-                                           "parallel_tool_calls": parallel, "max_tokens": 200, "temperature": 0,
-                                           "stream": stream]
+            // Greedy, plus seeded samples: a random model may never close
+            // an integer argument greedily (digits until the budget).
+            for (stream, seed) in [(false, nil), (true, nil), (false, 1), (false, 2)] as [(Bool, Int?)] {
+                var body: [String: Any] = ["messages": [user], "tools": toolJSON, "tool_choice": choice,
+                                           "parallel_tool_calls": parallel, "max_tokens": 200,
+                                           "temperature": seed == nil ? 0 : 1, "stream": stream]
+                if let seed { body["seed"] = seed }
                 let (status, data) = try await Server.post(s.running.base, body, path: "/v1/chat/completions")
                 #expect(status == 200, "\(String(decoding: data, as: UTF8.self))")
                 var calls: [[String: Any]] = [], finish = ""

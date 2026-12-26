@@ -29,6 +29,14 @@ Models:
                      the prompt length so sparse selection is exercised; the
                      prompt contains EOS so the n-gram history reset is too.
                      Committed to Fixtures/models/synthetic-qwen4/ (BF16).
+  synthetic-llama    random dense models of the Llama-shaped family, built with
+  synthetic-qwen2    transformers' own classes (committed, BF16): Llama with
+  synthetic-qwen3    llama3 rope scaling, GQA and untied head; Qwen2 with q/k/v
+                     biases and a tied head; Qwen3 with q/k norms, an explicit
+                     head_dim unequal to hidden / heads and attention biases on
+                     q/k/v/o (attention_bias, off in the published models),
+                     untied (tied random models tend to repeat one token,
+                     which starves the chat tests).
   tokenizers         Kimi K2.6 and Moonlight tiktoken tokenizers (cases only;
                      the rank file is not committed). Reference IDs come from
                      tiktoken.Encoding built exactly as Moonshot's
@@ -47,6 +55,7 @@ import transformers
 from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer, DeepseekV3Config, DeepseekV3ForCausalLM
 from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "Tests" / "MetalChickenTests" / "Fixtures"
@@ -345,6 +354,53 @@ def synthetic_model():
     ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
     write_reference("synthetic-mla", model, ids, {"prompt": None, "prompt_prefixed_with_bos": False})
     write_greedy("synthetic-mla", model, ids[0, :6].tolist(), 32)
+
+
+def dense_family_model(name):
+    """A random Llama-shaped dense model (see the module docstring)."""
+    common = dict(vocab_size=256, hidden_size=64, intermediate_size=96, num_hidden_layers=3,
+                  num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256,
+                  rms_norm_eps=1e-5, bos_token_id=0, eos_token_id=1, pad_token_id=0)
+    if name == "synthetic-llama":
+        cfg = LlamaConfig(**common, tie_word_embeddings=False, rope_parameters={
+            "rope_type": "llama3", "rope_theta": 10000.0, "factor": 8.0, "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0, "original_max_position_embeddings": 32})
+        cls = LlamaForCausalLM
+    elif name == "synthetic-qwen2":
+        cfg = Qwen2Config(**common, tie_word_embeddings=True, rope_parameters={"rope_type": "default",
+                                                                              "rope_theta": 1000000.0})
+        cls = Qwen2ForCausalLM
+    elif name == "synthetic-qwen3":
+        cfg = Qwen3Config(**common, head_dim=32, attention_bias=True, tie_word_embeddings=False,
+                          rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
+        cls = Qwen3ForCausalLM
+    else:
+        raise ValueError(name)
+    torch.manual_seed(4321)
+    model = cls(cfg).to(torch.float32)
+    # As synthetic_model: useful magnitudes, weights exact in BF16. Norm
+    # weights near 1, biases small.
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if n.endswith("bias"):
+                p.copy_(0.1 * torch.randn_like(p))
+            elif p.dim() == 1:
+                p.copy_(1.0 + 0.1 * torch.randn_like(p))
+            else:
+                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
+            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+    model.eval()
+    out = FIXTURES / "models" / name
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    model.to(torch.bfloat16).save_pretrained(out, safe_serialization=True)
+    model = AutoModelForCausalLM.from_pretrained(out, dtype=torch.float32)
+    model.eval()
+    g = torch.Generator().manual_seed(99)
+    ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
+    write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False})
+    write_greedy(name, model, ids[0, :6].tolist(), 32)
 
 
 def capture_qwen4(model, input_ids):
@@ -860,7 +916,7 @@ def qwen4_tokenizer(name="qwen4-35b-a3b"):
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
     parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
-                             "tokenizers"]
+                             "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -871,6 +927,9 @@ if __name__ == "__main__":
         synthetic_qwen4_model()
     if "synthetic-qwen4-int4" in parts:
         synthetic_qwen4_int4_model()
+    for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3"]:
+        if name in parts:
+            dense_family_model(name)
     if "tokenizers" in parts:
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")

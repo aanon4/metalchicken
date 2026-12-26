@@ -69,7 +69,7 @@ extension ModelArchitecture {
     }
 
     /// Rope from `rope_parameters` (transformers 5.x) or `rope_theta` +
-    /// `rope_scaling` (older configs): default or YaRN.
+    /// `rope_scaling` (older configs): default, YaRN or llama3.
     static func parseRope(_ c: Fields, dim: Int, interleaved: Bool) throws -> RopeSpec {
         let ropeParams = c.optObject("rope_parameters")
         let ropeScaling = c.optObject("rope_scaling")
@@ -103,6 +103,15 @@ extension ModelArchitecture {
                 mscaleAllDim: mscaleAllDim,
                 attentionFactor: attentionFactor,
                 truncate: s.optBool("truncate") ?? true))
+        case "llama3":
+            guard let s = ropeSource else { throw ConfigError.missingField("rope_scaling") }
+            let l = Llama3RopeSpec(factor: try s.double("factor"), lowFreqFactor: try s.double("low_freq_factor"),
+                                   highFreqFactor: try s.double("high_freq_factor"),
+                                   originalMaxPositionEmbeddings: try s.int("original_max_position_embeddings"))
+            guard l.factor > 0, l.lowFreqFactor > 0, l.highFreqFactor > l.lowFreqFactor else {
+                throw ConfigError.badField("rope_scaling")
+            }
+            kind = .llama3(l)
         default:
             throw ConfigError.unsupported("rope type '\(ropeType)'")
         }
@@ -127,6 +136,7 @@ struct ModelFamily: Sendable {
     static let all: [ModelFamily] = [
         ModelFamily(name: "DeepSeek-V3", modelTypes: ["deepseek_v3", "kimi_k2"], parse: ModelArchitecture.parseDeepSeek),
         ModelFamily(name: "Qwen4", modelTypes: ["qwen4_moe_text"], parse: ModelArchitecture.parseQwen4),
+        ModelFamily(name: "Llama", modelTypes: ["llama", "mistral", "qwen2", "qwen3"], parse: ModelArchitecture.parseLlama),
     ]
 
     static func forModelType(_ t: String) -> ModelFamily? { all.first { $0.modelTypes.contains(t) } }

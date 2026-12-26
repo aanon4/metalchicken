@@ -127,12 +127,12 @@ import Testing
     }
 
     @Test func rejectsUnknownModelsAndMissingFields() throws {
-        let unknown = #"{"model_type": "llama", "hidden_size": 8}"#
+        let unknown = #"{"model_type": "falcon", "hidden_size": 8}"#
         #expect {
             try ModelArchitecture.parse(json: Data(unknown.utf8))
         } throws: { e in
             guard case ConfigError.unsupported(let m) = e else { return false }
-            return m.hasPrefix("model_type 'llama' (supported: ")
+            return m.hasPrefix("model_type 'falcon' (supported: ")
         }
         var cfg = try JSONSerialization.jsonObject(
             with: Data(contentsOf: TestPaths.config("tinydeepseekv3-3m"))) as! [String: Any]

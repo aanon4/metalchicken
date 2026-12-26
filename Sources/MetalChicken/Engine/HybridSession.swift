@@ -1,12 +1,14 @@
 import Foundation
 import Metal
 
-/// Step scratch of a hyper-connection (Qwen4-style) model, owned by a
-/// `Batch`: streams, block outputs and each block's scratch, for `maxRows`
-/// rows; the MTP head's stream buffers.
+/// Step scratch of a general-path model (attention / DeltaNet layers, one
+/// residual stream or hyper-connections), owned by a `Batch`: streams
+/// (hyper-connections; a single stream lives in the batch's `x`), block
+/// inputs and outputs and each block's scratch, for `maxRows` rows; the
+/// MTP head's stream buffers.
 final class HybridScratch: @unchecked Sendable {
     let streams, mixed, blockOut: MTLBuffer
-    let hyper: HyperScratch
+    let hyper: HyperScratch?
     let delta: DeltaNetScratch?
     let attn: AttentionScratch?
     let ngram: NGramScratch?
@@ -14,11 +16,16 @@ final class HybridScratch: @unchecked Sendable {
 
     init(model m: Model, maxContext: Int, maxRows t: Int) throws {
         let a = m.arch, ctx = m.context, h = a.hiddenSize
-        guard case .hyper(let n, let rank) = a.residual else { throw ConfigError.unsupported("hybrid without streams") }
-        streams = try ctx.floatBuffer(count: t * n * h)
+        let n = a.residual.streams
         mixed = try ctx.floatBuffer(count: t * h)
         blockOut = try ctx.floatBuffer(count: t * h)
-        hyper = try HyperScratch(context: ctx, maxTokens: t, hidden: h, streams: n, rank: rank)
+        if case .hyper(_, let rank) = a.residual {
+            streams = try ctx.floatBuffer(count: t * n * h)
+            hyper = try HyperScratch(context: ctx, maxTokens: t, hidden: h, streams: n, rank: rank)
+        } else {
+            streams = try ctx.floatBuffer(count: 1)
+            hyper = nil
+        }
         var deltaSpec: GatedDeltaNetSpec? = nil, attnSpec: AttentionSpec? = nil
         for l in a.layers {
             switch l.mixer {
@@ -29,7 +36,7 @@ final class HybridScratch: @unchecked Sendable {
                 guard attnSpec == nil || attnSpec == s else { throw ConfigError.unsupported("attention layers of different shapes") }
                 attnSpec = s
             case .mla:
-                throw ConfigError.unsupported("MLA layers in a hyper-connection model")
+                throw ConfigError.unsupported("MLA layers on the general path")
             }
         }
         delta = try deltaSpec.map { try DeltaNetScratch(context: ctx, spec: $0, maxTokens: t) }
@@ -45,7 +52,7 @@ final class HybridScratch: @unchecked Sendable {
     }
 }
 
-/// Per-session state of a hyper-connection model: attention caches, the
+/// Per-session state of a general-path model: attention caches, the
 /// recurrent state in `slots` copies (step k reads slot k % slots and
 /// writes slot (k + 1) % slots, so decode steps queued past a stop can be
 /// dropped without corrupting it), and the token history. Two more copies
@@ -60,7 +67,8 @@ final class HybridResources: @unchecked Sendable {
     var streams: MTLBuffer { scratch.streams }
     var mixed: MTLBuffer { scratch.mixed }
     var blockOut: MTLBuffer { scratch.blockOut }
-    var hyper: HyperScratch { scratch.hyper }
+    /// Hyper-connection models only.
+    var hyper: HyperScratch { scratch.hyper! }
     var delta: DeltaNetScratch? { scratch.delta }
     var attn: AttentionScratch? { scratch.attn }
     var ngram: NGramScratch? { scratch.ngram }
@@ -86,7 +94,7 @@ final class HybridResources: @unchecked Sendable {
             switch l.mixer {
             case .gatedDeltaNet(let d): states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: copies)
             case .attention(let s): caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: maxContext)
-            case .mla: throw ConfigError.unsupported("MLA layers in a hyper-connection model")
+            case .mla: throw ConfigError.unsupported("MLA layers on the general path")
             }
         }
         deltaStates = states
@@ -126,28 +134,63 @@ extension Session {
 }
 
 extension Batch {
-    /// One chunk of a hyper-connection model. Per layer: [n-gram injection],
-    /// streams -> mixed -> mixer -> streams, streams -> mixed -> MoE ->
-    /// streams. The n-gram rows are looked up on the CPU between the segment
-    /// before their layer and the rest (a host action at a sync point).
-    /// Recurrent state goes from slot `from` to slot `to`.
-    /// Each entry's recurrent state goes from its slot `from` to `to`.
+    /// One chunk of a general-path model. Per layer: [n-gram injection],
+    /// mixer, FFN, each between a read of the residual and a write back:
+    /// with hyper-connections streams -> mixed (hyper read) and the block
+    /// output into every stream (hyper write); with one stream the pending
+    /// block output is added to x by the norm before the next block (as
+    /// the MLA step). The n-gram rows are looked up on the CPU between the
+    /// segment before their layer and the rest (a host action at a sync
+    /// point). Each entry's recurrent state goes from its slot `from` to `to`.
     func buildHybridSegments(_ es: [Entry], slot: Int) -> [Session.Segment] {
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, r = hybrid!, sN = a.residual.streams
         let eps = a.rmsNormEps
         // The model's norms; DeltaNet's gated norm is plain RMS (eps only).
         let norm = a.norm
+        let hyperModel = r.hyper != nil
         let n = es.reduce(0) { $0 + $1.tokens }
         let runs = runs(es)
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
         let streams = BufferSlice(r.streams), mixed = BufferSlice(r.mixed), y = BufferSlice(r.blockOut)
+        let x = BufferSlice(self.x)
         func streamRows(_ row: Int) -> BufferSlice { BufferSlice(r.streams, offset: row * sN * h * 4) }
         func rows(_ b: BufferSlice, _ row: Int) -> BufferSlice { b.advanced(byBytes: row * h * 4) }
         var segs: [Session.Segment] = []
         var cur = Session.Segment(label: "embed", startsLayer: true)
         cur.add("embed") { enc in
-            try ops.embedding(enc, table: m.embedding, ids: idsIn, out: BufferSlice(self.x), tokens: n)
-            try ops.hyperExpand(enc, x: BufferSlice(self.x), streams: streams, tokens: n, hidden: h, count: sN)
+            try ops.embedding(enc, table: m.embedding, ids: idsIn, out: x, tokens: n)
+            if hyperModel {
+                try ops.hyperExpand(enc, x: x, streams: streams, tokens: n, hidden: h, count: sN)
+            }
+        }
+        // One stream: whether y holds a block output not yet added to x.
+        var pending = false
+        // The block input in `mixed`: a hyper read, or x (+ pending) normed.
+        func read(_ hp: HyperWeights?, _ w: GPUTensor?) {
+            if let hp {
+                cur.add("hyper read", bytes: hp.byteCount * runs.count) { enc in
+                    for run in runs {
+                        try run.ops.hyperRead(enc, w: hp, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
+                                              tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper!,
+                                              injectRow: run.row0)
+                    }
+                }
+            } else {
+                let delta = pending ? y : nil
+                cur.add("norm") { enc in
+                    try ops.residualNorm(enc, x: x, delta: delta, weight: w!, out: mixed, rows: n, eps: eps)
+                }
+            }
+        }
+        // The block output in y, into the residual.
+        func write() {
+            if hyperModel {
+                cur.add("hyper write") { enc in
+                    try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper!)
+                }
+            } else {
+                pending = true
+            }
         }
         for layer in m.layers {
             if let g = m.ngram, g.spec.layer == layer.index {
@@ -175,14 +218,7 @@ extension Batch {
                 segs.append(cur)
                 cur = Session.Segment(label: "layer \(layer.index)", startsLayer: true)
             }
-            let hp = layer.hyper!
-            cur.add("hyper read", bytes: hp.attn.byteCount * runs.count) { enc in
-                for run in runs {
-                    try run.ops.hyperRead(enc, w: hp.attn, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
-                                          tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper,
-                                          injectRow: run.row0)
-                }
-            }
+            read(layer.hyper?.attn, layer.attnNorm)
             switch layer.mixer {
             case .gatedDeltaNet(let w):
                 cur.add("DeltaNet", bytes: w.byteCount * runs.count) { enc in
@@ -204,46 +240,51 @@ extension Batch {
                                                   cache: $0.session.hybrid!.attnCaches[layer.index]!)
                         }
                         try run.ops.attention(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
-                                                     tokens: run.tokens, sequences: sequences,
-                                                     positions: posIn.advanced(byBytes: run.row0 * 4), invFreq: m.invFreq!,
-                                                     ropeDim: a.rope.dim, norm: norm, scratch: r.attn!)
+                                              tokens: run.tokens, sequences: sequences,
+                                              positions: posIn.advanced(byBytes: run.row0 * 4), invFreq: m.invFreq!,
+                                              ropeDim: a.rope.dim, norm: norm, scratch: r.attn!)
                     }
                 }
             case .mla:
-                cur.add("unsupported") { _ in throw ConfigError.unsupported("MLA layer in a hyper-connection model") }
+                cur.add("unsupported") { _ in throw ConfigError.unsupported("MLA layer on the general path") }
             }
-            cur.add("hyper write") { enc in
-                try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper)
-            }
-            cur.add("hyper read", bytes: hp.ffn.byteCount * runs.count) { enc in
-                for run in runs {
-                    try run.ops.hyperRead(enc, w: hp.ffn, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
-                                          tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper,
-                                          injectRow: run.row0)
-                }
-            }
-            if case .moe(let w) = layer.ffn {
+            write()
+            read(layer.hyper?.ffn, layer.ffnNorm)
+            switch layer.ffn {
+            case .moe(let w):
                 cur.add("MoE", bytes: runs.reduce(0) { $0 + w.bytesRead(tokens: $1.tokens) }) { enc in
                     for run in runs {
                         try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
                                           tokens: run.tokens, scratch: self.moeScratch!)
                     }
                 }
-            } else {
-                cur.add("unsupported") { _ in throw ConfigError.unsupported("dense FFN in a hybrid model") }
+            case .dense(let w):
+                cur.add("MLP", bytes: w.byteCount * runs.count) { enc in
+                    for run in runs {
+                        try run.ops.swiGLUMLP(enc, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
+                                              rows: run.tokens, scratch: self.mlpScratch!,
+                                              intermediate: m.plan.intermediate(w.intermediate))
+                    }
+                }
             }
-            cur.add("hyper write") { enc in
-                try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper)
-            }
+            write()
         }
         let headRows = es.reduce(0) { $0 + $1.headRows }
         if headRows > 0 {
-            cur.add("head", bytes: m.head.byteCount + m.finalMixer!.byteCount) { enc in
-                // Each entry's head rows, reduced into consecutive rows of normed.
+            let delta = pending ? y : nil
+            cur.add("head", bytes: m.head.byteCount + (m.finalMixer?.byteCount ?? 0)) { enc in
+                // Each entry's head rows, reduced (hyper-connections) or added
+                // and normed (one stream) into consecutive rows of normed.
                 for e in es where e.headRows > 0 {
-                    try ops.hyperRead(enc, w: m.finalMixer!, streams: streamRows(e.row + e.tokens - e.headRows),
-                                      mixed: rows(BufferSlice(self.normed), e.logitRow), tokens: e.headRows, hidden: h,
-                                      count: sN, norm: norm, scratch: r.hyper)
+                    let first = e.row + e.tokens - e.headRows
+                    let out = rows(BufferSlice(self.normed), e.logitRow)
+                    if let mixer = m.finalMixer {
+                        try ops.hyperRead(enc, w: mixer, streams: streamRows(first), mixed: out, tokens: e.headRows,
+                                          hidden: h, count: sN, norm: norm, scratch: r.hyper!)
+                    } else {
+                        try ops.residualNorm(enc, x: rows(x, first), delta: delta.map { rows($0, first) },
+                                             weight: m.finalNorm, out: out, rows: e.headRows, eps: eps)
+                    }
                 }
                 try self.encodeHead(enc, es)
                 try self.encodeSamples(enc, es)

@@ -21,13 +21,19 @@ import Testing
               available: true),
     ]
 
-    /// Models run end to end (whole-model tests): the MLA models plus the
-    /// hyper-connection Qwen4 fixture.
+    /// Models run end to end (whole-model tests): the MLA models, the
+    /// hyper-connection Qwen4 fixtures and the Llama-shaped dense family.
     static let endToEndModels = models + [
         Model(name: Qwen4ReferenceTests.name, weights: Qwen4ReferenceTests.weights, available: true),
         Model(name: "synthetic-qwen4-int4", weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4"),
               available: true),
-    ]
+    ] + denseModels
+
+    /// Random dense models built with transformers' Llama, Qwen2 and Qwen3
+    /// classes (make_fixtures.py dense_family_model).
+    static let denseModels = ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3"].map {
+        Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"), available: true)
+    }
 
     @Test(arguments: models)
     func embeddingNormsAndHead(_ model: Model) throws {

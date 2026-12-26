@@ -68,3 +68,22 @@ kernel void add(device const float *a [[buffer(0)]],
     if (i >= count) return;
     out[i] = a[i] + b[i];
 }
+
+// x[r, c] += b[c] for `rows` rows of `cols` values (row stride `stride`):
+// a Linear's bias, added after its product. Grid: (cols, rows).
+struct BiasParams { uint cols, rows, stride; };
+
+template <typename L>
+kernel void add_bias(device float *x                       [[buffer(0)]],
+                     device const typename L::storage *b   [[buffer(1)]],
+                     constant BiasParams &p                [[buffer(2)]],
+                     uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.cols || gid.y >= p.rows) return;
+    x[gid.y * p.stride + gid.x] += L::load(b, gid.x);
+}
+
+template [[host_name("add_bias_f32")]] kernel void add_bias<LoadF32>(
+    device float *, device const float *, constant BiasParams &, uint2);
+template [[host_name("add_bias_bf16")]] kernel void add_bias<LoadBF16>(
+    device float *, device const ushort *, constant BiasParams &, uint2);
