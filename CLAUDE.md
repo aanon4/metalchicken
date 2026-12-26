@@ -177,6 +177,24 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   vocab_size are special; plain encoding (no Moonshot run splitting).
   `fetch_models.sh tokenizers` also fetches Qwen4's (pinned revision);
   its reference is built as tokenization_qwen4.py does (read, not run).
+  Sentencepiece-style BPE (2026-12-26, `TokenizerPipeline.swift`; Llama
+  2, Mistral, TinyLlama): symbols are Unicode scalars, byte fallback to
+  `<0xXX>` tokens, unk (fuse_unk), normalizers NFC / Prepend / Replace,
+  pre-tokenizers none / Metaspace (prepend always / first / never, split),
+  decoders Replace / ByteFallback / Fuse / Strip / Metaspace (added tokens
+  go through the chain too). The reference is transformers' AutoTokenizer,
+  not the file: for tokenizer_class LlamaTokenizer[Fast] on a non-byte-
+  level file it ignores the file's normalizer / pre-tokenizer / decoder
+  and uses Metaspace ("first" unless `legacy` true, "never" with
+  add_prefix_space false; decoder strips one leading space when it
+  prepends) — TinyLlama's file says legacy Prepend. `decode(_:
+  continuation:)` keeps that leading space for generated text after a
+  prompt (CLI, /v1/completions; chat content and reasoning decode as
+  texts of their own). `fetch_models.sh tokenizers` fetches TinyLlama's
+  and Mistral v0.3's files (pinned, SHA-256); cases in
+  `Fixtures/reference/<name>-tokenizer` (plus TinyLlama with legacy and
+  without prefix space). Grammar masks use `tokenBytes` (a "▁{" token is
+  " {"), so a JSON answer cannot start with a ▁-prefixed token.
 - Stop tokens: config.json's eos_token_id plus generation_config.json's
   (`ModelArchitecture.load(directory:)`; Qwen4 ends turns with <|im_end|>,
   listed only there).
@@ -458,9 +476,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   attention_bias on q/k/v/o, mlp_bias; mistral: no biases, sliding_window
   on every layer; qwen2: q/k/v biases always; qwen2 / 3 sliding layers by
   layer_types or use_sliding_window + max_window_layers; qwen3: q/k norms).
-  Still refused: sliding windows, FFN biases, (1 + w) norms on one
-  stream, YaRN outside MLA, fused-name families (Phi-3), byte-fallback
-  tokenizers (Mistral / Llama 2 sentencepiece). Fixtures
+  Still refused: FFN biases, (1 + w) norms on one stream, YaRN outside
+  MLA, fused-name families (Phi-3). Sliding windows (2026-12-26): every
+  indexed-attention kernel (reference, split, matrix, multi-sequence)
+  takes `window` (0: none) and sees positions pos - window < j <= pos (as
+  transformers' mask); split / matrix blocks wholly before the window
+  return unwritten and the merge starts at the window's first block (no
+  window: same bits, all snapshots unchanged); the KV cache stays full
+  length. Per-layer windows share the attention scratch. Qwen2 / 3 drop
+  sliding_window unless use_sliding_window (as their config classes,
+  layer_types or not). Window plus indexer refused (untested). Fixtures
+  `synthetic-mistral` (window 5, 80 greedy tokens past a key block),
+  `synthetic-qwen2-window` (window 4 on layers 1-2); a double-precision
+  oracle checks each kernel with windows of 5, 64 and 70 over 200
+  positions. TinyLlama-1.1B-Chat (revision fe8a4ea1, hub cache): logits
+  3.5e-5 from transformers, greedy tokens equal (DenseModelTests). Not
+  checked on a real windowed checkpoint yet. Fixtures
   `synthetic-llama` (llama3 rope, untied), `synthetic-qwen2` (biases,
   tied), `synthetic-qwen3` (q/k norms, head_dim 32 != hidden / heads,
   attention_bias) from transformers' own classes are in the end-to-end

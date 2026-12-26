@@ -1,7 +1,7 @@
 #!/bin/bash
 # Downloads test models into Models/ (git-ignored) and verifies checksums.
 # Usage: tools/fetch_models.sh [tiny] [tokenizers] [moonlight] [qwen4]   (default: tiny)
-#   tokenizers: Kimi K2.6, Moonlight and Qwen4-35B-A3B tokenizer files.
+#   tokenizers: Kimi K2.6, Moonlight, Qwen4-35B-A3B, TinyLlama and Mistral v0.3 tokenizer files.
 #   qwen4: Qwen4-35B-A3B converted shard by shard (~114 GB download, ~46 GB
 #   kept) into Models/qwen4-35b-a3b/int4.
 #   moonlight: Moonlight-16B-A3B BF16 (~32 GB download) into
@@ -56,6 +56,30 @@ fetch_qwen4_tokenizer() {
         [ "$(git hash-object "$dest/$f")" = "$want" ] || { echo "$f: git hash mismatch" >&2; exit 1; }
     done
     echo "tokenizer ready at $dest"
+}
+
+# Sentencepiece-style (byte fallback) tokenizers at pinned revisions, each
+# file checked by SHA-256: TinyLlama (a legacy Prepend file read by
+# transformers' LlamaTokenizer) and Mistral v0.3 (Metaspace, read as written).
+fetch_pinned_tokenizer() {
+    local repo=$1 rev=$2 dest="$ROOT/Models/$3-tokenizer"; shift 3
+    mkdir -p "$dest"
+    for pair in "$@"; do
+        local f=${pair%%:*} want=${pair#*:}
+        [ -f "$dest/$f" ] || curl -sfL -o "$dest/$f" "https://huggingface.co/$repo/resolve/$rev/$f"
+        echo "$want  $dest/$f" | shasum -a 256 -c - >/dev/null || { echo "$dest/$f: SHA-256 mismatch" >&2; exit 1; }
+    done
+    echo "tokenizer ready at $dest"
+}
+fetch_sentencepiece_tokenizers() {
+    fetch_pinned_tokenizer TinyLlama/TinyLlama-1.1B-Chat-v1.0 fe8a4ea1ffedaf415f4da2f062534de366a451e6 tinyllama-1.1b-chat \
+        tokenizer.json:bcd04f0eadf90287bd26e1a183ac487d8a141b09b06aecb7725bbdd343640f2e \
+        tokenizer_config.json:7b41ba7d0eb91e77914ca3dafde559ea3e19878769b7e68409e89bed5222e77a \
+        config.json:486bedda3a6988332e60d9638a09ca4b260d34ebcf1b19e22cf3b140b63d8fe9
+    fetch_pinned_tokenizer mistralai/Mistral-7B-Instruct-v0.3 c170c708c41dac9275d15a8fff4eca08d52bab71 mistral-7b-instruct-v0.3 \
+        tokenizer.json:e553af6fff7d7ad76e830608b218c5c0b0822998d5a1a96099a74cd3c1cb1a49 \
+        tokenizer_config.json:0533dec9cfe319163801b6618d0f3ec9cfa126b6288e3df5deca6e32acb09cd2 \
+        config.json:affafc6478ec0fd07a32f0ca57aa2fc57743f4d17d6730f86a96ac24d1507f99
 }
 
 # Qwen4-35B-A3B (BF16 113.6 GB) converted shard by shard: each source shard
@@ -154,7 +178,8 @@ for what in "$@"; do
         tokenizers)
             fetch_tokenizer moonshotai/Kimi-K2.6 kimi-k2.6
             fetch_tokenizer moonshotai/Moonlight-16B-A3B moonlight-16b-a3b
-            fetch_qwen4_tokenizer ;;
+            fetch_qwen4_tokenizer
+            fetch_sentencepiece_tokenizers ;;
         moonlight) fetch_moonlight ;;
         qwen4) fetch_qwen4 ;;
         *) echo "unknown model '$what'" >&2; exit 2 ;;

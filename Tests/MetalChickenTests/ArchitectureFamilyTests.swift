@@ -46,11 +46,10 @@ import Testing
         var otherRope = qwen.rope
         otherRope.theta *= 2
         var cases: [(ModelArchitecture, String)] = [
-            (attention(qwen) { $0.slidingWindow = 64 }, "sliding-window attention"),
+            (attention(qwen) { $0.slidingWindow = 64 }, "sliding-window attention with an indexer"),
             (attention(qwen) { $0.logitSoftcap = 50 }, "attention logit softcapping"),
             (attention(qwen) { $0.sinks = true }, "attention sinks"),
             (attention(qwen) { $0.qkNorm = false }, "attention output gate without q/k norms"),
-            (attention(llama) { $0.slidingWindow = 8 }, "sliding-window attention"),
             (attention(qwen) { $0.rope = nil }, "attention layers without rope"),
             (attention(qwen) { $0.rope = otherRope }, "per-layer rope settings"),
         ]
@@ -115,9 +114,14 @@ import Testing
         #expect((0..<4).allSatisfy { attn(try! parse("mistral"), $0).slidingWindow == nil })
         let q2w = try parse("qwen2", ["sliding_window": 8, "use_sliding_window": true, "max_window_layers": 2])
         #expect((0..<4).map { attn(q2w, $0).slidingWindow } == [nil, nil, 8, 8])
-        let q3t = try parse("qwen3", ["sliding_window": 8, "layer_types": ["sliding_attention", "full_attention",
-                                                                          "full_attention", "sliding_attention"]])
+        let types = ["sliding_attention", "full_attention", "full_attention", "sliding_attention"]
+        let q3t = try parse("qwen3", ["sliding_window": 8, "use_sliding_window": true, "layer_types": types])
         #expect((0..<4).map { attn(q3t, $0).slidingWindow } == [8, nil, nil, 8])
+        // Without use_sliding_window the config drops the window, layer_types or not.
+        let q3n = try parse("qwen3", ["sliding_window": 8, "layer_types": types])
+        #expect((0..<4).allSatisfy { attn(q3n, $0).slidingWindow == nil })
+        // Llama ignores sliding_window.
+        #expect((0..<4).allSatisfy { attn(try! parse("llama", ["sliding_window": 8]), $0).slidingWindow == nil })
         #expect((0..<4).allSatisfy { attn(try! parse("qwen2", ["sliding_window": 8]), $0).slidingWindow == nil })
         // Rope: llama3 scaling, partial rotary; unknown types refused.
         let scaled = try parse("llama", ["rope_scaling": ["rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
@@ -136,18 +140,16 @@ import Testing
     @Test func catalogNamesMissingSwitches() throws {
         let root = PrefixCacheTests.tempDir()
         defer { try? FileManager.default.removeItem(at: root) }
-        let dir = root.appendingPathComponent("windowed")
+        let dir = root.appendingPathComponent("biased")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: Self.fixture("synthetic-llama"), to: dir)
         try Data("{}".utf8).write(to: dir.appendingPathComponent("tokenizer.json"))
         let url = dir.appendingPathComponent("config.json")
         var config = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
-        config["model_type"] = "mistral"
-        config["sliding_window"] = 16
-        config["rope_parameters"] = ["rope_type": "default", "rope_theta": 10000.0]
+        config["mlp_bias"] = true
         try JSONSerialization.data(withJSONObject: config).write(to: url)
         let c = ModelCatalog(huggingFaceCache: nil, modelsDirectories: [root], gpuBudget: 64 << 30)
-        #expect(c.entries.first?.support.reason == "not supported yet: sliding-window attention")
+        #expect(c.entries.first?.support.reason == "not supported yet: FFN biases")
     }
 
     /// The norm offset comes from the description (it was hard-coded): the

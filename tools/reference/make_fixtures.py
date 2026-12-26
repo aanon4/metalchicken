@@ -37,12 +37,17 @@ Models:
                      q/k/v/o (attention_bias, off in the published models),
                      untied (tied random models tend to repeat one token,
                      which starves the chat tests).
+  synthetic-mistral  Mistral with a window of 5 on every layer (80 greedy tokens,
+                     past a 64-key block)
+  synthetic-qwen2-window
+                     Qwen2 with use_sliding_window, window 4 on layers 1-2
   synthetic-llama-int4, synthetic-qwen2-int4
                      those converted with quantize_int4.py --linears --head
                      (every Linear and the head int4; Qwen2's tied head
                      becomes its own int4 lm_head); reference as
                      synthetic-int4 (exactly dequantised weights).
-  tokenizers         Kimi K2.6 and Moonlight tiktoken tokenizers (cases only;
+  tokenizers         Kimi K2.6 and Moonlight tiktoken tokenizers, TinyLlama and
+                     Mistral v0.3 byte-fallback tokenizers (cases only;
                      the rank file is not committed). Reference IDs come from
                      tiktoken.Encoding built exactly as Moonshot's
                      tokenization_kimi.py / tokenization_moonshot.py do, without
@@ -61,6 +66,7 @@ from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer, DeepseekV3Config, DeepseekV3ForCausalLM
 from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM
+from transformers import MistralConfig, MistralForCausalLM
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "Tests" / "MetalChickenTests" / "Fixtures"
@@ -260,6 +266,45 @@ def write_greedy(name, model, prompt_ids, steps):
     print(f"wrote {path} (min margin {min(margins):.4g})")
 
 
+# Cases for sentencepiece-style (byte fallback) tokenizers: spaces at the
+# start and after added tokens (Metaspace "first" vs legacy prepending), "▁"
+# written in text, scalars missing from the vocabulary (byte fallback),
+# control characters.
+SENTENCEPIECE_CASES = [
+    "  two leading", " ", "\u2581already \u2581 marks", "<s>Hello</s> there<s>  x", "Hi<unk>x",
+    "[INST] hi [/INST] ok", "[INST]hi[/INST]", "ctrl \x01\x02 del \x7f bell\x07",
+    "rare \U0001F9EC\U0001FAE0 \u2603 \U00010348 \u0b85", "x" + "\U0001F414" * 9,
+    "</s>", "<s> ", " <s>", "Hello there",
+]
+
+
+def sentencepiece_tokenizer(name, variant="", **kwargs):
+    """Cases from transformers' AutoTokenizer (what transformers users get:
+    for LlamaTokenizer files it is not the tokenizer.json pipeline).
+    `kwargs` override tokenizer_config.json (legacy, add_prefix_space)."""
+    path = MODELS / f"{name}-tokenizer"
+    if not path.exists():
+        sys.exit(f"missing {path}: run tools/fetch_models.sh tokenizers")
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False, **kwargs)
+    cases = []
+    for text in TOKENIZER_CASES + SENTENCEPIECE_CASES:
+        ids = tok.encode(text, add_special_tokens=False)
+        cases.append({
+            "text": text, "ids": ids,
+            "ids_with_bos": tok.encode(text, add_special_tokens=True),
+            "decoded": tok.decode(ids, skip_special_tokens=False),
+            "decoded_skip_special": tok.decode(ids, skip_special_tokens=True),
+        })
+    long_cases = [{"text": t, "ids": tok.encode(t, add_special_tokens=False)} for t in BPE_LONG_CASES]
+    out_dir = FIXTURES / "reference" / f"{name}-tokenizer"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"tokenizer_cases{variant}.json").write_text(json.dumps({
+        "tokenizer_class": type(tok).__name__, "overrides": kwargs, "transformers_version": transformers.__version__,
+        "bos_token_id": tok.bos_token_id, "eos_token_id": tok.eos_token_id, "vocab_size": len(tok),
+        "cases": cases, "long_cases": long_cases}, indent=1, ensure_ascii=False) + "\n")
+    print(f"wrote {out_dir} ({type(tok).__name__}, {len(cases)} cases)")
+
+
 def tiny_model():
     path = MODELS / "tinydeepseekv3-3m" / "hf"
     if not path.exists():
@@ -375,6 +420,18 @@ def dense_family_model(name):
         cfg = Qwen2Config(**common, tie_word_embeddings=True, rope_parameters={"rope_type": "default",
                                                                               "rope_theta": 1000000.0})
         cls = Qwen2ForCausalLM
+    elif name == "synthetic-mistral":
+        # Window 5 on every layer: the 12-token prompt and 80 greedy tokens
+        # (past a 64-key block) see only their last 5 positions.
+        cfg = MistralConfig(**common, sliding_window=5, tie_word_embeddings=False,
+                            rope_parameters={"rope_type": "default", "rope_theta": 10000.0})
+        cls = MistralForCausalLM
+    elif name == "synthetic-qwen2-window":
+        # Window 4 on layers 1 and 2 (max_window_layers 1), full attention on 0.
+        cfg = Qwen2Config(**common, use_sliding_window=True, sliding_window=4, max_window_layers=1,
+                          tie_word_embeddings=False, rope_parameters={"rope_type": "default",
+                                                                      "rope_theta": 1000000.0})
+        cls = Qwen2ForCausalLM
     elif name == "synthetic-qwen3":
         cfg = Qwen3Config(**common, head_dim=32, attention_bias=True, tie_word_embeddings=False,
                           rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
@@ -405,7 +462,7 @@ def dense_family_model(name):
     g = torch.Generator().manual_seed(99)
     ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
     write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False})
-    write_greedy(name, model, ids[0, :6].tolist(), 32)
+    write_greedy(name, model, ids[0, :6].tolist(), 80 if name == "synthetic-mistral" else 32)
 
 
 def capture_qwen4(model, input_ids):
@@ -929,7 +986,8 @@ def qwen4_tokenizer(name="qwen4-35b-a3b"):
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
     parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
-                             "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-llama-int4",
+                             "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
+                             "synthetic-qwen2-window", "synthetic-llama-int4",
                              "synthetic-qwen2-int4", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
@@ -941,7 +999,8 @@ if __name__ == "__main__":
         synthetic_qwen4_model()
     if "synthetic-qwen4-int4" in parts:
         synthetic_qwen4_int4_model()
-    for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3"]:
+    for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
+                 "synthetic-qwen2-window"]:
         if name in parts:
             dense_family_model(name)
     for name in ["synthetic-llama", "synthetic-qwen2"]:
@@ -951,3 +1010,7 @@ if __name__ == "__main__":
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")
         qwen4_tokenizer()
+        sentencepiece_tokenizer("tinyllama-1.1b-chat")
+        sentencepiece_tokenizer("tinyllama-1.1b-chat", "-legacy", legacy=True)
+        sentencepiece_tokenizer("tinyllama-1.1b-chat", "-no-prefix-space", add_prefix_space=False)
+        sentencepiece_tokenizer("mistral-7b-instruct-v0.3")

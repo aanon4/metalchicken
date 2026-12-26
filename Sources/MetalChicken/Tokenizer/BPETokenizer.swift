@@ -14,9 +14,12 @@ public enum TokenizerError: Error, CustomStringConvertible, Equatable {
     }
 }
 
-/// Byte-level BPE tokenizer (GPT-2 family), loaded from a Hugging Face
-/// `tokenizer.json`. Encoding: split out added/special tokens, pre-tokenize
-/// with a regex, map bytes to the byte-level alphabet, then apply merges by rank.
+/// BPE tokenizer loaded from a Hugging Face `tokenizer.json`: byte-level
+/// (GPT-2 family) or sentencepiece-style with byte fallback (Llama 2,
+/// Mistral; `TokenizerPipeline`). Encoding: split out added/special tokens,
+/// normalize, pre-tokenize, map to initial symbols (bytes in the byte-level
+/// alphabet, or Unicode scalars with `<0xXX>` byte tokens for those missing
+/// from the vocabulary), then apply merges by rank.
 public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     public struct AddedToken: Sendable, Equatable {
         public let id: Int
@@ -34,10 +37,17 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     private let merges: [Int: (rank: Int, id: Int)]
     /// Vocab id of each single byte-level symbol, nil if absent.
     private let byteIDs: [Int?]
-    private let preTokenizer: NSRegularExpression
+    private let preTokenizer: TokenizerPipeline.PreTokenizer
     private let ignoreMerges: Bool
-    /// The NFC normalizer (Qwen2 / Qwen3): applied to text outside added tokens.
-    private let nfc: Bool
+    /// Applied to text outside added tokens (NFC: Qwen2 / Qwen3).
+    private let normalizers: [TokenizerPipeline.Normalizer]
+    /// Sentencepiece-style models: the decoder chain (nil: byte-level),
+    /// `<0xXX>` token ids by byte (byte_fallback), the unknown token.
+    private let decodeSteps: [TokenizerPipeline.DecodeStep]?
+    private let byteTokenIDs: [Int?]
+    private let byteTokenValue: [Int: UInt8]
+    private let unkID: Int?
+    private let fuseUnk: Bool
     private let addedSplitter: SpecialTokenSplitter
     private let addedIDs: [Int: AddedToken]
     private let cache = EncodeCache()
@@ -47,38 +57,69 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     public static let gpt2Pattern =
         #"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"#
 
+    /// transformers' `LlamaTokenizer` (tokenizer_class LlamaTokenizer[Fast]
+    /// on a file that is not byte-level) ignores the file's normalizer,
+    /// pre-tokenizer and decoder and uses Metaspace, prepending "▁" at the
+    /// input's start (`legacy` false, its default) or to every stretch of
+    /// text (`legacy` true), or never (`add_prefix_space` false); decoding
+    /// strips one leading space when it prepends.
+    public struct LlamaPipeline: Sendable, Equatable {
+        public var legacy = false
+        public var addPrefixSpace = true
+        public init(legacy: Bool = false, addPrefixSpace: Bool = true) {
+            self.legacy = legacy
+            self.addPrefixSpace = addPrefixSpace
+        }
+    }
+
     public convenience init(contentsOf url: URL, bosToken: String? = nil, eosToken: String? = nil) throws {
         var bos = bosToken, eos = eosToken
-        // Pick up bos/eos from a sibling tokenizer_config.json when not given.
+        var llama: LlamaPipeline? = nil
+        // Pick up bos/eos (when not given) and the class from a sibling tokenizer_config.json.
         let cfgURL = url.deletingLastPathComponent().appendingPathComponent("tokenizer_config.json")
-        if (bos == nil || eos == nil),
-           let data = try? Data(contentsOf: cfgURL),
+        if let data = try? Data(contentsOf: cfgURL),
            let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             func tok(_ v: Any?) -> String? { (v as? String) ?? ((v as? [String: Any])?["content"] as? String) }
             bos = bos ?? tok(cfg["bos_token"])
             eos = eos ?? tok(cfg["eos_token"])
+            if let c = cfg["tokenizer_class"] as? String, c == "LlamaTokenizer" || c == "LlamaTokenizerFast" {
+                llama = LlamaPipeline(legacy: (cfg["legacy"] as? Bool) ?? false,
+                                      addPrefixSpace: (cfg["add_prefix_space"] as? Bool) ?? true)
+            }
         }
-        try self.init(json: Data(contentsOf: url), bosToken: bos, eosToken: eos)
+        try self.init(json: Data(contentsOf: url), bosToken: bos, eosToken: eos, llama: llama)
     }
 
-    public init(json data: Data, bosToken: String? = nil, eosToken: String? = nil) throws {
+    /// `llama`: the file is read as transformers' LlamaTokenizer reads it
+    /// (ignored for byte-level files, which transformers loads as written).
+    public init(json data: Data, bosToken: String? = nil, eosToken: String? = nil,
+                llama: LlamaPipeline? = nil) throws {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let model = root["model"] as? [String: Any]
         else { throw TokenizerError.badFormat("no model section") }
         guard (model["type"] as? String) == "BPE" else {
             throw TokenizerError.unsupported("model type \(model["type"] ?? "nil")")
         }
-        if let norm = root["normalizer"], !(norm is NSNull) {
-            guard let n = norm as? [String: Any], (n["type"] as? String) == "NFC" else {
-                throw TokenizerError.unsupported("normalizer")
+        var normalizers = try TokenizerPipeline.Normalizer.parse(root["normalizer"])
+        var pre = try TokenizerPipeline.PreTokenizer.parse(root["pre_tokenizer"])
+        var decodeSteps: [TokenizerPipeline.DecodeStep]? = nil
+        if !pre.isByteLevel {
+            if let llama {
+                normalizers = []
+                let prepend: TokenizerPipeline.Prepend =
+                    llama.addPrefixSpace ? (llama.legacy ? .always : .first) : .never
+                pre = .metaspace(replacement: "\u{2581}", prepend: prepend, split: false)
+                decodeSteps = [.replace("\u{2581}", " "), .byteFallback, .fuse]
+                    + (llama.addPrefixSpace ? [.strip(" ", start: 1, stop: 0)] : [])
+            } else {
+                decodeSteps = try TokenizerPipeline.DecodeStep.parse(root["decoder"])
             }
-            nfc = true
-        } else {
-            nfc = false
         }
-        if (model["byte_fallback"] as? Bool) == true {
-            throw TokenizerError.unsupported("byte_fallback")
+        for key in ["continuing_subword_prefix", "end_of_word_suffix", "dropout"] {
+            if let v = model[key], !(v is NSNull), (v as? String) != "" { throw TokenizerError.unsupported("BPE \(key)") }
         }
+        let byteFallback = (model["byte_fallback"] as? Bool) ?? false
+        if byteFallback && pre.isByteLevel { throw TokenizerError.unsupported("byte_fallback in a byte-level BPE") }
         guard let vocabAny = model["vocab"] as? [String: Any] else {
             throw TokenizerError.badFormat("model.vocab missing")
         }
@@ -107,7 +148,15 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
             if merges[key] == nil { merges[key] = (i, merged) }
         }
 
-        self.preTokenizer = try Self.preTokenizerRegex(root["pre_tokenizer"])
+        self.preTokenizer = pre
+        self.normalizers = normalizers
+        self.decodeSteps = decodeSteps
+        self.byteTokenIDs = (0..<256).map { byteFallback ? vocab[String(format: "<0x%02X>", $0)] : nil }
+        var byteValue: [Int: UInt8] = [:]
+        if byteFallback { for b in 0..<256 { if let id = vocab[String(format: "<0x%02X>", b)] { byteValue[id] = UInt8(b) } } }
+        self.byteTokenValue = byteValue
+        self.unkID = (model["unk_token"] as? String).flatMap { vocab[$0] }
+        self.fuseUnk = (model["fuse_unk"] as? Bool) ?? false
 
         var added: [AddedToken] = []
         for a in (root["added_tokens"] as? [[String: Any]]) ?? [] {
@@ -187,7 +236,16 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
 
     public func tokenBytes(_ id: Int) -> [UInt8] {
         if let a = addedIDs[id] { return Array(a.content.utf8) }
+        if let b = byteTokenValue[id] { return [b] }
         guard let tok = idToToken[id] else { return [] }
+        if let steps = decodeSteps {
+            // The token's text as it appears inside a decoded sequence (the
+            // replacements only: no strip of a leading space).
+            var t = tok
+            for case .replace(let a, let b) in steps { t = t.replacingOccurrences(of: a, with: b) }
+            for case .metaspace(let r, _) in steps { t = t.replacingOccurrences(of: r, with: " ") }
+            return Array(t.utf8)
+        }
         return tok.compactMap { ByteLevel.charToByte[$0] }
     }
 
@@ -197,12 +255,14 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     public func encode(_ text: String, addBOS: Bool = false, allowSpecial: Bool = true) throws -> [Int] {
         var out: [Int] = []
         if addBOS, let bos = bosTokenID { out.append(bos) }
+        var atStart = true   // Metaspace "first": only text at the input's start
         let ordinary = { (part: String) throws in
-            let text = self.nfc ? part.precomposedStringWithCanonicalMapping : part
-            try regexPieces(self.preTokenizer, text) { try self.encodeWord($0, into: &out) }
+            let text = TokenizerPipeline.Normalizer.apply(self.normalizers, part)
+            try self.preTokenizer.words(text, atStart: atStart) { try self.encodeWord($0, into: &out) }
+            atStart = false
         }
         if allowSpecial {
-            try addedSplitter.split(text, ordinary: ordinary, special: { out.append($0) })
+            try addedSplitter.split(text, ordinary: ordinary, special: { out.append($0); atStart = false })
         } else {
             try ordinary(text)
         }
@@ -210,6 +270,7 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     }
 
     private func encodeWord(_ word: String, into out: inout [Int]) throws {
+        if decodeSteps != nil { return try encodeScalars(word, into: &out) }
         if let hit = cache.get(word) { out.append(contentsOf: hit); return }
         let bytes = Array(word.utf8)
         let ids: [Int]
@@ -224,6 +285,40 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
             })
         }
         cache.put(word, ids)
+        out.append(contentsOf: ids)
+    }
+
+    /// Sentencepiece-style: symbols are Unicode scalars; one missing from
+    /// the vocabulary becomes its UTF-8 bytes as `<0xXX>` tokens (byte
+    /// fallback, if all exist), else the unknown token (runs fused into one
+    /// with fuse_unk), as the tokenizers library's BPE. Without a
+    /// pre-tokenizer a word is all text between added tokens, so only short
+    /// words are cached.
+    private func encodeScalars(_ word: String, into out: inout [Int]) throws {
+        let cacheable = word.utf8.count <= 256
+        if cacheable, let hit = cache.get(word) { out.append(contentsOf: hit); return }
+        if ignoreMerges, let id = vocab[word] {
+            out.append(id)
+            if cacheable { cache.put(word, [id]) }
+            return
+        }
+        var symbols: [Int] = []
+        var lastUnk = false
+        for s in word.unicodeScalars {
+            let str = String(s)
+            if let id = vocab[str] { symbols.append(id); lastUnk = false; continue }
+            let bytes = str.utf8.map { byteTokenIDs[Int($0)] }
+            if !bytes.isEmpty, bytes.allSatisfy({ $0 != nil }) {
+                symbols += bytes.map { $0! }
+                lastUnk = false
+                continue
+            }
+            guard let unk = unkID else { throw TokenizerError.unknownSymbol(str) }
+            if !(fuseUnk && lastUnk) { symbols.append(unk) }
+            lastUnk = true
+        }
+        let ids = bpe(symbols)
+        if cacheable { cache.put(word, ids) }
         out.append(contentsOf: ids)
     }
 
@@ -272,6 +367,28 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     // MARK: Decoding
 
     public func decode(_ ids: [Int], skipSpecialTokens: Bool = false) -> String {
+        decode(ids, skipSpecialTokens: skipSpecialTokens, continuation: false)
+    }
+
+    public func decode(_ ids: [Int], skipSpecialTokens: Bool, continuation: Bool) -> String {
+        if var steps = decodeSteps {
+            if continuation {
+                // Leading-space strips apply at the start of a whole text only.
+                steps = steps.map {
+                    switch $0 {
+                    case .strip(let c, _, let stop): .strip(c, start: 0, stop: stop)
+                    case .metaspace(let r, _): .metaspace(r, .never)
+                    default: $0
+                    }
+                }
+            }
+            // Added tokens' text goes through the decoder too (as tokenizers).
+            let tokens = ids.compactMap { id -> String? in
+                if let a = addedIDs[id] { return skipSpecialTokens && a.special ? nil : a.content }
+                return idToToken[id]
+            }
+            return TokenizerPipeline.DecodeStep.apply(steps, tokens)
+        }
         var bytes: [UInt8] = []
         var text = ""
         func flush() {

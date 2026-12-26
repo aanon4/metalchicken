@@ -18,10 +18,15 @@ extension Ops {
     struct CompressParams { var firstGroup, groups, ratio, dim, ropeDim: UInt32; var eps, offset: Float }
     struct ScoreParams { var tokens, heads, dim, ratio, groups, startPos: UInt32; var scale: Float }
     struct SelectParams { var tokens, groups, budgetGroups, startPos, ratio: UInt32 }
-    struct QSAParams { var tokens, heads, kvHeads, headDim, startPos, ratio, hasIndexer, groups: UInt32; var scale: Float }
+    struct QSAParams {
+        var tokens, heads, kvHeads, headDim, startPos, ratio, hasIndexer, groups: UInt32
+        var scale: Float
+        var window: UInt32 = 0
+    }
     struct QSASplitParams {
         var tokens, heads, kvHeads, headDim, startPos, ratio, hasIndexer, groups, maxBlocks: UInt32
         var scale: Float
+        var window: UInt32 = 0
     }
     struct RopeParams {
         var rows, heads, dim, inStride, inHeadStride, outStride, outHeadStride, interleaved: UInt32
@@ -826,7 +831,8 @@ extension Ops {
                 let params = QSASplitParams(tokens: UInt32(g), heads: UInt32(heads), kvHeads: UInt32(kvh),
                                             headDim: UInt32(hd), startPos: UInt32(start + t0), ratio: UInt32(ratio),
                                             hasIndexer: useIndexer, groups: UInt32(max(groups, 1)),
-                                            maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale)
+                                            maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale,
+                                            window: UInt32(a.slidingWindow ?? 0))
                 enc.setComputePipelineState(ps)
                 bind(enc, q.advanced(byBytes: t0 * heads * hd * 4), 0)
                 bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(values), 2)
@@ -859,7 +865,8 @@ extension Ops {
             bind(enc, BufferSlice(out, offset: outBase), 4)
             set(enc, QSAParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
                                startPos: UInt32(start), ratio: UInt32(ratio), hasIndexer: useIndexer,
-                               groups: UInt32(max(groups, 1)), scale: a.softmaxScale), index: 5)
+                               groups: UInt32(max(groups, 1)), scale: a.softmaxScale,
+                               window: UInt32(a.slidingWindow ?? 0)), index: 5)
             simdgroups(enc, heads, n)
         }
     }
@@ -914,7 +921,8 @@ extension Ops {
         var count = UInt32(table.count)
         let params = QSASplitParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
                                     startPos: 0, ratio: UInt32(selections.first?.ratio ?? 1), hasIndexer: 0, groups: 1,
-                                    maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale)
+                                    maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale,
+                                    window: UInt32(a.slidingWindow ?? 0))
         let r = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
         let ps = try hybridPipeline("qsa_attention_split_multi_r\(r)")
         enc.setComputePipelineState(ps)

@@ -13,7 +13,7 @@ converter); an int4 lm_head unties a tied head.
 Writes OUT_DIR/reference.json: the prompt's token ids, the last token's
 logits (full vocabulary), 16 greedy tokens by full recomputation with the
 top-1 / top-2 margins, and tokenizer cases (text -> ids without special
-tokens, from tokenizer.json via the tokenizers library).
+tokens, from transformers' AutoTokenizer).
 """
 import json
 import sys

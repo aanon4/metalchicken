@@ -37,8 +37,11 @@ extension ModelArchitecture {
         }
         let mlpBias = modelType == "llama" ? c.optBool("mlp_bias") ?? false : false
 
-        // Sliding-window layers.
-        let window = c.optInt("sliding_window")
+        // Sliding-window layers. Qwen2 / Qwen3 configs drop sliding_window
+        // unless use_sliding_window is set (even for layers layer_types marks
+        // sliding), as their configuration classes do.
+        let window = ["qwen2", "qwen3"].contains(modelType) && c.optBool("use_sliding_window") != true
+            ? nil : c.optInt("sliding_window")
         var sliding = Array(repeating: false, count: numLayers)
         switch modelType {
         case "mistral":
@@ -53,7 +56,7 @@ extension ModelArchitecture {
                     default: throw ConfigError.unsupported("layer_types entry '\($0)'")
                     }
                 }
-            } else if c.optBool("use_sliding_window") == true {
+            } else if window != nil {
                 let from = c.optInt("max_window_layers") ?? numLayers
                 sliding = (0..<numLayers).map { $0 >= from }
             }

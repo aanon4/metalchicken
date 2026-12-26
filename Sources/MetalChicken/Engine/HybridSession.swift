@@ -32,7 +32,10 @@ final class HybridScratch: @unchecked Sendable {
             case .gatedDeltaNet(let d):
                 guard deltaSpec == nil || deltaSpec == d else { throw ConfigError.unsupported("DeltaNet layers of different shapes") }
                 deltaSpec = d
-            case .attention(let s):
+            case .attention(var s):
+                // Layers may differ in their window (each block runs its own
+                // spec); the shared scratch needs only the shapes.
+                s.slidingWindow = nil
                 guard attnSpec == nil || attnSpec == s else { throw ConfigError.unsupported("attention layers of different shapes") }
                 attnSpec = s
             case .mla:

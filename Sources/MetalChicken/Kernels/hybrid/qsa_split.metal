@@ -27,7 +27,13 @@ struct QSASplitParams {
     uint groups;         // row width of `selected`
     uint maxBlocks;      // partial stride: blocks per (token, head)
     float scale;
+    uint window;         // sliding window (positions a query sees, its own included); 0: none
 };
+
+// The first position a query at `pos` sees (0 without a window).
+static inline uint qsa_window_start(uint pos, constant QSASplitParams &p) {
+    return p.window != 0 && pos + 1 > p.window ? pos + 1 - p.window : 0;
+}
 
 // Partial of block b for one token at position `pos` and head h = kv *
 // (heads / kvHeads) + sg: m = max score, l = sum_j e_j, o = sum_j e_j v_j
@@ -53,6 +59,8 @@ static inline void qsa_split_block(device const float *qt, device const float *k
     uint j0 = b * kQSASplitKeys;
     if (j0 > pos) return;
     uint j1 = min(j0 + kQSASplitKeys, pos + 1);
+    uint lo = qsa_window_start(pos, p);
+    if (j1 <= lo) return;   // before the window: not written, not merged
     uint complete = (pos + 1) / p.ratio;
     uint row = p.kvHeads * p.headDim;
 
@@ -67,8 +75,8 @@ static inline void qsa_split_block(device const float *qt, device const float *k
 
         float mx = -INFINITY;
         for (uint j = j0; j < j1; ++j) {
-            bool skip = false;
-            if (hasIndexer) {
+            bool skip = j < lo;
+            if (!skip && hasIndexer) {
                 uint g = j / p.ratio;
                 skip = g < complete && sel[g] == 0;
             }
@@ -179,14 +187,15 @@ static inline void qsa_merge_token(device const float *partO, device const float
                                    threadgroup float *weights, uint tid)
 {
     uint blocks = pos / kQSASplitKeys + 1;
+    uint first = qsa_window_start(pos, p) / kQSASplitKeys;   // blocks before the window were not written
     uint base = (tokenRow * p.heads + h) * p.maxBlocks;
     device const float *ml = partML + 2 * base;
     float M = -INFINITY;
-    for (uint b = 0; b < blocks; ++b) M = max(M, ml[2 * b]);
+    for (uint b = first; b < blocks; ++b) M = max(M, ml[2 * b]);
 
     float acc[2] = {0.0f, 0.0f};
     float L = 0.0f;
-    for (uint c0 = 0; c0 < blocks; c0 += kQSAMergeThreads) {
+    for (uint c0 = first; c0 < blocks; c0 += kQSAMergeThreads) {
         uint c1 = min(c0 + kQSAMergeThreads, blocks);
         if (c0 + tid < c1) {
             float m = ml[2 * (c0 + tid)];
@@ -283,6 +292,8 @@ kernel void qsa_attention_mm(device const float *q          [[buffer(0)]],
     uint j0 = b * kQSASplitKeys;
     if (j0 > pos) return;
     uint live = min(kQSASplitKeys, pos + 1 - j0);   // keys j0 .. j0 + live - 1 are causal
+    uint lo = qsa_window_start(pos, p);
+    if (j0 + live <= lo) return;                     // before the window: not written, not merged
     uint nk = (live + 7) / 8;                        // key fragments read
     uint complete = (pos + 1) / p.ratio;
     uint perKV = p.heads / p.kvHeads, row = p.kvHeads * p.headDim;
@@ -327,7 +338,7 @@ kernel void qsa_attention_mm(device const float *q          [[buffer(0)]],
         float mx = -INFINITY;
         for (uint i = 0; i < kQSASplitKeys / 4; ++i) {
             uint k = k0 + 4 * i, j = j0 + k;
-            bool skip = k >= live;
+            bool skip = k >= live || j < lo;
             if (!skip && p.hasIndexer) {
                 uint g = j / p.ratio;
                 skip = g < complete && selected[t * p.groups + g] == 0;

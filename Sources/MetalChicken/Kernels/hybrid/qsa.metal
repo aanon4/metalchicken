@@ -137,13 +137,15 @@ struct QSAParams {
     uint hasIndexer;     // 0: every earlier position
     uint groups;         // row width of `selected`
     float scale;
+    uint window;         // sliding window (positions a query sees, its own included); 0: none
 };
 
 constant uint kQSAMaxDimPerLane = 16;   // headDim <= 512
 
 // out[t, h*hd + d] = softmax-weighted sum of v over the positions token t
 // attends to: every position <= its own when there is no indexer, else
-// those in selected groups plus the unfinished group. Online softmax in
+// those in selected groups plus the unfinished group; with a window only
+// the last `window` of them (position > pos - window, as transformers). Online softmax in
 // position order. One simdgroup per (head, token); lane i owns dims
 // i, i + 32, ...
 kernel void qsa_attention(device const float *q          [[buffer(0)]],
@@ -170,7 +172,8 @@ kernel void qsa_attention(device const float *q          [[buffer(0)]],
     }
     float runMax = -INFINITY, runSum = 0.0f;
     uint row = p.kvHeads * p.headDim;
-    for (uint j = 0; j <= pos; ++j) {
+    uint lo = p.window != 0 && pos + 1 > p.window ? pos + 1 - p.window : 0;
+    for (uint j = lo; j <= pos; ++j) {
         if (p.hasIndexer) {
             uint g = j / p.ratio;
             if (g < complete && selected[t * p.groups + g] == 0) continue;

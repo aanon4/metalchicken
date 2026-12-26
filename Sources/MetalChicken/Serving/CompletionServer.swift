@@ -727,13 +727,17 @@ final class Completion: @unchecked Sendable {
         }
     }
 
-    /// The generated text (content, for chat) so far, special tokens skipped.
+    /// The generated text (content, for chat) so far, special tokens
+    /// skipped. Completions continue the prompt's text (a sentencepiece
+    /// decoder keeps the first token's leading space); chat content and
+    /// reasoning are texts of their own (decoded as transformers decodes
+    /// new tokens).
     private func visible() -> [Unicode.Scalar] {
-        Array(tokenizer.decode(contentTokens, skipSpecialTokens: true).unicodeScalars)
+        Array(tokenizer.decode(contentTokens, skipSpecialTokens: true, continuation: !chat).unicodeScalars)
     }
 
     private func reasoningText() -> [Unicode.Scalar] {
-        Array(tokenizer.decode(reasoningTokens, skipSpecialTokens: true).unicodeScalars)
+        Array(tokenizer.decode(reasoningTokens, skipSpecialTokens: true, continuation: false).unicodeScalars)
     }
 
     /// Streams new reasoning text (all of it if `final`, else not a
@@ -859,7 +863,8 @@ final class Completion: @unchecked Sendable {
     private func textEnd(_ k: Int) -> Int {
         while textEnds.count <= k {
             let j = textEnds.count
-            var t = Array(tokenizer.decode(Array(contentTokens[...j]), skipSpecialTokens: true).unicodeScalars)
+            var t = Array(tokenizer.decode(Array(contentTokens[...j]), skipSpecialTokens: true,
+                                           continuation: !chat).unicodeScalars)
             while t.last == "\u{FFFD}" { t.removeLast() }
             textEnds.append(t.count)
         }

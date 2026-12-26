@@ -42,7 +42,7 @@ extension ModelArchitecture {
         for m in mixers {
             guard case .attention(let a) = m else { continue }
             if a.outputGate && !a.qkNorm { add("attention output gate without q/k norms") }
-            if a.slidingWindow != nil { add("sliding-window attention") }
+            if a.slidingWindow != nil && a.indexer != nil { add("sliding-window attention with an indexer") }
             if a.logitSoftcap != nil { add("attention logit softcapping") }
             if a.sinks { add("attention sinks") }
             if a.rope == nil { add("attention layers without rope") }

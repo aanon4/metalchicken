@@ -380,7 +380,7 @@ do {
         let start = Date()
         let onToken: (Int) -> Void = { id in
             generated.append(id)
-            let s = tok.decode(generated, skipSpecialTokens: true)
+            let s = tok.decode(generated, skipSpecialTokens: true, continuation: true)
             if s.hasPrefix(printed), !s.hasSuffix("\u{FFFD}") {
                 print(s.dropFirst(printed.count), terminator: "")
                 fflush(stdout)

@@ -29,11 +29,13 @@ import Testing
               available: true),
     ] + denseModels
 
-    /// Random dense models built with transformers' Llama, Qwen2 and Qwen3
-    /// classes (make_fixtures.py dense_family_model), and the first two with
-    /// every Linear and the head int4 (quantize_int4.py --linears --head).
-    static let denseModels = ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3",
-                              "synthetic-llama-int4", "synthetic-qwen2-int4"].map {
+    /// Random dense models built with transformers' Llama, Qwen2, Qwen3 and
+    /// Mistral classes (make_fixtures.py dense_family_model; Mistral with a
+    /// window of 5 on every layer, Qwen2 windowed on layers 1-2), and the
+    /// first two with every Linear and the head int4 (quantize_int4.py
+    /// --linears --head).
+    static let denseModels = ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
+                              "synthetic-qwen2-window", "synthetic-llama-int4", "synthetic-qwen2-int4"].map {
         Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"), available: true)
     }
 

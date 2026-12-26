@@ -9,6 +9,7 @@ import Testing
     struct Shape {
         var heads, kvHeads, headDim: Int
         var ratio: Int?          // indexer group size; nil: no indexer
+        var window: Int? = nil   // sliding window
     }
 
     /// Selection flag of complete group g for the token at position `pos`:
@@ -28,19 +29,15 @@ import Testing
         if let m = matrixRows { ops.matmulMinRows = m }
         let spec = AttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
                                         softmaxScale: 1 / Float(sh.headDim).squareRoot(), outputGate: false,
-                                        rope: nil, indexer: nil)
+                                        slidingWindow: sh.window, rope: nil, indexer: nil)
         let maxChunk = chunks.max()!
         let scratch = try AttentionScratch(context: ctx, spec: spec, maxTokens: maxChunk,
                                                   maxPositions: positions, splitTokens: splitTokens)
         scratch.kernels = fast ? .fast : .reference
         scratch.splitSimdgroups = simdgroups
-        var rng = SplitMix(seed: 11)
+        let (kv, vv, qAll) = inputs(sh, positions: positions)
         let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim
-        // Padded to whole key blocks with random rows (the matrix kernel reads, then masks, them).
-        let padded = AttentionCache.paddedPositions(positions)
-        let keys = try ctx.floatBuffer((0..<(padded * row)).map { _ in 2 * Float(rng.normal()) })
-        let values = try ctx.floatBuffer((0..<(padded * row)).map { _ in Float(rng.normal()) })
-        let qAll = (0..<(positions * qRow)).map { _ in Float(rng.normal()) }
+        let keys = try ctx.floatBuffer(kv), values = try ctx.floatBuffer(vv)
         let q = try ctx.floatBuffer(count: maxChunk * qRow)
         let out = try ctx.floatBuffer(count: maxChunk * qRow)
         let maxGroups = max(positions / (sh.ratio ?? 1), 1)
@@ -67,6 +64,73 @@ import Testing
             start += n
         }
         return result
+    }
+
+    /// Random caches (padded to whole key blocks with random rows: the
+    /// matrix kernel reads, then masks, them) and queries.
+    static func inputs(_ sh: Shape, positions: Int) -> (keys: [Float], values: [Float], q: [Float]) {
+        var rng = SplitMix(seed: 11)
+        let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim
+        let padded = AttentionCache.paddedPositions(positions)
+        let keys = (0..<(padded * row)).map { _ in 2 * Float(rng.normal()) }
+        let values = (0..<(padded * row)).map { _ in Float(rng.normal()) }
+        let q = (0..<(positions * qRow)).map { _ in Float(rng.normal()) }
+        return (keys, values, q)
+    }
+
+    /// Plain attention in double precision (no indexer): each token sees
+    /// positions p - window < j <= p, as transformers' sliding mask.
+    static func oracle(_ sh: Shape, positions: Int) -> [Float] {
+        let (k, v, q) = inputs(sh, positions: positions)
+        let hd = sh.headDim, row = sh.kvHeads * hd, per = sh.heads / sh.kvHeads
+        let scale = Double(1 / Float(hd).squareRoot())
+        var out = [Float](repeating: 0, count: positions * sh.heads * hd)
+        for p in 0..<positions {
+            let lo = sh.window.map { max(0, p - $0 + 1) } ?? 0
+            for h in 0..<sh.heads {
+                let kvh = h / per
+                let qh = (p * sh.heads + h) * hd
+                let s = (lo...p).map { j -> Double in
+                    (0..<hd).reduce(0.0) { $0 + Double(q[qh + $1]) * Double(k[j * row + kvh * hd + $1]) } * scale
+                }
+                let m = s.max()!
+                let e = s.map { exp($0 - m) }, z = e.reduce(0, +)
+                for d in 0..<hd {
+                    var acc = 0.0
+                    for (i, j) in (lo...p).enumerated() { acc += e[i] * Double(v[j * row + kvh * hd + d]) }
+                    out[qh + d] = Float(acc / z)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Sliding windows on every kernel: reference, split (decode-sized
+    /// chunks), matrix (prefill chunks) against the double-precision
+    /// oracle; a window covering every position changes nothing.
+    @Test(arguments: [Shape(heads: 4, kvHeads: 2, headDim: 64, ratio: nil, window: 70),
+                      Shape(heads: 6, kvHeads: 2, headDim: 40, ratio: nil, window: 5),
+                      Shape(heads: 8, kvHeads: 1, headDim: 32, ratio: nil, window: 64)])
+    func slidingWindowMatchesOracle(_ sh: Shape) throws {
+        let n = 200
+        let want = Self.oracle(sh, positions: n)
+        let ref = try Self.run(sh, positions: n, chunks: [n], fast: false)
+        expectClose(ref, want, atol: 2e-5, rtol: 1e-4, "reference, window \(sh.window!)")
+        let split = try Self.run(sh, positions: n, chunks: [n], fast: true, matrixRows: .max)
+        expectClose(split, want, atol: 2e-5, rtol: 1e-4, "split, window \(sh.window!)")
+        let matrix = try Self.run(sh, positions: n, chunks: [n], fast: true)
+        expectClose(matrix, want, atol: 2e-5, rtol: 1e-4, "matrix, window \(sh.window!)")
+        // Chunkings and pass sizes do not change a bit.
+        #expect(try Self.run(sh, positions: n, chunks: [65, 1, 63, 71], fast: true, splitTokens: 3,
+                             matrixRows: .max) == split)
+        #expect(try Self.run(sh, positions: n, chunks: Array(repeating: 1, count: n), fast: true) == split)
+        #expect(try Self.run(sh, positions: n, chunks: [65, 16, 48, 71], fast: true, splitTokens: 5) == matrix)
+        var wide = sh
+        wide.window = n
+        var none = sh
+        none.window = nil
+        #expect(try Self.run(wide, positions: n, chunks: [n], fast: true) == Self.run(none, positions: n, chunks: [n], fast: true))
+        #expect(try Self.run(wide, positions: n, chunks: [n], fast: false) == Self.run(none, positions: n, chunks: [n], fast: false))
     }
 
     static let shapes: [Shape] = [

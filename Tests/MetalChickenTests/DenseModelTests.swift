@@ -67,7 +67,34 @@ import Testing
                        name: "Qwen3-1.7B int4")
     }
 
-    /// tokenizer.json with its NFC normalizer, as the tokenizers library.
+    /// TinyLlama-1.1B-Chat (BF16, revision fe8a4ea1, from the hub cache):
+    /// a Llama 2 byte-fallback tokenizer read as transformers'
+    /// LlamaTokenizer reads it. Reference: dense_reference.py into
+    /// Models/tinyllama-1.1b-chat/reference.
+    static let tinyLlamaID = "TinyLlama/TinyLlama-1.1B-Chat-v1.0@fe8a4ea1ffedaf415f4da2f062534de366a451e6"
+    static var tinyLlamaDirectory: URL? {
+        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(tinyLlamaID)?.directory
+    }
+    static var tinyLlamaReferenceURL: URL {
+        TestPaths.models.appendingPathComponent("tinyllama-1.1b-chat/reference/reference.json")
+    }
+    static var tinyLlamaEnabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" && tinyLlamaDirectory != nil
+            && FileManager.default.fileExists(atPath: tinyLlamaReferenceURL.path)
+    }
+
+    @Test(.enabled(if: tinyLlamaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs TinyLlama in the hub cache + dense_reference.py"))
+    func tinyLlamaMatchesReference() throws {
+        try Self.check(directory: Self.tinyLlamaDirectory!, reference: Self.tinyLlamaReferenceURL, atol: 5e-4,
+                       name: "TinyLlama-1.1B")
+        let ref = try Self.reference(Self.tinyLlamaReferenceURL)
+        let tok = try loadTokenizer(directory: Self.tinyLlamaDirectory!)
+        for c in ref.tokenizer_cases {
+            #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
+        }
+    }
+
+    /// tokenizer.json with its NFC normalizer, as transformers' tokenizer.
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B in the hub cache + dense_reference.py"))
     func tokenizerMatchesReference() throws {
         let ref = try Self.reference()
