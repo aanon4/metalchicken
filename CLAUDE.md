@@ -669,11 +669,18 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Apache-2.0; hub cache, 2.9 GB; reference `dense_reference.py MODEL_DIR
   Models/granite-4.0-h-1b/reference --long`, 22 s): logits 6.5e-5 /
   1.4e-4 (long), greedy tokens and tokenizer cases equal
-  (`DenseModelTests.graniteHybridMatchesReference`). M1 Pro, reference
-  scan: decode step 38.4 ms GPU (Mamba2 26.0: 0.72 ms per layer at 40
-  GB/s; MLP 9.1), 512-token prefill 108 tok/s (Mamba2 125 ms per layer,
-  sequential over tokens). Not yet: fast scan kernels (decode and
-  chunked prefill), Granite MoE, Bamba / Nemotron-H / Falcon-H1.
+  (`DenseModelTests.graniteHybridMatchesReference`).
+  Fast scan (`mamba2_scan_fast`, `numerics.mamba2Kernels`, default fast;
+  `Ops.mamba2Scan`): one simdgroup per (state row, head), the row's
+  state entries in registers (1, 2, 4 or 8 per lane, a template
+  parameter as in the DeltaNet kernel), y by simd_sum; close to the
+  reference, bit-identical for any chunking (`Mamba2ScanTests` on random
+  inputs at Granite's shape, partial lanes and state 256; 9 mutations
+  caught). Granite 1B on M1 Pro: decode step 38.4 -> 21.0 ms GPU (Mamba2
+  26.0 -> 8.4: now its projections; generate 22 -> 35 tok/s), 512-token
+  prefill 108 -> 952 tok/s (Mamba2 125 -> 7.7 ms per layer, 51% of the
+  chunk; MLP 42%). Not yet: chunked (matrix) prefill scan, Granite MoE,
+  Bamba / Nemotron-H / Falcon-H1.
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

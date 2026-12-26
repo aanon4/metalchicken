@@ -46,6 +46,8 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// recurrence in groups of 32 tokens on matrix units
         /// (hybrid/deltanet_chunked) where shapes allow; 0: never.
         public var deltaNetChunkFrom = 16
+        /// Mamba2 scan: `Ops.mamba2` (fast: state rows in registers).
+        public var mamba2Kernels: KernelFamily = .fast
         /// Routed experts: `MoEFFN`.
         public var expertKernels: KernelFamily = .fast
         /// Tokens from which routed experts run batched by expert.

@@ -19,6 +19,7 @@ import Testing
         case .reference:
             t.numerics.attentionKernels = .reference
             t.numerics.deltaNetKernels = .reference
+            t.numerics.mamba2Kernels = .reference
         }
         return try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t))
     }

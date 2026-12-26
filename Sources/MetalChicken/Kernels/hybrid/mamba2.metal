@@ -103,3 +103,78 @@ template [[host_name("mamba2_gated_norm_f32")]] kernel void mamba2_gated_norm<Lo
 template [[host_name("mamba2_gated_norm_bf16")]] kernel void mamba2_gated_norm<LoadBF16>(
     device const float *, device const float *, device const ushort *, device float *, constant Mamba2Params &,
     uint2, uint, uint, uint);
+
+// ---- Fast scan: state rows in registers ------------------------------------------------
+//
+// Same buffers and results layout as mamba2_scan. One simdgroup per (state
+// row r, head h); lane l keeps state entries l, l + 32, ... of the row in
+// registers for the whole chunk (read and written once per chunk). Per
+// token: s = decay s + dt x B; y = simd_sum(sum_m s_m C_m) + D x (a
+// different summation order than the reference: close, not equal; any
+// chunking gives the same bits). R = entries per lane, a compile-time
+// constant (1, 2, 4, 8: the smallest with 32 R >= stateSize).
+
+constant uint kMSRowsPerGroup = 4;   // simdgroups per threadgroup (Ops.mamba2RowsPerGroup)
+
+// Grid: (ceil(headDim / kMSRowsPerGroup), heads) x (32 * kMSRowsPerGroup).
+template <uint R>
+kernel void mamba2_scan_fast(device const float *conv      [[buffer(0)]],
+                             device const float *dt        [[buffer(1)]],
+                             device const float *decay     [[buffer(2)]],
+                             device const float *hp        [[buffer(3)]],
+                             device const float *stateIn   [[buffer(4)]],
+                             device float *stateOut        [[buffer(5)]],
+                             device float *y               [[buffer(6)]],
+                             constant Mamba2Params &p      [[buffer(7)]],
+                             device float *stateMid        [[buffer(8)]],
+                             constant uint &midToken       [[buffer(9)]],
+                             uint2 tg  [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg   [[simdgroup_index_in_threadgroup]])
+{
+    uint r = tg.x * kMSRowsPerGroup + sg, h = tg.y;
+    if (r >= p.headDim || h >= p.heads) return;
+    uint g = h / (p.heads / p.groups), N = p.stateSize;
+    uint base = (h * p.headDim + r) * N;
+    float s[R];
+    for (uint m = 0; m < R; ++m) {
+        uint n = lane + 32 * m;
+        s[m] = n < N ? stateIn[base + n] : 0.0f;
+    }
+    float Dh = hp[2 * p.heads + h];
+    for (uint t = 0; t < p.tokens; ++t) {
+        device const float *row = conv + t * p.convDim;
+        float x = row[h * p.headDim + r];
+        float a = decay[t * p.heads + h], dx = dt[t * p.heads + h] * x;
+        device const float *B = row + p.innerDim + g * N;
+        device const float *C = row + p.innerDim + p.groups * N + g * N;
+        float acc = 0.0f;
+        for (uint m = 0; m < R; ++m) {
+            uint n = lane + 32 * m;
+            float b = n < N ? B[n] : 0.0f, c = n < N ? C[n] : 0.0f;
+            s[m] = s[m] * a + dx * b;
+            acc += s[m] * c;
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) y[t * p.innerDim + h * p.headDim + r] = acc + Dh * x;
+        if (t == midToken)
+            for (uint m = 0; m < R; ++m) {
+                uint n = lane + 32 * m;
+                if (n < N) stateMid[base + n] = s[m];
+            }
+    }
+    for (uint m = 0; m < R; ++m) {
+        uint n = lane + 32 * m;
+        if (n < N) stateOut[base + n] = s[m];
+    }
+}
+
+#define INSTANTIATE_MS_FAST(SUFFIX, R)                                                                          \
+template [[host_name("mamba2_scan_fast_" SUFFIX)]] kernel void mamba2_scan_fast<R>(                            \
+    device const float *, device const float *, device const float *, device const float *, device const float *, \
+    device float *, device float *, constant Mamba2Params &, device float *, constant uint &, uint2, uint, uint);
+
+INSTANTIATE_MS_FAST("r1", 1)
+INSTANTIATE_MS_FAST("r2", 2)
+INSTANTIATE_MS_FAST("r4", 4)
+INSTANTIATE_MS_FAST("r8", 8)

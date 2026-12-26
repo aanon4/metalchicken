@@ -68,6 +68,43 @@ extension Ops {
         var dtMin, dtMax, eps: Float
     }
 
+    /// The recurrence over one sequence's `tokens`: conv [tokens, convDim]
+    /// (x | B | C after the conv), dt and decay [tokens, heads], head
+    /// parameters (A_log | dt_bias | D), state in -> out, y [tokens, innerDim];
+    /// `stateMid` gets the state after the first token. Fast or reference by
+    /// `mamba2Kernels`.
+    func mamba2Scan(_ enc: MTLComputeCommandEncoder, spec m: Mamba2Spec, params: Mamba2Params, tokens: Int,
+                    conv: BufferSlice, dt: BufferSlice, decay: BufferSlice, headParams: BufferSlice,
+                    stateIn: BufferSlice, stateOut: BufferSlice, stateMid: BufferSlice?, y: BufferSlice) throws {
+        var qp = params
+        qp.tokens = UInt32(tokens)
+        let fast = mamba2FastScan(m)
+        let ps = try hybridPipeline(fast.map { "mamba2_scan_fast_r\($0)" } ?? "mamba2_scan")
+        enc.setComputePipelineState(ps)
+        bind(enc, conv, 0); bind(enc, dt, 1); bind(enc, decay, 2); bind(enc, headParams, 3)
+        bind(enc, stateIn, 4); bind(enc, stateOut, 5); bind(enc, y, 6)
+        set(enc, qp, index: 7)
+        bind(enc, stateMid ?? stateOut, 8)
+        set(enc, UInt32(stateMid == nil ? UInt32.max : 0), index: 9)
+        if fast != nil {
+            let rows = Self.mamba2RowsPerGroup
+            enc.dispatchThreadgroups(MTLSize(width: (m.headDim + rows - 1) / rows, height: m.numHeads, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32 * rows, height: 1, depth: 1))
+        } else {
+            grid(enc, ps, m.headDim, m.numHeads)
+        }
+    }
+
+    /// Simdgroups (state rows) per threadgroup of mamba2_scan_fast (kMSRowsPerGroup).
+    static let mamba2RowsPerGroup = 4
+
+    /// The fast scan's state entries per lane, or nil for the reference
+    /// kernel (by `mamba2Kernels`; states of up to 256).
+    func mamba2FastScan(_ m: Mamba2Spec) -> Int? {
+        guard case .fast = mamba2Kernels else { return nil }
+        return [1, 2, 4, 8].first { 32 * $0 >= m.stateSize }
+    }
+
     static func mamba2Params(_ m: Mamba2Spec, tokens: Int) -> Mamba2Params {
         Mamba2Params(tokens: UInt32(tokens), heads: UInt32(m.numHeads), headDim: UInt32(m.headDim),
                      stateSize: UInt32(m.stateSize), groups: UInt32(m.groups), convDim: UInt32(m.convDim),
@@ -95,21 +132,13 @@ extension Ops {
             try causalConv(enc, x: xbc, weight: w.conv, out: conv,
                            stateIn: BufferSlice(q.state.conv[q.from]), stateOut: BufferSlice(q.state.conv[q.to]),
                            tokens: q.tokens, channels: m.convDim, kernel: m.convKernel, dilation: 1, bias: w.convBias)
-            var qp = mp
-            qp.tokens = UInt32(q.tokens)
-            let ps = try hybridPipeline("mamba2_scan")
-            enc.setComputePipelineState(ps)
-            bind(enc, conv, 0)
-            bind(enc, BufferSlice(s.dt, offset: q.row * m.numHeads * 4), 1)
-            bind(enc, BufferSlice(s.decay, offset: q.row * m.numHeads * 4), 2)
-            bind(enc, w.headParams, 3)
-            bind(enc, BufferSlice(q.state.recurrent[q.from]), 4); bind(enc, BufferSlice(q.state.recurrent[q.to]), 5)
-            bind(enc, BufferSlice(s.y, offset: q.row * m.innerDim * 4), 6)
-            set(enc, qp, index: 7)
-            // A speculative step's state after its first token (else never written).
-            bind(enc, BufferSlice(q.state.recurrent[q.mid ?? q.to]), 8)
-            set(enc, UInt32(q.mid == nil ? UInt32.max : 0), index: 9)
-            grid(enc, ps, m.headDim, m.numHeads)
+            try mamba2Scan(enc, spec: m, params: mp, tokens: q.tokens, conv: conv,
+                           dt: BufferSlice(s.dt, offset: q.row * m.numHeads * 4),
+                           decay: BufferSlice(s.decay, offset: q.row * m.numHeads * 4), headParams: w.headParams,
+                           stateIn: BufferSlice(q.state.recurrent[q.from]), stateOut: BufferSlice(q.state.recurrent[q.to]),
+                           // A speculative step's state after its first token (else never written).
+                           stateMid: q.mid.map { BufferSlice(q.state.recurrent[$0]) },
+                           y: BufferSlice(s.y, offset: q.row * m.innerDim * 4))
         }
         let pn = try weightPipeline("mamba2_gated_norm", w.norm)
         enc.setComputePipelineState(pn)

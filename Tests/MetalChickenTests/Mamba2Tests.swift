@@ -28,9 +28,13 @@ import Testing
     /// state; returns the outputs and the final recurrent and conv state.
     /// `mid`: a 2-token chunk whose state after its first token goes to a
     /// third slot (returned as the last element).
-    static func run(_ s: GPUOpsTests.Setup, _ l: Layer, x: [Float], chunks: [Int], midChunk: Int? = nil) throws
+    /// `kernels`: the scan's kernel family (`Ops.mamba2Kernels`).
+    static func run(_ s: GPUOpsTests.Setup, _ l: Layer, x: [Float], chunks: [Int], midChunk: Int? = nil,
+                    kernels: KernelFamily = .fast) throws
         -> (out: [Float], recurrent: [Float], conv: [Float], mid: [Float]) {
         let m = l.weights.spec, h = s.hidden
+        var ops = s.ops
+        ops.mamba2Kernels = kernels
         let tokens = chunks.reduce(0, +)
         let state = try DeltaNetState(context: s.ctx, spec: m, slots: 3)
         for i in 0..<3 { state.clear(slot: i) }
@@ -42,7 +46,7 @@ import Testing
             let ob = try s.ctx.floatBuffer(count: n * h)
             let mid = ci == midChunk ? 2 : nil
             try s.ctx.run { enc in
-                try s.ops.mamba2(enc, w: l.weights, x: BufferSlice(xb), out: BufferSlice(ob), tokens: n,
+                try ops.mamba2(enc, w: l.weights, x: BufferSlice(xb), out: BufferSlice(ob), tokens: n,
                                  sequences: [Ops.DeltaNetSequence(row: 0, tokens: n, state: state, from: slot,
                                                                   to: 1 - slot, mid: mid)],
                                  scratch: scratch)
@@ -57,27 +61,46 @@ import Testing
                 state.recurrent[2].floats(count: r))
     }
 
-    @Test func mixerMatchesTransformers() throws {
+    static let families: [KernelFamily] = [.fast, .reference]
+
+    @Test(arguments: families)
+    func mixerMatchesTransformers(_ kernels: KernelFamily) throws {
         let s = try GPUOpsTests.Setup(Self.model)
         let ls = try Self.layers(s)
         #expect(ls.count == 3)
         for l in ls {
             let p = "layers.\(l.index)"
-            let got = try Self.run(s, l, x: try s.expected("\(p).attn_norm"), chunks: [s.tokens]).out
+            let got = try Self.run(s, l, x: try s.expected("\(p).attn_norm"), chunks: [s.tokens], kernels: kernels).out
             // transformers runs the chunked SSD algorithm (chunks of 8) for the
             // prompt; ours is the per-token recurrence: equal to rounding.
             expectClose(got, try s.expected("\(p).attn_out"), atol: 2e-5, rtol: 1e-4, "\(p) Mamba2 output")
         }
     }
 
-    /// The state carries across chunks: any split gives the same bits.
-    @Test func chunkingsAreBitIdentical() throws {
+    /// The fast scan (state rows in registers, sums by simd_sum) against
+    /// the reference scan: outputs and states close.
+    @Test func fastScanMatchesReference() throws {
         let s = try GPUOpsTests.Setup(Self.model)
         for l in try Self.layers(s) {
             let x = try s.expected("layers.\(l.index).attn_norm")
-            let whole = try Self.run(s, l, x: x, chunks: [s.tokens])
+            let f = try Self.run(s, l, x: x, chunks: [5, 2, 5], midChunk: 1, kernels: .fast)
+            let r = try Self.run(s, l, x: x, chunks: [5, 2, 5], midChunk: 1, kernels: .reference)
+            expectClose(f.out, r.out, atol: 1e-6, rtol: 1e-5, "layer \(l.index) outputs")
+            expectClose(f.recurrent, r.recurrent, atol: 1e-6, rtol: 1e-5, "layer \(l.index) state")
+            expectClose(f.mid, r.mid, atol: 1e-6, rtol: 1e-5, "layer \(l.index) mid state")
+            #expect(f.conv == r.conv)
+        }
+    }
+
+    /// The state carries across chunks: any split gives the same bits.
+    @Test(arguments: families)
+    func chunkingsAreBitIdentical(_ kernels: KernelFamily) throws {
+        let s = try GPUOpsTests.Setup(Self.model)
+        for l in try Self.layers(s) {
+            let x = try s.expected("layers.\(l.index).attn_norm")
+            let whole = try Self.run(s, l, x: x, chunks: [s.tokens], kernels: kernels)
             for chunks in [[5, 1, 6], [1, 1, 1, 9], [11, 1]] {
-                let split = try Self.run(s, l, x: x, chunks: chunks)
+                let split = try Self.run(s, l, x: x, chunks: chunks, kernels: kernels)
                 #expect(split.out == whole.out, "layer \(l.index) chunks \(chunks): outputs")
                 #expect(split.recurrent == whole.recurrent, "layer \(l.index) chunks \(chunks): recurrent state")
                 #expect(split.conv == whole.conv, "layer \(l.index) chunks \(chunks): conv state")
@@ -86,12 +109,13 @@ import Testing
     }
 
     /// A 2-token step's mid state is the state after its first token alone.
-    @Test func midStateIsAfterFirstToken() throws {
+    @Test(arguments: families)
+    func midStateIsAfterFirstToken(_ kernels: KernelFamily) throws {
         let s = try GPUOpsTests.Setup(Self.model)
         for l in try Self.layers(s) {
             let x = try s.expected("layers.\(l.index).attn_norm")
-            let withMid = try Self.run(s, l, x: Array(x[0..<(7 * s.hidden)]), chunks: [5, 2], midChunk: 1)
-            let six = try Self.run(s, l, x: Array(x[0..<(6 * s.hidden)]), chunks: [5, 1])
+            let withMid = try Self.run(s, l, x: Array(x[0..<(7 * s.hidden)]), chunks: [5, 2], midChunk: 1, kernels: kernels)
+            let six = try Self.run(s, l, x: Array(x[0..<(6 * s.hidden)]), chunks: [5, 1], kernels: kernels)
             #expect(withMid.mid == six.recurrent, "layer \(l.index): mid state")
             #expect(withMid.mid.contains { $0 != 0 })
         }
