@@ -182,9 +182,10 @@ import Testing
         }
     }
 
-    /// A stop token as the first token of a verify step whose draft was
-    /// right: the request stops there (the second token is not delivered),
-    /// for greedy and sampled requests.
+    /// A right draft that is a stop token: not verified (the runner keeps
+    /// a matching draft, which must not end the request), so the request
+    /// takes a plain step and stops there with the same tokens, for greedy
+    /// and sampled requests.
     @Test(arguments: models)
     func stopOnAVerifiedDraft(_ name: String) throws {
         let model = try Self.load(name)
@@ -207,7 +208,9 @@ import Testing
             try sched.runUntilIdle()
             #expect(log.tokens[id] == Array(free[...f]), "\(name) sampled \(sampled)")
             #expect(log.finished[id] == .stop)
-            #expect(sched.speculativeStats.cycles == (f + 1) / 2 && sched.speculativeStats.accepted == sched.speculativeStats.cycles)
+            // The stop token itself is never verified as a draft (a kept draft
+            // must not end a request): that step is a plain one.
+            #expect(sched.speculativeStats.cycles == (f + 1) / 2 - 1 && sched.speculativeStats.accepted == sched.speculativeStats.cycles)
         }
     }
 

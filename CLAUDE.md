@@ -199,8 +199,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   points per layer; `Collective` all-reduces partials (`LocalCollective` is a
   no-op, `InProcessGroup` simulates N ranks on threads in tests).
   Decision 2026-12-22: no 2x2 hybrid and no splitting of experts for now.
-- Work arrives as a `StepManifest` (one request per step for now); the
-  session rejects a manifest that disagrees with its state. Multi-node steps
+- Work arrives as a `StepManifest`; the engine rejects a manifest that
+  disagrees with its state. Multi-node steps
   run as pre-queued command buffers chained by a `MTLSharedEvent`: segment k
   signals done, the session's sync queue all-reduces and signals ready, and
   segment k+1 waits on it. Single node: one command buffer.
@@ -695,6 +695,23 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   matmulMinRows run per-row linears and per-token experts (solo bits),
   slower than the six run one after another (~0.5 s).
   Not yet: priorities, preemption, prefix caching.
+  Scheduler and engine meet only in manifests (2026-12-25, decisions:
+  the engine decides drafts and owns sessions): `StepRunner`
+  (`Engine/StepRunner.swift`) owns the batch and a session pool keyed
+  by request id; the scheduler holds request ids, asks `reserve()` for
+  room (maxSessions or measured memory) and builds one `StepManifest`
+  per step: entries (tokens, positions, `sample` with sampling
+  parameters, logprobs and token masks, `verify` [last, draft], `draft`,
+  `next` for the MTP head's input after an unsampled chunk) plus
+  `starts` / `releases`. The runner checks the whole manifest before
+  changing anything, keeps a draft equal to its first sample (else rolls
+  back) and returns per entry the tokens kept, their logprobs, whether
+  the draft was kept and the head's next draft. So the scheduler only
+  verifies a draft that cannot end the request (not a stop token, 2+
+  tokens to go, its constraint allows something after it). The extended
+  fields are optional in JSON (older manifests decode). Same tokens as
+  before (all scheduler, server and chat tests unchanged except one
+  verify count: a stop-token draft now takes a plain step).
 - Chat (2026-12-25, `Chat/`, decisions: our own Jinja renderer; Qwen4's
   Python encoder translated to a template; reasoning as
   `reasoning_content`; text only). `JinjaTemplate` renders as

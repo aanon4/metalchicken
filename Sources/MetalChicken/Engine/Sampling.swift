@@ -7,7 +7,7 @@ import Metal
 /// `seed` and the token's position, so a request's tokens depend only on
 /// its prompt, its parameters and its seed: not on chunking, batch mates
 /// or how many steps are queued ahead.
-public struct SamplingParams: Sendable, Equatable, Hashable {
+public struct SamplingParams: Sendable, Equatable, Hashable, Codable {
     /// > 0.
     public var temperature: Float
     /// Keep the k most likely tokens (and any tied with the k-th); 0: all.
