@@ -115,7 +115,8 @@ import Testing
             let mixed = try ctx.floatBuffer(count: c.tokens * c.hidden)
             try ctx.run { enc in
                 try ops.hyperRead(enc, w: w, streams: BufferSlice(x), mixed: BufferSlice(mixed), tokens: c.tokens,
-                                  hidden: c.hidden, count: c.streams, eps: 1e-6, scratch: scratch)
+                                  hidden: c.hidden, count: c.streams, norm: NormSpec(eps: 1e-6, weightOffset: 1),
+                                  scratch: scratch)
             }
             return mixed.floats(count: c.tokens * c.hidden)
                 + scratch.down.floats(count: c.tokens * c.rank)

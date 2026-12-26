@@ -18,7 +18,7 @@ import Testing
         let m = s.mla, t = s.tokens, hidden = s.hidden
         precondition(chunks.reduce(0, +) == t)
         let attn = try MLAAttention(context: s.ctx, spec: m, rope: s.arch.rope, eps: s.arch.rmsNormEps)
-        let weights = try MLAWeights(weights: s.weights, layer: layer, spec: m, hidden: hidden)
+        let weights = try MLAWeights(weights: s.weights, prefix: "model.layers.\(layer).self_attn", spec: m, hidden: hidden)
         let cache = try KVCache(context: s.ctx, spec: m, numLayers: 1, maxPositions: t)
         let scratch = try MLAScratch(context: s.ctx, spec: m, maxTokens: chunks.max()!, maxContext: t)
         let x = try s.input("layers.\(layer).attn_norm")

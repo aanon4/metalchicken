@@ -38,7 +38,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// `linear_wide` too (a 32-output tile would be mostly empty;
         /// M1 Pro, 512 rows: 4 x 8192 0.47 -> 0.12 ms). 0: never.
         public var matmulWideMaxOutputs = 8
-        /// Attention: `MLAAttention`, and indexed attention (`Ops.indexedAttention`).
+        /// Attention: `MLAAttention`, and general attention (`Ops.attention`).
         public var attentionKernels: KernelFamily = .fast
         /// Gated DeltaNet recurrence: `Ops.deltaNet`.
         public var deltaNetKernels: KernelFamily = .fast

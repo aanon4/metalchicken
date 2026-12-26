@@ -1,16 +1,10 @@
 import Foundation
 import Metal
 
-// Blocks of Qwen3-Next / Qwen4-style models (hyper-connections, Gated
-// DeltaNet, indexed attention, n-gram embedding), encoded with the
-// reference kernels in Kernels/hybrid/. Shapes come from the
-// architecture description; weight names follow transformers.
-
-/// Weight-name root: "model.language_model." (published multimodal
-/// checkpoints) or "model." (text-only).
-func weightRoot(_ w: ModelWeights) -> String {
-    w.contains("model.language_model.embed_tokens.weight") ? "model.language_model." : "model."
-}
+// Blocks of the general step path (hyper-connections, Gated DeltaNet,
+// attention with its options, n-gram embedding), encoded with the kernels
+// in Kernels/hybrid/. Shapes and norms come from the architecture
+// description; weight names follow transformers.
 
 // MARK: - Kernel wrappers
 
@@ -201,10 +195,10 @@ extension Ops {
     /// `injectRow` (where the matching `hyperWrite` reads them: the runs of
     /// a batched step each keep their own rows until their writes).
     func hyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice,
-                   tokens: Int, hidden: Int, count n: Int, eps: Float, scratch s: HyperScratch,
+                   tokens: Int, hidden: Int, count n: Int, norm: NormSpec, scratch s: HyperScratch,
                    injectRow: Int = 0) throws {
         let injectOut = BufferSlice(s.inject, offset: injectRow * n * 4)
-        try normRows(enc, x: x, weight: w.norm, out: BufferSlice(s.xn), rows: tokens * n, dim: hidden, eps: eps, offset: 1)
+        try normRows(enc, x: x, weight: w.norm, out: BufferSlice(s.xn), rows: tokens * n, dim: hidden, eps: norm.eps, offset: norm.weightOffset)
         if canFuseHyperRead(w, tokens: tokens) {
             // Bit-identical to the dispatches below.
             let rank = w.down.shape[0], width = w.down.shape[1], injectOuts = w.inject?.shape[0] ?? 0
@@ -510,14 +504,14 @@ extension Ops {
 
 // MARK: - Indexed attention
 
-public struct IndexedAttentionWeights: Sendable {
-    public let spec: IndexedAttentionSpec
+public struct AttentionWeights: Sendable {
+    public let spec: AttentionSpec
     public let q, k, v, o: GPUTensor
     public let qNorm, kNorm: GPUTensor
     /// Indexer: query rows and key row of index_qk_proj, and their norms.
     public let indexQ, indexK, indexQNorm, indexKNorm: GPUTensor?
 
-    init(weights w: ModelWeights, prefix p: String, spec a: IndexedAttentionSpec, hidden: Int) throws {
+    init(weights w: ModelWeights, prefix p: String, spec a: AttentionSpec, hidden: Int) throws {
         spec = a
         let hd = a.headDim
         q = try w.tensor("\(p).q_proj.weight", shape: [a.numHeads * hd * (a.outputGate ? 2 : 1), hidden])
@@ -541,7 +535,7 @@ public struct IndexedAttentionWeights: Sendable {
 /// Positional caches of one attention layer: keys (normed, roped), values,
 /// raw indexer keys and compressed indexer keys. Rows past the sequence are
 /// rewritten when those positions are fed again, so no slots are needed.
-final class IndexedAttentionCache: @unchecked Sendable {
+final class AttentionCache: @unchecked Sendable {
     /// [paddedPositions(maxPositions), kvHeads * headDim]: whole key blocks,
     /// so the prefill matrix kernel may read 8-key tiles past the last position.
     let keys, values: MTLBuffer
@@ -551,10 +545,10 @@ final class IndexedAttentionCache: @unchecked Sendable {
     /// positions per compressed index key (0: no indexer).
     let keyRowBytes, indexRowBytes, compressRatio: Int
     static func paddedPositions(_ n: Int) -> Int {
-        let k = IndexedAttentionScratch.splitKeys
+        let k = AttentionScratch.splitKeys
         return (n + k - 1) / k * k
     }
-    init(context c: MetalContext, spec a: IndexedAttentionSpec, maxPositions: Int) throws {
+    init(context c: MetalContext, spec a: AttentionSpec, maxPositions: Int) throws {
         keyRowBytes = a.numKVHeads * a.headDim * 4
         indexRowBytes = (a.indexer?.headDim ?? 0) * 4
         compressRatio = a.indexer?.compressRatio ?? 0
@@ -570,7 +564,7 @@ final class IndexedAttentionCache: @unchecked Sendable {
     }
 }
 
-final class IndexedAttentionScratch: @unchecked Sendable {
+final class AttentionScratch: @unchecked Sendable {
     let qg, q, out: MTLBuffer
     let indexQRaw, indexQ, scores: MTLBuffer?
     let selected: MTLBuffer?
@@ -594,11 +588,11 @@ final class IndexedAttentionScratch: @unchecked Sendable {
     static let splitBudgetBytes = 64 << 20
 
     /// Whether the split-key kernels take this shape (their fixed-size arrays).
-    static func splitSupported(_ a: IndexedAttentionSpec) -> Bool {
+    static func splitSupported(_ a: AttentionSpec) -> Bool {
         a.numKVHeads > 0 && a.numHeads % a.numKVHeads == 0 && a.numHeads / a.numKVHeads <= 32 && a.headDim <= 512
     }
 
-    init(context c: MetalContext, spec a: IndexedAttentionSpec, maxTokens t: Int, maxPositions: Int,
+    init(context c: MetalContext, spec a: AttentionSpec, maxTokens t: Int, maxPositions: Int,
          splitTokens group: Int? = nil) throws {
         kernels = c.tuning.numerics.attentionKernels
         if Self.splitSupported(a) {
@@ -631,39 +625,39 @@ final class IndexedAttentionScratch: @unchecked Sendable {
 extension Ops {
     /// Indexed attention for `tokens` consecutive positions from `start`:
     /// writes this chunk's keys/values (and indexer keys) into the cache.
-    func indexedAttention(_ enc: MTLComputeCommandEncoder, w: IndexedAttentionWeights, x: BufferSlice,
+    func attention(_ enc: MTLComputeCommandEncoder, w: AttentionWeights, x: BufferSlice,
                           out: BufferSlice, tokens n: Int, start: Int, positions: BufferSlice, invFreq: MTLBuffer,
-                          ropeDim: Int, cache c: IndexedAttentionCache, eps: Float,
-                          scratch s: IndexedAttentionScratch) throws {
-        try indexedAttention(enc, w: w, x: x, out: out, tokens: n,
+                          ropeDim: Int, cache c: AttentionCache, norm: NormSpec,
+                          scratch s: AttentionScratch) throws {
+        try attention(enc, w: w, x: x, out: out, tokens: n,
                              sequences: [AttentionSequence(row: 0, tokens: n, start: start, cache: c)],
-                             positions: positions, invFreq: invFreq, ropeDim: ropeDim, eps: eps, scratch: s)
+                             positions: positions, invFreq: invFreq, ropeDim: ropeDim, norm: norm, scratch: s)
     }
 
     /// One sequence's rows of a batched attention step.
     struct AttentionSequence {
         let row, tokens, start: Int
-        let cache: IndexedAttentionCache
+        let cache: AttentionCache
     }
 
     /// Indexed attention over the rows of several sequences side by side
     /// (`positions`: every row's position): projections, norms and rope
     /// run over all `n` rows; cache writes, indexer groups, selection and
     /// attention per sequence over its own cache.
-    func indexedAttention(_ enc: MTLComputeCommandEncoder, w: IndexedAttentionWeights, x: BufferSlice,
+    func attention(_ enc: MTLComputeCommandEncoder, w: AttentionWeights, x: BufferSlice,
                           out: BufferSlice, tokens n: Int, sequences: [AttentionSequence], positions: BufferSlice,
-                          invFreq: MTLBuffer, ropeDim: Int, eps: Float, scratch s: IndexedAttentionScratch) throws {
+                          invFreq: MTLBuffer, ropeDim: Int, norm: NormSpec, scratch s: AttentionScratch) throws {
         let a = w.spec, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let row = kvh * hd
         try linear(enc, x: x, weight: w.q, out: BufferSlice(s.qg), rows: n)
         try normRows(enc, x: BufferSlice(s.qg), weight: w.qNorm, out: BufferSlice(s.q), rows: n * heads, dim: hd,
-                     eps: eps, offset: 1, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
+                     eps: norm.eps, offset: norm.weightOffset, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
         try ropeHalf(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
                      headStride: hd, dim: ropeDim, rowStride: heads * hd)
         // Keys and values. One sequence: normed / roped / projected straight
         // into its cache. Several: computed for all rows in s.out (the same
         // per-row operations), then scattered to each cache in one dispatch.
-        func scatter(_ width: Int, _ cache: (IndexedAttentionCache) -> MTLBuffer) throws {
+        func scatter(_ width: Int, _ cache: (AttentionCache) -> MTLBuffer) throws {
             try scatterRows(enc, BufferSlice(s.out), width: width, rows: n, targets: sequences.map {
                 ($0.row, $0.tokens, BufferSlice(cache($0.cache), offset: $0.start * width * 4))
             })
@@ -672,13 +666,13 @@ extension Ops {
         if sequences.count == 1, let q = sequences.first {
             let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
             try normRows(enc, x: BufferSlice(s.out, offset: q.row * row * 4), weight: w.kNorm, out: kSlot,
-                         rows: q.tokens * kvh, dim: hd, eps: eps, offset: 1)
+                         rows: q.tokens * kvh, dim: hd, eps: norm.eps, offset: norm.weightOffset)
             try ropeHalf(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
                          rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row)
             try linear(enc, x: x, weight: w.v, out: BufferSlice(q.cache.values, offset: q.start * row * 4), rows: n)
         } else {
             try normRows(enc, x: BufferSlice(s.out), weight: w.kNorm, out: BufferSlice(s.out), rows: n * kvh, dim: hd,
-                         eps: eps, offset: 1)
+                         eps: norm.eps, offset: norm.weightOffset)
             try ropeHalf(enc, x: BufferSlice(s.out), positions: positions, invFreq: invFreq, rows: n, heads: kvh,
                          headStride: hd, dim: ropeDim, rowStride: row)
             try scatter(row) { $0.keys }
@@ -694,7 +688,7 @@ extension Ops {
             let d = ix.headDim
             try linear(enc, x: x, weight: iq, out: BufferSlice(qRaw), rows: n)
             try normRows(enc, x: BufferSlice(qRaw), weight: iqn, out: BufferSlice(qn), rows: n * ix.numHeads, dim: d,
-                         eps: eps, offset: 1)
+                         eps: norm.eps, offset: norm.weightOffset)
             try ropeHalf(enc, x: BufferSlice(qn), positions: positions, invFreq: invFreq, rows: n, heads: ix.numHeads,
                          headStride: d, dim: ropeDim, rowStride: ix.numHeads * d)
             if sequences.count == 1, let q = sequences.first {
@@ -722,7 +716,7 @@ extension Ops {
                     bind(enc, BufferSlice(raw), 0); enc.setBuffer(ikn.buffer, offset: ikn.offset, index: 1)
                     enc.setBuffer(invFreq, offset: 0, index: 2); bind(enc, BufferSlice(keys), 3)
                     set(enc, CompressParams(firstGroup: UInt32(first), groups: UInt32(groups - first), ratio: UInt32(ratio),
-                                            dim: UInt32(d), ropeDim: UInt32(ropeDim), eps: eps, offset: 1), index: 4)
+                                            dim: UInt32(d), ropeDim: UInt32(ropeDim), eps: norm.eps, offset: norm.weightOffset), index: 4)
                     enc.dispatchThreadgroups(MTLSize(width: groups - first, height: 1, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 }
@@ -772,23 +766,23 @@ extension Ops {
     /// the split kernels, chunks of at least `matmulMinRows` tokens compute
     /// the block partials on simdgroup matrices (headDim a multiple of 8;
     /// `keys` and `values` padded to whole key blocks, as
-    /// `IndexedAttentionCache` makes them). Writes from row `outRow` of `out`.
+    /// `AttentionCache` makes them). Writes from row `outRow` of `out`.
     func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
-                      selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: IndexedAttentionSpec,
-                      ratio: Int, groups: Int, scratch s: IndexedAttentionScratch, outRow: Int = 0,
+                      selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: AttentionSpec,
+                      ratio: Int, groups: Int, scratch s: AttentionScratch, outRow: Int = 0,
                       selectedOffset: Int = 0) throws {
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let outBase = outRow * heads * hd * 4
         let useIndexer: UInt32 = selected != nil && groups > 0 ? 1 : 0
         let fast: Bool = switch s.kernels {
         case .reference: false
-        case .fast: IndexedAttentionScratch.splitSupported(a)
+        case .fast: AttentionScratch.splitSupported(a)
         }
         if fast, let partO = s.partO, let partML = s.partML {
             // Split-key: blocks of keys in parallel per KV head (all its query
             // heads at once), then a fixed-order merge; tokens in passes so the
             // partials fit their scratch.
-            precondition(start + n <= s.maxBlocks * IndexedAttentionScratch.splitKeys, "attention scratch too small")
+            precondition(start + n <= s.maxBlocks * AttentionScratch.splitKeys, "attention scratch too small")
             // Dims per lane: the smallest instantiated power of two with 32 R >= headDim.
             let rows = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
             let matrix = n >= matmulMinRows && hd % 8 == 0
@@ -797,7 +791,7 @@ extension Ops {
             var t0 = 0
             while t0 < n {
                 let g = min(s.splitTokens, n - t0)
-                let blocks = (start + t0 + g - 1) / IndexedAttentionScratch.splitKeys + 1
+                let blocks = (start + t0 + g - 1) / AttentionScratch.splitKeys + 1
                 let params = QSASplitParams(tokens: UInt32(g), heads: UInt32(heads), kvHeads: UInt32(kvh),
                                             headDim: UInt32(hd), startPos: UInt32(start + t0), ratio: UInt32(ratio),
                                             hasIndexer: useIndexer, groups: UInt32(max(groups, 1)),
@@ -809,7 +803,7 @@ extension Ops {
                 bind(enc, BufferSlice(partO), 4); bind(enc, BufferSlice(partML), 5)
                 set(enc, params, index: 6)
                 if matrix {
-                    let tt = IndexedAttentionScratch.mmTokens
+                    let tt = AttentionScratch.mmTokens
                     enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: (g + tt - 1) / tt),
                                              threadsPerThreadgroup: MTLSize(width: 32 * tt, height: 1, depth: 1))
                 } else {
@@ -852,10 +846,10 @@ extension Ops {
     /// `qsaAttention` would one by one: several of them, split-key kernels,
     /// each below the matrix-kernel threshold, and the step's rows within
     /// one pass of the partials.
-    func canBatchQSA(_ sequences: [AttentionSequence], rows: Int, spec: IndexedAttentionSpec,
-                     scratch s: IndexedAttentionScratch) -> Bool {
+    func canBatchQSA(_ sequences: [AttentionSequence], rows: Int, spec: AttentionSpec,
+                     scratch s: AttentionScratch) -> Bool {
         guard sequences.count > 1, sequences.count <= Self.maxQSASequences, s.kernels == .fast,
-              IndexedAttentionScratch.splitSupported(spec), s.partO != nil, rows <= s.splitTokens else { return false }
+              AttentionScratch.splitSupported(spec), s.partO != nil, rows <= s.splitTokens else { return false }
         return sequences.allSatisfy { $0.tokens < matmulMinRows }
     }
 
@@ -867,16 +861,16 @@ extension Ops {
     /// split fills only (KV heads x blocks) threadgroups; side by side they
     /// fill the GPU.
     func qsaAttentionMulti(_ enc: MTLComputeCommandEncoder, sequences: [AttentionSequence],
-                           selections: [(ratio: Int, groups: Int)], rows n: Int, spec a: IndexedAttentionSpec,
-                           scratch s: IndexedAttentionScratch) throws {
+                           selections: [(ratio: Int, groups: Int)], rows n: Int, spec a: AttentionSpec,
+                           scratch s: AttentionScratch) throws {
         guard let partO = s.partO, let partML = s.partML else { return }
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let sel = s.selected
         var table: [QSASequence] = []
         var blocks = 1
         for (q, g) in zip(sequences, selections) {
-            precondition(q.start + q.tokens <= s.maxBlocks * IndexedAttentionScratch.splitKeys, "attention scratch too small")
-            blocks = max(blocks, (q.start + q.tokens - 1) / IndexedAttentionScratch.splitKeys + 1)
+            precondition(q.start + q.tokens <= s.maxBlocks * AttentionScratch.splitKeys, "attention scratch too small")
+            blocks = max(blocks, (q.start + q.tokens - 1) / AttentionScratch.splitKeys + 1)
             let useIndexer = sel != nil && g.groups > 0
             table.append(QSASequence(keys: q.cache.keys.gpuAddress, values: q.cache.values.gpuAddress,
                                      selected: (sel ?? q.cache.keys).gpuAddress + UInt64(useIndexer ? q.row * s.maxGroups : 0),
@@ -1105,9 +1099,9 @@ final class NGramScratch: @unchecked Sendable {
 extension Ops {
     /// streams += n-gram injection, from the CPU-written embedding rows.
     func ngramInject(_ enc: MTLComputeCommandEncoder, w: NGramWeights, spec g: NGramSpec, streams x: BufferSlice,
-                     tokens n: Int, hidden: Int, count: Int, eps: Float, convIn: BufferSlice, convOut: BufferSlice,
+                     tokens n: Int, hidden: Int, count: Int, norm: NormSpec, convIn: BufferSlice, convOut: BufferSlice,
                      scratch s: NGramScratch) throws {
-        try ngramInject(enc, w: w, spec: g, streams: x, tokens: n, hidden: hidden, count: count, eps: eps,
+        try ngramInject(enc, w: w, spec: g, streams: x, tokens: n, hidden: hidden, count: count, norm: norm,
                         sequences: [NGramSequence(row: 0, tokens: n, convIn: convIn, convOut: convOut)], scratch: s)
     }
 
@@ -1123,7 +1117,7 @@ extension Ops {
     /// runs per sequence with its own state (the same operations per row,
     /// so the same bits).
     func ngramInject(_ enc: MTLComputeCommandEncoder, w: NGramWeights, spec g: NGramSpec, streams x: BufferSlice,
-                     tokens n: Int, hidden: Int, count: Int, eps: Float, sequences: [NGramSequence],
+                     tokens n: Int, hidden: Int, count: Int, norm: NormSpec, sequences: [NGramSequence],
                      embeddingRow: Int = 0, scratch s: NGramScratch) throws {
         let width = count * hidden
         // The CPU lookup fills the rows of every sequence of a step at once
@@ -1131,17 +1125,17 @@ extension Ops {
         let emb = BufferSlice(s.embedding, offset: embeddingRow * g.embedDim * 4)
         try linear(enc, x: emb, weight: w.keyProj, out: BufferSlice(s.gated), rows: n)
         try normRows(enc, x: BufferSlice(s.gated), weight: w.normKey, out: BufferSlice(s.key), rows: n * count,
-                     dim: hidden, eps: eps, offset: 1)
+                     dim: hidden, eps: norm.eps, offset: norm.weightOffset)
         try linear(enc, x: emb, weight: w.valueProj, out: BufferSlice(s.value), rows: n)
         try normRows(enc, x: x, weight: w.normQuery, out: BufferSlice(s.query), rows: n * count, dim: hidden,
-                     eps: eps, offset: 1)
+                     eps: norm.eps, offset: norm.weightOffset)
         let p = try hybridPipeline("ple_gate")
         enc.setComputePipelineState(p)
         bind(enc, BufferSlice(s.key), 0); bind(enc, BufferSlice(s.query), 1); bind(enc, BufferSlice(s.value), 2)
         bind(enc, BufferSlice(s.gated), 3); set(enc, hyperParams(n, hidden, count), index: 4)
         simdgroups(enc, count, n)
         try normRows(enc, x: BufferSlice(s.gated), weight: w.normConv, out: BufferSlice(s.gatedNormed), rows: n * count,
-                     dim: hidden, eps: eps, offset: 1)
+                     dim: hidden, eps: norm.eps, offset: norm.weightOffset)
         for q in sequences {
             try causalConv(enc, x: BufferSlice(s.gatedNormed, offset: q.row * width * 4), weight: w.conv,
                            out: BufferSlice(s.conv, offset: q.row * width * 4), stateIn: q.convIn, stateOut: q.convOut,
@@ -1161,7 +1155,7 @@ extension HyperWeights {
 extension DeltaNetWeights {
     var byteCount: Int { totalBytes([qkv, z, b, a, conv, aLog, dtBias, norm, out]) }
 }
-extension IndexedAttentionWeights {
+extension AttentionWeights {
     var byteCount: Int { totalBytes([q, k, v, o, qNorm, kNorm, indexQ, indexK, indexQNorm, indexKNorm]) }
 }
 extension NGramWeights {

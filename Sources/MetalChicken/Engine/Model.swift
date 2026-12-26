@@ -13,7 +13,7 @@ public final class Model: @unchecked Sendable {
     /// The token-mixing block of a layer.
     public enum Mixer: Sendable {
         case mla(MLAWeights)
-        case indexedAttention(IndexedAttentionWeights)
+        case attention(AttentionWeights)
         case gatedDeltaNet(DeltaNetWeights)
     }
     /// Hyper-connection weights around the two blocks of a layer.
@@ -71,7 +71,8 @@ public final class Model: @unchecked Sendable {
 
     public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext,
                 plan: PartitionPlan = .single) throws {
-        if case .unsupported(let q) = arch.quantization { throw ConfigError.unsupported("quantization \(q)") }
+        let gaps = arch.unsupportedFeatures
+        guard gaps.isEmpty else { throw ConfigError.unsupported(gaps.joined(separator: "; ")) }
         self.arch = arch
         self.plan = plan
         self.context = context
@@ -79,6 +80,8 @@ public final class Model: @unchecked Sendable {
         let w = ModelWeights(store: store, device: context.device)
         self.weights = w
         let h = arch.hiddenSize
+        let names = arch.names
+        let root = names.root(w.contains)
         guard arch.isDeepseekShaped, let mla = arch.mla else {
             // Hyper-connection models (Qwen4): DeltaNet / indexed-attention
             // layers, MoE FFNs, n-gram embedding. Single node only for now.
@@ -88,24 +91,24 @@ public final class Model: @unchecked Sendable {
             guard plan.worldSize == 1 else {
                 throw ConfigError.unsupported("\(arch.modelType) on several nodes (partitioning not designed yet)")
             }
-            let root = weightRoot(w)
             mla = nil
             attention = nil
             finalNorm = nil
-            embedding = try w.tensor("\(root)embed_tokens.weight", shape: [arch.vocabSize, h])
+            embedding = try w.tensor("\(root)\(names.embed).weight", shape: [arch.vocabSize, h])
             layers = try arch.layers.map { l in
-                let p = "\(root)layers.\(l.index)"
+                let p = names.layer(root, l.index)
                 let mixer: Mixer
                 switch l.mixer {
                 case .mla: throw ConfigError.unsupported("MLA layers in a hyper-connection model")
-                case .indexedAttention(let a):
-                    mixer = .indexedAttention(try IndexedAttentionWeights(weights: w, prefix: "\(p).self_attn", spec: a, hidden: h))
+                case .attention(let a):
+                    mixer = .attention(try AttentionWeights(weights: w, prefix: "\(p).\(names.attention)", spec: a, hidden: h))
                 case .gatedDeltaNet(let d):
-                    mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).linear_attn", spec: d, hidden: h))
+                    mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).\(names.linearAttention)", spec: d,
+                                                               hidden: h))
                 }
                 guard case .moe(let spec) = l.ffn else { throw ConfigError.unsupported("dense FFN in a hyper-connection model") }
                 let ffn = FFN.moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
-                                                 quantization: arch.quantization, prefix: "\(p).mlp"))
+                                                 quantization: arch.quantization, prefix: "\(p).\(names.mlp)"))
                 let pair = HyperPair(
                     attn: try HyperWeights(weights: w, prefix: "\(p).attn_hyper_connection", hidden: h, streams: streams,
                                            rank: rank, inject: true),
@@ -123,7 +126,7 @@ public final class Model: @unchecked Sendable {
             } else {
                 ngram = nil
             }
-            head = arch.tieWordEmbeddings ? embedding : try w.tensor("lm_head.weight", shape: [arch.vocabSize, h])
+            head = arch.tieWordEmbeddings ? embedding : try w.tensor("\(names.head).weight", shape: [arch.vocabSize, h])
             moe = try arch.layers.lazy.compactMap { l -> MoESpec? in
                 if case .moe(let s) = l.ffn { return s } else { return nil }
             }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
@@ -135,27 +138,27 @@ public final class Model: @unchecked Sendable {
         mtp = nil
         ngram = nil
         invFreq = nil
-        embedding = try w.tensor("model.embed_tokens.weight", shape: [arch.vocabSize, h])
+        embedding = try w.tensor("\(root)\(names.embed).weight", shape: [arch.vocabSize, h])
         layers = try arch.layers.map { l in
-            let p = "model.layers.\(l.index)"
+            let p = names.layer(root, l.index)
             let ffn: FFN
             switch l.ffn {
             case .dense(let inter):
-                ffn = .dense(try SwiGLUWeights(weights: w, prefix: "\(p).mlp", hidden: h, intermediate: inter))
+                ffn = .dense(try SwiGLUWeights(weights: w, prefix: "\(p).\(names.mlp)", hidden: h, intermediate: inter))
             case .moe(let spec):
                 ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
-                                               quantization: arch.quantization))
+                                          quantization: arch.quantization, prefix: "\(p).\(names.mlp)"))
             }
             return Layer(index: l.index,
-                         mixer: .mla(try MLAWeights(weights: w, layer: l.index, spec: mla, hidden: h)),
+                         mixer: .mla(try MLAWeights(weights: w, prefix: "\(p).\(names.attention)", spec: mla, hidden: h)),
                          ffn: ffn,
-                         attnNorm: try w.tensor("\(p).input_layernorm.weight", shape: [h]),
-                         ffnNorm: try w.tensor("\(p).post_attention_layernorm.weight", shape: [h]),
+                         attnNorm: try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
+                         ffnNorm: try w.tensor("\(p).\(names.postAttentionNorm).weight", shape: [h]),
                          hyper: nil)
         }
-        finalNorm = try w.tensor("model.norm.weight", shape: [h])
+        finalNorm = try w.tensor("\(root)\(names.finalNorm).weight", shape: [h])
         head = arch.tieWordEmbeddings ? embedding
-            : try w.tensor("lm_head.weight", shape: [arch.vocabSize, h])
+            : try w.tensor("\(names.head).weight", shape: [arch.vocabSize, h])
         attention = try MLAAttention(context: context, spec: mla, rope: arch.rope, eps: arch.rmsNormEps)
         // All MoE layers share one spec in this architecture description.
         moe = try arch.layers.lazy.compactMap { l -> MoESpec? in

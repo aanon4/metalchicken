@@ -1,0 +1,425 @@
+import Foundation
+
+// The model-independent architecture description. A family adapter
+// (`Config/Families/`) maps one family's config.json onto it; the engine
+// builds its layers from it and refuses what it cannot run yet
+// (`ModelArchitecture.unsupportedFeatures`). Families differ in which
+// switches they set, not in the shape of the description: a new family
+// is an adapter, plus engine support for any switch it is first to use.
+
+public struct ModelArchitecture: Sendable, Equatable {
+    /// The adapter that produced this description (e.g. "DeepSeek-V3").
+    public var family: String
+    /// `model_type` of the text model (e.g. deepseek_v3, kimi_k2).
+    public var modelType: String
+    /// `model_type` of the wrapping config when the text model is nested
+    /// under `text_config` (e.g. kimi_k25), else nil.
+    public var wrapperModelType: String?
+
+    public var vocabSize: Int
+    public var hiddenSize: Int
+    public var maxPositionEmbeddings: Int
+    /// The model's norms (layer, q/k, final, hyper-connection, n-gram);
+    /// blocks with norms of their own kind say so (DeltaNet's gated norm).
+    public var norm: NormSpec
+    public var tieWordEmbeddings: Bool
+    /// FFN activation (dense, shared and routed experts).
+    public var activation: Activation
+    /// FFN projections are gated (act(gate) * up, then down); false: up,
+    /// act, down.
+    public var gatedFFN: Bool
+    /// FFN projections have biases.
+    public var mlpBias: Bool
+    /// Token embeddings are multiplied by this (Gemma: sqrt(hidden)).
+    public var embeddingScale: Float?
+    /// Final logits are capped: cap * tanh(logits / cap) (Gemma 2).
+    public var finalLogitSoftcap: Float?
+    /// Tensor names in the checkpoint.
+    public var names: WeightNames
+
+    public var rope: RopeSpec
+    public var layers: [LayerSpec]
+    /// How blocks read and write the residual stream.
+    public var residual: ResidualSpec
+    /// Hashed n-gram embedding injected before one layer (Qwen4 "PLE").
+    public var ngram: NGramSpec?
+    /// Multi-token-prediction layers stored with the checkpoint (not part of
+    /// the main forward pass).
+    public var mtp: MTPSpec?
+
+    public var bosTokenID: Int?
+    public var eosTokenIDs: [Int]
+    public var padTokenID: Int?
+
+    /// Raw `quantization_config.quant_method`, if any.
+    public var quantMethod: String?
+    /// Interpreted `quantization_config` (nil: unquantised).
+    public var quantization: WeightQuantization?
+    /// Weight dtype recorded in the config (`torch_dtype` / `dtype`), e.g. bfloat16.
+    public var storedDType: String?
+
+    public var numLayers: Int { layers.count }
+    public var rmsNormEps: Float { norm.eps }
+
+    /// The MLA spec shared by this model's MLA layers, if it has any.
+    public var mla: MLASpec? {
+        for l in layers { if case .mla(let m) = l.mixer { return m } }
+        return nil
+    }
+    /// Whether every layer is DeepSeek-shaped (MLA, single residual stream).
+    public var isDeepseekShaped: Bool {
+        residual == .single && layers.allSatisfy { if case .mla = $0.mixer { true } else { false } }
+    }
+}
+
+/// How a checkpoint's quantised weights are stored.
+public enum WeightQuantization: Sendable, Equatable {
+    /// compressed-tensors "pack-quantized", symmetric int4 with one BF16 scale
+    /// per `groupSize` inputs (Kimi K2 / K2.6 native). Linear `<p>.weight`
+    /// becomes `<p>.weight_packed` (I32 [out, in/8], value k of a word at bits
+    /// 4k, stored q+8), `<p>.weight_scale` (BF16 [out, in/groupSize]) and
+    /// `<p>.weight_shape` (I32 [2]). `ignore` lists the modules left
+    /// unquantised (regexes prefixed "re:", or exact names). `int8Rows` are
+    /// the targets of int8 per-row groups (symmetric, F32 scale per row:
+    /// `<p>.weight` I8 [rows, d] and `<p>.weight_scale` F32 [rows]); the
+    /// converter uses one for Qwen4's n-gram table, which is read on the CPU.
+    case int4Grouped(groupSize: Int, ignore: [String], int8Rows: [String] = [])
+    /// A scheme this engine does not read yet (e.g. "fp8").
+    case unsupported(String)
+
+    static func parse(_ q: Fields) -> WeightQuantization {
+        let method = q.optString("quant_method") ?? "unknown"
+        let unsupported = WeightQuantization.unsupported(method + (q.optString("format").map { " / " + $0 } ?? ""))
+        guard method == "compressed-tensors", q.optString("format") == "pack-quantized",
+              let groups = q.optObject("config_groups") else { return unsupported }
+        // One int4 group (the routed experts), plus any int8 per-row groups.
+        var groupSize: Int? = nil
+        var int8Rows: [String] = []
+        for key in groups.dict.keys.sorted() {
+            guard let g = groups.optObject(key), let w = g.optObject("weights"),
+                  w.optString("type") == "int", w.optBool("symmetric") == true, w.optBool("dynamic") != true
+            else { return unsupported }
+            if w.optInt("num_bits") == 4, w.optString("strategy") == "group", let size = w.optInt("group_size"),
+               size > 0, groupSize == nil, (g.optString("format") ?? "pack-quantized") == "pack-quantized" {
+                groupSize = size
+            } else if w.optInt("num_bits") == 8, w.optString("strategy") == "channel",
+                      g.optString("format") == "int-quantized", (w.optString("scale_dtype") ?? "float32") == "float32",
+                      let targets = g.dict["targets"] as? [String] {
+                int8Rows += targets
+            } else {
+                return unsupported
+            }
+        }
+        guard let size = groupSize else { return unsupported }
+        let ignore = (q.dict["ignore"] as? [String]) ?? []
+        return .int4Grouped(groupSize: size, ignore: ignore, int8Rows: int8Rows)
+    }
+}
+
+/// FFN activation, named as config.json's `hidden_act`.
+public enum Activation: String, Sendable, Equatable {
+    case silu
+    /// GELU, tanh approximation (Gemma).
+    case geluTanh = "gelu_pytorch_tanh"
+    /// GELU, exact (erf).
+    case gelu
+}
+
+/// The model's normalisation.
+public struct NormSpec: Sendable, Equatable {
+    public enum Kind: String, Sendable, Equatable {
+        case rms
+        /// Mean and variance, weight and bias.
+        case layer
+    }
+    /// Where a layer's norms sit around each block.
+    public enum Placement: String, Sendable, Equatable {
+        /// x += block(norm(x)).
+        case pre
+        /// x += norm2(block(norm1(x))) (Gemma 2 / 3).
+        case sandwich
+        /// x += norm(block(x)) (OLMo 2).
+        case post
+    }
+    public var kind: Kind
+    public var eps: Float
+    /// Added to every norm weight: 1 for checkpoints that store (scale - 1)
+    /// (Qwen3-Next / Qwen4, Gemma: out = norm(x) * (1 + w)), else 0.
+    public var weightOffset: Float
+    public var placement: Placement
+
+    public init(kind: Kind = .rms, eps: Float, weightOffset: Float = 0, placement: Placement = .pre) {
+        self.kind = kind
+        self.eps = eps
+        self.weightOffset = weightOffset
+        self.placement = placement
+    }
+}
+
+/// Where a family keeps its tensors. Names inside a block (a projection's
+/// own name) live with the block's loader until a family needs others.
+public struct WeightNames: Sendable, Equatable {
+    /// Decoder prefixes tried in order: the first whose token embedding
+    /// exists (e.g. "model.language_model." for a multimodal checkpoint).
+    public var roots: [String]
+    public var embed: String
+    public var layers: String
+    public var attention: String
+    public var linearAttention: String
+    public var mlp: String
+    public var inputNorm: String
+    public var postAttentionNorm: String
+    public var finalNorm: String
+    /// Full name (outside the root).
+    public var head: String
+
+    /// Hugging Face's usual decoder names (Llama, DeepSeek, Qwen).
+    public static let standard = WeightNames(
+        roots: ["model."], embed: "embed_tokens", layers: "layers", attention: "self_attn",
+        linearAttention: "linear_attn", mlp: "mlp", inputNorm: "input_layernorm",
+        postAttentionNorm: "post_attention_layernorm", finalNorm: "norm", head: "lm_head")
+
+    /// The first root whose embedding is in `contains`, else the first.
+    public func root(_ contains: (String) -> Bool) -> String {
+        roots.first { contains("\($0)\(embed).weight") } ?? roots[0]
+    }
+    public func layer(_ root: String, _ index: Int) -> String { "\(root)\(layers).\(index)" }
+}
+
+/// The token-mixing block of a layer.
+public enum MixerSpec: Sendable, Equatable {
+    /// DeepSeek multi-head latent attention.
+    case mla(MLASpec)
+    /// Grouped-query (or multi-head / multi-query) attention with options;
+    /// keys may be chosen by an indexer (Qwen Sparse Attention).
+    case attention(AttentionSpec)
+    /// Gated DeltaNet linear attention (recurrent state per head).
+    case gatedDeltaNet(GatedDeltaNetSpec)
+}
+
+/// Attention with separate q / k / v projections and grouped KV heads.
+public struct AttentionSpec: Sendable, Equatable {
+    public var numHeads: Int
+    public var numKVHeads: Int
+    public var headDim: Int
+    public var softmaxScale: Float
+    /// q_proj also produces a sigmoid gate per output element (Qwen).
+    public var outputGate: Bool
+    /// Per-head norms of q and k before rope (Qwen3, Gemma 3, OLMo 2).
+    public var qkNorm: Bool
+    /// q / k / v projections have biases (Qwen2).
+    public var qkvBias: Bool
+    /// The output projection has a bias.
+    public var outputBias: Bool
+    /// Each query sees only the last `slidingWindow` positions.
+    public var slidingWindow: Int?
+    /// Attention logits are capped: cap * tanh(s / cap) (Gemma 2).
+    public var logitSoftcap: Float?
+    /// A learned per-head logit joins each softmax (gpt-oss).
+    public var sinks: Bool
+    /// Rotary position encoding of this layer; nil: none (NoPE layers).
+    public var rope: RopeSpec?
+    public var indexer: IndexerSpec?
+
+    public init(numHeads: Int, numKVHeads: Int, headDim: Int, softmaxScale: Float, outputGate: Bool = false,
+                qkNorm: Bool = false, qkvBias: Bool = false, outputBias: Bool = false, slidingWindow: Int? = nil,
+                logitSoftcap: Float? = nil, sinks: Bool = false, rope: RopeSpec?, indexer: IndexerSpec? = nil) {
+        self.numHeads = numHeads
+        self.numKVHeads = numKVHeads
+        self.headDim = headDim
+        self.softmaxScale = softmaxScale
+        self.outputGate = outputGate
+        self.qkNorm = qkNorm
+        self.qkvBias = qkvBias
+        self.outputBias = outputBias
+        self.slidingWindow = slidingWindow
+        self.logitSoftcap = logitSoftcap
+        self.sinks = sinks
+        self.rope = rope
+        self.indexer = indexer
+    }
+}
+
+/// Picks the keys each query attends to: keys are averaged over consecutive
+/// groups of `compressRatio` positions, scored against indexer queries, and
+/// the best groups up to `budget` tokens are kept, plus the unfinished group.
+public struct IndexerSpec: Sendable, Equatable {
+    public var numHeads: Int
+    public var numKVHeads: Int
+    public var headDim: Int
+    public var compressRatio: Int
+    public var budget: Int
+}
+
+public struct GatedDeltaNetSpec: Sendable, Equatable {
+    public var numKeyHeads: Int
+    public var numValueHeads: Int
+    public var keyHeadDim: Int
+    public var valueHeadDim: Int
+    public var convKernel: Int
+
+    public var keyDim: Int { numKeyHeads * keyHeadDim }
+    public var valueDim: Int { numValueHeads * valueHeadDim }
+    /// Channels of the causal convolution: q, k and v.
+    public var convDim: Int { 2 * keyDim + valueDim }
+}
+
+public enum ResidualSpec: Sendable, Equatable {
+    /// One residual stream: x += block(norm(x)).
+    case single
+    /// Gated hyper-connections: `streams` copies of the hidden state; each
+    /// block reads a gated mix of them (low-rank `rank` gate) and adds its
+    /// output to each stream with a learned weight. Norms live inside.
+    case hyper(streams: Int, rank: Int)
+
+    public var streams: Int { if case .hyper(let n, _) = self { n } else { 1 } }
+}
+
+/// Qwen4 hashed n-gram embedding ("PLE"): for each token, bigram and trigram
+/// hashes of the preceding tokens (reset after EOS) index a large table;
+/// the rows are projected and gated into every residual stream before
+/// `layer`.
+public struct NGramSpec: Sendable, Equatable {
+    /// 0-based index of the layer the embedding is injected before.
+    public var layer: Int
+    public var ngramSize: Int
+    public var headsPerNgram: Int
+    public var embedDim: Int
+    public var convKernel: Int
+    /// Token that resets the n-gram history (and pads it at the start).
+    public var resetTokenID: Int
+    /// Number of `shard_K` tensors the table is stored in.
+    public var tableShards: Int
+
+    /// Hash heads: (ngramSize - 1) * headsPerNgram.
+    public var heads: Int { (ngramSize - 1) * headsPerNgram }
+    public var headDim: Int { embedDim / heads }
+    /// Convolution dilation (= ngramSize).
+    public var convDilation: Int { ngramSize }
+}
+
+public struct MTPSpec: Sendable, Equatable {
+    public var numLayers: Int
+    public var mixers: [MixerSpec]
+}
+
+/// DeepSeek-style multi-head latent attention.
+public struct MLASpec: Sendable, Equatable {
+    public var numHeads: Int
+    /// nil means no query compression: q is projected straight from the hidden state.
+    public var qLoraRank: Int?
+    public var kvLoraRank: Int
+    public var qkNopeHeadDim: Int
+    public var qkRopeHeadDim: Int
+    public var vHeadDim: Int
+    /// Softmax scale, including the YaRN mscale correction when present.
+    public var softmaxScale: Float
+
+    public var qkHeadDim: Int { qkNopeHeadDim + qkRopeHeadDim }
+    /// Width of one compressed KV-cache entry (latent + shared rope key).
+    public var kvCacheEntryWidth: Int { kvLoraRank + qkRopeHeadDim }
+}
+
+public struct RopeSpec: Sendable, Equatable {
+    public enum Kind: Sendable, Equatable {
+        case standard
+        case yarn(YarnSpec)
+    }
+    public var theta: Double
+    /// Rotary dimension (the rope part of each head).
+    public var dim: Int
+    /// true: rotate interleaved pairs (x0,x1),(x2,x3)...; false: rotate halves.
+    public var interleaved: Bool
+    public var kind: Kind
+
+    /// Multiplier applied to cos/sin (YaRN "attention_factor"); 1 for standard rope.
+    public var attentionFactor: Double {
+        if case .yarn(let y) = kind { return y.attentionFactor }
+        return 1
+    }
+
+    /// Inverse frequency per rotated pair (dim/2 values), matching
+    /// transformers' default and YaRN rope initialisation.
+    public func inverseFrequencies() -> [Double] {
+        let half = dim / 2
+        let ext = (0..<half).map { 1.0 / pow(theta, Double(2 * $0) / Double(dim)) }
+        guard case .yarn(let y) = kind else { return ext }
+        func correctionDim(_ rotations: Double) -> Double {
+            Double(dim) * log(Double(y.originalMaxPositionEmbeddings) / (rotations * 2 * .pi)) / (2 * log(theta))
+        }
+        var low = correctionDim(y.betaFast), high = correctionDim(y.betaSlow)
+        if y.truncate { low = floor(low); high = ceil(high) }
+        low = max(low, 0); high = min(high, Double(dim - 1))
+        if low == high { high += 0.001 }
+        return (0..<half).map { i in
+            let ramp = min(max((Double(i) - low) / (high - low), 0), 1)
+            let extrapolationWeight = 1 - ramp
+            let interp = ext[i] / y.factor
+            return interp * (1 - extrapolationWeight) + ext[i] * extrapolationWeight
+        }
+    }
+}
+
+public struct YarnSpec: Sendable, Equatable {
+    public var factor: Double
+    public var originalMaxPositionEmbeddings: Int
+    public var betaFast: Double
+    public var betaSlow: Double
+    public var mscale: Double
+    public var mscaleAllDim: Double
+    /// Multiplier on cos/sin, explicit or derived as transformers does.
+    public var attentionFactor: Double
+    public var truncate: Bool
+
+    static func getMscale(_ scale: Double, _ mscale: Double = 1) -> Double {
+        scale <= 1 ? 1 : 0.1 * mscale * log(scale) + 1
+    }
+}
+
+public struct LayerSpec: Sendable, Equatable {
+    public var index: Int
+    public var mixer: MixerSpec
+    public var ffn: FFNSpec
+}
+
+public enum FFNSpec: Sendable, Equatable {
+    case dense(intermediateSize: Int)
+    case moe(MoESpec)
+
+    public var isMoE: Bool { if case .moe = self { true } else { false } }
+}
+
+public struct MoESpec: Sendable, Equatable {
+    public var numRoutedExperts: Int
+    public var numSharedExperts: Int
+    public var topK: Int
+    public var expertIntermediateSize: Int
+    public var router: RouterSpec
+    /// Shared experts are one MLP of this width (DeepSeek: numShared * expertIntermediate).
+    public var sharedIntermediateSize: Int
+    /// The shared expert's output is scaled by sigmoid(gate . x) (Qwen).
+    public var sharedExpertGate: Bool
+
+    public init(numRoutedExperts: Int, numSharedExperts: Int, topK: Int, expertIntermediateSize: Int,
+                router: RouterSpec, sharedIntermediateSize: Int? = nil, sharedExpertGate: Bool = false) {
+        self.numRoutedExperts = numRoutedExperts
+        self.numSharedExperts = numSharedExperts
+        self.topK = topK
+        self.expertIntermediateSize = expertIntermediateSize
+        self.router = router
+        self.sharedIntermediateSize = sharedIntermediateSize ?? numSharedExperts * expertIntermediateSize
+        self.sharedExpertGate = sharedExpertGate
+    }
+}
+
+public struct RouterSpec: Sendable, Equatable {
+    public enum Scoring: String, Sendable, Equatable { case sigmoid, softmax }
+    public var scoring: Scoring
+    /// Selection-only bias added to scores before top-k (DeepSeek-V3 "noaux_tc").
+    public var usesCorrectionBias: Bool
+    public var normalizeTopK: Bool
+    public var routedScalingFactor: Float
+    public var numGroups: Int
+    public var topKGroups: Int
+}
+

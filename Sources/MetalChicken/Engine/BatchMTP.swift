@@ -54,9 +54,9 @@ extension Batch {
     /// `es` is.
     func buildMTPWork(_ es: [MTPEntry], firstLogitRow: Int, vocabulary: Int?) throws -> [Session.Work] {
         guard !es.isEmpty else { return [] }
-        let m = model, a = m.arch, h = a.hiddenSize, sN = a.residual.streams, eps = a.rmsNormEps
+        let m = model, a = m.arch, h = a.hiddenSize, sN = a.residual.streams, norm = a.norm
         guard let head = m.mtp, let r = hybrid, let mb = mtp else { throw ConfigError.unsupported("model without MTP head") }
-        guard case .indexedAttention(let att) = head.layer.mixer, case .moe(let moe) = head.layer.ffn,
+        guard case .attention(let att) = head.layer.mixer, case .moe(let moe) = head.layer.ffn,
               let hp = head.layer.hyper else { throw ConfigError.unsupported("MTP layer") }
         let v = a.vocabSize, k = min(vocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
         let headWeight = k == v ? m.head : m.head.rows(0..<k)
@@ -94,7 +94,7 @@ extension Batch {
             // Hidden part, per stream: B = fc_hidden(norm(H)), H from the main step's rows.
             for (e, d) in zip(mains, es) {
                 try ops.normRows(enc, x: streamRows(BufferSlice(r.streams), d.row), weight: head.normHidden,
-                                 out: streamRows(A, e.row), rows: e.tokens * sN, dim: h, eps: eps, offset: 1)
+                                 out: streamRows(A, e.row), rows: e.tokens * sN, dim: h, eps: norm.eps, offset: norm.weightOffset)
             }
             for run in wide {
                 try run.ops.linear(enc, x: streamRows(A, run.row0), weight: head.fcHidden, out: streamRows(B, run.row0),
@@ -103,7 +103,7 @@ extension Batch {
             // Embedding part, added to every stream.
             try ops.embedding(enc, table: m.embedding, ids: ids, out: BufferSlice(self.x), tokens: n)
             try ops.normRows(enc, x: BufferSlice(self.x), weight: head.normEmbedding, out: BufferSlice(self.normed),
-                             rows: n, dim: h, eps: eps, offset: 1)
+                             rows: n, dim: h, eps: norm.eps, offset: norm.weightOffset)
             for run in all {
                 try run.ops.linear(enc, x: rows(self.normed, run.row0), weight: head.fcEmbedding,
                                    out: rows(self.attnOut, run.row0), rows: run.tokens)
@@ -114,17 +114,17 @@ extension Batch {
         seg.add("mtp attention", bytes: (hp.attn.byteCount + att.byteCount) * all.count) { enc in
             for run in all {
                 try run.ops.hyperRead(enc, w: hp.attn, streams: streamRows(B, run.row0), mixed: rows(mixed, run.row0),
-                                      tokens: run.tokens, hidden: h, count: sN, eps: eps, scratch: r.hyper,
+                                      tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper,
                                       injectRow: run.row0)
             }
             for run in all {
                 let sequences = run.entries.map {
                     Ops.AttentionSequence(row: $0.row, tokens: $0.tokens, start: $0.start, cache: $0.session.hybrid!.mtp!.cache)
                 }
-                try run.ops.indexedAttention(enc, w: att, x: rows(mixed, run.row0), out: rows(y, run.row0),
+                try run.ops.attention(enc, w: att, x: rows(mixed, run.row0), out: rows(y, run.row0),
                                              tokens: run.tokens, sequences: sequences,
                                              positions: positions.advanced(byBytes: run.row0 * 4), invFreq: m.invFreq!,
-                                             ropeDim: a.rope.dim, eps: eps, scratch: r.attn!)
+                                             ropeDim: a.rope.dim, norm: norm, scratch: r.attn!)
             }
             if draftRows > 0 {
                 try ops.hyperWrite(enc, streams: B, y: y, tokens: draftRows, hidden: h, count: sN, scratch: r.hyper)
@@ -134,7 +134,7 @@ extension Batch {
         seg.add("mtp MoE", bytes: drafted.reduce(hp.ffn.byteCount * drafted.count) { $0 + moe.bytesRead(tokens: $1.tokens) }) { enc in
             for run in drafted {
                 try run.ops.hyperRead(enc, w: hp.ffn, streams: streamRows(B, run.row0), mixed: rows(mixed, run.row0),
-                                      tokens: run.tokens, hidden: h, count: sN, eps: eps, scratch: r.hyper,
+                                      tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper,
                                       injectRow: run.row0)
             }
             for run in drafted {
@@ -147,7 +147,7 @@ extension Batch {
             for e in draftEntries {
                 try ops.hyperRead(enc, w: head.mixer, streams: streamRows(B, e.row + e.tokens - e.headRows),
                                   mixed: rows(self.normed, e.logitRow), tokens: e.headRows, hidden: h, count: sN,
-                                  eps: eps, scratch: r.hyper)
+                                  norm: norm, scratch: r.hyper)
             }
             try self.encodeHead(enc, draftEntries, weight: headWeight, firstLogitRow: firstLogitRow)
             var sampled: [SampleRow] = []

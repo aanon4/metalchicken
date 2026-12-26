@@ -8,7 +8,7 @@ final class HybridScratch: @unchecked Sendable {
     let streams, mixed, blockOut: MTLBuffer
     let hyper: HyperScratch
     let delta: DeltaNetScratch?
-    let attn: IndexedAttentionScratch?
+    let attn: AttentionScratch?
     let ngram: NGramScratch?
     let mtpA, mtpB: MTLBuffer?   // [maxRows, streams * hidden]
 
@@ -19,13 +19,13 @@ final class HybridScratch: @unchecked Sendable {
         mixed = try ctx.floatBuffer(count: t * h)
         blockOut = try ctx.floatBuffer(count: t * h)
         hyper = try HyperScratch(context: ctx, maxTokens: t, hidden: h, streams: n, rank: rank)
-        var deltaSpec: GatedDeltaNetSpec? = nil, attnSpec: IndexedAttentionSpec? = nil
+        var deltaSpec: GatedDeltaNetSpec? = nil, attnSpec: AttentionSpec? = nil
         for l in a.layers {
             switch l.mixer {
             case .gatedDeltaNet(let d):
                 guard deltaSpec == nil || deltaSpec == d else { throw ConfigError.unsupported("DeltaNet layers of different shapes") }
                 deltaSpec = d
-            case .indexedAttention(let s):
+            case .attention(let s):
                 guard attnSpec == nil || attnSpec == s else { throw ConfigError.unsupported("attention layers of different shapes") }
                 attnSpec = s
             case .mla:
@@ -33,7 +33,7 @@ final class HybridScratch: @unchecked Sendable {
             }
         }
         delta = try deltaSpec.map { try DeltaNetScratch(context: ctx, spec: $0, maxTokens: t) }
-        attn = try attnSpec.map { try IndexedAttentionScratch(context: ctx, spec: $0, maxTokens: t, maxPositions: maxContext) }
+        attn = try attnSpec.map { try AttentionScratch(context: ctx, spec: $0, maxTokens: t, maxPositions: maxContext) }
         ngram = try a.ngram.map { try NGramScratch(context: ctx, spec: $0, maxTokens: t, hidden: h, streams: n) }
         if m.mtp != nil {
             mtpA = try ctx.floatBuffer(count: t * n * h)
@@ -62,11 +62,11 @@ final class HybridResources: @unchecked Sendable {
     var blockOut: MTLBuffer { scratch.blockOut }
     var hyper: HyperScratch { scratch.hyper }
     var delta: DeltaNetScratch? { scratch.delta }
-    var attn: IndexedAttentionScratch? { scratch.attn }
+    var attn: AttentionScratch? { scratch.attn }
     var ngram: NGramScratch? { scratch.ngram }
     let mtp: MTPResources?
     let deltaStates: [Int: DeltaNetState]
-    let attnCaches: [Int: IndexedAttentionCache]
+    let attnCaches: [Int: AttentionCache]
     /// N-gram convolution history, one per slot.
     let ngramConv: [MTLBuffer]
     /// Tokens by position (the n-gram hashes look back across chunks).
@@ -81,11 +81,11 @@ final class HybridResources: @unchecked Sendable {
         midSlots = speculative ? [slots, slots + 1] : []
         let copies = slots + midSlots.count
         self.maxContext = maxContext
-        var states: [Int: DeltaNetState] = [:], caches: [Int: IndexedAttentionCache] = [:]
+        var states: [Int: DeltaNetState] = [:], caches: [Int: AttentionCache] = [:]
         for l in a.layers {
             switch l.mixer {
             case .gatedDeltaNet(let d): states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: copies)
-            case .indexedAttention(let s): caches[l.index] = try IndexedAttentionCache(context: ctx, spec: s, maxPositions: maxContext)
+            case .attention(let s): caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: maxContext)
             case .mla: throw ConfigError.unsupported("MLA layers in a hyper-connection model")
             }
         }
@@ -135,6 +135,8 @@ extension Batch {
     func buildHybridSegments(_ es: [Entry], slot: Int) -> [Session.Segment] {
         let m = model, a = m.arch, ops = m.ops, h = a.hiddenSize, r = hybrid!, sN = a.residual.streams
         let eps = a.rmsNormEps
+        // The model's norms; DeltaNet's gated norm is plain RMS (eps only).
+        let norm = a.norm
         let n = es.reduce(0) { $0 + $1.tokens }
         let runs = runs(es)
         let idsIn = idsSlot(slot), posIn = positionsSlot(slot)
@@ -165,7 +167,7 @@ extension Batch {
                                               convOut: BufferSlice($0.session.hybrid!.ngramConv[$0.to]))
                         }
                         try run.ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streamRows(run.row0),
-                                                tokens: run.tokens, hidden: h, count: sN, eps: eps, sequences: sequences,
+                                                tokens: run.tokens, hidden: h, count: sN, norm: norm, sequences: sequences,
                                                 embeddingRow: run.row0, scratch: r.ngram!)
                     }
                 }
@@ -177,7 +179,7 @@ extension Batch {
             cur.add("hyper read", bytes: hp.attn.byteCount * runs.count) { enc in
                 for run in runs {
                     try run.ops.hyperRead(enc, w: hp.attn, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
-                                          tokens: run.tokens, hidden: h, count: sN, eps: eps, scratch: r.hyper,
+                                          tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper,
                                           injectRow: run.row0)
                 }
             }
@@ -194,17 +196,17 @@ extension Batch {
                                              sequences: sequences, eps: eps, scratch: r.delta!)
                     }
                 }
-            case .indexedAttention(let w):
+            case .attention(let w):
                 cur.add("attention", bytes: w.byteCount * runs.count) { enc in
                     for run in runs {
                         let sequences = run.entries.map {
                             Ops.AttentionSequence(row: $0.row, tokens: $0.tokens, start: $0.start,
                                                   cache: $0.session.hybrid!.attnCaches[layer.index]!)
                         }
-                        try run.ops.indexedAttention(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
+                        try run.ops.attention(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
                                                      tokens: run.tokens, sequences: sequences,
                                                      positions: posIn.advanced(byBytes: run.row0 * 4), invFreq: m.invFreq!,
-                                                     ropeDim: a.rope.dim, eps: eps, scratch: r.attn!)
+                                                     ropeDim: a.rope.dim, norm: norm, scratch: r.attn!)
                     }
                 }
             case .mla:
@@ -216,7 +218,7 @@ extension Batch {
             cur.add("hyper read", bytes: hp.ffn.byteCount * runs.count) { enc in
                 for run in runs {
                     try run.ops.hyperRead(enc, w: hp.ffn, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
-                                          tokens: run.tokens, hidden: h, count: sN, eps: eps, scratch: r.hyper,
+                                          tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper,
                                           injectRow: run.row0)
                 }
             }
@@ -241,7 +243,7 @@ extension Batch {
                 for e in es where e.headRows > 0 {
                     try ops.hyperRead(enc, w: m.finalMixer!, streams: streamRows(e.row + e.tokens - e.headRows),
                                       mixed: rows(BufferSlice(self.normed), e.logitRow), tokens: e.headRows, hidden: h,
-                                      count: sN, eps: eps, scratch: r.hyper)
+                                      count: sN, norm: norm, scratch: r.hyper)
                 }
                 try self.encodeHead(enc, es)
                 try self.encodeSamples(enc, es)

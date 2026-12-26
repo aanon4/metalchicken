@@ -1,0 +1,52 @@
+import Foundation
+
+extension ModelArchitecture {
+    /// Switches this description sets that the engine cannot run yet, in
+    /// words (empty: it can run it). `Model` refuses a model with any; the
+    /// catalog shows them. A switch moves out of this list when its engine
+    /// support is checked against transformers, not merely written.
+    ///
+    /// Two step paths exist today: the MLA path (DeepSeek-shaped: every
+    /// layer MLA, one residual stream) and the general path (attention /
+    /// DeltaNet layers, hyper-connections, MoE FFNs).
+    public var unsupportedFeatures: [String] {
+        var out: [String] = []
+        func add(_ s: String) { if !out.contains(s) { out.append(s) } }
+
+        // Whole-model switches.
+        if norm.kind != .rms { add("\(norm.kind.rawValue) norms") }
+        if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement") }
+        if activation != .silu { add("activation \(activation.rawValue)") }
+        if !gatedFFN { add("ungated FFN") }
+        if mlpBias { add("FFN biases") }
+        if embeddingScale != nil { add("scaled token embeddings") }
+        if finalLogitSoftcap != nil { add("final logit softcapping") }
+
+        let mixers = layers.map(\.mixer) + (mtp?.mixers ?? [])
+        let hasMLA = mixers.contains { if case .mla = $0 { true } else { false } }
+        if hasMLA {
+            if !isDeepseekShaped { add("MLA layers alongside other mixers or with hyper-connections") }
+            if norm.weightOffset != 0 { add("(1 + w) norms with MLA") }
+        } else {
+            // The general path, as checked so far (Qwen4).
+            if residual == .single { add("a single residual stream outside MLA models (no hyper-connections)") }
+            if layers.contains(where: { !$0.ffn.isMoE }) { add("dense FFN layers outside MLA models") }
+            if rope.interleaved { add("interleaved rope outside MLA models") }
+            if case .yarn = rope.kind { add("YaRN rope outside MLA models") }
+        }
+        for m in mixers {
+            guard case .attention(let a) = m else { continue }
+            if !a.qkNorm { add("attention without q/k norms") }
+            if !a.outputGate { add("attention without an output gate") }
+            if a.qkvBias { add("attention q/k/v biases") }
+            if a.outputBias { add("attention output bias") }
+            if a.slidingWindow != nil { add("sliding-window attention") }
+            if a.logitSoftcap != nil { add("attention logit softcapping") }
+            if a.sinks { add("attention sinks") }
+            if a.rope == nil { add("attention layers without rope") }
+            else if a.rope != rope { add("per-layer rope settings") }
+        }
+        if case .unsupported(let q) = quantization { add("quantization \(q)") }
+        return out
+    }
+}

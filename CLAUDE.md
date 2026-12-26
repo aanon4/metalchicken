@@ -424,9 +424,28 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   numerics settings, engine kernel sources, GPU architecture and OS
   version: nodes must match before sharing a replicated router (no
   handshake yet: it belongs with the RDMA transport).
-- Architecture description: layers are (mixer, FFN) with `MixerSpec`
-  .mla / .indexedAttention / .gatedDeltaNet, plus `residual` (.single or
-  .hyper), `normWeightOffset`, `ngram`, `mtp`. DeepSeek-shaped models run
+- Architecture description (`Config/Architecture.swift`; restructured
+  2026-12-25, decision: general switches + per-family adapters, aiming at
+  every common LLM family): layers are (mixer, FFN) with `MixerSpec`
+  .mla / .attention(AttentionSpec) / .gatedDeltaNet; `AttentionSpec`
+  carries the options families pick from (output gate, q/k norm, q/k/v
+  and output biases, sliding window, logit softcap, sinks, its own rope
+  or none, indexer); the model has `norm` (`NormSpec`: rms / layer, eps,
+  weight offset (1 + w), placement pre / sandwich / post), activation
+  (silu, gelu_pytorch_tanh, gelu), gated FFN, FFN biases, embedding
+  scale, final logit softcap, `names` (`WeightNames`: decoder roots tried
+  in order, block names), `residual` (.single or .hyper), `ngram`, `mtp`.
+  A family adapter (`Config/Families/`: DeepSeek.swift, Qwen4.swift;
+  registered in `ModelFamily.all` by model_type) maps config.json onto it
+  and describes what it sees rather than refusing it; malformed configs
+  still throw. `ModelArchitecture.unsupportedFeatures`
+  (`Engine/Support.swift`) names the switches the engine cannot run yet:
+  `Model` refuses with that list, the catalog shows it ("not supported
+  yet: ...") and `chicken inspect` prints it; a switch leaves the list
+  only once checked against transformers. The norm offset and the names
+  now drive the engine (the (1 + w) norms were hard-coded `offset: 1`).
+  Restructure bit-identical on every model and kernel setting (logit
+  snapshots, Moonlight and Qwen4 included). DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
   `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference
   kernels in `Kernels/hybrid/` (linear layers and routed experts use the

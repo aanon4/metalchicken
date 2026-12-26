@@ -232,7 +232,7 @@ import Testing
     }
 
     /// Selected key positions for each token (sorted), as the indexer picks them.
-    static func indexerSelection(_ s: Setup, x: [Float], spec a: IndexedAttentionSpec, prefix p: String) throws -> [[Int]] {
+    static func indexerSelection(_ s: Setup, x: [Float], spec a: AttentionSpec, prefix p: String) throws -> [[Int]] {
         let ix = try #require(a.indexer)
         let h = s.h, t = x.count / h, d = ix.headDim
         let qk = linear(x, rows: t, inDim: h, try s.f("\(p).index_qk_proj.weight"), outDim: (ix.numHeads + 1) * d)
@@ -281,7 +281,7 @@ import Testing
     }
 
     /// Indexed attention block; returns (selection, block output [t, h]).
-    static func attention(_ s: Setup, x: [Float], spec a: IndexedAttentionSpec, prefix p: String) throws -> (sel: [[Int]], out: [Float]) {
+    static func attention(_ s: Setup, x: [Float], spec a: AttentionSpec, prefix p: String) throws -> (sel: [[Int]], out: [Float]) {
         let h = s.h, t = x.count / h, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let qg = linear(x, rows: t, inDim: h, try s.f("\(p).q_proj.weight"), outDim: heads * 2 * hd)
         var q = [Float](), gate = [Float]()
@@ -374,12 +374,14 @@ import Testing
         let s = try Setup()
         let a = s.arch
         #expect(a.residual == .hyper(streams: 3, rank: 16))
-        #expect(a.normWeightOffset == 1)
+        #expect(a.norm == NormSpec(eps: a.norm.eps, weightOffset: 1) && a.family == "Qwen4")
+        #expect(a.names.roots == ["model.language_model.", "model."] && a.unsupportedFeatures.isEmpty)
         #expect(a.layers.map { if case .gatedDeltaNet = $0.mixer { "L" } else { "A" } }.joined() == "LLALA")
         #expect(a.rope == RopeSpec(theta: 10000, dim: 8, interleaved: false, kind: .standard))
         let g = try #require(a.ngram)
         #expect(g.layer == 1 && g.heads == 4 && g.headDim == 8 && g.tableShards == 512 && g.resetTokenID == 1)
-        guard case .indexedAttention(let at) = a.layers[2].mixer, let ix = at.indexer else { Issue.record("mixer"); return }
+        guard case .attention(let at) = a.layers[2].mixer, let ix = at.indexer else { Issue.record("mixer"); return }
+        #expect(at.outputGate && at.qkNorm && !at.qkvBias && at.rope == a.rope && at.slidingWindow == nil)
         #expect(at.numHeads == 4 && at.numKVHeads == 2 && at.headDim == 32 && at.outputGate)
         #expect(ix.budget == 8 && ix.compressRatio == 4 && ix.headDim == 16 && ix.numHeads == 2)
         guard case .moe(let e) = a.layers[0].ffn else { Issue.record("ffn"); return }
@@ -435,7 +437,7 @@ import Testing
                 // the per-token recurrence: they agree to rounding.
                 expectClose(normed, try s.act("\(a).linear_attn.norm"), atol: 1e-4, rtol: 1e-3, "\(a) deltanet norm")
                 expectClose(out, try s.act("\(a).attn_out"), atol: 1e-4, rtol: 1e-3, "\(a) deltanet out")
-            case .indexedAttention(let spec):
+            case .attention(let spec):
                 let (sel, out) = try Self.attention(s, x: bin, spec: spec, prefix: "\(p).self_attn")
                 let refSel = try s.ref.activation("\(a).indexer.indices")
                 for r in 0..<s.t {

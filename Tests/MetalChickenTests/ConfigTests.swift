@@ -55,11 +55,11 @@ import Testing
         let a = try ModelArchitecture.load(contentsOf: TestPaths.config("qwen4-35b-a3b"))
         #expect(a.wrapperModelType == "qwen4_moe" && a.modelType == "qwen4_moe_text")
         #expect(a.numLayers == 40 && a.hiddenSize == 2048 && a.vocabSize == 248320)
-        #expect(a.residual == .hyper(streams: 4, rank: 256) && a.normWeightOffset == 1)
+        #expect(a.residual == .hyper(streams: 4, rank: 256) && a.norm.weightOffset == 1)
         // 10 x (3 DeltaNet + 1 attention).
         let kinds = a.layers.map { l -> Character in if case .gatedDeltaNet = l.mixer { "L" } else { "A" } }
         #expect(String(kinds) == String(repeating: "LLLA", count: 10))
-        guard case .gatedDeltaNet(let d) = a.layers[0].mixer, case .indexedAttention(let at) = a.layers[3].mixer,
+        guard case .gatedDeltaNet(let d) = a.layers[0].mixer, case .attention(let at) = a.layers[3].mixer,
               let ix = at.indexer, case .moe(let e) = a.layers[0].ffn else { Issue.record("layer kinds"); return }
         #expect(d == GatedDeltaNetSpec(numKeyHeads: 16, numValueHeads: 32, keyHeadDim: 128, valueHeadDim: 128, convKernel: 4))
         #expect(d.convDim == 8192)
@@ -128,8 +128,11 @@ import Testing
 
     @Test func rejectsUnknownModelsAndMissingFields() throws {
         let unknown = #"{"model_type": "llama", "hidden_size": 8}"#
-        #expect(throws: ConfigError.unsupported("model_type 'llama'")) {
+        #expect {
             try ModelArchitecture.parse(json: Data(unknown.utf8))
+        } throws: { e in
+            guard case ConfigError.unsupported(let m) = e else { return false }
+            return m.hasPrefix("model_type 'llama' (supported: ")
         }
         var cfg = try JSONSerialization.jsonObject(
             with: Data(contentsOf: TestPaths.config("tinydeepseekv3-3m"))) as! [String: Any]

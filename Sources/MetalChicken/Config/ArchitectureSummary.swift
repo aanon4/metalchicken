@@ -5,7 +5,7 @@ extension ModelArchitecture {
     public var summary: String {
         var lines: [String] = []
         let type = wrapperModelType.map { "\(modelType) (in \($0))" } ?? modelType
-        lines.append("model type     \(type)")
+        lines.append("family         \(family) (model type \(type))")
         lines.append("hidden         \(hiddenSize), vocab \(vocabSize), layers \(numLayers), max pos \(maxPositionEmbeddings)")
         var seen: [MixerSpec] = []
         for l in layers where !seen.contains(l.mixer) {
@@ -18,11 +18,20 @@ extension ModelArchitecture {
                 lines.append("attention      MLA, \(m.numHeads) heads, \(q), kv_lora \(m.kvLoraRank), "
                     + "nope \(m.qkNopeHeadDim) + rope \(m.qkRopeHeadDim), v \(m.vHeadDim), "
                     + "cache entry \(m.kvCacheEntryWidth), scale \(m.softmaxScale) (\(which))")
-            case .indexedAttention(let a):
+            case .attention(let a):
                 let ix = a.indexer.map { "indexer \($0.numHeads) heads x \($0.headDim), groups of \($0.compressRatio), "
                     + "budget \($0.budget)" } ?? "full"
+                var opts: [String] = []
+                if a.outputGate { opts.append("gated") }
+                if a.qkNorm { opts.append("q/k norm") }
+                if a.qkvBias { opts.append("qkv bias") }
+                if let w = a.slidingWindow { opts.append("window \(w)") }
+                if let c = a.logitSoftcap { opts.append("softcap \(c)") }
+                if a.sinks { opts.append("sinks") }
+                if a.rope == nil { opts.append("no rope") } else if a.rope != rope { opts.append("own rope") }
+                opts.append(ix)
                 lines.append("attention      GQA \(a.numHeads)/\(a.numKVHeads) heads x \(a.headDim), "
-                    + "\(a.outputGate ? "gated, " : "")\(ix) (\(which))")
+                    + "\(opts.joined(separator: ", ")) (\(which))")
             case .gatedDeltaNet(let d):
                 lines.append("linear attn    Gated DeltaNet, qk \(d.numKeyHeads) x \(d.keyHeadDim), "
                     + "v \(d.numValueHeads) x \(d.valueHeadDim), conv \(d.convKernel) (\(which))")
@@ -49,9 +58,16 @@ extension ModelArchitecture {
                 + "\(r.usesCorrectionBias ? " + bias" : "")\(r.normalizeTopK ? ", normalized" : ""), "
                 + "scale \(r.routedScalingFactor), groups \(r.topKGroups)/\(r.numGroups)")
         }
+        lines.append("norms          \(norm.kind.rawValue), eps \(norm.eps), \(norm.placement.rawValue)"
+            + (norm.weightOffset != 0 ? ", (\(norm.weightOffset) + w)" : ""))
+        lines.append("FFN            \(activation.rawValue)\(gatedFFN ? ", gated" : "")\(mlpBias ? ", biases" : "")")
+        if let s = embeddingScale { lines.append("embed scale    \(s)") }
+        if let c = finalLogitSoftcap { lines.append("logit softcap  \(c)") }
         lines.append("tied head      \(tieWordEmbeddings)")
         lines.append("tokens         bos \(bosTokenID.map(String.init) ?? "-"), eos \(eosTokenIDs)")
         if let q = quantMethod { lines.append("quantization   \(q)") }
+        let gaps = unsupportedFeatures
+        lines.append("engine         " + (gaps.isEmpty ? "supported" : "not yet: " + gaps.joined(separator: "; ")))
         return lines.joined(separator: "\n")
     }
 }

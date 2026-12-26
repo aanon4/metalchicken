@@ -16,7 +16,8 @@ import Testing
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
         guard let spec = arch.mla else { throw ConfigError.unsupported("mla") }
         let weights = ModelWeights(store: try WeightStore(directory: m.weights), device: ctx.device)
-        let w = try MLAWeights(weights: weights, layer: arch.numLayers - 1, spec: spec, hidden: arch.hiddenSize)
+        let w = try MLAWeights(weights: weights, prefix: "model.layers.\(arch.numLayers - 1).self_attn", spec: spec,
+                               hidden: arch.hiddenSize)
         let attn = try MLAAttention(context: ctx, spec: spec, rope: arch.rope, eps: arch.rmsNormEps)
         attn.kernels = fast ? .fast : .reference
         if let tokensPerGroup { attn.attentionTokensPerGroup = tokensPerGroup }

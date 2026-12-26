@@ -13,8 +13,8 @@ public struct MLAWeights: Sendable {
     public let kvB: GPUTensor       // kv_b_proj [heads * (nope + v), kvLora]
     public let o: GPUTensor         // o_proj [hidden, heads * v]
 
-    public init(weights: ModelWeights, layer: Int, spec m: MLASpec, hidden: Int) throws {
-        let p = "model.layers.\(layer).self_attn"
+    /// `prefix`: the layer's attention block (e.g. "model.layers.3.self_attn").
+    public init(weights: ModelWeights, prefix p: String, spec m: MLASpec, hidden: Int) throws {
         let qOut = m.numHeads * m.qkHeadDim
         if let r = m.qLoraRank {
             query = .compressed(a: try weights.tensor("\(p).q_a_proj.weight", shape: [r, hidden]),

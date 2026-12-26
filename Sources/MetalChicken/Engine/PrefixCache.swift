@@ -397,7 +397,7 @@ extension Session {
         if let c = cache {
             for b in c.layers { out.append((b, 0, c.rowOffset(p))) }
         }
-        func attention(_ c: IndexedAttentionCache) {
+        func attention(_ c: AttentionCache) {
             out.append((c.keys, 0, p * c.keyRowBytes))
             out.append((c.values, 0, p * c.keyRowBytes))
             if let raw = c.rawIndexKeys, let ik = c.indexKeys {
@@ -423,7 +423,7 @@ extension Session {
     /// with a finite junk pattern (so state a restore misses shows).
     func scrub() {
         var buffers: [MTLBuffer] = cache?.layers ?? []
-        func attention(_ c: IndexedAttentionCache) {
+        func attention(_ c: AttentionCache) {
             buffers += [c.keys, c.values] + [c.rawIndexKeys, c.indexKeys].compactMap { $0 }
         }
         if let r = hybrid {

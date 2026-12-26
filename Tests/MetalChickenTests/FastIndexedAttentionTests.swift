@@ -26,18 +26,18 @@ import Testing
                     simdgroups: Int? = nil, matrixRows: Int? = nil) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         if let m = matrixRows { ops.matmulMinRows = m }
-        let spec = IndexedAttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
+        let spec = AttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
                                         softmaxScale: 1 / Float(sh.headDim).squareRoot(), outputGate: false,
-                                        indexer: nil)
+                                        rope: nil, indexer: nil)
         let maxChunk = chunks.max()!
-        let scratch = try IndexedAttentionScratch(context: ctx, spec: spec, maxTokens: maxChunk,
+        let scratch = try AttentionScratch(context: ctx, spec: spec, maxTokens: maxChunk,
                                                   maxPositions: positions, splitTokens: splitTokens)
         scratch.kernels = fast ? .fast : .reference
         scratch.splitSimdgroups = simdgroups
         var rng = SplitMix(seed: 11)
         let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim
         // Padded to whole key blocks with random rows (the matrix kernel reads, then masks, them).
-        let padded = IndexedAttentionCache.paddedPositions(positions)
+        let padded = AttentionCache.paddedPositions(positions)
         let keys = try ctx.floatBuffer((0..<(padded * row)).map { _ in 2 * Float(rng.normal()) })
         let values = try ctx.floatBuffer((0..<(padded * row)).map { _ in Float(rng.normal()) })
         let qAll = (0..<(positions * qRow)).map { _ in Float(rng.normal()) }

@@ -93,7 +93,7 @@ import Testing
         #expect(mla.support == .supported && mla.isMain && mla.source == .huggingFace)
         #expect(mla.format == "BF16" && mla.modelType == "deepseek_v3" && mla.gpuBytes == mla.diskBytes && mla.diskBytes > 0)
         #expect(entry("test/mla@old999")?.isMain == false)
-        #expect(entry("meta/llama-like@bbb")?.support.reason?.contains("architecture 'llama' is not supported") == true)
+        #expect(entry("meta/llama-like@bbb")?.support.reason?.contains("model family 'llama' is not supported yet") == true)
         #expect(entry("test/fp8@ccc")?.support.reason?.contains("fp8") == true)
         #expect(entry("test/partial@ddd")?.support.reason == "download incomplete: 1 of 2 weight files missing")
         #expect(entry("test/notok@eee")?.support.reason?.contains("no tokenizer") == true)

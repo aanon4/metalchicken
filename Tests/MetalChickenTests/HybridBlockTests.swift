@@ -52,7 +52,7 @@ import Testing
                                       rank: rank, inject: true)
             try s.run { enc in
                 try s.ops.hyperRead(enc, w: hw, streams: BufferSlice(streams), mixed: BufferSlice(mixed), tokens: s.t,
-                                    hidden: s.h, count: n, eps: s.eps, scratch: scratch)
+                                    hidden: s.h, count: n, norm: s.arch.norm, scratch: scratch)
             }
             expectClose(mixed.floats(count: s.t * s.h), try s.act("\(a).attn_in"), atol: 1e-5, rtol: 1e-4, "\(a) attn_in")
             let inj = scratch.inject.floats(count: s.t * n).map { 2 / (1 + exp(-$0 / Float(n))) }
@@ -102,24 +102,24 @@ import Testing
     }
 
     @Test(arguments: [[40], [7, 9, 4], [13, 2]])
-    func indexedAttention(chunking: [Int]) throws {
+    func attention(chunking: [Int]) throws {
         let s = try Setup()
         for l in s.arch.layers {
-            guard case .indexedAttention(let spec) = l.mixer else { continue }
+            guard case .attention(let spec) = l.mixer else { continue }
             let a = "layers.\(l.index)"
-            let aw = try IndexedAttentionWeights(weights: s.w, prefix: "model.layers.\(l.index).self_attn", spec: spec,
+            let aw = try AttentionWeights(weights: s.w, prefix: "model.layers.\(l.index).self_attn", spec: spec,
                                                  hidden: s.h)
-            let cache = try IndexedAttentionCache(context: s.ctx, spec: spec, maxPositions: 64)
-            let scratch = try IndexedAttentionScratch(context: s.ctx, spec: spec, maxTokens: s.t, maxPositions: 64)
+            let cache = try AttentionCache(context: s.ctx, spec: spec, maxPositions: 64)
+            let scratch = try AttentionScratch(context: s.ctx, spec: spec, maxTokens: s.t, maxPositions: 64)
             let x = try s.ctx.floatBuffer(try s.act("\(a).attn_in"))
             let out = try s.ctx.floatBuffer(count: s.t * s.h)
             for c in Self.chunks(chunking, total: s.t) {
                 let pos = try s.positions(c.start..<(c.start + c.count))
                 try s.run { enc in
-                    try s.ops.indexedAttention(enc, w: aw, x: BufferSlice(x, offset: c.start * s.h * 4),
+                    try s.ops.attention(enc, w: aw, x: BufferSlice(x, offset: c.start * s.h * 4),
                                                out: BufferSlice(out, offset: c.start * s.h * 4), tokens: c.count,
                                                start: c.start, positions: BufferSlice(pos), invFreq: s.invFreq,
-                                               ropeDim: s.arch.rope.dim, cache: cache, eps: s.eps, scratch: scratch)
+                                               ropeDim: s.arch.rope.dim, cache: cache, norm: s.arch.norm, scratch: scratch)
                 }
             }
             expectClose(out.floats(count: s.t * s.h), try s.act("\(a).attn_out"), atol: 1e-4, rtol: 1e-3,
@@ -171,7 +171,7 @@ import Testing
             rows += scratch.embedding.floats(count: c.count * g.embedDim)
             try s.run { enc in
                 try s.ops.ngramInject(enc, w: nw, spec: g, streams: BufferSlice(streams, offset: c.start * s.n * s.h * 4),
-                                      tokens: c.count, hidden: s.h, count: s.n, eps: s.eps,
+                                      tokens: c.count, hidden: s.h, count: s.n, norm: s.arch.norm,
                                       convIn: BufferSlice(states[i % 2]), convOut: BufferSlice(states[(i + 1) % 2]),
                                       scratch: scratch)
             }

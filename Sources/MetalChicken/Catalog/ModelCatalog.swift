@@ -185,10 +185,13 @@ public struct ModelCatalog: Sendable {
                 reasons.append("weights are \(scheme), which this engine does not read")
             }
             if format == "F16" { reasons.append("F16 weights are not supported (BF16 or F32 are)") }
+            // What the engine cannot run yet (quantization is reported above).
+            let gaps = arch.unsupportedFeatures.filter { !$0.hasPrefix("quantization") }
+            if !gaps.isEmpty { reasons.append("not supported yet: " + gaps.joined(separator: ", ")) }
         } catch let e as ConfigError {
             switch e {
             case .unsupported(let what) where what.hasPrefix("model_type"):
-                reasons.append("architecture \(modelType.map { "'\($0)'" } ?? "?") is not supported")
+                reasons.append("model family \(modelType.map { "'\($0)'" } ?? "?") is not supported yet")
             default:
                 reasons.append("config.json: \(e.description)")
             }
