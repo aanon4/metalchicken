@@ -45,9 +45,14 @@ public struct StepManifest: Sendable, Equatable, Codable {
         /// The token after `tokens`, when the caller knows it (a prompt's
         /// next chunk): the MTP head's input for the last row.
         public var next: Int?
+        /// Save the sequence's state after this entry in the prefix cache,
+        /// keyed by its tokens so far and `next` (an unsampled entry ending
+        /// at a chunk boundary).
+        public var snapshot: Bool
 
         public init(requestID: Int, tokens: [Int], startPosition: Int, logits: Logits = .last,
-                    sample: Sample? = nil, verify: Bool = false, draft: Bool = false, next: Int? = nil) {
+                    sample: Sample? = nil, verify: Bool = false, draft: Bool = false, next: Int? = nil,
+                    snapshot: Bool = false) {
             self.requestID = requestID
             self.tokens = tokens
             self.startPosition = startPosition
@@ -56,11 +61,12 @@ public struct StepManifest: Sendable, Equatable, Codable {
             self.verify = verify
             self.draft = draft
             self.next = next
+            self.snapshot = snapshot
         }
 
         public var positions: Range<Int> { startPosition..<(startPosition + tokens.count) }
 
-        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next }
+        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next, snapshot }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -72,19 +78,33 @@ public struct StepManifest: Sendable, Equatable, Codable {
             verify = try c.decodeIfPresent(Bool.self, forKey: .verify) ?? false
             draft = try c.decodeIfPresent(Bool.self, forKey: .draft) ?? false
             next = try c.decodeIfPresent(Int.self, forKey: .next)
+            snapshot = try c.decodeIfPresent(Bool.self, forKey: .snapshot) ?? false
+        }
+    }
+
+    /// A request beginning: a fresh session, or one restored from the
+    /// prefix cache to the state after `prefix.dropLast()` (`prefix` is a
+    /// key from `StepRunner.cachedPrefix`; a restore that fails starts
+    /// empty: see `StepRunner.position(of:)`).
+    public struct Start: Sendable, Equatable, Codable {
+        public let requestID: Int
+        public let prefix: [Int]
+        public init(requestID: Int, prefix: [Int] = []) {
+            self.requestID = requestID
+            self.prefix = prefix
         }
     }
 
     public let step: Int
     public let entries: [Entry]
-    /// Requests that begin here (before the entries run): each gets a
-    /// fresh session (`StepRunner.reserve` made room for it).
-    public var starts: [Int]
+    /// Requests that begin here (before the entries run; `StepRunner.reserve`
+    /// made room for each).
+    public var starts: [Start]
     /// Requests that end here (before the entries run): their sessions
     /// are freed.
     public var releases: [Int]
 
-    public init(step: Int, entries: [Entry], starts: [Int] = [], releases: [Int] = []) {
+    public init(step: Int, entries: [Entry], starts: [Start] = [], releases: [Int] = []) {
         self.step = step
         self.entries = entries
         self.starts = starts
@@ -99,9 +119,14 @@ public struct StepManifest: Sendable, Equatable, Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         step = try c.decode(Int.self, forKey: .step)
         entries = try c.decode([Entry].self, forKey: .entries)
-        starts = try c.decodeIfPresent([Int].self, forKey: .starts) ?? []
+        starts = try c.decodeIfPresent([Start].self, forKey: .starts) ?? []
         releases = try c.decodeIfPresent([Int].self, forKey: .releases) ?? []
     }
+}
+
+/// A request id alone starts a fresh session.
+extension StepManifest.Start: ExpressibleByIntegerLiteral {
+    public init(integerLiteral id: Int) { self.init(requestID: id) }
 }
 
 public enum ManifestError: Error, CustomStringConvertible, Equatable {

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Metal
 
@@ -26,14 +27,21 @@ public final class StepRunner {
         public var speculative: Bool
         /// The head drafts from the first this many token ids (nil or 0: all).
         public var draftVocabulary: Int?
+        /// Prefix caching (nil: off), with snapshots at multiples of
+        /// `chunkTokens` (the caller's prompt chunks: see `PrefixCache`).
+        public var prefixCache: PrefixCache.Config?
+        public var chunkTokens: Int
 
         public init(maxContext: Int, maxRows: Int, maxSessions: Int? = nil, speculative: Bool = true,
-                    draftVocabulary: Int? = Session.defaultDraftVocabulary) {
+                    draftVocabulary: Int? = Session.defaultDraftVocabulary, prefixCache: PrefixCache.Config? = nil,
+                    chunkTokens: Int = 0) {
             self.maxContext = maxContext
             self.maxRows = maxRows
             self.maxSessions = maxSessions
             self.speculative = speculative
             self.draftVocabulary = draftVocabulary
+            self.prefixCache = prefixCache
+            self.chunkTokens = chunkTokens
         }
     }
 
@@ -61,6 +69,10 @@ public final class StepRunner {
     public let speculative: Bool
     /// Tests: report `EntryResult.draftLogits`.
     public var recordDraftLogits = false
+    /// Tests: fill released sessions with junk (`Session.scrub`).
+    var scrubReleased = false
+    /// Saved prefixes (`Config.prefixCache`).
+    public let prefixCache: PrefixCache?
 
     let batch: Batch
     private let draftVocabulary: Int
@@ -69,7 +81,12 @@ public final class StepRunner {
     private var reserved = 0
     private var sessionCount = 0
     private var perSessionBytes: Int? = nil
-    private struct Track { var generated = 0, verifies = 0 }
+    private struct Track {
+        var generated = 0, verifies = 0
+        /// The sequence's tokens while it is fed unsampled entries (the
+        /// prompt), for snapshot keys.
+        var tokens: [Int] = []
+    }
     private var tracks: [Int: Track] = [:]
     private var steps = 0
 
@@ -81,7 +98,30 @@ public final class StepRunner {
         let v = model.arch.vocabSize
         draftVocabulary = min(config.draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
         batch = try model.makeBatch(maxRows: config.maxRows, maxContext: config.maxContext, maxWindow: 1)
+        if let pc = config.prefixCache {
+            precondition(config.chunkTokens >= 1, "prefix caching needs the chunk size")
+            // What a snapshot's bits depend on: the model's files and
+            // numerics, the chunking, the context and the session layout.
+            var h = SHA256()
+            h.update(data: Data("prefix-cache v1".utf8))
+            h.update(data: try model.fileIdentity)
+            h.update(data: Data(try model.context.numericsFingerprint.utf8))
+            h.update(data: Data("chunk \(config.chunkTokens) context \(config.maxContext) speculative \(speculative)".utf8))
+            prefixCache = try PrefixCache(config: pc, identity: h.finalize().map { String(format: "%02x", $0) }.joined())
+        } else {
+            prefixCache = nil
+        }
     }
+
+    /// The longest saved prefix that `prompt` starts with, leaving at least
+    /// one token to run: a key for `StepManifest.Start` (the restored
+    /// session holds key.count - 1 tokens), or nil.
+    public func cachedPrefix(of prompt: [Int]) -> [Int]? {
+        prefixCache?.longestKey(in: prompt, maxLength: prompt.count - 1)
+    }
+
+    /// Tokens in a running request's session (after a start: those restored).
+    public func position(of id: Int) -> Int? { sessions[id]?.position }
 
     /// The device's default for how many decoding requests may speculate.
     public var defaultSpeculativeMaxDecoding: Int { model.context.tuning.performance.speculativeMaxDecoding }
@@ -93,7 +133,9 @@ public final class StepRunner {
         if pool.count > reserved { reserved += 1; return true }
         if let max = config.maxSessions {
             guard sessionCount < max else { return false }
-        } else if let per = perSessionBytes {
+        }
+        prefixCache?.makeRoom(perSessionBytes ?? 0)
+        if config.maxSessions == nil, let per = perSessionBytes {
             let d = model.context.device
             guard d.currentAllocatedSize + per <= Int(d.recommendedMaxWorkingSetSize) else { return false }
         }
@@ -120,30 +162,45 @@ public final class StepRunner {
         for id in m.releases where sessions[id] == nil {
             throw ManifestError.unsupported("release of request \(id), which is not running")
         }
-        guard Set(m.releases).count == m.releases.count, Set(m.starts).count == m.starts.count else {
+        let startIDs = m.starts.map(\.requestID)
+        guard Set(m.releases).count == m.releases.count, Set(startIDs).count == startIDs.count else {
             throw ManifestError.unsupported("a request started or released twice")
         }
-        for id in m.starts where sessions[id] != nil && !m.releases.contains(id) {
+        for id in startIDs where sessions[id] != nil && !m.releases.contains(id) {
             throw ManifestError.unsupported("request \(id) started twice")
         }
         guard m.starts.count <= reserved else {
             throw ManifestError.unsupported("\(m.starts.count) starts with \(reserved) sessions reserved")
         }
-        let released = Set(m.releases), started = Set(m.starts)
+        for st in m.starts where !st.prefix.isEmpty {
+            guard prefixCache != nil, st.prefix.count >= 2 else { throw ManifestError.unsupported("bad prefix for request \(st.requestID)") }
+            // Its position is known only once restored.
+            guard !m.entries.contains(where: { $0.requestID == st.requestID }) else {
+                throw ManifestError.unsupported("request \(st.requestID): entries of a restored request come in a later manifest")
+            }
+        }
+        let released = Set(m.releases), started = Set(startIDs)
         try check(m.entries) { id in
             started.contains(id) ? 0 : released.contains(id) ? nil : self.sessions[id]?.position
         }
         for id in m.releases {
+            if scrubReleased { sessions[id]!.scrub() }
             pool.append(sessions.removeValue(forKey: id)!)
             tracks[id] = nil
         }
-        for id in m.starts {
+        for st in m.starts {
             // Free sessions are the reserved ones: take the newest.
             let s = pool.removeLast()
             reserved -= 1
-            s.reset()
-            sessions[id] = s
-            tracks[id] = Track()
+            var t = Track()
+            let tokens = Array(st.prefix.dropLast())
+            if !st.prefix.isEmpty, let d = try prefixCache!.take(st.prefix), s.restorePrefix(tokens: tokens, data: d) {
+                t.tokens = tokens
+            } else {
+                s.reset()
+            }
+            sessions[st.requestID] = s
+            tracks[st.requestID] = t
         }
         guard !m.entries.isEmpty else { return [] }
         return try step(m.entries)
@@ -189,6 +246,11 @@ public final class StepRunner {
             }
             if speculative && e.sample == nil && e.next == nil {
                 throw ManifestError.unsupported("request \(e.requestID): an unsampled entry of a speculative session needs `next`")
+            }
+            if e.snapshot {
+                guard prefixCache != nil, e.sample == nil, e.next != nil, (p + e.tokens.count) % config.chunkTokens == 0 else {
+                    throw ManifestError.unsupported("a snapshot is an unsampled entry ending at a chunk boundary, with `next`")
+                }
             }
         }
     }
@@ -246,6 +308,14 @@ public final class StepRunner {
         heads = mtpOrder.map { headByIndex[$0]! }
         try batch.finish(try batch.encodeStep(entries, slot: slot, mtp: heads, draftVocabulary: config.draftVocabulary))
         steps += 1
+
+        // Prompt tokens for snapshot keys, and the snapshots.
+        for (k, e) in es.enumerated() where e.sample == nil {
+            tracks[e.requestID]!.tokens += e.tokens
+            guard e.snapshot, let pc = prefixCache, tracks[e.requestID]!.tokens.count == ss[k].position else { continue }
+            let key = tracks[e.requestID]!.tokens + [e.next!]
+            if !pc.contains(key) { pc.insert(key: key, data: ss[k].capturePrefix()) }
+        }
 
         var results: [EntryResult] = []
         for (k, e) in es.enumerated() {

@@ -53,9 +53,15 @@ public final class Scheduler: @unchecked Sendable {
         /// The head drafts from the first this many token ids (nil or 0: all).
         public var draftVocabulary: Int?
 
+        /// Prefix caching (nil: off): a request whose prompt starts with a
+        /// saved prefix runs only the rest; each prompt's state at its last
+        /// chunk boundary is saved (see `PrefixCache`). Same tokens.
+        public var prefixCache: PrefixCache.Config?
+
         public init(maxContext: Int, chunkTokens: Int = 512, stepTokens: Int? = nil, maxSessions: Int? = nil,
                     speculative: Bool = true, speculativeMaxDecoding: Int? = nil,
-                    draftVocabulary: Int? = Session.defaultDraftVocabulary) {
+                    draftVocabulary: Int? = Session.defaultDraftVocabulary, prefixCache: PrefixCache.Config? = nil) {
+            self.prefixCache = prefixCache
             self.maxContext = maxContext
             self.chunkTokens = chunkTokens
             self.stepTokens = stepTokens
@@ -95,7 +101,6 @@ public final class Scheduler: @unchecked Sendable {
     public let runner: StepRunner
     private let onEvent: (Event) -> Void
     private let eos: [Int]
-    private var starts: [Int] = []             // for the next manifest
     private var releases: [Int] = []           // for the next manifest
 
     private struct Request {
@@ -136,7 +141,8 @@ public final class Scheduler: @unchecked Sendable {
         runner = try StepRunner(model: model, config: .init(maxContext: config.maxContext, maxRows: rows,
                                                             maxSessions: config.maxSessions,
                                                             speculative: config.speculative,
-                                                            draftVocabulary: config.draftVocabulary))
+                                                            draftVocabulary: config.draftVocabulary,
+                                                            prefixCache: config.prefixCache, chunkTokens: config.chunkTokens))
         speculative = runner.speculative
         speculateUpTo = config.speculativeMaxDecoding ?? runner.defaultSpeculativeMaxDecoding
         eos = model.arch.eosTokenIDs
@@ -201,15 +207,7 @@ public final class Scheduler: @unchecked Sendable {
             finish(i, .cancelled)
         }
         try admit()
-        guard !active.isEmpty else {
-            // Nothing to run: still hand over the sessions of finished requests.
-            if !releases.isEmpty || !starts.isEmpty {
-                _ = try runner.run(StepManifest(step: steps, entries: [], starts: starts, releases: releases))
-                starts = []
-                releases = []
-            }
-            return false
-        }
+        guard !active.isEmpty else { return false }
 
         // Decode rows first (every decoding request; verify rows of 2 while
         // speculating), then prompt chunks in arrival order while they fit;
@@ -266,14 +264,15 @@ public final class Scheduler: @unchecked Sendable {
             // A draft for a verify row next step: 2 or more tokens to go after this one.
             let draft = speculative && !verify && speculating && last && r.maxNewTokens - r.out.count >= 3
             let next = prompting && !last ? r.prompt[r.fed + take[i]] : nil
+            // Save the prompt's state at its last chunk boundary.
+            let snapshot = prefixCaching && next != nil
+                && r.fed + take[i] == (r.prompt.count - 1) / config.chunkTokens * config.chunkTokens
             entries.append(StepManifest.Entry(requestID: r.id, tokens: tokens, startPosition: r.position,
                                               logits: last ? .last : .none, sample: sample, verify: verify,
-                                              draft: draft, next: next))
+                                              draft: draft, next: next, snapshot: snapshot))
         }
         runner.recordDraftLogits = recordDrafts
-        let results = try runner.run(StepManifest(step: steps, entries: entries, starts: starts, releases: releases))
-        starts = []
-        releases = []
+        let results = try runner.run(StepManifest(step: steps, entries: entries))
         steps += 1
         lastStep = entries.map { ($0.requestID, $0.tokens.count) }
 
@@ -356,23 +355,36 @@ public final class Scheduler: @unchecked Sendable {
     private func admit() throws {
         if !releases.isEmpty {
             // Free finished requests' sessions first, so new ones can take them.
-            _ = try runner.run(StepManifest(step: steps, entries: [], starts: starts, releases: releases))
-            starts = []
+            _ = try runner.run(StepManifest(step: steps, entries: [], releases: releases))
             releases = []
         }
+        var starts: [StepManifest.Start] = []
         while active.count < sessionLimit {
             lock.lock()
-            guard !waiting.isEmpty else { lock.unlock(); return }
+            guard !waiting.isEmpty else { lock.unlock(); break }
             lock.unlock()
-            guard try runner.reserve() else { return }
+            guard try runner.reserve() else { break }
             lock.lock()
             let r = waiting.removeFirst()
             running = active.count + 1
             lock.unlock()
-            starts.append(r.id)
+            starts.append(.init(requestID: r.id, prefix: runner.cachedPrefix(of: r.prompt) ?? []))
             active.append(r)
         }
+        guard !starts.isEmpty else { return }
+        _ = try runner.run(StepManifest(step: steps, entries: [], starts: starts))
+        // Restored requests continue their prompt from the saved position
+        // (a chunk boundary).
+        for i in (active.count - starts.count)..<active.count {
+            active[i].fed = runner.position(of: active[i].id) ?? 0
+        }
     }
+
+    /// Whether prompts are saved and looked up in the prefix cache.
+    private var prefixCaching: Bool { runner.prefixCache != nil }
+
+    /// The prefix cache's counts (nil: off).
+    public var prefixCacheStats: PrefixCache.Stats? { runner.prefixCache?.stats }
 }
 
 extension Scheduler: GenerationBackend {

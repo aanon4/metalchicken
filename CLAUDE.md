@@ -694,7 +694,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   arriving together take one 0.8 s step (53 rows): prompts under
   matmulMinRows run per-row linears and per-token experts (solo bits),
   slower than the six run one after another (~0.5 s).
-  Not yet: priorities, preemption, prefix caching.
+  Not yet: priorities, preemption.
   Scheduler and engine meet only in manifests (2026-12-25, decisions:
   the engine decides drafts and owns sessions): `StepRunner`
   (`Engine/StepRunner.swift`) owns the batch and a session pool keyed
@@ -712,6 +712,37 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   fields are optional in JSON (older manifests decode). Same tokens as
   before (all scheduler, server and chat tests unchanged except one
   verify count: a stop-token draft now takes a plain step).
+- Prefix caching (2026-12-25, `Engine/PrefixCache.swift`; decisions: a
+  snapshot store owned by StepRunner, memory tier as free unless a budget
+  is given, LRU, evicted entries written to disk rather than dropped).
+  The scheduler marks each prompt's chunk ending at its last chunk
+  boundary B below the prompt's end (`Entry.snapshot`); the runner then
+  copies the sequence's state after B (attention keys / values, raw and
+  compressed index keys up to B, DeltaNet recurrent + conv, n-gram conv
+  at the current slot, the MTP head's cache; MLA: latent rows), keyed by
+  tokens [0, B] (the head's last row depends on token B). At admission
+  `cachedPrefix(of:)` finds the longest key the prompt starts with; the
+  start (`StepManifest.Start.prefix`) restores it into slot 0 and the
+  prompt continues from B in its usual chunks, so tokens are
+  bit-identical (tested per model, greedy and sampled, both recurrent
+  slots, a boundary inside an indexer group, draft logits of
+  speculative sessions; released sessions scrubbed in those tests so
+  only the restore can supply state; 16 mutations caught). A restore
+  that fails (file gone or damaged) starts empty; the scheduler reads
+  `position(of:)`. Disk files (`<sha256 of key>.prefix`, header with
+  identity and key, then the bytes) live in a directory per identity:
+  SHA-256 of the model files (config.json, weight file names, sizes,
+  dates, headers), the numerics fingerprint, chunk size, context and
+  speculative layout; written owner-only (they hold prompt tokens).
+  `chicken serve`: on by default, `--prefix-cache-mb`, `--prefix-cache-
+  disk-mb` (default 25% of free disk up to 32 GB, 0: none),
+  `--prefix-cache-dir` (default ~/Library/Caches/MetalChicken/prefix),
+  `--no-prefix-cache`. Qwen4, two-turn chat with a ~2.9k-token system
+  prompt: second turn first token 10.6-11.4 s -> 1.0 s, same text; the
+  snapshot is 186 MB. On 32 GB with weights locked free memory is under
+  the 2 GB margin, so entries go straight to disk and hits read them back
+  (also after a restart: 2.2 s for the first request). Only the last
+  boundary of each prompt is saved (entries do not share rows).
 - Chat (2026-12-25, `Chat/`, decisions: our own Jinja renderer; Qwen4's
   Python encoder translated to a template; reasoning as
   `reasoning_content`; text only). `JinjaTemplate` renders as

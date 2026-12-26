@@ -547,11 +547,17 @@ final class IndexedAttentionCache: @unchecked Sendable {
     let keys, values: MTLBuffer
     let rawIndexKeys, indexKeys: MTLBuffer?   // [maxPositions, d], [maxGroups, d]
     let maxGroups: Int
+    /// Bytes per position of keys / values, of raw index keys, and
+    /// positions per compressed index key (0: no indexer).
+    let keyRowBytes, indexRowBytes, compressRatio: Int
     static func paddedPositions(_ n: Int) -> Int {
         let k = IndexedAttentionScratch.splitKeys
         return (n + k - 1) / k * k
     }
     init(context c: MetalContext, spec a: IndexedAttentionSpec, maxPositions: Int) throws {
+        keyRowBytes = a.numKVHeads * a.headDim * 4
+        indexRowBytes = (a.indexer?.headDim ?? 0) * 4
+        compressRatio = a.indexer?.compressRatio ?? 0
         keys = try c.floatBuffer(count: Self.paddedPositions(maxPositions) * a.numKVHeads * a.headDim)
         values = try c.floatBuffer(count: Self.paddedPositions(maxPositions) * a.numKVHeads * a.headDim)
         if let ix = a.indexer {

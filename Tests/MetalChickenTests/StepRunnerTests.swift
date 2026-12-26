@@ -29,7 +29,7 @@ import Testing
         let r = try Self.runner(model)
         #expect(try r.reserve() && r.reserve())
         var out: [[Int]] = [[], []], fed = [0, 0], step = 0
-        var starts = [10, 11]
+        var starts: [StepManifest.Start] = [10, 11]
         while out.contains(where: { $0.count < maxNew }) {
             var entries: [StepManifest.Entry] = []
             for k in 0..<2 where out[k].count < maxNew {

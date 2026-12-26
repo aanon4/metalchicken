@@ -114,6 +114,11 @@ public final class SafeTensorsFile: @unchecked Sendable {
 
     deinit { munmap(base, mappedLength) }
 
+    /// The file's JSON header, as stored (validated at load).
+    public var headerData: Data {
+        Data(bytes: base + 8, count: Int(UInt64(littleEndian: base.loadUnaligned(as: UInt64.self))))
+    }
+
     static func parseHeader(_ base: UnsafeRawPointer, fileSize: Int) throws
         -> ([String: TensorInfo], [String: String])
     {

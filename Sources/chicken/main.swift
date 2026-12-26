@@ -25,6 +25,8 @@ func usage() -> Never {
                                  0: all)
       serve <model-dir> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
             [--name NAME] [--no-lock] [--no-speculative] [--speculate N] [--draft-vocab K]
+            [--no-prefix-cache] [--prefix-cache-mb N] [--prefix-cache-disk-mb N]
+            [--prefix-cache-dir DIR]
                                  HTTP completions server (OpenAI-style
                                  POST /v1/completions, /v1/chat/completions
                                  if the model has a chat template,
@@ -36,7 +38,15 @@ func usage() -> Never {
                                  unless --sessions; models with an MTP head
                                  draft with it while at most N requests are
                                  decoding (default: this Mac's tuning, see
-                                 info; same tokens) unless --no-speculative
+                                 info; same tokens) unless --no-speculative;
+                                 prompts' states at their last chunk boundary
+                                 are kept (same tokens) for requests that
+                                 start the same way: in memory (N MB, default
+                                 whatever is free), then on disk (N MB,
+                                 default 25% of free space up to 32 GB, 0:
+                                 none; files hold prompt tokens, owner only)
+                                 in DIR (default ~/Library/Caches/MetalChicken/
+                                 prefix), unless --no-prefix-cache
       profile <model-dir> [context]   GPU time per block of one decode step
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
@@ -159,6 +169,15 @@ do {
         let speculateUpTo = number("--speculate")
         let draftVocab = number("--draft-vocab") ?? Session.defaultDraftVocabulary
         let name = option("--name") ?? dir.lastPathComponent
+        let cacheMB = number("--prefix-cache-mb"), diskMB = number("--prefix-cache-disk-mb")
+        let cacheDir = option("--prefix-cache-dir").map { URL(fileURLWithPath: $0, isDirectory: true) }
+        var prefixCache: PrefixCache.Config? = .init(memoryBytes: cacheMB.map { $0 << 20 },
+                                                     directory: diskMB == 0 ? nil : cacheDir ?? PrefixCache.defaultDirectory,
+                                                     diskBytes: diskMB.map { $0 << 20 })
+        if let i = rest.firstIndex(of: "--no-prefix-cache") {
+            prefixCache = nil
+            rest.remove(at: i)
+        }
         var lockWeights = true
         if let i = rest.firstIndex(of: "--no-lock") {
             lockWeights = false
@@ -179,7 +198,7 @@ do {
                 scheduler = try Scheduler(model: model,
                                           config: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
                                                         speculative: speculative, speculativeMaxDecoding: speculateUpTo,
-                                                        draftVocabulary: draftVocab),
+                                                        draftVocabulary: draftVocab, prefixCache: prefixCache),
                                           onEvent: onEvent)
                 return scheduler
             },
@@ -188,12 +207,20 @@ do {
         server.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         try server.start()
         let limit = sessions.map(String.init) ?? "as fit in memory, up to \(scheduler.sessionLimit)"
+        var cacheNote = ""
+        if let pc = scheduler.runner.prefixCache {
+            let memory: String = cacheMB.map { "\($0) MB" } ?? "as free"
+            cacheNote = "; prefix cache: memory " + memory
+            if let d = pc.diskDirectory {
+                cacheNote += ", disk \(pc.diskBudget >> 20) MB in \(d.path) (\(pc.diskEntryCount) saved)"
+            }
+        }
         FileHandle.standardError.write(Data(("serving \(name) on http://\(host):\(server.port)/v1 "
             + "(context \(context), chunks of \(chunk), sessions: \(limit)"
             + (scheduler.speculative
                ? ", speculative up to \(speculateUpTo ?? model.context.tuning.performance.speculativeMaxDecoding) decoding"
                : "")
-            + (chat == nil ? "; no chat template" : "") + ")\n").utf8))
+            + (chat == nil ? "; no chat template" : "") + cacheNote + ")\n").utf8))
         try server.run()
     case "generate":
         let dir = modelDir(1)
