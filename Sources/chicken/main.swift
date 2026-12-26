@@ -28,10 +28,10 @@ func usage() -> Never {
                                  tokens, fewer steps) unless --no-speculative,
                                  from the first K token ids (default 65536,
                                  0: all)
-      serve <model-dir> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
+      serve <model> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
             [--name NAME] [--no-lock] [--no-speculative] [--speculate N] [--draft-vocab K]
             [--no-prefix-cache] [--prefix-cache-mb N] [--prefix-cache-disk-mb N]
-            [--prefix-cache-dir DIR] [--no-preemption] [--time-slice S]
+            [--prefix-cache-dir DIR] [--no-preemption] [--time-slice S] [--idle-unlock MIN]
                                  HTTP completions server (OpenAI-style
                                  POST /v1/completions, /v1/chat/completions
                                  if the model has a chat template,
@@ -58,7 +58,10 @@ func usage() -> Never {
                                  priorities only) while others wait; paused
                                  requests resume with the same tokens (state
                                  in memory, then on disk, as the prefix
-                                 cache), unless --no-preemption
+                                 cache), unless --no-preemption; weights are
+                                 locked in memory while serving, released
+                                 after MIN minutes without requests (default
+                                 5, 0: never) and locked again on the next
       profile <model-dir> [context]   GPU time per block of one decode step
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
@@ -81,6 +84,9 @@ func lockInMemory(_ model: Model) {
     FileHandle.standardError.write(Data(msg.utf8))
 }
 
+/// The catalog name of the last model argument resolved by name.
+nonisolated(unsafe) var catalogName: String?
+
 /// A model argument: a folder, else a name from the catalog (`chicken
 /// models`: "org/name", "org/name@revision" or a converted folder's name).
 func modelDir(_ i: Int) -> URL {
@@ -98,6 +104,7 @@ func modelDir(_ i: Int) -> URL {
         FileHandle.standardError.write(Data("\(e.id) cannot run here: \(why)\n".utf8))
         exit(1)
     }
+    catalogName = e.name
     return e.directory
 }
 
@@ -223,7 +230,7 @@ do {
         let sessions = number("--sessions")
         let speculateUpTo = number("--speculate")
         let draftVocab = number("--draft-vocab") ?? Session.defaultDraftVocabulary
-        let name = option("--name") ?? dir.lastPathComponent
+        let name = option("--name") ?? catalogName ?? dir.lastPathComponent
         let cacheMB = number("--prefix-cache-mb"), diskMB = number("--prefix-cache-disk-mb")
         let cacheDir = option("--prefix-cache-dir").map { URL(fileURLWithPath: $0, isDirectory: true) }
         var prefixCache: PrefixCache.Config? = .init(memoryBytes: cacheMB.map { $0 << 20 },
@@ -254,25 +261,43 @@ do {
             speculative = false
             rest.remove(at: i)
         }
-        guard rest.isEmpty, port <= Int(UInt16.max), context >= 1, chunk >= 1, (sessions ?? 1) >= 1 else { usage() }
-        let model = try Model(directory: dir, context: MetalContext())
-        if lockWeights { lockInMemory(model) }
-        let chat = try ChatTemplate.load(directory: dir)
-        var scheduler: Scheduler!
-        let server = try CompletionServer(
-            backend: { onEvent in
-                scheduler = try Scheduler(model: model,
-                                          config: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
-                                                        speculative: speculative, speculativeMaxDecoding: speculateUpTo,
-                                                        draftVocabulary: draftVocab, prefixCache: prefixCache,
-                                                        preemption: preemption),
-                                          onEvent: onEvent)
-                return scheduler
-            },
-            tokenizer: try loadTokenizer(directory: dir), chatTemplate: chat,
-            config: .init(host: host, port: UInt16(port), modelName: name))
-        server.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
-        try server.start()
+        let idleMinutes = option("--idle-unlock").map { Double($0) ?? -1 } ?? 5
+        guard rest.isEmpty, port <= Int(UInt16.max), context >= 1, chunk >= 1, (sessions ?? 1) >= 1,
+              idleMinutes >= 0 else { usage() }
+        let service = ModelService(config: .init(
+            host: host, port: UInt16(port),
+            scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
+                             speculative: speculative, speculativeMaxDecoding: speculateUpTo,
+                             draftVocabulary: draftVocab, prefixCache: prefixCache, preemption: preemption),
+            lockWeights: lockWeights, idleUnlockAfter: idleMinutes > 0 ? idleMinutes * 60 : nil))
+        service.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
+        let lockStart = Date()
+        try service.load(directory: dir, name: name)
+        let loaded = service.loaded!
+        let (model, scheduler, server, chat) = (loaded.model, loaded.scheduler, loaded.server, loaded.chatTemplate)
+        if lockWeights {
+            let st = service.status
+            let gb = { (b: Int) in String(format: "%.2f GB", Double(b) / 1e9) }
+            var msg = "[loaded and locked \(gb(st.lockedBytes)) of weights in memory in "
+                + String(format: "%.1f s", Date().timeIntervalSince(lockStart)) + "]\n"
+            if st.refusedBytes > 0 {
+                msg += "warning: \(gb(st.refusedBytes)) of weights could not be locked (system wire limit); "
+                    + "they may be re-read from disk while generating\n"
+            }
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+        // onChange runs on one serial queue: the last phase needs no lock.
+        final class LastPhase: @unchecked Sendable { var phase = ModelService.Phase.ready }
+        let last = LastPhase()
+        service.onChange = { st in
+            // Lock changes only: the rest is per request.
+            defer { last.phase = st.phase }
+            guard st.phase != last.phase, [.unlocked, .warming].contains(st.phase) || last.phase == .warming else { return }
+            let note = st.phase == .unlocked ? "[idle: weights unlocked]"
+                : st.phase == .warming ? "[locking weights again]"
+                : "[locked \(String(format: "%.2f GB", Double(st.lockedBytes) / 1e9))]"
+            FileHandle.standardError.write(Data((note + "\n").utf8))
+        }
         let limit = sessions.map(String.init) ?? "as fit in memory, up to \(scheduler.sessionLimit)"
         var cacheNote = preemption.map { p in
             "; preemption: priorities" + (p.timeSlice.map { ", turns every \($0) s" } ?? "")
@@ -289,8 +314,14 @@ do {
             + (scheduler.speculative
                ? ", speculative up to \(speculateUpTo ?? model.context.tuning.performance.speculativeMaxDecoding) decoding"
                : "")
-            + (chat == nil ? "; no chat template" : "") + cacheNote + ")\n").utf8))
-        try server.run()
+            + (chat == nil ? "; no chat template" : "") + cacheNote
+            + (lockWeights ? "; weights unlocked after " + (idleMinutes > 0 ? "\(idleMinutes) min idle" : "never") : "")
+            + ")\n").utf8))
+        service.wait()
+        if let e = service.status.error {
+            FileHandle.standardError.write(Data("error: \(e)\n".utf8))
+            exit(1)
+        }
     case "generate":
         let dir = modelDir(1)
         var rest = Array(args.dropFirst(2))

@@ -81,6 +81,9 @@ public final class ModelWeights: @unchecked Sendable {
     private var fileBuffers: [ObjectIdentifier: MTLBuffer] = [:]
     private var copies: [String: MTLBuffer] = [:]
     private let lock = NSLock()
+    /// Files locked by `lockGPUFiles` (Darwin counts mlock calls per page,
+    /// so each file is locked at most once and unlocked once).
+    private var lockedFiles: Set<ObjectIdentifier> = []
 
     /// Default required offset alignment: Metal's minimum for device buffers.
     public static let defaultAlignment = 4
@@ -107,15 +110,37 @@ public final class ModelWeights: @unchecked Sendable {
     /// 32 GB: 2.2 -> 11 tok/s). Token-embedding files (`embed-*`, written by
     /// the converter) stay unlocked: one row per token is read, so their
     /// pages are worth little next to the system's wire limit. Locks file
-    /// by file; returns the bytes locked and those the limit refused.
+    /// by file; returns the bytes locked (including files already locked)
+    /// and those the limit refused. Calling it again retries refused files.
     @discardableResult
     public func lockGPUFiles() -> (locked: Int, refused: Int) {
         lock.lock(); defer { lock.unlock() }
         var locked = 0, refused = 0
         for f in store.files where fileBuffers[ObjectIdentifier(f)] != nil && !f.url.lastPathComponent.hasPrefix("embed-") {
-            if (try? f.lockInMemory()) != nil { locked += f.mappedByteCount } else { refused += f.mappedByteCount }
+            let key = ObjectIdentifier(f)
+            if lockedFiles.contains(key) { locked += f.mappedByteCount; continue }
+            if (try? f.lockInMemory()) != nil {
+                lockedFiles.insert(key)
+                locked += f.mappedByteCount
+            } else {
+                refused += f.mappedByteCount
+            }
         }
         return (locked, refused)
+    }
+
+    /// Undoes `lockGPUFiles`: the mappings stay, but macOS may reclaim
+    /// their pages (re-read from the files when next touched).
+    public func unlockGPUFiles() {
+        lock.lock(); defer { lock.unlock() }
+        for f in store.files where lockedFiles.contains(ObjectIdentifier(f)) { f.unlockFromMemory() }
+        lockedFiles = []
+    }
+
+    /// Bytes currently locked by `lockGPUFiles`.
+    public var lockedBytes: Int {
+        lock.lock(); defer { lock.unlock() }
+        return store.files.filter { lockedFiles.contains(ObjectIdentifier($0)) }.reduce(0) { $0 + $1.mappedByteCount }
     }
 
     /// Looks up a tensor, optionally checking its shape.

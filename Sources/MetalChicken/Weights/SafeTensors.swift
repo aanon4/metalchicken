@@ -198,6 +198,11 @@ public final class SafeTensorsFile: @unchecked Sendable {
         guard mlock(base, mappedLength) == 0 else { throw SafeTensorsError.lockFailed(url.path, errno) }
     }
 
+    /// Undoes `lockInMemory` (one call each).
+    public func unlockFromMemory() {
+        munlock(base, mappedLength)
+    }
+
     public var mappedByteCount: Int { mappedLength }
 
     /// Wraps the whole mapping as a shared MTLBuffer with no copy. Address a tensor

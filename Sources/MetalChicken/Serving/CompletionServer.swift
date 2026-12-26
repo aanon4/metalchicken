@@ -141,12 +141,23 @@ public final class CompletionServer: @unchecked Sendable {
     /// If a step throws, every open request gets an error, the listener
     /// stops and the error is rethrown.
     public func run() throws {
+        var active = false
         while true {
             wakeup.lock()
+            if active && !stopping && backend.counts == (0, 0) {
+                wakeup.unlock()
+                active = false
+                onActivity?(false)
+                continue
+            }
             while !stopping && backend.counts == (0, 0) { wakeup.wait() }
             let stop = stopping
             wakeup.unlock()
             if stop { return }
+            if !active {
+                active = true
+                onActivity?(true)
+            }
             do {
                 try backend.step()
             } catch {
@@ -156,6 +167,17 @@ public final class CompletionServer: @unchecked Sendable {
                 throw error
             }
         }
+    }
+
+    /// Called on `run()`'s thread: true before the first step after a
+    /// time without work (steps wait for it to return), false when the
+    /// last request has finished. Set before `run()`.
+    public var onActivity: ((Bool) -> Void)?
+
+    /// Fails every open request with `message` (after `stop()` and once
+    /// `run()` has returned: nothing will finish them).
+    public func failOpenRequests(_ message: String) {
+        router.failAll(message)
     }
 
     /// Stops listening and makes `run()` return after the current step.

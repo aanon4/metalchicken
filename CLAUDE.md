@@ -69,6 +69,20 @@ read it before making structural decisions.
   reserve). Reads only small files. `chicken models [--all] [--dir D]`;
   model arguments take a catalog name ("org/name", "@revision", a folder
   path under the models folder) as well as a folder.
+  `ModelService` (`Serving/ModelService.swift`, 2026-12-25): one served
+  model at a time for long-running front ends (`chicken serve`, the
+  coming helper): load (by folder; model, locked weights, scheduler and
+  HTTP server, stepped on its own thread), switch (the old model is
+  freed, open requests failed), unload, status (phase stopped / loading
+  / ready / busy / warming / unlocked / failed, counts, locked bytes,
+  tokens, idle time) and `onChange`. `CompletionServer.onActivity` tells
+  it when work starts and stops: after `idleUnlockAfter` (default 300 s)
+  without requests it munlocks the weights (`ModelWeights.unlockGPUFiles`;
+  locking is idempotent, Darwin counts mlock calls); the next request's
+  first step waits for them to be locked again ("warming"; Qwen4 with
+  pages still resident ~1.6 s). `freeMemory()` does it now, never while a
+  request runs. `chicken serve --idle-unlock MIN` (0: never); catalog
+  names are served under that name.
 - `Sources/MetalChicken/Common/` — order-keeping JSON (`JSONObject`,
   parser, `JSONText.quoted`) shared by chat, server and grammars
   (`JinjaObject` is an alias)
