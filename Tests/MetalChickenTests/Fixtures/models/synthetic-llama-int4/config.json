@@ -58,6 +58,7 @@
     "format": "pack-quantized",
     "ignore": [
       "re:.*mlp\\.gate$",
+      "re:.*block_sparse_moe\\.gate$",
       "re:.*shared_expert_gate.*",
       "re:.*linear_attn.*",
       "re:.*indexer.*",

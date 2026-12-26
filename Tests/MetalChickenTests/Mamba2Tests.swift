@@ -4,12 +4,13 @@ import Testing
 @testable import MetalChicken
 
 /// The Mamba2 block (Engine/Mamba2.swift, hybrid/mamba2.metal) on the
-/// synthetic Granite 4.0-H fixture: against transformers' mixer outputs,
-/// across chunkings, and the speculative mid-step state.
+/// synthetic Granite 4.0-H and Bamba fixtures: against transformers' mixer
+/// outputs, across chunkings, and the speculative mid-step state.
 @Suite struct Mamba2Tests {
-    static let model = ReferenceHarnessTests.Model(
-        name: "synthetic-granite", weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-granite"),
-        available: true)
+    static let models = ["synthetic-granite", "synthetic-bamba"].map {
+        ReferenceHarnessTests.Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"),
+                                    available: true)
+    }
 
     struct Layer {
         let index: Int
@@ -62,10 +63,11 @@ import Testing
     }
 
     static let families: [KernelFamily] = [.fast, .reference]
+    static let cases = models.flatMap { m in families.map { (m, $0) } }
 
-    @Test(arguments: families)
-    func mixerMatchesTransformers(_ kernels: KernelFamily) throws {
-        let s = try GPUOpsTests.Setup(Self.model)
+    @Test(arguments: cases)
+    func mixerMatchesTransformers(_ model: ReferenceHarnessTests.Model, _ kernels: KernelFamily) throws {
+        let s = try GPUOpsTests.Setup(model)
         let ls = try Self.layers(s)
         #expect(ls.count == 3)
         for l in ls {
@@ -79,8 +81,9 @@ import Testing
 
     /// The fast scan (state rows in registers, sums by simd_sum) against
     /// the reference scan: outputs and states close.
-    @Test func fastScanMatchesReference() throws {
-        let s = try GPUOpsTests.Setup(Self.model)
+    @Test(arguments: models)
+    func fastScanMatchesReference(_ model: ReferenceHarnessTests.Model) throws {
+        let s = try GPUOpsTests.Setup(model)
         for l in try Self.layers(s) {
             let x = try s.expected("layers.\(l.index).attn_norm")
             let f = try Self.run(s, l, x: x, chunks: [5, 2, 5], midChunk: 1, kernels: .fast)
@@ -93,9 +96,9 @@ import Testing
     }
 
     /// The state carries across chunks: any split gives the same bits.
-    @Test(arguments: families)
-    func chunkingsAreBitIdentical(_ kernels: KernelFamily) throws {
-        let s = try GPUOpsTests.Setup(Self.model)
+    @Test(arguments: cases)
+    func chunkingsAreBitIdentical(_ model: ReferenceHarnessTests.Model, _ kernels: KernelFamily) throws {
+        let s = try GPUOpsTests.Setup(model)
         for l in try Self.layers(s) {
             let x = try s.expected("layers.\(l.index).attn_norm")
             let whole = try Self.run(s, l, x: x, chunks: [s.tokens], kernels: kernels)
@@ -109,9 +112,9 @@ import Testing
     }
 
     /// A 2-token step's mid state is the state after its first token alone.
-    @Test(arguments: families)
-    func midStateIsAfterFirstToken(_ kernels: KernelFamily) throws {
-        let s = try GPUOpsTests.Setup(Self.model)
+    @Test(arguments: cases)
+    func midStateIsAfterFirstToken(_ model: ReferenceHarnessTests.Model, _ kernels: KernelFamily) throws {
+        let s = try GPUOpsTests.Setup(model)
         for l in try Self.layers(s) {
             let x = try s.expected("layers.\(l.index).attn_norm")
             let withMid = try Self.run(s, l, x: Array(x[0..<(7 * s.hidden)]), chunks: [5, 2], midChunk: 1, kernels: kernels)

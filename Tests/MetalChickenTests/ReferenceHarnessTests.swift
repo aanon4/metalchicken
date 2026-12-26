@@ -40,7 +40,7 @@ import Testing
                               "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-mixtral-int4",
                               "synthetic-qwen2-moe-int4", "synthetic-llama-int4",
                               "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-gpt-oss-mxfp4", "synthetic-granite",
-                              "synthetic-granite-moe", "synthetic-granite-moe-int4"].map {
+                              "synthetic-granite-moe", "synthetic-granite-moe-int4", "synthetic-bamba"].map {
         Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"), available: true)
     }
 

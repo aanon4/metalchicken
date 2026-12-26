@@ -12,20 +12,9 @@ extension ModelArchitecture {
     /// renormalized) when num_local_experts > 0. Embeddings times
     /// embedding_multiplier, block outputs times residual_multiplier, logits
     /// divided by logits_scaling. Defaults are the config class's.
-    static func parseGraniteHybrid(_ c: Fields, wrapperModelType: String?) throws -> ModelArchitecture {
-        let modelType = try c.string("model_type")
-        let hidden = try c.int("hidden_size")
-        let numLayers = try c.int("num_hidden_layers")
-        let heads = try c.int("num_attention_heads")
-        let kvHeads = c.optInt("num_key_value_heads") ?? heads
-        guard hidden > 0, numLayers > 0, heads > 0, hidden % heads == 0 else {
-            throw ConfigError.badField("num_attention_heads")
-        }
-        guard kvHeads >= 1, heads % kvHeads == 0 else { throw ConfigError.badField("num_key_value_heads") }
-        let headDim = hidden / heads
-        let eps = Float(c.optDouble("rms_norm_eps") ?? 1e-6)
-
-        // Mamba2 shape.
+    /// The Mamba2 mixer's shape from the mamba_* fields (Granite, Bamba;
+    /// defaults their config classes'; mamba_d_head "auto" = inner / heads).
+    static func parseMamba2(_ c: Fields, hidden: Int, eps: Float) throws -> Mamba2Spec {
         let mHeads = c.optInt("mamba_n_heads") ?? 128
         let expand = c.optInt("mamba_expand") ?? 2
         let inner = expand * hidden
@@ -45,6 +34,23 @@ extension ModelArchitecture {
                                projBias: c.optBool("mamba_proj_bias") ?? false,
                                timeStepMin: dtMin, timeStepMax: dtMax, normEps: eps)
         guard mamba.stateSize > 0, mamba.convKernel > 0 else { throw ConfigError.badField("mamba_d_state") }
+        return mamba
+    }
+
+    static func parseGraniteHybrid(_ c: Fields, wrapperModelType: String?) throws -> ModelArchitecture {
+        let modelType = try c.string("model_type")
+        let hidden = try c.int("hidden_size")
+        let numLayers = try c.int("num_hidden_layers")
+        let heads = try c.int("num_attention_heads")
+        let kvHeads = c.optInt("num_key_value_heads") ?? heads
+        guard hidden > 0, numLayers > 0, heads > 0, hidden % heads == 0 else {
+            throw ConfigError.badField("num_attention_heads")
+        }
+        guard kvHeads >= 1, heads % kvHeads == 0 else { throw ConfigError.badField("num_key_value_heads") }
+        let headDim = hidden / heads
+        let eps = Float(c.optDouble("rms_norm_eps") ?? 1e-6)
+
+        let mamba = try parseMamba2(c, hidden: hidden, eps: eps)
 
         let rope: RopeSpec = try parseRope(c, dim: headDim, interleaved: false)
         let usesRope = c.optString("position_embedding_type") == "rope"

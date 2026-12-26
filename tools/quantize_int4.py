@@ -11,6 +11,8 @@ Usage: quantize_int4.py SRC_DIR DST_DIR             whole checkpoint
                                                     converted file by file)
        quantize_int4.py --finish SRC_DIR DST_DIR    index + config afterwards
        quantize_int4.py --selftest
+Every form also takes --bf16: F16 tensors that stay float are written as
+BF16 (the engine reads BF16 / F32 / int4, not F16; Bamba-9B ships F16).
 Whole conversions and --finish take --source ORG/NAME@REVISION (the hub
 repo converted): written to metalchicken.json for MetalChicken's catalog.
 Every form takes --linears (also quantise the Linears the engine reads as
@@ -88,10 +90,12 @@ MLP = re.compile(r"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$")
 HEAD = re.compile(r"^lm_head\.weight$")
 MLA_TYPES = {"deepseek_v3", "kimi_k2", "kimi_k25"}
 # --linears / --head, and what the source config says (set_options).
-OPTIONS = {"linears": False, "head": False, "attention": True, "tied": False, "gpt_oss": False, "mxfp4": False}
+OPTIONS = {"linears": False, "head": False, "attention": True, "tied": False, "gpt_oss": False, "mxfp4": False,
+           "bf16": False}
 GPT_OSS = re.compile(r"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)(_bias|_blocks|_scales)?$")
 FP4_FORMAT = "mxfp4-bf16-pack-quantized"
-COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]
+COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+              "special_tokens_map.json"]
 # Chat templates we keep for models whose chat format is code, not a template
 # (Qwen4: encoding_qwen4.py, translated in tools/chat_templates/qwen4.jinja).
 # Written as chat_template.jinja when the source has no template of its own.
@@ -359,6 +363,8 @@ def transform(name: str, t: torch.Tensor, stats, get=None):
         stats["table_rows"] += t.shape[0]
         return [], [(name, q), (name[: -len("weight")] + "weight_scale", scale)]
     stats["copied"] += 1
+    if OPTIONS["bf16"] and t.dtype == torch.float16:
+        t = t.to(torch.bfloat16)
     return [(name, t.contiguous())], []
 
 
@@ -421,7 +427,16 @@ def finish(src: Path, dst: Path):
         config["tie_word_embeddings"] = False
     if has_table:
         quant["config_groups"]["group_1"] = INT8_ROWS_GROUP
-    config["quantization_config"] = quant
+    quantized = any(k.endswith(".weight_packed") for k in weight_map) or has_table
+    if quantized:
+        config["quantization_config"] = quant
+    else:
+        config.pop("quantization_config", None)   # nothing quantised (a --bf16 copy)
+    if OPTIONS["bf16"]:
+        for c in [config] + ([config["text_config"]] if "text_config" in config else []):
+            for k in ("torch_dtype", "dtype"):
+                if c.get(k) == "float16":
+                    c[k] = "bfloat16"
     index = {"metadata": {"total_size": total}, "weight_map": dict(sorted(weight_map.items()))}
     (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=2) + "\n")
     (dst / "config.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -434,6 +449,8 @@ def finish(src: Path, dst: Path):
         scope = "+".join(["experts"] + (["linears"] if OPTIONS["linears"] else []) + (["head"] if OPTIONS["head"] else []))
         info = {"source": repo, "revision": rev or None, "format": "mxfp4" if OPTIONS["mxfp4"] else "int4",
                 "int4": "experts-mxfp4" if OPTIONS["mxfp4"] else scope}
+        if not quantized:
+            info = {"source": repo, "revision": rev or None, "format": "bf16" if OPTIONS["bf16"] else "float"}
         (dst / "metalchicken.json").write_text(json.dumps(info, indent=2) + "\n")
     return total
 
@@ -484,7 +501,8 @@ if __name__ == "__main__":
         SOURCE = a[i + 1]
         del a[i:i + 2]
     linears, head = "--linears" in a, "--head" in a
-    a = [x for x in a if x not in ("--linears", "--head")]
+    OPTIONS["bf16"] = "--bf16" in a
+    a = [x for x in a if x not in ("--linears", "--head", "--bf16")]
     if len(a) == 3 and a[0] == "--shard":
         set_options(Path(a[1]).parent, linears, head)
     elif len(a) == 3 and a[0] == "--finish" or len(a) == 2:

@@ -140,6 +140,7 @@ struct ModelFamily: Sendable {
         ModelFamily(name: "Gemma 3", modelTypes: ["gemma3_text"], parse: ModelArchitecture.parseGemma3),
         ModelFamily(name: "gpt-oss", modelTypes: ["gpt_oss"], parse: ModelArchitecture.parseGptOss),
         ModelFamily(name: "Granite hybrid", modelTypes: ["granitemoehybrid"], parse: ModelArchitecture.parseGraniteHybrid),
+        ModelFamily(name: "Bamba", modelTypes: ["bamba"], parse: ModelArchitecture.parseBamba),
     ]
 
     static func forModelType(_ t: String) -> ModelFamily? { all.first { $0.modelTypes.contains(t) } }

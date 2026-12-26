@@ -15,7 +15,7 @@ import Testing
         for (name, family) in [("synthetic-mla", "DeepSeek-V3"), ("synthetic-int4", "DeepSeek-V3"),
                                ("synthetic-qwen4", "Qwen4"), ("synthetic-qwen4-int4", "Qwen4"),
                                ("synthetic-llama", "Llama"), ("synthetic-qwen2", "Llama"), ("synthetic-qwen3", "Llama"),
-                               ("synthetic-granite", "Granite hybrid")] {
+                               ("synthetic-granite", "Granite hybrid"), ("synthetic-bamba", "Bamba")] {
             let a = try ModelArchitecture.load(directory: Self.fixture(name))
             #expect(a.family == family && a.unsupportedFeatures.isEmpty, "\(name): \(a.unsupportedFeatures)")
             #expect(a.summary.contains("engine         supported"))
@@ -115,7 +115,7 @@ import Testing
         for (arch, reason) in cases {
             #expect(arch.unsupportedFeatures.joined(separator: "; ") == reason, "\(reason): \(arch.unsupportedFeatures)")
             let dir = Self.fixture(["Qwen4": "synthetic-qwen4", "Llama": "synthetic-llama",
-                                    "Granite hybrid": "synthetic-granite"][arch.family] ?? "synthetic-mla")
+                                    "Granite hybrid": "synthetic-granite", "Bamba": "synthetic-bamba"][arch.family] ?? "synthetic-mla")
             #expect {
                 _ = try MetalChicken.Model(arch: arch, store: WeightStore(directory: dir), context: ctx)
             } throws: { e in
@@ -295,5 +295,28 @@ import Testing
         #expect(n.root { $0 == "model.embed_tokens.weight" } == "model.")
         #expect(n.root { _ in false } == "model.language_model.")
         #expect(n.layer("model.", 3) == "model.layers.3")
+    }
+}
+
+/// Bamba's rope fraction as BambaConfig resolves it: rope_parameters'
+/// partial_rotary_factor when given there, else 0.5 (also over a top-level
+/// partial_rotary_factor, which the config class overrides).
+@Suite struct BambaRopeTests {
+    static func ropeDim(_ extra: String) throws -> Int {
+        let json = """
+        {"model_type": "bamba", "hidden_size": 256, "num_hidden_layers": 2, "num_attention_heads": 4,
+         "num_key_value_heads": 2, "intermediate_size": 512, "vocab_size": 100, "attn_layer_indices": [1],
+         "mamba_n_heads": 8, "mamba_d_state": 16 \(extra)}
+        """
+        let a = try ModelArchitecture.parse(json: Data(json.utf8))
+        guard case .attention(let s) = a.layers[1].mixer, case .mamba2 = a.layers[0].mixer else { return -1 }
+        return s.rope?.dim ?? 0
+    }
+
+    @Test func partialRotaryFactor() throws {
+        #expect(try Self.ropeDim("") == 32)                                   // head 64, default 0.5
+        #expect(try Self.ropeDim(", \"partial_rotary_factor\": 1.0") == 32)   // top level: overridden
+        #expect(try Self.ropeDim(", \"rope_parameters\": {\"rope_theta\": 1e4, \"partial_rotary_factor\": 1.0}") == 64)
+        #expect(try Self.ropeDim(", \"rope_parameters\": {\"rope_theta\": 1e4, \"partial_rotary_factor\": 0.25}") == 16)
     }
 }

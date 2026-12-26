@@ -207,13 +207,16 @@ def capture_forward(model, input_ids):
         # The token mixer: attention, or Granite's Mamba2 (`mamba`; self_attn is None there).
         mixer = getattr(layer, "self_attn", None) or getattr(layer, "mamba", None)
         hooks.append(mixer.register_forward_hook(hook_out(p + ".attn_out")))
-        hooks.append(layer.post_attention_layernorm.register_forward_hook(hook_out(p + ".ffn_norm")))
+        ffn_norm = getattr(layer, "post_attention_layernorm", None) or layer.pre_ff_layernorm   # Bamba
+        hooks.append(ffn_norm.register_forward_hook(hook_out(p + ".ffn_norm")))
         # Granite computes its FFN inline (shared_mlp [+ block_sparse_moe]): no ffn_out there.
         mlp = getattr(layer, "mlp", None) or getattr(layer, "block_sparse_moe", None)
         if hasattr(layer, "mlp"):
             hooks.append(layer.mlp.register_forward_hook(hook_out(p + ".ffn_out")))
         if hasattr(layer, "shared_mlp"):
             hooks.append(layer.shared_mlp.register_forward_hook(hook_out(p + ".shared_out")))
+        if hasattr(layer, "feed_forward"):   # Bamba
+            hooks.append(layer.feed_forward.register_forward_hook(hook_out(p + ".ffn_out")))
         if getattr(layer, "block_sparse_moe", None) is not None:
             # Granite MoE: the FFN output is block_sparse_moe + shared_mlp (run in that order).
             hooks.append(layer.block_sparse_moe.register_forward_hook(hook_out(p + ".moe_out")))
@@ -238,7 +241,8 @@ def capture_forward(model, input_ids):
             hooks.append(gate.register_forward_hook(gate_hook))
         if mlp is not None and hasattr(mlp, "shared_experts"):
             hooks.append(layer.mlp.shared_experts.register_forward_hook(hook_out(p + ".shared_out")))
-    hooks.append(m.norm.register_forward_hook(hook_out("final_norm")))
+    final = getattr(m, "norm", None) or m.final_layernorm   # Bamba: final_layernorm
+    hooks.append(final.register_forward_hook(hook_out("final_norm")))
 
     with torch.inference_mode():
         out = model(input_ids=input_ids, use_cache=False)
@@ -951,6 +955,57 @@ def gpt_oss_fixtures():
                "routed experts MXFP4, dequantised by transformers' convert_moe_packed_tensors")
 
 
+def init_mamba_model(model):
+    """Random weights for a Mamba2 hybrid, A_log / dt_bias / D / norms in their
+    usual ranges, rounded to BF16."""
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if n.endswith("A_log"):
+                p.copy_(torch.log(torch.rand_like(p) * 8 + 0.5))
+            elif n.endswith("dt_bias"):
+                p.copy_(0.5 * torch.randn_like(p) - 1.0)
+            elif n.endswith(".D") or n.endswith("norm.weight") or n.endswith("layernorm.weight"):
+                p.copy_(1.0 + 0.2 * torch.randn_like(p))
+            elif n.endswith("bias"):
+                p.copy_(0.1 * torch.randn_like(p))
+            elif "conv1d.weight" in n:
+                p.copy_(0.5 * torch.randn_like(p))
+            else:
+                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
+            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+
+
+def bamba_fixture(name="synthetic-bamba", seed=4300, attn=(2,), rope=None):
+    """A random Bamba (transformers' BambaForCausalLM): Mamba2 layers (2
+    groups, chunk 8) around one attention layer with rope on half of each
+    head (BambaConfig's partial_rotary_factor 0.5), plain pre-norm SwiGLU."""
+    from transformers import BambaConfig, BambaForCausalLM
+    cfg = BambaConfig(
+        vocab_size=256, hidden_size=64, intermediate_size=96, num_hidden_layers=4,
+        num_attention_heads=4, num_key_value_heads=2, attn_layer_indices=list(attn),
+        mamba_n_heads=8, mamba_d_head=16, mamba_d_state=16, mamba_n_groups=2, mamba_d_conv=4, mamba_expand=2,
+        mamba_chunk_size=8, mamba_conv_bias=True, mamba_proj_bias=False,
+        max_position_embeddings=256, rms_norm_eps=1e-5, bos_token_id=0, eos_token_id=1, pad_token_id=0,
+        rope_parameters={"rope_type": "default", "rope_theta": 500.0, **(rope or {})},
+        tie_word_embeddings=False)
+    torch.manual_seed(seed)
+    model = BambaForCausalLM(cfg).to(torch.float32)
+    init_mamba_model(model)
+    model.eval()
+    dst = FIXTURES / "models" / name
+    if dst.exists():
+        shutil.rmtree(dst)
+    model.to(torch.bfloat16).save_pretrained(dst, safe_serialization=True)
+    # Reload from disk so the reference reflects exactly what was saved (a
+    # BF16 round trip in memory would also round the rope's inv_freq buffer).
+    model = AutoModelForCausalLM.from_pretrained(dst, dtype=torch.float32)
+    model.eval()
+    g = torch.Generator().manual_seed(77)
+    ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
+    write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False, "weights": "bf16 -> float32"})
+    write_greedy(name, model, ids[0, :6].tolist(), 32)
+
+
 def granite_hybrid_fixture(name="synthetic-granite", experts=0, seed=4244):
     """A random Granite 4.0-H (transformers' GraniteMoeHybridForCausalLM):
     Mamba2 layers around one NoPE attention layer, 2 Mamba groups (so heads
@@ -970,27 +1025,16 @@ def granite_hybrid_fixture(name="synthetic-granite", experts=0, seed=4244):
         tie_word_embeddings=False)   # a random tied model repeats one token (chat tests need text)
     torch.manual_seed(seed)
     model = GraniteMoeHybridForCausalLM(cfg).to(torch.float32)
-    with torch.no_grad():
-        for n, p in model.named_parameters():
-            if n.endswith("A_log"):
-                p.copy_(torch.log(torch.rand_like(p) * 8 + 0.5))
-            elif n.endswith("dt_bias"):
-                p.copy_(0.5 * torch.randn_like(p) - 1.0)
-            elif n.endswith(".D") or n.endswith("norm.weight") or n.endswith("layernorm.weight"):
-                p.copy_(1.0 + 0.2 * torch.randn_like(p))
-            elif n.endswith("bias"):
-                p.copy_(0.1 * torch.randn_like(p))
-            elif "conv1d.weight" in n:
-                p.copy_(0.5 * torch.randn_like(p))
-            else:
-                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
-            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+    init_mamba_model(model)
     model.eval()
     dst = FIXTURES / "models" / name
     if dst.exists():
         shutil.rmtree(dst)
     model.to(torch.bfloat16).save_pretrained(dst, safe_serialization=True)
-    model.to(torch.float32)
+    # Reload from disk so the reference reflects exactly what was saved (a
+    # BF16 round trip in memory would also round the rope's inv_freq buffer).
+    model = AutoModelForCausalLM.from_pretrained(dst, dtype=torch.float32)
+    model.eval()
     g = torch.Generator().manual_seed(77)
     ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
     write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False, "weights": "bf16 -> float32"})
@@ -1258,7 +1302,7 @@ if __name__ == "__main__":
                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
                  "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
                              "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-granite", "synthetic-granite-moe",
-                             "synthetic-granite-moe-int4", "tokenizers"]
+                             "synthetic-granite-moe-int4", "synthetic-bamba", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -1278,6 +1322,8 @@ if __name__ == "__main__":
         granite_hybrid_fixture()
     if "synthetic-granite-moe" in parts:
         granite_hybrid_fixture("synthetic-granite-moe", experts=8, seed=4253)
+    if "synthetic-bamba" in parts:
+        bamba_fixture()
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe"]:
         if name + "-int4" in parts:
             int4_fixture(name, name + "-int4", ["--linears", "--head"], "every Linear and the head")

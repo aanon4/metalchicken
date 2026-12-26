@@ -230,6 +230,35 @@ import Testing
         #expect(argmax(logits) == argmax(expected))
     }
 
+    /// ibm-ai-platform/Bamba-9B-v2 (revision b42852dc, Apache-2.0; hub cache,
+    /// one 19.6 GB F16 file, SHA-256 checked), copied as BF16 by
+    /// `quantize_int4.py --bf16 MODEL_DIR Models/bamba-9b-v2/bf16` (the engine
+    /// does not read F16); reference `dense_reference.py --layerwise
+    /// Models/bamba-9b-v2/bf16 Models/bamba-9b-v2/reference --bos --long`.
+    static var bambaDirectory: URL { TestPaths.models.appendingPathComponent("bamba-9b-v2/bf16") }
+    static var bambaReferenceURL: URL { TestPaths.models.appendingPathComponent("bamba-9b-v2/reference/reference.json") }
+    static var bambaEnabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1"
+            && FileManager.default.fileExists(atPath: bambaDirectory.appendingPathComponent("config.json").path)
+            && FileManager.default.fileExists(atPath: bambaReferenceURL.path)
+    }
+
+    @Test(.enabled(if: bambaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Bamba-9B-v2 converted + its reference"))
+    func bambaMatchesReference() throws {
+        try Self.check(directory: Self.bambaDirectory, reference: Self.bambaReferenceURL, atol: 5e-4, name: "Bamba-9B-v2")
+        let ref = try Self.reference(Self.bambaReferenceURL)
+        let tok = try loadTokenizer(directory: Self.bambaDirectory)
+        for c in ref.tokenizer_cases {
+            #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
+        }
+        let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
+        let model = try MetalChicken.Model(directory: Self.bambaDirectory, context: MetalContext())
+        let logits = try model.makeSession(maxContext: 1024).forward(ids)
+        let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        #expect(c.passed, "Bamba-9B-v2 long-prompt logits: \(c)")
+        #expect(argmax(logits) == argmax(expected))
+    }
+
     /// openai/gpt-oss-20b (revision 6cee5e81; 24 layers alternating
     /// window-128 / full attention with sinks, YaRN, 32 experts top-4 in
     /// MXFP4), converted by `quantize_int4.py` (codes kept, scales as BF16)

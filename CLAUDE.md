@@ -701,8 +701,33 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   graniteTinyMatchesReference`; layer-wise references 37 s BF16, 7 min
   int4). M1 Pro: decode step BF16 22.3 ms GPU (MoE 10.7, Mamba2 8.5),
   int4 19.1 (MoE 6.9); 512-token prefill ~680 tok/s both (MoE 57%,
-  Mamba2 36%). Not yet: chunked (matrix) prefill scan, Bamba /
-  Nemotron-H / Falcon-H1.
+  Mamba2 36%).
+  Bamba (2026-12-26, `Config/Families/Bamba.swift`, model type bamba;
+  Mamba2 config reading shared with Granite, `parseMamba2`): the same
+  Mamba2 mixer, plain pre-norm layers (input_layernorm, pre_ff_layernorm,
+  `feed_forward` SwiGLU, final_layernorm), GQA attention with half-split
+  rope on the first partial_rotary_factor of each head; attention layers
+  from layer_types or attn_layer_indices. BambaConfig forces the factor
+  to 0.5 unless rope_parameters gives one (a top-level value is
+  overridden; `BambaRopeTests`, checked against the config class).
+  Fixture `synthetic-bamba` (end-to-end list; Mamba2Tests run on it too).
+  Found there: fixtures saved by a BF16 round trip in memory also round
+  the rope's inv_freq buffer, so the Granite / Bamba fixtures now reload
+  from disk as the others do (Granite's bytes unchanged). Real model
+  ibm-ai-platform/Bamba-9B-v2 (revision b42852dc, Apache-2.0; one 19.6
+  GB F16 file, SHA-256 checked): the engine does not read F16, so
+  `quantize_int4.py --bf16` (F16 tensors kept float are written BF16; no
+  quantization_config when nothing is quantised) copies it to
+  Models/bamba-9b-v2/bf16 (70 s); reference `dense_reference.py
+  --layerwise ... --bos --long` on that copy (108 s, 22 GB peak): logits
+  2.3e-4 / 1.8e-4 (long) at magnitude ~10-20, greedy tokens and
+  tokenizer cases equal (`DenseModelTests.bambaMatchesReference`). Its
+  config.json says bos 1 / eos 2 (the tokens '"' and '#'; the tokenizer's
+  are 128000 / 128001): generation stops on '#' there as in transformers.
+  M1 Pro, 18.5 GB locked: decode step 116 ms GPU (MLP 69, Mamba2 39, ~160
+  GB/s), 512-token prefill 164 tok/s. Not yet: F16 weights, chunked
+  (matrix) prefill scan, Nemotron-H / Falcon-H1 (each layer one block /
+  attention and Mamba2 side by side: a layer-structure change).
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),
