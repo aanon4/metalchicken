@@ -12,7 +12,9 @@ public struct Mamba2Weights: Sendable {
     public let convBias: BufferSlice?  // F32 [convDim]
     /// F32 A_log [heads] | dt_bias [heads] | D [heads].
     public let headParams: BufferSlice
-    public let norm: GPUTensor         // [innerDim]
+    public let norm: GPUTensor?        // [innerDim]; nil with outputNorm .gateOnly
+    /// x | B | C column scales (`projScales`), F32 [convDim].
+    public let xbcScale: BufferSlice?
     public let out: GPUTensor          // [hidden, innerDim]
 
     init(weights w: ModelWeights, prefix p: String, spec m: Mamba2Spec, hidden: Int,
@@ -40,11 +42,19 @@ public struct Mamba2Weights: Sendable {
         let h = m.numHeads
         headParams = try buffer(try floats("\(p).A_log", h) + floats("\(p).dt_bias", h) + floats("\(p).D", h),
                                 "\(p) head parameters")
-        norm = try w.tensor("\(p).norm.weight", shape: [i])
+        norm = m.outputNorm == .gateOnly ? nil : try w.tensor("\(p).norm.weight", shape: [i])
+        if let s = m.projScales {
+            guard s.count == 5 else { throw ConfigError.badField("Mamba2 projScales (5 sections)") }
+            let gs = m.groups * m.stateSize
+            xbcScale = try buffer([Float](repeating: s[1], count: i) + [Float](repeating: s[2], count: gs)
+                                  + [Float](repeating: s[3], count: gs), "\(p) x B C scales")
+        } else {
+            xbcScale = nil
+        }
         out = try w.linear("\(p).out_proj", out: hidden, in: i, quantization: quantization)
     }
 
-    var byteCount: Int { [z, xbc, dt, conv, norm, out].reduce(0) { $0 + $1.byteCount } }
+    var byteCount: Int { [z, xbc, dt, conv, out].reduce(norm?.byteCount ?? 0) { $0 + $1.byteCount } }
 }
 
 /// Scratch for a Mamba2 block of up to `maxTokens` rows.
@@ -66,6 +76,7 @@ extension Ops {
     struct Mamba2Params {
         var tokens, heads, headDim, stateSize, groups, convDim, innerDim: UInt32
         var dtMin, dtMax, eps: Float
+        var normMode: UInt32
     }
 
     /// The recurrence over one sequence's `tokens`: conv [tokens, convDim]
@@ -108,7 +119,8 @@ extension Ops {
     static func mamba2Params(_ m: Mamba2Spec, tokens: Int) -> Mamba2Params {
         Mamba2Params(tokens: UInt32(tokens), heads: UInt32(m.numHeads), headDim: UInt32(m.headDim),
                      stateSize: UInt32(m.stateSize), groups: UInt32(m.groups), convDim: UInt32(m.convDim),
-                     innerDim: UInt32(m.innerDim), dtMin: m.timeStepMin, dtMax: m.timeStepMax, eps: m.normEps)
+                     innerDim: UInt32(m.innerDim), dtMin: m.timeStepMin, dtMax: m.timeStepMax, eps: m.normEps,
+                     normMode: m.outputNorm.rawValue)
     }
 
     /// Mamba2 over the rows of several sequences side by side (as
@@ -121,6 +133,11 @@ extension Ops {
         try linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n)
         try linear(enc, x: x, weight: w.xbc, out: BufferSlice(s.xbc), rows: n)
         try linear(enc, x: x, weight: w.dt, out: BufferSlice(s.dtRaw), rows: n)
+        if let ps = m.projScales {   // Falcon-H1: in_proj outputs times their section's multiplier
+            try scale(enc, x: BufferSlice(s.z), by: ps[0], count: n * m.innerDim)
+            try scaleColumns(enc, x: BufferSlice(s.xbc), by: w.xbcScale!, cols: m.convDim, count: n * m.convDim)
+            try scale(enc, x: BufferSlice(s.dtRaw), by: ps[4], count: n * m.numHeads)
+        }
         let mp = Self.mamba2Params(m, tokens: n)
         let pg = try hybridPipeline("mamba2_gates")
         enc.setComputePipelineState(pg)
@@ -140,10 +157,10 @@ extension Ops {
                            stateMid: q.mid.map { BufferSlice(q.state.recurrent[$0]) },
                            y: BufferSlice(s.y, offset: q.row * m.innerDim * 4))
         }
-        let pn = try weightPipeline("mamba2_gated_norm", w.norm)
+        let pn = try w.norm.map { try weightPipeline("mamba2_gated_norm", $0) } ?? hybridPipeline("mamba2_gated_norm_f32")
         enc.setComputePipelineState(pn)
         bind(enc, BufferSlice(s.y), 0); bind(enc, BufferSlice(s.z), 1)
-        enc.setBuffer(w.norm.buffer, offset: w.norm.offset, index: 2)
+        if let nw = w.norm { enc.setBuffer(nw.buffer, offset: nw.offset, index: 2) } else { bind(enc, BufferSlice(s.z), 2) }
         bind(enc, BufferSlice(s.normed), 3); set(enc, mp, index: 4)
         enc.dispatchThreadgroups(MTLSize(width: m.groups, height: n, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))

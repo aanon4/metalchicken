@@ -141,6 +141,7 @@ struct ModelFamily: Sendable {
         ModelFamily(name: "gpt-oss", modelTypes: ["gpt_oss"], parse: ModelArchitecture.parseGptOss),
         ModelFamily(name: "Granite hybrid", modelTypes: ["granitemoehybrid"], parse: ModelArchitecture.parseGraniteHybrid),
         ModelFamily(name: "Bamba", modelTypes: ["bamba"], parse: ModelArchitecture.parseBamba),
+        ModelFamily(name: "Falcon-H1", modelTypes: ["falcon_h1"], parse: ModelArchitecture.parseFalconH1),
     ]
 
     static func forModelType(_ t: String) -> ModelFamily? { all.first { $0.modelTypes.contains(t) } }
@@ -163,6 +164,9 @@ struct Fields {
         self.dict = dict
         self.outer = outer
     }
+
+    /// Whether the key is present at all (null included).
+    func contains(_ key: String) -> Bool { dict[key] != nil || outer?[key] != nil }
 
     private func value(_ key: String) -> Any? {
         let v = dict[key] ?? outer?[key]

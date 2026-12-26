@@ -444,8 +444,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   handshake yet: it belongs with the RDMA transport).
 - Architecture description (`Config/Architecture.swift`; restructured
   2026-12-25, decision: general switches + per-family adapters, aiming at
-  every common LLM family): layers are (mixer, FFN) with `MixerSpec`
-  .mla / .attention(AttentionSpec) / .gatedDeltaNet; `AttentionSpec`
+  every common LLM family): layers are (mixers, FFN) with `MixerSpec`
+  .mla / .attention(AttentionSpec) / .gatedDeltaNet / .mamba2 (a layer:
+  `mixers` [MixerBranch: mixer, input / output scale], summed, and `ffn`
+  FFNSpec?, 2026-12-26: zero mixers is an FFN-only layer, no FFN a
+  mixer-only one; `LayerSpec.mixer` is the one mixer of a classic
+  layer; the MLA path and hyper-connections take classic layers only); `AttentionSpec`
   carries the options families pick from (output gate, q/k norm, q/k/v
   and output biases, sliding window, logit softcap, sinks, its own rope
   or none, indexer); the model has `norm` (`NormSpec`: rms / layer, eps,
@@ -725,9 +729,42 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   config.json says bos 1 / eos 2 (the tokens '"' and '#'; the tokenizer's
   are 128000 / 128001): generation stops on '#' there as in transformers.
   M1 Pro, 18.5 GB locked: decode step 116 ms GPU (MLP 69, Mamba2 39, ~160
-  GB/s), 512-token prefill 164 tok/s. Not yet: F16 weights, chunked
-  (matrix) prefill scan, Nemotron-H / Falcon-H1 (each layer one block /
-  attention and Mamba2 side by side: a layer-structure change).
+  GB/s), 512-token prefill 164 tok/s.
+  Falcon-H1 (2026-12-26, `Config/Families/FalconH1.swift`, model type
+  falcon_h1): every layer runs Mamba2 and attention side by side on the
+  normed input (two `MixerBranch`es: input times ssm_in /
+  attention_in_multiplier, outputs times ssm_out / attention_out, summed
+  in `HybridSession` through `HybridScratch.branchIn / branchOut`, made
+  only when a layer needs them), then the MLP (`mlpGateScale` before the
+  activation, unfused then; `mlpOutputScale` after). Mamba2: in_proj
+  sections times ssm_multipliers (`Mamba2Spec.projScales`: z and dt by
+  scalar, x | B | C by `scale_columns` over a per-column vector),
+  `outputNorm` gateThenNorm (Granite, Bamba) / normThenGate
+  (norm_before_gate) / gateOnly (mamba_rms_norm false: no norm weight;
+  `Mamba2Params.normMode`), width mamba_d_ssm (absent: the class's
+  1024; null: expand * hidden). key_multiplier scales keys before rope:
+  folded into the softmax scale. embedding / lm_head multipliers are the
+  embedding and logit scales. Tokenizer: byte-level pre-tokenizers are
+  now a list of split steps (`TokenizerPipeline.SplitStep`: regex,
+  Punctuation Isolated / Contiguous as tokenizers' is_punc; a Split
+  after ByteLevel only for "[0-9]", digits mapping to themselves;
+  `PunctuationPreTokenizerTests` against the tokenizers library).
+  Fixtures `synthetic-falcon-h1` (norm before gate, 2 groups) and
+  `synthetic-falcon-h1-gate` (gate only), every multiplier away from 1,
+  head_dim 24 != hidden / heads, d_ssm 96 != expand * hidden; the gate
+  fixture's seed is one whose chat answer is not one repeated token
+  (`ChatServerTests.chatMatchesSolo` needs two). Real model
+  tiiuae/Falcon-H1-0.5B-Instruct (revision 8f2587ca, Falcon LLM license;
+  hub cache, 1.04 GB BF16, SHA-256 checked; reference `dense_reference.py
+  MODEL_DIR Models/falcon-h1-0.5b/reference --long`, 9 s): logits 5.9e-5
+  / 2.2e-4 (long), greedy tokens and tokenizer cases equal
+  (`DenseModelTests.falconH1MatchesReference`). M1 Pro: decode step 12.3
+  ms GPU (Mamba2 3.9, attention 3.8, MLP 3.3; 58 tok/s generate),
+  512-token prefill 2023 tok/s. Layer restructure and Falcon-H1:
+  bit-identical on every other model and kernel setting (69 snapshots
+  against the previous commit, in a worktree). Not yet: F16 weights,
+  chunked (matrix) prefill scan, Nemotron-H (mixer-only and FFN-only
+  layers: the engine runs them; untested on a checkpoint).
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

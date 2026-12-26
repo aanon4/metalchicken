@@ -14,10 +14,12 @@ extension ModelArchitecture {
     /// divided by logits_scaling. Defaults are the config class's.
     /// The Mamba2 mixer's shape from the mamba_* fields (Granite, Bamba;
     /// defaults their config classes'; mamba_d_head "auto" = inner / heads).
-    static func parseMamba2(_ c: Fields, hidden: Int, eps: Float) throws -> Mamba2Spec {
+    /// `inner`: the mixer's width when the family gives it (Falcon-H1's
+    /// mamba_d_ssm), else mamba_expand * hidden.
+    static func parseMamba2(_ c: Fields, hidden: Int, eps: Float, inner given: Int? = nil) throws -> Mamba2Spec {
         let mHeads = c.optInt("mamba_n_heads") ?? 128
         let expand = c.optInt("mamba_expand") ?? 2
-        let inner = expand * hidden
+        let inner = given ?? expand * hidden
         guard mHeads > 0, inner % mHeads == 0 else { throw ConfigError.badField("mamba_n_heads") }
         let mHeadDim = c.optInt("mamba_d_head") ?? inner / mHeads   // "auto" is not an int
         guard mHeadDim * mHeads == inner else { throw ConfigError.badField("mamba_d_head") }

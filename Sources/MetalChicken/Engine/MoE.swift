@@ -51,7 +51,8 @@ extension Ops {
     /// partial sum (the sum over a partition of slices is the full output).
     public func swiGLUMLP(_ enc: MTLComputeCommandEncoder, weights w: SwiGLUWeights, x: BufferSlice,
                           out: BufferSlice, rows: Int, scratch s: SwiGLUScratch,
-                          intermediate range: Range<Int>? = nil, activation: Activation = .silu) throws {
+                          intermediate range: Range<Int>? = nil, activation: Activation = .silu,
+                          gateScale: Float? = nil, outputScale: Float? = nil) throws {
         let r = range ?? 0..<w.intermediate
         precondition(r.lowerBound >= 0 && r.upperBound <= w.intermediate, "intermediate range out of bounds")
         precondition(rows <= s.maxTokens && r.count <= s.intermediate, "MLP scratch too small")
@@ -60,17 +61,19 @@ extension Ops {
             return
         }
         let gate = w.gate.rows(r), up = w.up.rows(r)
-        if fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
+        if gateScale == nil && fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
             && !usesWideLinear(gate)
             && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize {
             try linearSwiGLU(enc, x: x, gate: gate, up: up, out: BufferSlice(s.act), rows: rows, activation: activation)
         } else {
             try linear(enc, x: x, weight: gate, out: BufferSlice(s.gate), rows: rows)
+            if let g = gateScale { try scale(enc, x: BufferSlice(s.gate), by: g, count: rows * r.count) }
             try linear(enc, x: x, weight: up, out: BufferSlice(s.up), rows: rows)
             try swiglu(enc, gate: BufferSlice(s.gate), up: BufferSlice(s.up), out: BufferSlice(s.act),
                        count: rows * r.count, activation: activation)
         }
         try linear(enc, x: BufferSlice(s.act), weight: w.down.columns(r), out: out, rows: rows)
+        if let o = outputScale { try scale(enc, x: out, by: o, count: rows * w.down.shape[0]) }
     }
 }
 

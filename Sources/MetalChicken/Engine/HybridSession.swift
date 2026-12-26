@@ -8,6 +8,9 @@ import Metal
 /// MTP head's stream buffers.
 final class HybridScratch: @unchecked Sendable {
     let streams, mixed, blockOut: MTLBuffer
+    /// Layers with several or scaled mixers (Falcon-H1): a branch's scaled
+    /// input and its output before the sum; nil when no layer needs them.
+    let branchIn, branchOut: MTLBuffer?
     let hyper: HyperScratch?
     let delta: DeltaNetScratch?
     let mamba: Mamba2Scratch?
@@ -27,9 +30,14 @@ final class HybridScratch: @unchecked Sendable {
             streams = try ctx.floatBuffer(count: 1)
             hyper = nil
         }
+        let branched = a.layers.contains { l in
+            l.mixers.count > 1 || l.mixers.contains { $0.inputScale != nil || $0.outputScale != nil }
+        }
+        branchIn = branched ? try ctx.floatBuffer(count: t * h) : nil
+        branchOut = branched ? try ctx.floatBuffer(count: t * h) : nil
         var deltaSpec: GatedDeltaNetSpec? = nil, attnSpec: AttentionSpec? = nil, mambaSpec: Mamba2Spec? = nil
-        for l in a.layers {
-            switch l.mixer {
+        for l in a.layers { for b in l.mixers {
+            switch b.mixer {
             case .mamba2(let m):
                 guard mambaSpec == nil || mambaSpec == m else { throw ConfigError.unsupported("Mamba2 layers of different shapes") }
                 mambaSpec = m
@@ -46,7 +54,7 @@ final class HybridScratch: @unchecked Sendable {
             case .mla:
                 throw ConfigError.unsupported("MLA layers on the general path")
             }
-        }
+        } }
         delta = try deltaSpec.map { try DeltaNetScratch(context: ctx, spec: $0, maxTokens: t) }
         mamba = try mambaSpec.map { try Mamba2Scratch(context: ctx, spec: $0, maxTokens: t) }
         attn = try attnSpec.map { try AttentionScratch(context: ctx, spec: $0, maxTokens: t, maxPositions: maxContext) }
@@ -100,14 +108,16 @@ final class HybridResources: @unchecked Sendable {
         let copies = slots + midSlots.count
         self.maxContext = maxContext
         var states: [Int: DeltaNetState] = [:], caches: [Int: AttentionCache] = [:]
-        for l in a.layers {
-            switch l.mixer {
+        // Keyed by layer: a layer has at most one recurrent mixer and one
+        // attention mixer (`unsupportedFeatures`).
+        for l in a.layers { for b in l.mixers {
+            switch b.mixer {
             case .gatedDeltaNet(let d): states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: copies)
             case .mamba2(let m): states[l.index] = try DeltaNetState(context: ctx, spec: m, slots: copies)
             case .attention(let s): caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: maxContext)
             case .mla: throw ConfigError.unsupported("MLA layers on the general path")
             }
-        }
+        } }
         deltaStates = states
         attnCaches = caches
         if let g = a.ngram {
@@ -240,70 +250,104 @@ extension Batch {
                 segs.append(cur)
                 cur = Session.Segment(label: "layer \(layer.index)", startsLayer: true)
             }
-            read(layer.hyper?.attn, layer.attnNorm)
-            switch layer.mixer {
-            case .gatedDeltaNet(let w):
-                cur.add("DeltaNet", bytes: w.byteCount * runs.count) { enc in
-                    for run in runs {
-                        let sequences = run.entries.map {
-                            Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
-                                                 state: $0.session.hybrid!.deltaStates[layer.index]!,
-                                                 from: $0.from, to: $0.to, mid: $0.mid)
+            // One mixer, reading `input` and writing `output` (rows of the step).
+            func addMixer(_ mixer: Model.Mixer, input: BufferSlice, output: BufferSlice) {
+                switch mixer {
+                case .gatedDeltaNet(let w):
+                    cur.add("DeltaNet", bytes: w.byteCount * runs.count) { enc in
+                        for run in runs {
+                            let sequences = run.entries.map {
+                                Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
+                                                     state: $0.session.hybrid!.deltaStates[layer.index]!,
+                                                     from: $0.from, to: $0.to, mid: $0.mid)
+                            }
+                            try run.ops.deltaNet(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0), tokens: run.tokens,
+                                                 sequences: sequences, eps: eps, scratch: r.delta!)
                         }
-                        try run.ops.deltaNet(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0), tokens: run.tokens,
-                                             sequences: sequences, eps: eps, scratch: r.delta!)
                     }
-                }
-            case .mamba2(let w):
-                cur.add("Mamba2", bytes: w.byteCount * runs.count) { enc in
-                    for run in runs {
-                        let sequences = run.entries.map {
-                            Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
-                                                 state: $0.session.hybrid!.deltaStates[layer.index]!,
-                                                 from: $0.from, to: $0.to, mid: $0.mid)
+                case .mamba2(let w):
+                    cur.add("Mamba2", bytes: w.byteCount * runs.count) { enc in
+                        for run in runs {
+                            let sequences = run.entries.map {
+                                Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
+                                                     state: $0.session.hybrid!.deltaStates[layer.index]!,
+                                                     from: $0.from, to: $0.to, mid: $0.mid)
+                            }
+                            try run.ops.mamba2(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0), tokens: run.tokens,
+                                               sequences: sequences, scratch: r.mamba!)
                         }
-                        try run.ops.mamba2(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0), tokens: run.tokens,
-                                           sequences: sequences, scratch: r.mamba!)
                     }
-                }
-            case .attention(let w):
-                cur.add("attention", bytes: w.byteCount * runs.count) { enc in
-                    for run in runs {
-                        let sequences = run.entries.map {
-                            Ops.AttentionSequence(row: $0.row, tokens: $0.tokens, start: $0.start,
-                                                  cache: $0.session.hybrid!.attnCaches[layer.index]!)
+                case .attention(let w):
+                    cur.add("attention", bytes: w.byteCount * runs.count) { enc in
+                        for run in runs {
+                            let sequences = run.entries.map {
+                                Ops.AttentionSequence(row: $0.row, tokens: $0.tokens, start: $0.start,
+                                                      cache: $0.session.hybrid!.attnCaches[layer.index]!)
+                            }
+                            let rope = m.rope(layer: layer.index, spec: w.spec)
+                            try run.ops.attention(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0),
+                                                  tokens: run.tokens, sequences: sequences,
+                                                  positions: posIn.advanced(byBytes: run.row0 * 4), invFreq: rope.invFreq,
+                                                  ropeDim: rope.dim, norm: norm, scratch: r.attn!)
                         }
-                        let rope = m.rope(layer: layer.index, spec: w.spec)
-                        try run.ops.attention(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
-                                              tokens: run.tokens, sequences: sequences,
-                                              positions: posIn.advanced(byBytes: run.row0 * 4), invFreq: rope.invFreq,
-                                              ropeDim: rope.dim, norm: norm, scratch: r.attn!)
                     }
-                }
-            case .mla:
-                cur.add("unsupported") { _ in throw ConfigError.unsupported("MLA layer on the general path") }
-            }
-            write(layer.attnOutNorm)
-            read(layer.hyper?.ffn, layer.ffnNorm)
-            switch layer.ffn {
-            case .moe(let w):
-                cur.add("MoE", bytes: runs.reduce(0) { $0 + w.bytesRead(tokens: $1.tokens) }) { enc in
-                    for run in runs {
-                        try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
-                                          tokens: run.tokens, scratch: self.moeScratch!)
-                    }
-                }
-            case .dense(let w):
-                cur.add("MLP", bytes: w.byteCount * runs.count) { enc in
-                    for run in runs {
-                        try run.ops.swiGLUMLP(enc, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
-                                              rows: run.tokens, scratch: self.mlpScratch!,
-                                              intermediate: m.plan.intermediate(w.intermediate),
-                                              activation: a.activation)
-                    }
+                case .mla:
+                    cur.add("unsupported") { _ in throw ConfigError.unsupported("MLA layer on the general path") }
                 }
             }
-            write(layer.ffnOutNorm)
+            if !layer.mixers.isEmpty {
+                read(layer.hyper?.attn, layer.attnNorm)
+                if layer.mixers.count == 1, layer.mixers[0].inputScale == nil, layer.mixers[0].outputScale == nil {
+                    addMixer(layer.mixers[0].mixer, input: mixed, output: y)
+                } else {
+                    // Several or scaled mixers (Falcon-H1): each reads the
+                    // normed input (scaled into branchIn), its output scaled,
+                    // the outputs summed in order into y.
+                    let bIn = BufferSlice(r.branchIn!), bOut = BufferSlice(r.branchOut!)
+                    for (i, b) in layer.mixers.enumerated() {
+                        var input = mixed
+                        if let s = b.inputScale {
+                            cur.add("mixer input scale") { enc in
+                                try ops.copy(enc, mixed, to: bIn, count: n * h)
+                                try ops.scale(enc, x: bIn, by: s, count: n * h)
+                            }
+                            input = bIn
+                        }
+                        let output = i == 0 ? y : bOut
+                        addMixer(b.mixer, input: input, output: output)
+                        if let s = b.outputScale {
+                            cur.add("mixer output scale") { enc in try ops.scale(enc, x: output, by: s, count: n * h) }
+                        }
+                        if i > 0 {
+                            cur.add("mixer sum") { enc in try ops.add(enc, y, bOut, out: y, count: n * h) }
+                        }
+                    }
+                }
+                write(layer.attnOutNorm)
+            }
+            if let ffn = layer.ffn {
+                read(layer.hyper?.ffn, layer.ffnNorm)
+                switch ffn {
+                case .moe(let w):
+                    cur.add("MoE", bytes: runs.reduce(0) { $0 + w.bytesRead(tokens: $1.tokens) }) { enc in
+                        for run in runs {
+                            try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
+                                              tokens: run.tokens, scratch: self.moeScratch!)
+                        }
+                    }
+                case .dense(let w):
+                    cur.add("MLP", bytes: w.byteCount * runs.count) { enc in
+                        for run in runs {
+                            try run.ops.swiGLUMLP(enc, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
+                                                  rows: run.tokens, scratch: self.mlpScratch!,
+                                                  intermediate: m.plan.intermediate(w.intermediate),
+                                                  activation: a.activation, gateScale: a.mlpGateScale,
+                                                  outputScale: a.mlpOutputScale)
+                        }
+                    }
+                }
+                write(layer.ffnOutNorm)
+            }
         }
         let headRows = es.reduce(0) { $0 + $1.headRows }
         if headRows > 0 {

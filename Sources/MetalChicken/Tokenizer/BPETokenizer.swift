@@ -214,11 +214,14 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         self.eosTokenID = eosToken.flatMap { byContent[ExactString($0)]?.id ?? id($0) }
     }
 
-    /// Builds the pre-tokenizer regex for the supported shapes:
-    /// ByteLevel(use_regex: true), or Sequence[Split(Regex, Isolated, or
-    /// Removed inverted: matches only; Granite 4), ByteLevel(use_regex: false)].
-    /// `gaps`: text between matches is kept as pieces.
-    static func preTokenizerRegex(_ any: Any?) throws -> (regex: NSRegularExpression, gaps: Bool) {
+    /// The splitting steps of the supported byte-level shapes:
+    /// ByteLevel(use_regex: true), or a Sequence of Split (Regex, Isolated,
+    /// or Removed inverted: matches only; Granite 4) and Punctuation
+    /// (Isolated or Contiguous; Falcon-H1) steps around one
+    /// ByteLevel(use_regex: false). A Split after the ByteLevel sees mapped
+    /// characters: only ASCII digit patterns are taken there (digits map to
+    /// themselves).
+    static func preTokenizerSteps(_ any: Any?) throws -> [TokenizerPipeline.SplitStep] {
         guard let pt = any as? [String: Any], let type = pt["type"] as? String else {
             throw TokenizerError.unsupported("missing pre_tokenizer")
         }
@@ -233,30 +236,41 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
             guard (pt["use_regex"] as? Bool) ?? true else {
                 throw TokenizerError.unsupported("ByteLevel without regex and without Split")
             }
-            return (try NSRegularExpression(pattern: gpt2Pattern), true)
+            return [.regex(try NSRegularExpression(pattern: gpt2Pattern), gaps: true)]
         case "Sequence":
             let steps = (pt["pretokenizers"] as? [[String: Any]]) ?? []
-            var pattern: String? = nil, gaps = true
+            var out: [TokenizerPipeline.SplitStep] = [], sawByteLevel = false, sawSplit = false
             for step in steps {
                 switch step["type"] as? String {
                 case "Split":
                     let behavior = step["behavior"] as? String, invert = (step["invert"] as? Bool) == true
-                    guard pattern == nil, let p = (step["pattern"] as? [String: Any])?["Regex"] as? String,
+                    guard let p = (step["pattern"] as? [String: Any])?["Regex"] as? String,
                           (behavior == "Isolated" && !invert) || (behavior == "Removed" && invert)
                     else { throw TokenizerError.unsupported("Split pre-tokenizer variant") }
-                    pattern = p
-                    gaps = !invert
+                    if sawByteLevel && p != "[0-9]" {
+                        throw TokenizerError.unsupported("Split '\(p)' after ByteLevel")
+                    }
+                    out.append(.regex(try NSRegularExpression(pattern: p), gaps: !invert))
+                    sawSplit = true
+                case "Punctuation":
+                    let behavior = (step["behavior"] as? String) ?? "Isolated"
+                    guard behavior == "Isolated" || behavior == "Contiguous", !sawByteLevel else {
+                        throw TokenizerError.unsupported("Punctuation pre-tokenizer \(behavior)")
+                    }
+                    out.append(.punctuation(contiguous: behavior == "Contiguous"))
                 case "ByteLevel":
                     try checkByteLevel(step)
                     if (step["use_regex"] as? Bool) == true {
                         throw TokenizerError.unsupported("Split followed by regex ByteLevel")
                     }
+                    guard !sawByteLevel else { throw TokenizerError.unsupported("two ByteLevel steps") }
+                    sawByteLevel = true
                 default:
                     throw TokenizerError.unsupported("pre-tokenizer step \(step["type"] ?? "nil")")
                 }
             }
-            guard let pattern else { throw TokenizerError.unsupported("Sequence without Split") }
-            return (try NSRegularExpression(pattern: pattern), gaps)
+            guard sawSplit, sawByteLevel else { throw TokenizerError.unsupported("Sequence without Split and ByteLevel") }
+            return out
         default:
             throw TokenizerError.unsupported("pre_tokenizer \(type)")
         }

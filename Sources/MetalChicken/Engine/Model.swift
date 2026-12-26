@@ -23,10 +23,19 @@ public final class Model: @unchecked Sendable {
         public let ffn: HyperWeights
     }
     public struct Layer: Sendable {
+        /// One mixer of the layer's mixer block (`MixerBranch`).
+        public struct Branch: Sendable {
+            public let mixer: Mixer
+            public let inputScale: Float?
+            public let outputScale: Float?
+        }
         public let index: Int
-        public let mixer: Mixer
-        public let ffn: FFN
-        /// Single-stream models: the norms before the two blocks.
+        /// The mixer block: none (an FFN-only layer), one, or several summed.
+        public let mixers: [Branch]
+        /// The FFN block, if the layer has one.
+        public let ffn: FFN?
+        /// Single-stream models: the norms before the two blocks (each nil
+        /// without its block).
         public let attnNorm: GPUTensor!
         public let ffnNorm: GPUTensor!
         /// Sandwich placement (Gemma): the norms of the two blocks' outputs.
@@ -35,7 +44,22 @@ public final class Model: @unchecked Sendable {
         /// Hyper-connection models.
         public let hyper: HyperPair?
         /// MLA layers: the attention weights (as `mixer`).
-        public var attention: MLAWeights! { if case .mla(let w) = mixer { w } else { nil } }
+        public var attention: MLAWeights! { if case .mla(let w) = mixers.first?.mixer { w } else { nil } }
+        /// The mixer of a layer with exactly one (every layer outside the
+        /// general single-stream path).
+        public var mixer: Mixer {
+            precondition(mixers.count == 1, "layer \(index) has \(mixers.count) mixers")
+            return mixers[0].mixer
+        }
+
+        init(index: Int, mixers: [Branch], ffn: FFN?, attnNorm: GPUTensor?, ffnNorm: GPUTensor?, hyper: HyperPair?) {
+            self.index = index; self.mixers = mixers; self.ffn = ffn
+            self.attnNorm = attnNorm; self.ffnNorm = ffnNorm; self.hyper = hyper
+        }
+        init(index: Int, mixer: Mixer, ffn: FFN, attnNorm: GPUTensor?, ffnNorm: GPUTensor?, hyper: HyperPair?) {
+            self.init(index: index, mixers: [Branch(mixer: mixer, inputScale: nil, outputScale: nil)], ffn: ffn,
+                      attnNorm: attnNorm, ffnNorm: ffnNorm, hyper: hyper)
+        }
     }
     /// The n-gram embedding of models that have one.
     public struct NGram: Sendable {
@@ -110,20 +134,23 @@ public final class Model: @unchecked Sendable {
             embedding = try w.tensor("\(root)\(names.embed).weight", shape: [arch.vocabSize, h])
             layers = try arch.layers.map { l in
                 let p = names.layer(root, l.index)
-                let mixer: Mixer
-                switch l.mixer {
-                case .mla: throw ConfigError.unsupported("MLA layers on the general path")
-                case .attention(let a):
-                    mixer = .attention(try AttentionWeights(weights: w, prefix: "\(p).\(names.attention)", spec: a, hidden: h,
-                                                            quantization: arch.quantization))
-                case .gatedDeltaNet(let d):
-                    mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).\(names.linearAttention)", spec: d,
-                                                               hidden: h))
-                case .mamba2(let m):
-                    mixer = .mamba2(try Mamba2Weights(weights: w, prefix: "\(p).\(names.mamba)", spec: m, hidden: h,
-                                                      quantization: arch.quantization))
+                let mixers: [Layer.Branch] = try l.mixers.map { b in
+                    let mixer: Mixer
+                    switch b.mixer {
+                    case .mla: throw ConfigError.unsupported("MLA layers on the general path")
+                    case .attention(let a):
+                        mixer = .attention(try AttentionWeights(weights: w, prefix: "\(p).\(names.attention)", spec: a,
+                                                                hidden: h, quantization: arch.quantization))
+                    case .gatedDeltaNet(let d):
+                        mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).\(names.linearAttention)",
+                                                                   spec: d, hidden: h))
+                    case .mamba2(let m):
+                        mixer = .mamba2(try Mamba2Weights(weights: w, prefix: "\(p).\(names.mamba)", spec: m, hidden: h,
+                                                          quantization: arch.quantization))
+                    }
+                    return Layer.Branch(mixer: mixer, inputScale: b.inputScale, outputScale: b.outputScale)
                 }
-                let ffn: FFN
+                var ffn: FFN? = nil
                 switch l.ffn {
                 case .dense(let inter):
                     ffn = .dense(try SwiGLUWeights(weights: w, prefix: "\(p).\(names.mlp)", hidden: h, intermediate: inter,
@@ -131,11 +158,15 @@ public final class Model: @unchecked Sendable {
                 case .moe(let spec):
                     ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
                                               quantization: arch.quantization, prefix: "\(p).\(names.moeBlock)", names: names))
+                case nil:
+                    break
                 }
                 guard let (streams, rank) = hyperShape else {
-                    var layer = Layer(index: l.index, mixer: mixer, ffn: ffn,
-                                      attnNorm: try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
-                                      ffnNorm: try w.tensor("\(p).\(names.ffnNorm).weight", shape: [h]),
+                    // A layer's first block reads `inputNorm` (an FFN-only layer's FFN too).
+                    let ffnNormName = mixers.isEmpty ? names.inputNorm : names.ffnNorm
+                    var layer = Layer(index: l.index, mixers: mixers, ffn: ffn,
+                                      attnNorm: mixers.isEmpty ? nil : try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
+                                      ffnNorm: ffn == nil ? nil : try w.tensor("\(p).\(ffnNormName).weight", shape: [h]),
                                       hyper: nil)
                     if arch.norm.placement == .sandwich, let a = names.attnOutNorm, let f = names.ffnOutNorm {
                         layer.attnOutNorm = try w.tensor("\(p).\(a).weight", shape: [h])
@@ -148,7 +179,7 @@ public final class Model: @unchecked Sendable {
                                            rank: rank, inject: true),
                     ffn: try HyperWeights(weights: w, prefix: "\(p).mlp_hyper_connection", hidden: h, streams: streams,
                                           rank: rank, inject: true))
-                return Layer(index: l.index, mixer: mixer, ffn: ffn, attnNorm: nil, ffnNorm: nil, hyper: pair)
+                return Layer(index: l.index, mixers: mixers, ffn: ffn, attnNorm: nil, ffnNorm: nil, hyper: pair)
             }
             if let (streams, rank) = hyperShape {
                 finalMixer = try HyperWeights(weights: w, prefix: "\(root)hyper_connection_mixer", hidden: h,
@@ -177,7 +208,9 @@ public final class Model: @unchecked Sendable {
             invFreq = try context.floatBuffer(arch.rope.inverseFrequencies().map(Float.init))
             var tables: [Int: MTLBuffer] = [:], made: [(RopeSpec, MTLBuffer)] = []
             for l in arch.layers {
-                guard case .attention(let a) = l.mixer, let r = a.rope, r != arch.rope else { continue }
+                guard let a = l.mixers.lazy.compactMap({ b -> AttentionSpec? in
+                    if case .attention(let a) = b.mixer { a } else { nil }
+                }).first, let r = a.rope, r != arch.rope else { continue }
                 if let b = made.first(where: { $0.0 == r })?.1 {
                     tables[l.index] = b
                 } else {
@@ -206,6 +239,8 @@ public final class Model: @unchecked Sendable {
             case .moe(let spec):
                 ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
                                           quantization: arch.quantization, prefix: "\(p).\(names.moeBlock)", names: names))
+            case nil:
+                throw ConfigError.unsupported("MLA layers without an FFN")
             }
             return Layer(index: l.index,
                          mixer: .mla(try MLAWeights(weights: w, prefix: "\(p).\(names.attention)", spec: mla, hidden: h)),

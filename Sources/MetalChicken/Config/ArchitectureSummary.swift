@@ -8,11 +8,12 @@ extension ModelArchitecture {
         lines.append("family         \(family) (model type \(type))")
         lines.append("hidden         \(hiddenSize), vocab \(vocabSize), layers \(numLayers), max pos \(maxPositionEmbeddings)")
         var seen: [MixerSpec] = []
-        for l in layers where !seen.contains(l.mixer) {
-            seen.append(l.mixer)
-            let at = layers.filter { $0.mixer == l.mixer }.map(\.index)
+        let allMixers = layers.flatMap { l in l.mixers.map { (l.index, $0.mixer) } }
+        for (_, mixer) in allMixers where !seen.contains(mixer) {
+            seen.append(mixer)
+            let at = allMixers.filter { $0.1 == mixer }.map(\.0)
             let which = at.count == layers.count ? "all layers" : "\(at.count) layers"
-            switch l.mixer {
+            switch mixer {
             case .mla(let m):
                 let q = m.qLoraRank.map { "q_lora \($0)" } ?? "no q compression"
                 lines.append("attention      MLA, \(m.numHeads) heads, \(q), kv_lora \(m.kvLoraRank), "
@@ -40,6 +41,12 @@ extension ModelArchitecture {
                     + "\(m.groups) group(s), conv \(m.convKernel)\(m.convBias ? " + bias" : "") (\(which))")
             }
         }
+        let parallel = layers.filter { $0.mixers.count > 1 }.count
+        if parallel > 0 { lines.append("layers         \(parallel) with parallel mixers (outputs summed)") }
+        let mixerOnly = layers.filter { $0.ffn == nil }.map(\.index)
+        let ffnOnly = layers.filter { $0.mixers.isEmpty }.map(\.index)
+        if !mixerOnly.isEmpty { lines.append("mixer only     \(mixerOnly.count) layers (no FFN)") }
+        if !ffnOnly.isEmpty { lines.append("FFN only       layers \(ffnOnly.map(String.init).joined(separator: ","))") }
         if case .hyper(let n, let r) = residual { lines.append("residual       \(n) hyper-connection streams, rank \(r)") }
         if let g = ngram {
             lines.append("n-gram embed   before layer \(g.layer): \(g.ngramSize)-grams, \(g.heads) heads x \(g.headDim), "
@@ -51,9 +58,10 @@ extension ModelArchitecture {
             rope += ", YaRN factor \(y.factor) orig \(y.originalMaxPositionEmbeddings) attn factor \(y.attentionFactor)"
         }
         lines.append("rope           \(rope)")
-        let dense = layers.filter { !$0.ffn.isMoE }.map(\.index)
+        let dense: [Int] = layers.filter { l in l.ffn.map { !$0.isMoE } ?? false }.map(\.index)
         lines.append("dense layers   \(dense.isEmpty ? "none" : dense.map(String.init).joined(separator: ","))")
-        if case .moe(let e) = layers.first(where: { $0.ffn.isMoE })?.ffn {
+        let firstMoE: FFNSpec? = layers.lazy.compactMap(\.ffn).first(where: \.isMoE)
+        if case .moe(let e) = firstMoE {
             let r = e.router
             lines.append("MoE            \(e.numRoutedExperts) routed top-\(e.topK) + \(e.numSharedExperts) shared"
                 + "\(e.sharedExpertGate ? " (gated, inter \(e.sharedIntermediateSize))" : ""), "

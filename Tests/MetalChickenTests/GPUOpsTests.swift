@@ -163,6 +163,8 @@ import Testing
             case .moe:
                 expectClose(try s.mlp("model.\(p).mlp.shared_experts", x: x), try s.expected("\(p).shared_out"),
                             atol: 2e-5, rtol: 1e-4, "\(p) shared experts")
+            case nil:
+                break
             }
         }
     }

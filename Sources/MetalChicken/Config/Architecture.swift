@@ -39,6 +39,11 @@ public struct ModelArchitecture: Sendable, Equatable {
     /// Each block's output is multiplied by this before it joins the
     /// residual stream (Granite: residual_multiplier).
     public var residualScale: Float? = nil
+    /// Dense MLPs (Falcon-H1's mlp_multipliers): the gate projection times
+    /// `mlpGateScale` before the activation, the MLP output times
+    /// `mlpOutputScale`; nil: none.
+    public var mlpGateScale: Float? = nil
+    public var mlpOutputScale: Float? = nil
     /// Final logits are multiplied by this (Granite: 1 / logits_scaling).
     public var logitScale: Float? = nil
 
@@ -68,12 +73,14 @@ public struct ModelArchitecture: Sendable, Equatable {
 
     /// The MLA spec shared by this model's MLA layers, if it has any.
     public var mla: MLASpec? {
-        for l in layers { if case .mla(let m) = l.mixer { return m } }
+        for l in layers { for b in l.mixers { if case .mla(let m) = b.mixer { return m } } }
         return nil
     }
     /// Whether every layer is DeepSeek-shaped (MLA, single residual stream).
     public var isDeepseekShaped: Bool {
-        residual == .single && layers.allSatisfy { if case .mla = $0.mixer { true } else { false } }
+        residual == .single && layers.allSatisfy { l in
+            l.isClassic && { if case .mla = l.mixers[0].mixer { true } else { false } }()
+        }
     }
 }
 
@@ -347,6 +354,19 @@ public struct Mamba2Spec: Sendable, Equatable {
     public var timeStepMax: Float = .infinity
     /// Eps of the gated output norm.
     public var normEps: Float
+    /// The output gate and norm (`mamba2_gated_norm`'s normMode).
+    public enum OutputNorm: UInt32, Sendable, Equatable {
+        /// y silu(z), then RMS norm per group (Granite, Bamba).
+        case gateThenNorm = 0
+        /// RMS norm per group, then silu(z) (Falcon-H1's norm_before_gate).
+        case normThenGate = 1
+        /// y silu(z) alone (Falcon-H1 without mamba_rms_norm; no norm weight).
+        case gateOnly = 2
+    }
+    public var outputNorm: OutputNorm = .gateThenNorm
+    /// in_proj outputs times these, by section: z, x, B, C, dt (Falcon-H1's
+    /// ssm_multipliers, its "muP vector"); nil: none.
+    public var projScales: [Float]? = nil
 
     public init(numHeads: Int, headDim: Int, stateSize: Int, groups: Int, convKernel: Int, convBias: Bool,
                 projBias: Bool, timeStepMin: Float = 0, timeStepMax: Float = .infinity, normEps: Float) {
@@ -514,10 +534,50 @@ public struct YarnSpec: Sendable, Equatable {
     }
 }
 
+/// One mixer of a layer. A layer's mixers each read the layer's normed
+/// input and their outputs are summed into one block output (Falcon-H1:
+/// attention + Mamba2, the input and each output scaled by its multiplier).
+public struct MixerBranch: Sendable, Equatable {
+    public var mixer: MixerSpec
+    /// The normed input times this before the mixer (nil: 1).
+    public var inputScale: Float?
+    /// The mixer's output times this before the sum (nil: 1).
+    public var outputScale: Float?
+    public init(_ mixer: MixerSpec, inputScale: Float? = nil, outputScale: Float? = nil) {
+        self.mixer = mixer; self.inputScale = inputScale; self.outputScale = outputScale
+    }
+}
+
+/// A layer: its mixer block (zero or more mixers, summed) then its FFN
+/// block (or none), each with a norm before it and a residual add after.
+/// Most layers are one mixer then an FFN ("classic"); Nemotron-H layers
+/// are a mixer alone or an FFN alone, Falcon-H1's two mixers and an FFN.
 public struct LayerSpec: Sendable, Equatable {
     public var index: Int
-    public var mixer: MixerSpec
-    public var ffn: FFNSpec
+    public var mixers: [MixerBranch]
+    public var ffn: FFNSpec?
+
+    public init(index: Int, mixer: MixerSpec, ffn: FFNSpec) {
+        self.init(index: index, mixers: [MixerBranch(mixer)], ffn: ffn)
+    }
+    public init(index: Int, mixers: [MixerBranch], ffn: FFNSpec?) {
+        self.index = index; self.mixers = mixers; self.ffn = ffn
+    }
+
+    /// One unscaled mixer and an FFN: the only shape outside the general
+    /// single-stream path (MLA, hyper-connections, MTP; `unsupportedFeatures`).
+    public var isClassic: Bool {
+        mixers.count == 1 && mixers[0].inputScale == nil && mixers[0].outputScale == nil && ffn != nil
+    }
+
+    /// The mixer of a layer with exactly one (every layer of a classic model).
+    public var mixer: MixerSpec {
+        get {
+            precondition(mixers.count == 1, "layer \(index) has \(mixers.count) mixers")
+            return mixers[0].mixer
+        }
+        set { mixers = [MixerBranch(newValue)] }
+    }
 }
 
 public enum FFNSpec: Sendable, Equatable {

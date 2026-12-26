@@ -58,6 +58,17 @@ kernel void swiglu(device const float *gate [[buffer(0)]],
     out[i] = glu_act(gate[i], act) * up[i];
 }
 
+// x[r, c] *= v[c] over rows of `cols` (Falcon-H1's Mamba2 in_proj scales).
+kernel void scale_columns(device float *x        [[buffer(0)]],
+                          device const float *v  [[buffer(1)]],
+                          constant uint &cols    [[buffer(2)]],
+                          constant uint &count   [[buffer(3)]],
+                          uint i [[thread_position_in_grid]])
+{
+    if (i >= count) return;
+    x[i] *= v[i % cols];
+}
+
 // x[i] *= s (Gemma's embedding scale).
 kernel void scale_floats(device float *x       [[buffer(0)]],
                          constant float &s     [[buffer(1)]],

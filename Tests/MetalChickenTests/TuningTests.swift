@@ -147,7 +147,7 @@ import Testing
     func expertTileShapesAreBitIdentical(_ model: ReferenceHarnessTests.Model) throws {
         try #require(model.available, "model weights not downloaded")
         let arch = try ModelArchitecture.load(contentsOf: model.weights.appendingPathComponent("config.json"))
-        guard let layer = arch.layers.first(where: \.ffn.isMoE), case .moe(let spec) = layer.ffn else { return }
+        guard let layer = arch.layers.first(where: { $0.ffn?.isMoE == true }), case .moe(let spec) = layer.ffn else { return }
         let x = BatchedExpertTests.input(70, arch.hiddenSize, seed: 5)
         var results: [String: [UInt32]] = [:]
         for rows in [16, 32, 64] {
@@ -233,7 +233,7 @@ import Testing
     @Test func checkStartsInBackground() throws {
         let dir = TestPaths.fixtures.appendingPathComponent("models/synthetic-int4")
         let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
-        guard let layer = arch.layers.first(where: \.ffn.isMoE), case .moe(let spec) = layer.ffn else {
+        guard let layer = arch.layers.first(where: { $0.ffn?.isMoE == true }), case .moe(let spec) = layer.ffn else {
             Issue.record("no MoE layer"); return
         }
         let ctx = try MetalContext()

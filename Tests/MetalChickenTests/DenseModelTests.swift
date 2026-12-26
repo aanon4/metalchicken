@@ -191,6 +191,38 @@ import Testing
         #expect(argmax(logits) == argmax(expected))
     }
 
+    /// tiiuae/Falcon-H1-0.5B-Instruct (revision 8f2587ca, Falcon LLM license;
+    /// hub cache, BF16 1.04 GB, model.safetensors SHA-256 checked; reference
+    /// `dense_reference.py MODEL_DIR Models/falcon-h1-0.5b/reference --long`):
+    /// 36 layers of Mamba2 + attention side by side, every multiplier, gate
+    /// without the Mamba norm, Punctuation + digit pre-tokenizer steps.
+    static let falconH1ID = "tiiuae/Falcon-H1-0.5B-Instruct@8f2587ca06bff78d8fa1adfccbe8c24d5f86b368"
+    static var falconH1Directory: URL? {
+        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(falconH1ID)?.directory
+    }
+    static var falconH1ReferenceURL: URL { TestPaths.models.appendingPathComponent("falcon-h1-0.5b/reference/reference.json") }
+    static var falconH1Enabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" && falconH1Directory != nil
+            && FileManager.default.fileExists(atPath: falconH1ReferenceURL.path)
+    }
+
+    @Test(.enabled(if: falconH1Enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Falcon-H1-0.5B-Instruct in the hub cache + dense_reference.py"))
+    func falconH1MatchesReference() throws {
+        let dir = try #require(Self.falconH1Directory)
+        try Self.check(directory: dir, reference: Self.falconH1ReferenceURL, atol: 5e-4, name: "Falcon-H1-0.5B")
+        let ref = try Self.reference(Self.falconH1ReferenceURL)
+        let tok = try loadTokenizer(directory: dir)
+        for c in ref.tokenizer_cases {
+            #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
+        }
+        let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let logits = try model.makeSession(maxContext: 1024).forward(ids)
+        let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        #expect(c.passed, "Falcon-H1-0.5B long-prompt logits: \(c)")
+        #expect(argmax(logits) == argmax(expected))
+    }
+
     /// ibm-granite/granite-4.0-h-tiny (revision 791e0d3d, Apache-2.0; hub
     /// cache, BF16 13.9 GB, the 3 shards SHA-256 checked): 64 experts top-6
     /// stored fused (read as per-expert views) beside a shared MLP. References

@@ -61,9 +61,9 @@ enum TokenizerPipeline {
     enum PreTokenizer {
         /// The whole (normalized) text between added tokens is one word.
         case none
-        /// Regex pieces (with the text between matches unless `gaps` is
-        /// false), then byte-level symbols.
-        case byteLevel(NSRegularExpression, gaps: Bool)
+        /// Splitting steps applied in order (each to every piece of the
+        /// one before), then byte-level symbols.
+        case byteLevel([SplitStep])
         /// Spaces become `replacement`; it is prepended to text that does
         /// not start with it (`first`: only text at the input's start, not
         /// text after an added token); `split` cuts before each replacement.
@@ -77,8 +77,13 @@ enum TokenizerPipeline {
                 throw TokenizerError.unsupported("pre_tokenizer")
             }
             if type == "Metaspace" { return try metaspace(pt) }
-            let (regex, gaps) = try BPETokenizer.preTokenizerRegex(pt)
-            return .byteLevel(regex, gaps: gaps)
+            return .byteLevel(try BPETokenizer.preTokenizerSteps(pt))
+        }
+
+        static func split(_ text: String, _ steps: ArraySlice<SplitStep>, _ body: (String) throws -> Void) rethrows {
+            guard let step = steps.first else { return try body(text) }
+            let rest = steps.dropFirst()
+            try step.pieces(text) { try split($0, rest, body) }
         }
 
         static func metaspace(_ d: [String: Any]) throws -> PreTokenizer {
@@ -98,8 +103,8 @@ enum TokenizerPipeline {
             switch self {
             case .none:
                 if !text.isEmpty { try body(text) }
-            case .byteLevel(let regex, let gaps):
-                try regexPieces(regex, text, gaps: gaps, body)
+            case .byteLevel(let steps):
+                try Self.split(text, steps[...], body)
             case .metaspace(let r, let prepend, let split):
                 var t = text.replacingOccurrences(of: " ", with: r)
                 if !t.isEmpty, !t.hasPrefix(r), prepend == .always || (prepend == .first && atStart) {
@@ -114,6 +119,47 @@ enum TokenizerPipeline {
                     word.append(s)
                 }
                 if !word.isEmpty { try body(String(word)) }
+            }
+        }
+    }
+
+    /// One splitting pre-tokenizer step (tokenizers' Split / Punctuation).
+    enum SplitStep {
+        /// Regex pieces, with the text between matches unless `gaps` is false.
+        case regex(NSRegularExpression, gaps: Bool)
+        /// Punctuation characters apart from the rest; `contiguous`: a run
+        /// of them is one piece (behavior Contiguous), else one each (Isolated).
+        case punctuation(contiguous: Bool)
+
+        func pieces(_ text: String, _ body: (String) throws -> Void) rethrows {
+            switch self {
+            case .regex(let r, let gaps):
+                try regexPieces(r, text, gaps: gaps, body)
+            case .punctuation(let contiguous):
+                var piece = String.UnicodeScalarView(), inPunct = false
+                for s in text.unicodeScalars {
+                    let p = Self.isPunctuation(s)
+                    if !piece.isEmpty && (p != inPunct || (p && !contiguous)) {
+                        try body(String(piece)); piece = .init()
+                    }
+                    piece.append(s)
+                    inPunct = p
+                }
+                if !piece.isEmpty { try body(String(piece)) }
+            }
+        }
+
+        /// tokenizers' is_punc: ASCII punctuation (symbols such as $ + < = > ^ ` | ~
+        /// included) or a Unicode punctuation category (Pc Pd Ps Pe Pi Pf Po).
+        static func isPunctuation(_ s: Unicode.Scalar) -> Bool {
+            if s.isASCII {
+                let v = s.value
+                return (33...47).contains(v) || (58...64).contains(v) || (91...96).contains(v) || (123...126).contains(v)
+            }
+            switch s.properties.generalCategory {
+            case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+                 .initialPunctuation, .finalPunctuation, .otherPunctuation: return true
+            default: return false
             }
         }
     }

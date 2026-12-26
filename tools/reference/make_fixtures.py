@@ -1006,6 +1006,42 @@ def bamba_fixture(name="synthetic-bamba", seed=4300, attn=(2,), rope=None):
     write_greedy(name, model, ids[0, :6].tolist(), 32)
 
 
+def falcon_h1_fixture(name="synthetic-falcon-h1", seed=4403, rms_norm=True):
+    """A random Falcon-H1 (transformers' FalconH1ForCausalLM): every layer
+    Mamba2 and attention side by side, every multiplier away from 1 (the
+    muP vector's five sections differ), head_dim != hidden / heads,
+    mamba_d_ssm != expand * hidden, 2 Mamba groups, chunk 8. `rms_norm`:
+    the gated output norm (norm before the gate, the class default), else
+    the gate alone (Falcon-H1-0.5B's setting)."""
+    from transformers import FalconH1Config, FalconH1ForCausalLM
+    cfg = FalconH1Config(
+        vocab_size=256, hidden_size=64, intermediate_size=96, num_hidden_layers=3,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=24,
+        mamba_d_ssm=96, mamba_n_heads=6, mamba_d_head=16, mamba_d_state=16, mamba_n_groups=2, mamba_d_conv=4,
+        mamba_expand=2, mamba_chunk_size=8, mamba_conv_bias=True, mamba_proj_bias=False,
+        mamba_rms_norm=rms_norm, mamba_norm_before_gate=True,
+        embedding_multiplier=2.5, lm_head_multiplier=0.5, mlp_multipliers=[0.75, 0.6], key_multiplier=0.4,
+        attention_in_multiplier=1.3, attention_out_multiplier=0.8, ssm_in_multiplier=1.25,
+        ssm_out_multiplier=0.7, ssm_multipliers=[0.35, 0.25, 0.6, 0.5, 0.9],
+        max_position_embeddings=256, rms_norm_eps=1e-5, bos_token_id=0, eos_token_id=1, pad_token_id=0,
+        rope_parameters={"rope_type": "default", "rope_theta": 500.0},
+        tie_word_embeddings=False)
+    torch.manual_seed(seed)
+    model = FalconH1ForCausalLM(cfg).to(torch.float32)
+    init_mamba_model(model)
+    model.eval()
+    dst = FIXTURES / "models" / name
+    if dst.exists():
+        shutil.rmtree(dst)
+    model.to(torch.bfloat16).save_pretrained(dst, safe_serialization=True)
+    model = AutoModelForCausalLM.from_pretrained(dst, dtype=torch.float32)   # as saved (see bamba_fixture)
+    model.eval()
+    g = torch.Generator().manual_seed(77)
+    ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
+    write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False, "weights": "bf16 -> float32"})
+    write_greedy(name, model, ids[0, :6].tolist(), 32)
+
+
 def granite_hybrid_fixture(name="synthetic-granite", experts=0, seed=4244):
     """A random Granite 4.0-H (transformers' GraniteMoeHybridForCausalLM):
     Mamba2 layers around one NoPE attention layer, 2 Mamba groups (so heads
@@ -1302,7 +1338,8 @@ if __name__ == "__main__":
                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
                  "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
                              "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-granite", "synthetic-granite-moe",
-                             "synthetic-granite-moe-int4", "synthetic-bamba", "tokenizers"]
+                             "synthetic-granite-moe-int4", "synthetic-bamba", "synthetic-falcon-h1",
+                             "synthetic-falcon-h1-gate", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -1322,6 +1359,10 @@ if __name__ == "__main__":
         granite_hybrid_fixture()
     if "synthetic-granite-moe" in parts:
         granite_hybrid_fixture("synthetic-granite-moe", experts=8, seed=4253)
+    if "synthetic-falcon-h1" in parts:
+        falcon_h1_fixture()
+    if "synthetic-falcon-h1-gate" in parts:
+        falcon_h1_fixture("synthetic-falcon-h1-gate", seed=4416, rms_norm=False)
     if "synthetic-bamba" in parts:
         bamba_fixture()
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe"]:

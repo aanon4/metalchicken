@@ -29,7 +29,28 @@ extension ModelArchitecture {
             add("router logit bias with sigmoid scoring")
         }
 
-        let mixers = layers.map(\.mixer) + (mtp?.mixers ?? [])
+        if mlpGateScale != nil || mlpOutputScale != nil {
+            if hasMoE || mtp != nil { add("MLP multipliers with experts") }
+            if residual != .single || isDeepseekShaped { add("MLP multipliers with MLA or hyper-connections") }
+        }
+        let mixers = layers.flatMap { $0.mixers.map(\.mixer) } + (mtp?.mixers ?? [])
+        // Layer shapes: the general single-stream path runs mixer-only,
+        // FFN-only and parallel-mixer layers; a layer holds at most one
+        // recurrent mixer and one attention mixer (state and cache are kept
+        // per layer).
+        for l in layers where !l.isClassic {
+            if residual != .single || mtp != nil { add("layers other than one mixer + FFN with hyper-connections") }
+            if l.mixers.contains(where: { if case .mla = $0.mixer { true } else { false } }) {
+                add("MLA layers other than one mixer + FFN")
+            }
+            let recurrent = l.mixers.filter {
+                switch $0.mixer { case .gatedDeltaNet, .mamba2: true; default: false }
+            }.count
+            let attention = l.mixers.filter { if case .attention = $0.mixer { true } else { false } }.count
+            if recurrent > 1 || attention > 1 { add("layers with two mixers of one kind") }
+            if l.mixers.isEmpty && l.ffn == nil { add("empty layers") }
+            if l.mixers.count > 1 && norm.placement == .sandwich { add("parallel mixers with sandwich norms") }
+        }
         let hasMLA = mixers.contains { if case .mla = $0 { true } else { false } }
         if hasMLA {
             if !isDeepseekShaped { add("MLA layers alongside other mixers or with hyper-connections") }

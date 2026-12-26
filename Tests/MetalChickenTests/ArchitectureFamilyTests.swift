@@ -15,7 +15,8 @@ import Testing
         for (name, family) in [("synthetic-mla", "DeepSeek-V3"), ("synthetic-int4", "DeepSeek-V3"),
                                ("synthetic-qwen4", "Qwen4"), ("synthetic-qwen4-int4", "Qwen4"),
                                ("synthetic-llama", "Llama"), ("synthetic-qwen2", "Llama"), ("synthetic-qwen3", "Llama"),
-                               ("synthetic-granite", "Granite hybrid"), ("synthetic-bamba", "Bamba")] {
+                               ("synthetic-granite", "Granite hybrid"), ("synthetic-bamba", "Bamba"),
+                               ("synthetic-falcon-h1", "Falcon-H1")] {
             let a = try ModelArchitecture.load(directory: Self.fixture(name))
             #expect(a.family == family && a.unsupportedFeatures.isEmpty, "\(name): \(a.unsupportedFeatures)")
             #expect(a.summary.contains("engine         supported"))
@@ -115,7 +116,8 @@ import Testing
         for (arch, reason) in cases {
             #expect(arch.unsupportedFeatures.joined(separator: "; ") == reason, "\(reason): \(arch.unsupportedFeatures)")
             let dir = Self.fixture(["Qwen4": "synthetic-qwen4", "Llama": "synthetic-llama",
-                                    "Granite hybrid": "synthetic-granite", "Bamba": "synthetic-bamba"][arch.family] ?? "synthetic-mla")
+                                    "Granite hybrid": "synthetic-granite", "Bamba": "synthetic-bamba",
+                                    "Falcon-H1": "synthetic-falcon-h1"][arch.family] ?? "synthetic-mla")
             #expect {
                 _ = try MetalChicken.Model(arch: arch, store: WeightStore(directory: dir), context: ctx)
             } throws: { e in
@@ -141,7 +143,7 @@ import Testing
         let llama = try parse("llama", ["attention_bias": true, "mlp_bias": true])
         #expect(attn(llama).qkvBias && attn(llama).outputBias && llama.mlpBias && !attn(llama).qkNorm)
         #expect(attn(llama).headDim == 16 && attn(llama).numKVHeads == 2 && llama.residual == .single)
-        #expect(!llama.layers.contains { $0.ffn.isMoE } && llama.family == "Llama")
+        #expect(!llama.layers.contains { ($0.ffn?.isMoE ?? false) } && llama.family == "Llama")
         let qwen2 = try parse("qwen2", ["attention_bias": false])
         #expect(attn(qwen2).qkvBias && !attn(qwen2).outputBias && qwen2.unsupportedFeatures.isEmpty)
         let qwen3 = try parse("qwen3", ["head_dim": 32])

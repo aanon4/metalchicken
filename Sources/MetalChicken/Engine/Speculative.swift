@@ -191,10 +191,12 @@ extension Session {
             (mp + (rows - 1) * row).copyMemory(from: tp + (rows - 2) * row, byteCount: row)
         }
         for (index, s) in r.deltaStates {
-            switch model.layers.first(where: { $0.index == index })?.mixer {
-            case .gatedDeltaNet(let w): shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
-            case .mamba2(let w): shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
-            default: continue
+            for b in model.layers.first(where: { $0.index == index })?.mixers ?? [] {
+                switch b.mixer {
+                case .gatedDeltaNet(let w): shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
+                case .mamba2(let w): shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
+                default: continue
+                }
             }
         }
         if let g = model.ngram, !r.ngramConv.isEmpty {

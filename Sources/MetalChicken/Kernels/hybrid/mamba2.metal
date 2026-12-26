@@ -85,15 +85,24 @@ kernel void mamba2_gated_norm(device const float *y            [[buffer(0)]],
     threadgroup float partial[kRowThreads / 32];
     uint g = tg.x, t = tg.y;
     uint gs = p.innerDim / p.groups, base = t * p.innerDim + g * gs;
+    if (p.normMode == 2) {   // no norm (Falcon-H1 without mamba_rms_norm); w unread
+        for (uint i = tid; i < gs; i += kRowThreads) out[base + i] = y[base + i] * silu_f(z[base + i]);
+        return;
+    }
+    bool gateFirst = p.normMode == 0;
     float ss = 0.0f;
     for (uint i = tid; i < gs; i += kRowThreads) {
-        float v = y[base + i] * silu_f(z[base + i]);
+        float v = gateFirst ? y[base + i] * silu_f(z[base + i]) : y[base + i];
         ss += v * v;
     }
     float r = rsqrt(row_sum(ss, partial, lane, sg) / float(gs) + p.eps);
     for (uint i = tid; i < gs; i += kRowThreads) {
-        float v = y[base + i] * silu_f(z[base + i]);
-        out[base + i] = L::load(w, g * gs + i) * (v * r);
+        if (gateFirst) {
+            float v = y[base + i] * silu_f(z[base + i]);
+            out[base + i] = L::load(w, g * gs + i) * (v * r);
+        } else {   // norm, weight, then the gate (norm_before_gate)
+            out[base + i] = (L::load(w, g * gs + i) * (y[base + i] * r)) * silu_f(z[base + i]);
+        }
     }
 }
 

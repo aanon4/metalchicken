@@ -43,6 +43,7 @@ struct Mamba2Params {
     uint innerDim;   // heads * headDim
     float dtMin, dtMax;
     float eps;       // gated norm
+    uint normMode;   // 0: y silu(z) then RMS norm; 1: norm then silu(z); 2: y silu(z), no norm
 };
 
 // Gated DeltaNet (hybrid/deltanet.metal, hybrid/deltanet_fast.metal).

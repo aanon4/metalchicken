@@ -236,6 +236,15 @@ public final class Ops: @unchecked Sendable {
         }
     }
 
+    /// x[r, c] *= v[c] over `count` floats in rows of `cols`.
+    public func scaleColumns(_ enc: MTLComputeCommandEncoder, x: BufferSlice, by v: BufferSlice, cols: Int,
+                             count: Int) throws {
+        let p = try pipeline("scale_columns")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); bind(enc, v, 1); set(enc, UInt32(cols), index: 2); set(enc, UInt32(count), index: 3)
+        dispatch1D(enc, p, count: count)
+    }
+
     /// x[i] *= s over `count` floats.
     public func scale(_ enc: MTLComputeCommandEncoder, x: BufferSlice, by s: Float, count: Int) throws {
         let p = try pipeline("scale_floats")

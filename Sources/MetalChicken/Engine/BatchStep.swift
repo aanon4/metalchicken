@@ -274,6 +274,8 @@ extension Batch {
                     case .moe(let w):
                         try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(self.normed, run.row0),
                                           out: rows(self.ffnOut, run.row0), tokens: run.tokens, scratch: self.moeScratch!)
+                        case nil:   // MLA layers always have one (Model refuses others)
+                        preconditionFailure("MLA layer without an FFN")
                     }
                 }
             }
