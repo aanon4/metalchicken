@@ -525,7 +525,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   head_dim 32 != hidden / heads, scalar 24, untied: a random tied model
   repeated one token) in the end-to-end list; `ModelTests` now also
   check the unfused and reference kernel settings against transformers.
-  Not yet checked on a real checkpoint (Google's repos are gated).
+  Real model: unsloth/gemma-3-1b-it (ungated copy, revision 5b11413a,
+  Gemma terms of use; hub cache); reference `dense_reference.py MODEL_DIR
+  Models/gemma-3-1b-it/reference --bos --long` (BOS-led prompts, and a
+  776-token prompt past the 512-token window); `DenseModelTests` check
+  both prompts' last-token logits, 16 greedy tokens and tokenizer cases.
+  Exact strings (found on Gemma, they apply everywhere): Foundation's
+  JSONSerialization drops a string's leading U+FEFF (Gemma has
+  "\u{FEFF}" tokens), and Swift's String equality is canonical
+  equivalence (Gemma's vocab has 434 canonically equal pairs; a merge
+  "Cafe" + U+0301 found the precomposed "Café"). `ExactString`
+  (Common/) compares scalars; tokenizer vocabularies, the word cache and
+  added-token lookups use it. Tokenizer and chat-template files parse
+  with `JSONObject.parseDictionaries` (our parser, strings decoded by
+  us; an object whose keys collide canonically comes back as a
+  JSONObject so nothing is lost); JSONObject keys compare exactly.
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

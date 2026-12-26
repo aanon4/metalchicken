@@ -27,7 +27,8 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         public let special: Bool
     }
 
-    public let vocab: [String: Int]
+    /// Token text -> id, keyed by exact scalars (see ExactString).
+    public let vocab: [ExactString: Int]
     public let idToToken: [Int: String]
     public let addedTokens: [AddedToken]
     public let bosTokenID: Int?
@@ -78,7 +79,7 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         // Pick up bos/eos (when not given) and the class from a sibling tokenizer_config.json.
         let cfgURL = url.deletingLastPathComponent().appendingPathComponent("tokenizer_config.json")
         if let data = try? Data(contentsOf: cfgURL),
-           let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+           let cfg = try? JSONObject.parseDictionaries(data) as? [String: Any] {
             func tok(_ v: Any?) -> String? { (v as? String) ?? ((v as? [String: Any])?["content"] as? String) }
             bos = bos ?? tok(cfg["bos_token"])
             eos = eos ?? tok(cfg["eos_token"])
@@ -93,7 +94,7 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         // transformers also picks GemmaTokenizer by the model's type.
         let configURL = url.deletingLastPathComponent().appendingPathComponent("config.json")
         if let data = try? Data(contentsOf: configURL),
-           let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+           let cfg = try? JSONObject.parseDictionaries(data) as? [String: Any] {
             let types = [cfg["model_type"] as? String, (cfg["text_config"] as? [String: Any])?["model_type"] as? String]
             if types.contains(where: { $0.map(Self.gemmaModelTypes.contains) ?? false }) { gemma = true; llama = nil }
         }
@@ -110,14 +111,16 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     /// byte-level files, which transformers loads as written.
     public init(json data: Data, bosToken: String? = nil, eosToken: String? = nil,
                 llama: LlamaPipeline? = nil, gemma: Bool = false) throws {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let root = try JSONObject.parseDictionaries(data) as? [String: Any],
               let model = root["model"] as? [String: Any]
         else { throw TokenizerError.badFormat("no model section") }
         guard (model["type"] as? String) == "BPE" else {
             throw TokenizerError.unsupported("model type \(model["type"] ?? "nil")")
         }
         var normalizers = try TokenizerPipeline.Normalizer.parse(root["normalizer"])
-        var pre = try TokenizerPipeline.PreTokenizer.parse(root["pre_tokenizer"])
+        // GemmaTokenizer's own pipeline replaces the file's (whose Split on
+        // " " sees no spaces after its normalizer).
+        var pre = gemma ? .none : try TokenizerPipeline.PreTokenizer.parse(root["pre_tokenizer"])
         var decodeSteps: [TokenizerPipeline.DecodeStep]? = nil
         if !pre.isByteLevel {
             if gemma {
@@ -140,14 +143,23 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         }
         let byteFallback = (model["byte_fallback"] as? Bool) ?? false
         if byteFallback && pre.isByteLevel { throw TokenizerError.unsupported("byte_fallback in a byte-level BPE") }
-        guard let vocabAny = model["vocab"] as? [String: Any] else {
+        // A vocabulary with canonically equal tokens parses as an ordered
+        // JSONObject (JSONObject.parseDictionaries keeps every key).
+        let vocabPairs: [(String, Any)]
+        if let d = model["vocab"] as? [String: Any] {
+            vocabPairs = Array(d)
+        } else if let o = model["vocab"] as? JSONObject {
+            vocabPairs = o.pairs
+        } else {
             throw TokenizerError.badFormat("model.vocab missing")
         }
-        var vocab: [String: Int] = [:]
-        for (k, v) in vocabAny {
+        var vocab: [ExactString: Int] = [:]
+        vocab.reserveCapacity(vocabPairs.count)
+        for (k, v) in vocabPairs {
             guard let id = (v as? NSNumber)?.intValue else { throw TokenizerError.badFormat("vocab id for \(k)") }
-            vocab[k] = id
+            vocab[ExactString(k)] = id
         }
+        func id(_ s: String) -> Int? { vocab[ExactString(s)] }
 
         // Merges come as [["a","b"], ...] (new format) or ["a b", ...] (old).
         // Like the reference, every merge's parts and result must be in vocab.
@@ -161,7 +173,7 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
             } else {
                 throw TokenizerError.badFormat("merge #\(i)")
             }
-            guard let ia = vocab[a], let ib = vocab[b], let merged = vocab[a + b] else {
+            guard let ia = id(a), let ib = id(b), let merged = id(a + b) else {
                 throw TokenizerError.badFormat("merge #\(i) (\(a) \(b)) refers to a token not in vocab")
             }
             let key = Self.pairKey(ia, ib)
@@ -171,11 +183,11 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         self.preTokenizer = pre
         self.normalizers = normalizers
         self.decodeSteps = decodeSteps
-        self.byteTokenIDs = (0..<256).map { byteFallback ? vocab[String(format: "<0x%02X>", $0)] : nil }
+        self.byteTokenIDs = (0..<256).map { byteFallback ? id(String(format: "<0x%02X>", $0)) : nil }
         var byteValue: [Int: UInt8] = [:]
-        if byteFallback { for b in 0..<256 { if let id = vocab[String(format: "<0x%02X>", b)] { byteValue[id] = UInt8(b) } } }
+        if byteFallback { for b in 0..<256 { if let i = id(String(format: "<0x%02X>", b)) { byteValue[i] = UInt8(b) } } }
         self.byteTokenValue = byteValue
-        self.unkID = (model["unk_token"] as? String).flatMap { vocab[$0] }
+        self.unkID = (model["unk_token"] as? String).flatMap(id)
         self.fuseUnk = (model["fuse_unk"] as? Bool) ?? false
 
         var added: [AddedToken] = []
@@ -186,20 +198,20 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
             added.append(AddedToken(id: id, content: content, special: (a["special"] as? Bool) ?? false))
         }
         var idToToken: [Int: String] = [:]
-        for (k, v) in vocab { idToToken[v] = k }
+        for (k, v) in vocab { idToToken[v] = k.string }
         for a in added { idToToken[a.id] = a.content }
 
         self.vocab = vocab
         self.idToToken = idToToken
         self.merges = merges
-        self.byteIDs = ByteLevel.byteToChar.map { vocab[String($0)] }
+        self.byteIDs = ByteLevel.byteToChar.map { id(String($0)) }
         self.ignoreMerges = (model["ignore_merges"] as? Bool) ?? false
         self.addedTokens = added
-        let byContent = Dictionary(added.map { ($0.content, $0) }, uniquingKeysWith: { a, _ in a })
+        let byContent = Dictionary(added.map { (ExactString($0.content), $0) }, uniquingKeysWith: { a, _ in a })
         self.addedIDs = Dictionary(added.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         self.addedSplitter = try SpecialTokenSplitter(byContent.mapValues(\.id))
-        self.bosTokenID = bosToken.flatMap { byContent[$0]?.id ?? vocab[$0] }
-        self.eosTokenID = eosToken.flatMap { byContent[$0]?.id ?? vocab[$0] }
+        self.bosTokenID = bosToken.flatMap { byContent[ExactString($0)]?.id ?? id($0) }
+        self.eosTokenID = eosToken.flatMap { byContent[ExactString($0)]?.id ?? id($0) }
     }
 
     /// Builds the pre-tokenizer regex for the supported shapes:
@@ -294,7 +306,7 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         if let hit = cache.get(word) { out.append(contentsOf: hit); return }
         let bytes = Array(word.utf8)
         let ids: [Int]
-        if ignoreMerges, let id = vocab[String(bytes.map { ByteLevel.byteToChar[Int($0)] })] {
+        if ignoreMerges, let id = vocab[ExactString(String(bytes.map { ByteLevel.byteToChar[Int($0)] }))] {
             ids = [id]
         } else {
             ids = try bpe(bytes.map { b in
@@ -317,7 +329,7 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     private func encodeScalars(_ word: String, into out: inout [Int]) throws {
         let cacheable = word.utf8.count <= 256
         if cacheable, let hit = cache.get(word) { out.append(contentsOf: hit); return }
-        if ignoreMerges, let id = vocab[word] {
+        if ignoreMerges, let id = vocab[ExactString(word)] {
             out.append(id)
             if cacheable { cache.put(word, [id]) }
             return
@@ -326,7 +338,7 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         var lastUnk = false
         for s in word.unicodeScalars {
             let str = String(s)
-            if let id = vocab[str] { symbols.append(id); lastUnk = false; continue }
+            if let id = vocab[ExactString(str)] { symbols.append(id); lastUnk = false; continue }
             let bytes = str.utf8.map { byteTokenIDs[Int($0)] }
             if !bytes.isEmpty, bytes.allSatisfy({ $0 != nil }) {
                 symbols += bytes.map { $0! }

@@ -29,7 +29,7 @@ public struct ChatTemplate: Sendable {
         var config: [String: Any] = [:]
         let configURL = directory.appendingPathComponent("tokenizer_config.json")
         if FileManager.default.fileExists(atPath: configURL.path) {
-            guard let o = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any] else {
+            guard let o = try JSONObject.parseDictionaries(Data(contentsOf: configURL)) as? [String: Any] else {
                 throw ChatTemplateError.badConfig("tokenizer_config.json is not an object")
             }
             config = o

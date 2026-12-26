@@ -59,11 +59,11 @@ public func loadTokenizer(directory: URL) throws -> any Tokenizer {
 /// (longest match first, leftmost first).
 struct SpecialTokenSplitter {
     private let regex: NSRegularExpression?
-    private let ids: [String: Int]
+    private let ids: [ExactString: Int]
 
-    init(_ tokens: [String: Int]) throws {
+    init(_ tokens: [ExactString: Int]) throws {
         ids = tokens
-        let alternatives = tokens.keys.sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
+        let alternatives = tokens.keys.map(\.string).sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
             .map(NSRegularExpression.escapedPattern(for:))
         regex = alternatives.isEmpty ? nil : try NSRegularExpression(pattern: alternatives.joined(separator: "|"))
     }
@@ -76,7 +76,7 @@ struct SpecialTokenSplitter {
                 if m.range.location > cursor {
                     try ordinary(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
                 }
-                special(ids[ns.substring(with: m.range)]!)
+                special(ids[ExactString(ns.substring(with: m.range))]!)
                 cursor = m.range.location + m.range.length
             }
         }
@@ -101,7 +101,7 @@ func regexPieces(_ regex: NSRegularExpression, _ text: String, _ body: (String) 
 
 /// Small thread-safe memo of word -> token IDs.
 final class EncodeCache: @unchecked Sendable {
-    private var store: [String: [Int]] = [:]
+    private var store: [ExactString: [Int]] = [:]   // exact: see ExactString
     private let lock = NSLock()
     private let limit: Int
 
@@ -109,11 +109,11 @@ final class EncodeCache: @unchecked Sendable {
 
     func get(_ key: String) -> [Int]? {
         lock.lock(); defer { lock.unlock() }
-        return store[key]
+        return store[ExactString(key)]
     }
     func put(_ key: String, _ value: [Int]) {
         lock.lock(); defer { lock.unlock() }
         if store.count >= limit { store.removeAll(keepingCapacity: true) }
-        store[key] = value
+        store[ExactString(key)] = value
     }
 }

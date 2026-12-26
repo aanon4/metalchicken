@@ -16,6 +16,8 @@ import Testing
         let margins: [Float]
         struct Case: Decodable { let text: String; let ids: [Int] }
         let tokenizer_cases: [Case]
+        var long_prompt_ids: [Int]? = nil
+        var long_last_logits: [Float]? = nil
     }
 
     static let id = "Qwen/Qwen3-1.7B@70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
@@ -92,6 +94,37 @@ import Testing
         for c in ref.tokenizer_cases {
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
+    }
+
+    /// Gemma 3 1B (an ungated copy: `hf download unsloth/gemma-3-1b-it --revision
+    /// 5b11413a10db4e486ef16a20101fd028f8f2499c --exclude "*.py"`; reference
+    /// `dense_reference.py MODEL_DIR Models/gemma-3-1b-it/reference --bos --long`):
+    /// sandwich (1 + w) norms, GELU-tanh, per-layer rope, and a 776-token
+    /// prompt past its 512-token sliding window.
+    static let gemmaID = "unsloth/gemma-3-1b-it@5b11413a10db4e486ef16a20101fd028f8f2499c"
+    static var gemmaDirectory: URL? {
+        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(gemmaID)?.directory
+    }
+    static var gemmaReferenceURL: URL { TestPaths.models.appendingPathComponent("gemma-3-1b-it/reference/reference.json") }
+    static var gemmaEnabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" && gemmaDirectory != nil
+            && FileManager.default.fileExists(atPath: gemmaReferenceURL.path)
+    }
+
+    @Test(.enabled(if: gemmaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Gemma 3 1B in the hub cache + dense_reference.py"))
+    func gemma3MatchesReference() throws {
+        try Self.check(directory: Self.gemmaDirectory!, reference: Self.gemmaReferenceURL, atol: 5e-4, name: "Gemma-3-1B")
+        let ref = try Self.reference(Self.gemmaReferenceURL)
+        let tok = try loadTokenizer(directory: Self.gemmaDirectory!)
+        for c in ref.tokenizer_cases {
+            #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
+        }
+        let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
+        let model = try MetalChicken.Model(directory: Self.gemmaDirectory!, context: MetalContext())
+        let logits = try model.makeSession(maxContext: 1024).forward(ids)
+        let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        #expect(c.passed, "Gemma-3-1B long-prompt logits: \(c)")
+        #expect(argmax(logits) == argmax(expected))
     }
 
     /// tokenizer.json with its NFC normalizer, as transformers' tokenizer.

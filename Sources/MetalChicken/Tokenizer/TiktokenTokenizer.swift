@@ -45,7 +45,7 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
     ///   `text_config`) are special, and encoding is plain tiktoken.
     public convenience init(directory: URL) throws {
         let cfgURL = directory.appendingPathComponent("tokenizer_config.json")
-        guard let cfg = try JSONSerialization.jsonObject(with: Data(contentsOf: cfgURL)) as? [String: Any] else {
+        guard let cfg = try JSONObject.parseDictionaries(Data(contentsOf: cfgURL)) as? [String: Any] else {
             throw TokenizerError.badFormat("tokenizer_config.json is not an object")
         }
         let pattern: String, reserved: ReservedRange, splitLongRuns: Bool
@@ -53,7 +53,7 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
             (pattern, reserved, splitLongRuns) = (Self.kimiPattern, .count(Self.kimiReservedSpecialTokens), true)
         } else if let p = cfg["pretokenize_regex"] as? String {
             let modelURL = directory.appendingPathComponent("config.json")
-            guard let model = try? JSONSerialization.jsonObject(with: Data(contentsOf: modelURL)) as? [String: Any],
+            guard let model = try? JSONObject.parseDictionaries(Data(contentsOf: modelURL)) as? [String: Any],
                   let vocab = (model["vocab_size"] ?? (model["text_config"] as? [String: Any])?["vocab_size"]) as? Int
             else { throw TokenizerError.badFormat("tiktoken tokenizer needs vocab_size from config.json") }
             (pattern, reserved, splitLongRuns) = (p, .upTo(vocab), false)
@@ -128,7 +128,7 @@ public final class TiktokenTokenizer: Tokenizer, @unchecked Sendable {
         self.numBaseTokens = base
         self.specialTokens = special
         self.specialByID = Dictionary(special.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
-        self.splitter = try SpecialTokenSplitter(special)
+        self.splitter = try SpecialTokenSplitter(Dictionary(special.map { (ExactString($0), $1) }, uniquingKeysWith: { a, _ in a }))
         self.pattern = try NSRegularExpression(pattern: pattern)
         self.splitLongRuns = splitLongRuns
         self.bosTokenID = bosToken.flatMap { special[$0] }
