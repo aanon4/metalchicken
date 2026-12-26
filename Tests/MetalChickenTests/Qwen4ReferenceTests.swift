@@ -446,7 +446,7 @@ import Testing
                 }
                 #expect(sel.contains { $0.count < $0.last! + 1 }, "the budget makes some selection sparse")
                 expectClose(out, try s.act("\(a).attn_out"), atol: 1e-4, rtol: 1e-3, "\(a) attention out")
-            case .mla: Issue.record("unexpected MLA")
+            case .mla, .mamba2: Issue.record("unexpected mixer")
             }
             x = Self.hyperWrite(x, try s.act("\(a).attn_out"), try s.act("\(a).attn_inject"), h: h, n: n)
             let (fin, finj) = try Self.hyperRead(s, streams: x, prefix: "\(p).mlp_hyper_connection")

@@ -73,6 +73,8 @@ import base64
 import sys
 from pathlib import Path
 
+import os
+os.environ["USE_HUB_KERNELS"] = "NO"   # never fetch compiled kernels from the Hub: plain torch paths only
 import torch
 import transformers
 from safetensors.torch import save_file
@@ -82,6 +84,7 @@ from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCau
 from transformers import MistralConfig, MistralForCausalLM, Gemma3TextConfig, Gemma3ForCausalLM
 from transformers import MixtralConfig, MixtralForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM, GptOssConfig, GptOssForCausalLM
+from transformers import GraniteMoeHybridConfig, GraniteMoeHybridForCausalLM
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "Tests" / "MetalChickenTests" / "Fixtures"
@@ -201,14 +204,21 @@ def capture_forward(model, input_ids):
         p = f"layers.{i}"
         hooks.append(layer.register_forward_hook(hook_in_out(p)))
         hooks.append(layer.input_layernorm.register_forward_hook(hook_out(p + ".attn_norm")))
-        hooks.append(layer.self_attn.register_forward_hook(hook_out(p + ".attn_out")))
+        # The token mixer: attention, or Granite's Mamba2 (`mamba`; self_attn is None there).
+        mixer = getattr(layer, "self_attn", None) or getattr(layer, "mamba", None)
+        hooks.append(mixer.register_forward_hook(hook_out(p + ".attn_out")))
         hooks.append(layer.post_attention_layernorm.register_forward_hook(hook_out(p + ".ffn_norm")))
-        hooks.append(layer.mlp.register_forward_hook(hook_out(p + ".ffn_out")))
-        # Leaf projections and norms inside attention (MLA internals).
-        for name, sub in layer.self_attn.named_children():
+        # Granite computes its FFN inline (shared_mlp [+ block_sparse_moe]): no ffn_out there.
+        mlp = getattr(layer, "mlp", None) or getattr(layer, "block_sparse_moe", None)
+        if hasattr(layer, "mlp"):
+            hooks.append(layer.mlp.register_forward_hook(hook_out(p + ".ffn_out")))
+        if hasattr(layer, "shared_mlp"):
+            hooks.append(layer.shared_mlp.register_forward_hook(hook_out(p + ".shared_out")))
+        # Leaf projections and norms inside the mixer (MLA internals).
+        for name, sub in mixer.named_children():
             if isinstance(sub, torch.nn.Linear) or "norm" in name:
                 hooks.append(sub.register_forward_hook(hook_out(f"{p}.self_attn.{name}")))
-        gate = getattr(layer.mlp, "gate", None) or getattr(layer.mlp, "router", None)   # gpt-oss: router
+        gate = None if mlp is None else getattr(mlp, "gate", None) or getattr(mlp, "router", None)   # gpt-oss: router
         if gate is not None:
             def gate_hook(_m, _inp, out, p=p):
                 logits, weights, indices = out
@@ -219,7 +229,7 @@ def capture_forward(model, input_ids):
                 save(p + ".router.indices", indices.gather(-1, order).to(torch.float32))
                 save(p + ".router.weights", weights.gather(-1, order))
             hooks.append(gate.register_forward_hook(gate_hook))
-        if hasattr(layer.mlp, "shared_experts"):
+        if mlp is not None and hasattr(mlp, "shared_experts"):
             hooks.append(layer.mlp.shared_experts.register_forward_hook(hook_out(p + ".shared_out")))
     hooks.append(m.norm.register_forward_hook(hook_out("final_norm")))
 
@@ -229,10 +239,11 @@ def capture_forward(model, input_ids):
         h.remove()
     caps["logits"] = out.logits[0].to(torch.float32).contiguous()
     # Gemma 3 keeps one table per layer type: the full-attention one here.
-    inv = getattr(m.rotary_emb, "inv_freq", None)
-    if inv is None:
-        inv = m.rotary_emb.full_attention_inv_freq
-    caps["rope.inv_freq"] = inv.detach().to(torch.float32).reshape(1, -1).contiguous()
+    if getattr(m, "rotary_emb", None) is not None:   # None: no rope (Granite 4.0-H NoPE)
+        inv = getattr(m.rotary_emb, "inv_freq", None)
+        if inv is None:
+            inv = m.rotary_emb.full_attention_inv_freq
+        caps["rope.inv_freq"] = inv.detach().to(torch.float32).reshape(1, -1).contiguous()
     return caps
 
 
@@ -250,9 +261,10 @@ def write_reference(name, model, input_ids, extra_manifest):
         "torch_version": torch.__version__,
         "compute_dtype": "float32",
         "input_ids": input_ids[0].tolist(),
-        "rope_attention_scaling": float(getattr(m.rotary_emb, "attention_scaling", None)
-                                        or m.rotary_emb.full_attention_attention_scaling),
-        "attention_scaling": float(m.layers[0].self_attn.scaling),
+        "rope_attention_scaling": None if getattr(m, "rotary_emb", None) is None   # NoPE (Granite 4.0-H)
+        else float(getattr(m.rotary_emb, "attention_scaling", None) or m.rotary_emb.full_attention_attention_scaling),
+        "attention_scaling": next(float(l.self_attn.scaling) for l in m.layers
+                                  if getattr(l, "self_attn", None) is not None),
         "tensors": {k: list(v.shape) for k, v in sorted(tensors.items())},
         "notes": [
             "Activations are reshaped to [tokens, features] (batch 1).",
@@ -907,6 +919,49 @@ def gpt_oss_fixtures():
                "routed experts MXFP4, dequantised by transformers' convert_moe_packed_tensors")
 
 
+def granite_hybrid_fixture(name="synthetic-granite"):
+    """A random dense Granite 4.0-H (transformers' GraniteMoeHybridForCausalLM):
+    Mamba2 layers around one NoPE attention layer, 2 Mamba groups (so heads
+    map to groups), the multipliers away from 1, and a Mamba chunk of 8 so
+    transformers' chunked scan spans chunks (padding included)."""
+    cfg = GraniteMoeHybridConfig(
+        vocab_size=256, hidden_size=64, intermediate_size=96, shared_intermediate_size=96, num_hidden_layers=4,
+        num_attention_heads=4, num_key_value_heads=2, num_local_experts=0, num_experts_per_tok=0,
+        layer_types=["mamba", "mamba", "attention", "mamba"], position_embedding_type="nope",
+        mamba_n_heads=8, mamba_d_head=16, mamba_d_state=16, mamba_n_groups=2, mamba_d_conv=4, mamba_expand=2,
+        mamba_chunk_size=8, mamba_conv_bias=True, mamba_proj_bias=False,
+        embedding_multiplier=3.0, residual_multiplier=0.5, attention_multiplier=0.125, logits_scaling=2.5,
+        max_position_embeddings=256, rms_norm_eps=1e-5, bos_token_id=0, eos_token_id=1, pad_token_id=0,
+        tie_word_embeddings=False)   # a random tied model repeats one token (chat tests need text)
+    torch.manual_seed(4244)
+    model = GraniteMoeHybridForCausalLM(cfg).to(torch.float32)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if n.endswith("A_log"):
+                p.copy_(torch.log(torch.rand_like(p) * 8 + 0.5))
+            elif n.endswith("dt_bias"):
+                p.copy_(0.5 * torch.randn_like(p) - 1.0)
+            elif n.endswith(".D") or n.endswith("norm.weight") or n.endswith("layernorm.weight"):
+                p.copy_(1.0 + 0.2 * torch.randn_like(p))
+            elif n.endswith("bias"):
+                p.copy_(0.1 * torch.randn_like(p))
+            elif "conv1d.weight" in n:
+                p.copy_(0.5 * torch.randn_like(p))
+            else:
+                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
+            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+    model.eval()
+    dst = FIXTURES / "models" / name
+    if dst.exists():
+        shutil.rmtree(dst)
+    model.to(torch.bfloat16).save_pretrained(dst, safe_serialization=True)
+    model.to(torch.float32)
+    g = torch.Generator().manual_seed(77)
+    ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
+    write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False, "weights": "bf16 -> float32"})
+    write_greedy(name, model, ids[0, :6].tolist(), 32)
+
+
 def check_fused_experts(src, converted):
     """The published Qwen4 checkpoint fuses experts (gate_up_proj [E, 2I, H],
     down_proj [E, H, I]); save_pretrained writes them per expert. Builds the
@@ -1167,7 +1222,7 @@ if __name__ == "__main__":
                              "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
                  "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
-                             "synthetic-qwen2-int4", "synthetic-gpt-oss", "tokenizers"]
+                             "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-granite", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -1188,6 +1243,8 @@ if __name__ == "__main__":
             int4_fixture(name, name + "-int4", ["--linears", "--head"], "every Linear and the head")
     if "synthetic-gpt-oss" in parts:
         gpt_oss_fixtures()
+    if "synthetic-granite" in parts:
+        granite_hybrid_fixture()
     if "tokenizers" in parts:
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")

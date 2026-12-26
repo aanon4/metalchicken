@@ -14,11 +14,19 @@ public struct SwiGLUWeights: Sendable {
     }
 
     /// Projections may be int4 under an int4 `quantization` (`ModelWeights.linear`).
+    /// `names` gives the projections' names (a fused gate / up tensor is
+    /// read as two row views).
     public init(weights: ModelWeights, prefix: String, hidden: Int, intermediate: Int,
-                quantization: WeightQuantization? = nil) throws {
-        gate = try weights.linear("\(prefix).gate_proj", out: intermediate, in: hidden, quantization: quantization)
-        up = try weights.linear("\(prefix).up_proj", out: intermediate, in: hidden, quantization: quantization)
-        down = try weights.linear("\(prefix).down_proj", out: hidden, in: intermediate, quantization: quantization)
+                quantization: WeightQuantization? = nil, names: WeightNames = .standard) throws {
+        if let gu = names.gateUp {
+            let both = try weights.linear("\(prefix).\(gu)", out: 2 * intermediate, in: hidden, quantization: quantization)
+            gate = both.rows(0..<intermediate)
+            up = both.rows(intermediate..<(2 * intermediate))
+        } else {
+            gate = try weights.linear("\(prefix).\(names.gate)", out: intermediate, in: hidden, quantization: quantization)
+            up = try weights.linear("\(prefix).\(names.up)", out: intermediate, in: hidden, quantization: quantization)
+        }
+        down = try weights.linear("\(prefix).\(names.down)", out: hidden, in: intermediate, quantization: quantization)
     }
 }
 

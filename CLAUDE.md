@@ -630,6 +630,50 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   15.3 at ~88 GB/s, head 6.5), 512-token prefill 301 tok/s (MoE 82%).
   Not yet: harmony channels in the server (reasoning / final split, tool
   calls in its format; content now comes back as raw harmony text).
+- Mamba2 and Granite 4.0-H (2026-12-26, `Engine/Mamba2.swift`,
+  `Kernels/hybrid/mamba2.metal`, `Config/Families/Granite.swift`, model
+  type granitemoehybrid): `MixerSpec.mamba2(Mamba2Spec)` (heads x
+  headDim, state, groups, conv kernel + bias, dt clamp) on the general
+  path. in_proj read as three row views (z, x B C, dt); the existing
+  causal conv (now with an optional bias, `ConvParams.bias`; others
+  unchanged), `mamba2_gates` (dt = softplus(dt + dt_bias), decay =
+  exp(-exp(A_log) dt)), `mamba2_scan` (reference: one thread per (state
+  row, head), tokens in order; S = decay S + dt x B, y = S C + D x; the
+  state after the first token to a mid slot for speculative rollback),
+  `mamba2_gated_norm` (y * silu(z), then RMS over groups). State per
+  layer in `DeltaNetState` (now shape-generic: [heads, headDim, state] +
+  conv history), so slots, batching, prefix cache, pause / resume and
+  rollback work unchanged. transformers clamps dt in prefill only, so a
+  time_step_limit other than (0, inf) is refused. Granite: NoPE attention
+  (`AttentionSpec.rope` nil now runs: no rotary step), softmax scale
+  attention_multiplier, `ModelArchitecture.residualScale` (block output
+  times residual_multiplier before the add) and `logitScale` (1 /
+  logits_scaling, after the head), embeddings times embedding_multiplier,
+  `WeightNames.gateUp` (fused [2I, H] gate / up as row views, gate
+  first; Granite's shared_mlp input_linear / output_linear; also for
+  Phi-3 later), layer types "mamba" / "attention" or transformers 5's
+  "linear_attention" / "full_attention". MoE Granite (Tiny / Small:
+  fused 3-D experts, `WeightNames.fusedExperts`) is refused until the
+  converter splits them. Tokenizer: Split pre-tokenizer "Removed" +
+  invert (matches only; Granite's) besides "Isolated". Config floats
+  written as {"__float__": "Infinity"} by transformers are read.
+  Fixture `synthetic-granite` (transformers' class; layers M M A M, 2
+  Mamba groups, multipliers away from 1, Mamba chunk 8 so transformers'
+  chunked scan spans chunks; untied: a tied random model repeated one
+  token) in the end-to-end list; `Mamba2Tests`: each layer vs
+  transformers' mixer output (2e-5), chunkings bit-identical (state and
+  outputs), mid state = state after one token. Reference scripts set
+  USE_HUB_KERNELS=NO (transformers' `kernels` integration is installed;
+  nothing was ever fetched: forward replacement needs kernelize()).
+  Real model ibm-granite/granite-4.0-h-1b (revision d18cca4c,
+  Apache-2.0; hub cache, 2.9 GB; reference `dense_reference.py MODEL_DIR
+  Models/granite-4.0-h-1b/reference --long`, 22 s): logits 6.5e-5 /
+  1.4e-4 (long), greedy tokens and tokenizer cases equal
+  (`DenseModelTests.graniteHybridMatchesReference`). M1 Pro, reference
+  scan: decode step 38.4 ms GPU (Mamba2 26.0: 0.72 ms per layer at 40
+  GB/s; MLP 9.1), 512-token prefill 108 tok/s (Mamba2 125 ms per layer,
+  sequential over tokens). Not yet: fast scan kernels (decode and
+  chunked prefill), Granite MoE, Bamba / Nemotron-H / Falcon-H1.
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

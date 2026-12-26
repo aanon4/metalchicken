@@ -40,6 +40,8 @@ extension ModelArchitecture {
             if activation != .silu { add("activation \(activation.rawValue) with MLA") }
             if embeddingScale != nil { add("scaled token embeddings with MLA") }
             if gptOssMoE { add("expert biases, clamped experts or router logit bias with MLA") }
+            if residualScale != nil || logitScale != nil { add("residual or logit multipliers with MLA") }
+            if names.gateUp != nil { add("fused gate / up projections with MLA") }
         } else {
             // The general path, as checked so far (Qwen4, Llama / Qwen2 / Qwen3 /
             // Mistral, Gemma 3).
@@ -57,7 +59,15 @@ extension ModelArchitecture {
                 if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement with hyper-connections") }
                 if embeddingScale != nil { add("scaled token embeddings with hyper-connections") }
                 if activation != .silu { add("activation \(activation.rawValue) with hyper-connections") }
+                if residualScale != nil || logitScale != nil { add("residual or logit multipliers with hyper-connections") }
             }
+        }
+        if hasMoE && names.fusedExperts { add("fused 3-D expert tensors (convert with quantize_int4.py)") }
+        for m in mixers {
+            guard case .mamba2(let s) = m else { continue }
+            if residual != .single { add("Mamba2 with hyper-connections") }
+            // transformers clamps dt in prefill only: a limit would make the two paths differ.
+            if s.timeStepMin != 0 || s.timeStepMax != .infinity { add("Mamba2 time_step_limit") }
         }
         for m in mixers {
             guard case .attention(let a) = m else { continue }
@@ -65,7 +75,7 @@ extension ModelArchitecture {
             if a.slidingWindow != nil && a.indexer != nil { add("sliding-window attention with an indexer") }
             if a.logitSoftcap != nil { add("attention logit softcapping") }
             if a.sinks && (hasMLA || residual != .single) { add("attention sinks with MLA or hyper-connections") }
-            if a.rope == nil { add("attention layers without rope") }
+            if a.rope == nil && (hasMLA || residual != .single) { add("attention layers without rope with hyper-connections") }
             else if a.rope != rope && (hasMLA || residual != .single) { add("per-layer rope settings") }
             if let r = a.rope {
                 if r.interleaved && !hasMLA { add("interleaved rope outside MLA models") }

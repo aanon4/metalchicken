@@ -178,7 +178,7 @@ extension Session {
 
     /// Undoes the second token of the 2-token step that read state slot
     /// `from` and wrote `to`: the state after its first token goes to `mid`
-    /// (the DeltaNet kernels wrote the recurrent part there; convolution
+    /// (the DeltaNet and Mamba2 kernels wrote the recurrent part there; convolution
     /// histories are the last R inputs, so mid = from[1...] + to[R - 2]) and
     /// the next step reads it. The step must have finished.
     func rollBack(from: Int, to: Int, mid: Int) {
@@ -191,8 +191,11 @@ extension Session {
             (mp + (rows - 1) * row).copyMemory(from: tp + (rows - 2) * row, byteCount: row)
         }
         for (index, s) in r.deltaStates {
-            guard case .gatedDeltaNet(let w) = model.layers.first(where: { $0.index == index })?.mixer else { continue }
-            shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
+            switch model.layers.first(where: { $0.index == index })?.mixer {
+            case .gatedDeltaNet(let w): shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
+            case .mamba2(let w): shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
+            default: continue
+            }
         }
         if let g = model.ngram, !r.ngramConv.isEmpty {
             shift(r.ngramConv[from], r.ngramConv[to], r.ngramConv[mid], rows: (g.spec.convKernel - 1) * g.spec.convDilation)

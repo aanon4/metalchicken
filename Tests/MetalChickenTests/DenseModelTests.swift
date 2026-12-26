@@ -158,6 +158,39 @@ import Testing
         #expect(argmax(logits) == argmax(expected))
     }
 
+    /// ibm-granite/granite-4.0-h-1b (revision d18cca4c, Apache-2.0; hub
+    /// cache: `hf download ibm-granite/granite-4.0-h-1b --revision
+    /// d18cca4c121edb87d022116d281ce212c9136f57` of the json / jinja files and
+    /// model.safetensors; reference `dense_reference.py MODEL_DIR
+    /// Models/granite-4.0-h-1b/reference --long`): 36 Mamba2 + 4 NoPE
+    /// attention layers, fused shared MLP, Granite multipliers, tied head.
+    static let graniteID = "ibm-granite/granite-4.0-h-1b@d18cca4c121edb87d022116d281ce212c9136f57"
+    static var graniteDirectory: URL? {
+        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(graniteID)?.directory
+    }
+    static var graniteReferenceURL: URL { TestPaths.models.appendingPathComponent("granite-4.0-h-1b/reference/reference.json") }
+    static var graniteEnabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" && graniteDirectory != nil
+            && FileManager.default.fileExists(atPath: graniteReferenceURL.path)
+    }
+
+    @Test(.enabled(if: graniteEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Granite 4.0-H-1B in the hub cache + dense_reference.py"))
+    func graniteHybridMatchesReference() throws {
+        try Self.check(directory: Self.graniteDirectory!, reference: Self.graniteReferenceURL, atol: 5e-4,
+                       name: "Granite-4.0-H-1B")
+        let ref = try Self.reference(Self.graniteReferenceURL)
+        let tok = try loadTokenizer(directory: Self.graniteDirectory!)
+        for c in ref.tokenizer_cases {
+            #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
+        }
+        let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
+        let model = try MetalChicken.Model(directory: Self.graniteDirectory!, context: MetalContext())
+        let logits = try model.makeSession(maxContext: 1024).forward(ids)
+        let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        #expect(c.passed, "Granite-4.0-H-1B long-prompt logits: \(c)")
+        #expect(argmax(logits) == argmax(expected))
+    }
+
     /// openai/gpt-oss-20b (revision 6cee5e81; 24 layers alternating
     /// window-128 / full attention with sinks, YaRN, 32 experts top-4 in
     /// MXFP4), converted by `quantize_int4.py` (codes kept, scales as BF16)

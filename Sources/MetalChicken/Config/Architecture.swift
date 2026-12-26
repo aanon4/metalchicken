@@ -36,6 +36,11 @@ public struct ModelArchitecture: Sendable, Equatable {
     public var finalLogitSoftcap: Float?
     /// Tensor names in the checkpoint.
     public var names: WeightNames
+    /// Each block's output is multiplied by this before it joins the
+    /// residual stream (Granite: residual_multiplier).
+    public var residualScale: Float? = nil
+    /// Final logits are multiplied by this (Granite: 1 / logits_scaling).
+    public var logitScale: Float? = nil
 
     public var rope: RopeSpec
     public var layers: [LayerSpec]
@@ -208,6 +213,17 @@ public struct WeightNames: Sendable, Equatable {
     public var expertGate = "gate_proj", expertUp = "up_proj", expertDown = "down_proj"
     /// The router inside the MoE block (gpt-oss: "router").
     public var router = "gate"
+    /// The Mamba2 mixer of a layer.
+    public var mamba = "mamba"
+    /// Dense MLP / shared-expert projections; `gateUp`, when set, names one
+    /// fused [2 * inter, hidden] tensor (gate rows first) in place of
+    /// `gate` and `up` (Granite: input_linear).
+    public var gate = "gate_proj", up = "up_proj", down = "down_proj"
+    public var gateUp: String? = nil
+    /// Routed experts stored as fused 3-D tensors ([E, 2 * inter, hidden]
+    /// gate / up and [E, hidden, inter] down under `gateUp` / `down`)
+    /// rather than one tensor per expert (Granite MoE).
+    public var fusedExperts = false
     public var moeBlock: String { moe ?? mlp }
 
     /// Hugging Face's usual decoder names (Llama, DeepSeek, Qwen).
@@ -249,6 +265,8 @@ public enum MixerSpec: Sendable, Equatable {
     case attention(AttentionSpec)
     /// Gated DeltaNet linear attention (recurrent state per head).
     case gatedDeltaNet(GatedDeltaNetSpec)
+    /// Mamba2 selective state space (SSD) block.
+    case mamba2(Mamba2Spec)
 }
 
 /// Attention with separate q / k / v projections and grouped KV heads.
@@ -303,6 +321,41 @@ public struct IndexerSpec: Sendable, Equatable {
     public var headDim: Int
     public var compressRatio: Int
     public var budget: Int
+}
+
+/// Mamba2 (SSD), as transformers' Mamba2 / Bamba / Granite mixers: in_proj
+/// gives z (gate) | x B C (convolved, SiLU) | dt per head; per head h of
+/// group g, dt = softplus(dt + dt_bias), S_h = exp(dt * A_h) S_h +
+/// dt x_h B_g^T (A = -exp(A_log)), y_h = S_h C_g + D_h x_h; then
+/// y * silu(z) is RMS-normed in `groups` groups and projected out.
+public struct Mamba2Spec: Sendable, Equatable {
+    public var numHeads: Int
+    public var headDim: Int
+    public var stateSize: Int
+    public var groups: Int
+    public var convKernel: Int
+    public var convBias: Bool
+    /// in_proj / out_proj biases.
+    public var projBias: Bool
+    /// dt clamp (transformers applies it in prefill only); (0, inf): none.
+    public var timeStepMin: Float = 0
+    public var timeStepMax: Float = .infinity
+    /// Eps of the gated output norm.
+    public var normEps: Float
+
+    public init(numHeads: Int, headDim: Int, stateSize: Int, groups: Int, convKernel: Int, convBias: Bool,
+                projBias: Bool, timeStepMin: Float = 0, timeStepMax: Float = .infinity, normEps: Float) {
+        self.numHeads = numHeads; self.headDim = headDim; self.stateSize = stateSize; self.groups = groups
+        self.convKernel = convKernel; self.convBias = convBias; self.projBias = projBias
+        self.timeStepMin = timeStepMin; self.timeStepMax = timeStepMax; self.normEps = normEps
+    }
+
+    /// Width of x (heads * headDim).
+    public var innerDim: Int { numHeads * headDim }
+    /// Channels of the causal convolution: x, B and C.
+    public var convDim: Int { innerDim + 2 * groups * stateSize }
+    /// Outputs of in_proj: z | x B C | dt.
+    public var projDim: Int { innerDim + convDim + numHeads }
 }
 
 public struct GatedDeltaNetSpec: Sendable, Equatable {

@@ -15,6 +15,7 @@ public final class Model: @unchecked Sendable {
         case mla(MLAWeights)
         case attention(AttentionWeights)
         case gatedDeltaNet(DeltaNetWeights)
+        case mamba2(Mamba2Weights)
     }
     /// Hyper-connection weights around the two blocks of a layer.
     public struct HyperPair: Sendable {
@@ -118,12 +119,15 @@ public final class Model: @unchecked Sendable {
                 case .gatedDeltaNet(let d):
                     mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).\(names.linearAttention)", spec: d,
                                                                hidden: h))
+                case .mamba2(let m):
+                    mixer = .mamba2(try Mamba2Weights(weights: w, prefix: "\(p).\(names.mamba)", spec: m, hidden: h,
+                                                      quantization: arch.quantization))
                 }
                 let ffn: FFN
                 switch l.ffn {
                 case .dense(let inter):
                     ffn = .dense(try SwiGLUWeights(weights: w, prefix: "\(p).\(names.mlp)", hidden: h, intermediate: inter,
-                                               quantization: arch.quantization))
+                                               quantization: arch.quantization, names: names))
                 case .moe(let spec):
                     ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
                                               quantization: arch.quantization, prefix: "\(p).\(names.moeBlock)", names: names))

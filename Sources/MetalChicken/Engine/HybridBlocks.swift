@@ -12,7 +12,7 @@ extension Ops {
 
     struct NormRowsParams { var rows, dim, groups, inStride, outStride: UInt32; var eps, offset: Float }
     struct HyperParams { var tokens, hidden, streams: UInt32 }
-    struct ConvParams { var tokens, channels, taps, dilation, stateRows: UInt32 }
+    struct ConvParams { var tokens, channels, taps, dilation, stateRows: UInt32; var bias: UInt32 = 0 }
     struct DeltaParams { var tokens, kHeads, vHeads, kDim, vDim, convDim: UInt32 }
     struct MulSigmoidParams { var rows, cols, xStride, gStride: UInt32 }
     struct CompressParams { var firstGroup, groups, ratio, dim, ropeDim: UInt32; var eps, offset: Float }
@@ -151,13 +151,14 @@ extension Ops {
     /// the previous (kernel - 1) * dilation inputs; writes the next state.
     public func causalConv(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
                            stateIn: BufferSlice, stateOut: BufferSlice, tokens: Int, channels: Int, kernel: Int,
-                           dilation: Int) throws {
+                           dilation: Int, bias: BufferSlice? = nil) throws {
         let cp = ConvParams(tokens: UInt32(tokens), channels: UInt32(channels), taps: UInt32(kernel),
-                            dilation: UInt32(dilation), stateRows: UInt32((kernel - 1) * dilation))
+                            dilation: UInt32(dilation), stateRows: UInt32((kernel - 1) * dilation),
+                            bias: bias == nil ? 0 : 1)
         let p = try weightPipeline("causal_conv_silu", w)
         enc.setComputePipelineState(p)
         bind(enc, x, 0); bind(enc, stateIn, 1); enc.setBuffer(w.buffer, offset: w.offset, index: 2); bind(enc, out, 3)
-        set(enc, cp, index: 4)
+        set(enc, cp, index: 4); bind(enc, bias ?? x, 5)   // unread without a bias
         grid(enc, p, channels, tokens)
         let pu = try hybridPipeline("conv_state_update")
         enc.setComputePipelineState(pu)
@@ -326,15 +327,24 @@ final class DeltaNetScratch: @unchecked Sendable {
     }
 }
 
-/// Per-sequence DeltaNet state of one layer: the recurrent state and the
+/// Per-sequence recurrent state of one DeltaNet or Mamba2 layer: the recurrent state and the
 /// convolution history, one copy per state slot (a step reads slot k and
 /// writes slot k + 1, so steps queued past a stop can be dropped).
 final class DeltaNetState: @unchecked Sendable {
     let recurrent: [MTLBuffer]   // [vHeads, vDim, kDim]: S[h] ([kDim, vDim]) column by column
     let conv: [MTLBuffer]        // [kernel - 1, convDim]
-    init(context c: MetalContext, spec d: GatedDeltaNetSpec, slots: Int) throws {
-        recurrent = try (0..<slots).map { _ in try c.floatBuffer(count: d.numValueHeads * d.keyHeadDim * d.valueHeadDim) }
-        conv = try (0..<slots).map { _ in try c.floatBuffer(count: (d.convKernel - 1) * d.convDim) }
+    convenience init(context c: MetalContext, spec d: GatedDeltaNetSpec, slots: Int) throws {
+        try self.init(context: c, recurrentFloats: d.numValueHeads * d.keyHeadDim * d.valueHeadDim,
+                      convFloats: (d.convKernel - 1) * d.convDim, slots: slots)
+    }
+    /// Mamba2: [heads, headDim, stateSize] and the conv history of x B C.
+    convenience init(context c: MetalContext, spec m: Mamba2Spec, slots: Int) throws {
+        try self.init(context: c, recurrentFloats: m.numHeads * m.headDim * m.stateSize,
+                      convFloats: (m.convKernel - 1) * m.convDim, slots: slots)
+    }
+    init(context c: MetalContext, recurrentFloats: Int, convFloats: Int, slots: Int) throws {
+        recurrent = try (0..<slots).map { _ in try c.floatBuffer(count: recurrentFloats) }
+        conv = try (0..<slots).map { _ in try c.floatBuffer(count: convFloats) }
     }
     func clear(slot: Int) {
         memset(recurrent[slot].contents(), 0, recurrent[slot].length)
@@ -683,6 +693,13 @@ extension Ops {
         let a = w.spec, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let row = kvh * hd
         let af = Float(a.rope?.attentionFactor ?? 1)   // YaRN: cos / sin scaled, as transformers
+        // NoPE layers (Granite 4.0-H): no rotary encoding at all.
+        func rope(_ enc: MTLComputeCommandEncoder, x: BufferSlice, positions: BufferSlice, invFreq: MTLBuffer, rows: Int,
+                  heads: Int, headStride: Int, dim: Int, rowStride: Int, attnFactor: Float) throws {
+            guard a.rope != nil else { return }
+            try ropeHalf(enc, x: x, positions: positions, invFreq: invFreq, rows: rows, heads: heads,
+                         headStride: headStride, dim: dim, rowStride: rowStride, attnFactor: attnFactor)
+        }
         // q = q_proj(x) (+ bias), then the per-head norm (from the gated
         // projection's q halves, or in place), then rope.
         let qOut = a.qkNorm ? s.qg : s.q
@@ -692,7 +709,7 @@ extension Ops {
             try normRows(enc, x: BufferSlice(s.qg), weight: qn, out: BufferSlice(s.q), rows: n * heads, dim: hd,
                          eps: norm.eps, offset: norm.weightOffset, inStride: a.outputGate ? 2 * hd : hd, outStride: hd)
         }
-        try ropeHalf(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
+        try rope(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
                      headStride: hd, dim: ropeDim, rowStride: heads * hd, attnFactor: af)
         // Keys and values: k_proj (+ bias), [norm], rope; v_proj (+ bias).
         // One sequence: straight into its cache. Several: computed for all
@@ -714,7 +731,7 @@ extension Ops {
                 try linear(enc, x: x, weight: w.k, out: kSlot, rows: n)
                 if let b = w.kBias { try addBias(enc, x: kSlot, bias: b, rows: n) }
             }
-            try ropeHalf(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
+            try rope(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
                          rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af)
             let vSlot = BufferSlice(q.cache.values, offset: q.start * row * 4)
             try linear(enc, x: x, weight: w.v, out: vSlot, rows: n)
@@ -726,7 +743,7 @@ extension Ops {
                 try normRows(enc, x: BufferSlice(s.out), weight: kn, out: BufferSlice(s.out), rows: n * kvh, dim: hd,
                              eps: norm.eps, offset: norm.weightOffset)
             }
-            try ropeHalf(enc, x: BufferSlice(s.out), positions: positions, invFreq: invFreq, rows: n, heads: kvh,
+            try rope(enc, x: BufferSlice(s.out), positions: positions, invFreq: invFreq, rows: n, heads: kvh,
                          headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af)
             try scatter(row) { $0.keys }
             try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n)

@@ -61,8 +61,9 @@ enum TokenizerPipeline {
     enum PreTokenizer {
         /// The whole (normalized) text between added tokens is one word.
         case none
-        /// Regex pieces ("Isolated"), then byte-level symbols.
-        case byteLevel(NSRegularExpression)
+        /// Regex pieces (with the text between matches unless `gaps` is
+        /// false), then byte-level symbols.
+        case byteLevel(NSRegularExpression, gaps: Bool)
         /// Spaces become `replacement`; it is prepended to text that does
         /// not start with it (`first`: only text at the input's start, not
         /// text after an added token); `split` cuts before each replacement.
@@ -76,7 +77,8 @@ enum TokenizerPipeline {
                 throw TokenizerError.unsupported("pre_tokenizer")
             }
             if type == "Metaspace" { return try metaspace(pt) }
-            return .byteLevel(try BPETokenizer.preTokenizerRegex(pt))
+            let (regex, gaps) = try BPETokenizer.preTokenizerRegex(pt)
+            return .byteLevel(regex, gaps: gaps)
         }
 
         static func metaspace(_ d: [String: Any]) throws -> PreTokenizer {
@@ -96,8 +98,8 @@ enum TokenizerPipeline {
             switch self {
             case .none:
                 if !text.isEmpty { try body(text) }
-            case .byteLevel(let regex):
-                try regexPieces(regex, text, body)
+            case .byteLevel(let regex, let gaps):
+                try regexPieces(regex, text, gaps: gaps, body)
             case .metaspace(let r, let prepend, let split):
                 var t = text.replacingOccurrences(of: " ", with: r)
                 if !t.isEmpty, !t.hasPrefix(r), prepend == .always || (prepend == .first && atStart) {

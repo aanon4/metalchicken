@@ -29,6 +29,20 @@ struct ConvParams {
     uint taps;       // kernel size
     uint dilation;
     uint stateRows;   // (kernel - 1) * dilation previous inputs
+    uint bias;        // 1: add bias[c] before the activation (Mamba2)
+};
+
+// Mamba2 (hybrid/mamba2.metal).
+struct Mamba2Params {
+    uint tokens;
+    uint heads;
+    uint headDim;
+    uint stateSize;
+    uint groups;
+    uint convDim;    // row width of the conv output: x | B | C
+    uint innerDim;   // heads * headDim
+    float dtMin, dtMax;
+    float eps;       // gated norm
 };
 
 // Gated DeltaNet (hybrid/deltanet.metal, hybrid/deltanet_fast.metal).

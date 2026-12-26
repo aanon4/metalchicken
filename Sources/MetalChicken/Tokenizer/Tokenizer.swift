@@ -86,17 +86,21 @@ struct SpecialTokenSplitter {
 
 /// Regex pre-tokenization with "Isolated" semantics: every match is a piece,
 /// and so is any text between matches.
-func regexPieces(_ regex: NSRegularExpression, _ text: String, _ body: (String) throws -> Void) rethrows {
+/// The regex's matches of `text` in order, and (with `gaps`, as a Split
+/// pre-tokenizer's "Isolated") the text between them; without `gaps` that
+/// text is dropped (inverted "Removed": the matches are the pieces).
+func regexPieces(_ regex: NSRegularExpression, _ text: String, gaps: Bool = true,
+                 _ body: (String) throws -> Void) rethrows {
     let ns = text as NSString
     var cursor = 0
     for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-        if m.range.location > cursor {
+        if gaps, m.range.location > cursor {
             try body(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
         }
         if m.range.length > 0 { try body(ns.substring(with: m.range)) }
         cursor = m.range.location + m.range.length
     }
-    if cursor < ns.length { try body(ns.substring(from: cursor)) }
+    if gaps, cursor < ns.length { try body(ns.substring(from: cursor)) }
 }
 
 /// Small thread-safe memo of word -> token IDs.

@@ -1,0 +1,123 @@
+import Foundation
+import Metal
+
+// MARK: - Mamba2 (SSD) block
+
+/// A Mamba2 mixer's weights. in_proj is read as three row views (z, x B C,
+/// dt), so each part is its own linear.
+public struct Mamba2Weights: Sendable {
+    public let spec: Mamba2Spec
+    public let z, xbc, dt: GPUTensor   // rows of in_proj [projDim, hidden]
+    public let conv: GPUTensor         // [convDim, 1, kernel]
+    public let convBias: BufferSlice?  // F32 [convDim]
+    /// F32 A_log [heads] | dt_bias [heads] | D [heads].
+    public let headParams: BufferSlice
+    public let norm: GPUTensor         // [innerDim]
+    public let out: GPUTensor          // [hidden, innerDim]
+
+    init(weights w: ModelWeights, prefix p: String, spec m: Mamba2Spec, hidden: Int,
+         quantization: WeightQuantization? = nil) throws {
+        spec = m
+        guard !m.projBias else { throw ConfigError.unsupported("Mamba2 in_proj / out_proj biases") }
+        let proj = try w.linear("\(p).in_proj", out: m.projDim, in: hidden, quantization: quantization)
+        let i = m.innerDim
+        z = proj.rows(0..<i)
+        xbc = proj.rows(i..<(i + m.convDim))
+        dt = proj.rows((i + m.convDim)..<m.projDim)
+        conv = try w.tensor("\(p).conv1d.weight", shape: [m.convDim, 1, m.convKernel])
+        func floats(_ name: String, _ count: Int) throws -> [Float] {
+            let v = try w.store.floats(name)
+            guard v.count == count else { throw EngineError.shapeMismatch(name, expected: [count], actual: [v.count]) }
+            return v
+        }
+        func buffer(_ v: [Float], _ name: String) throws -> BufferSlice {
+            guard let b = w.device.makeBuffer(bytes: v, length: v.count * 4, options: .storageModeShared) else {
+                throw EngineError.bufferCreationFailed(name)
+            }
+            return BufferSlice(b)
+        }
+        convBias = m.convBias ? try buffer(try floats("\(p).conv1d.bias", m.convDim), "\(p).conv1d.bias") : nil
+        let h = m.numHeads
+        headParams = try buffer(try floats("\(p).A_log", h) + floats("\(p).dt_bias", h) + floats("\(p).D", h),
+                                "\(p) head parameters")
+        norm = try w.tensor("\(p).norm.weight", shape: [i])
+        out = try w.linear("\(p).out_proj", out: hidden, in: i, quantization: quantization)
+    }
+
+    var byteCount: Int { [z, xbc, dt, conv, norm, out].reduce(0) { $0 + $1.byteCount } }
+}
+
+/// Scratch for a Mamba2 block of up to `maxTokens` rows.
+final class Mamba2Scratch: @unchecked Sendable {
+    let z, xbc, conv, dtRaw, dt, decay, y, normed: MTLBuffer
+    init(context c: MetalContext, spec m: Mamba2Spec, maxTokens t: Int) throws {
+        z = try c.floatBuffer(count: t * m.innerDim)
+        xbc = try c.floatBuffer(count: t * m.convDim)
+        conv = try c.floatBuffer(count: t * m.convDim)
+        dtRaw = try c.floatBuffer(count: t * m.numHeads)
+        dt = try c.floatBuffer(count: t * m.numHeads)
+        decay = try c.floatBuffer(count: t * m.numHeads)
+        y = try c.floatBuffer(count: t * m.innerDim)
+        normed = try c.floatBuffer(count: t * m.innerDim)
+    }
+}
+
+extension Ops {
+    struct Mamba2Params {
+        var tokens, heads, headDim, stateSize, groups, convDim, innerDim: UInt32
+        var dtMin, dtMax, eps: Float
+    }
+
+    static func mamba2Params(_ m: Mamba2Spec, tokens: Int) -> Mamba2Params {
+        Mamba2Params(tokens: UInt32(tokens), heads: UInt32(m.numHeads), headDim: UInt32(m.headDim),
+                     stateSize: UInt32(m.stateSize), groups: UInt32(m.groups), convDim: UInt32(m.convDim),
+                     innerDim: UInt32(m.innerDim), dtMin: m.timeStepMin, dtMax: m.timeStepMax, eps: m.normEps)
+    }
+
+    /// Mamba2 over the rows of several sequences side by side (as
+    /// `deltaNet`): the projections, gates, gated norm and output projection
+    /// run over all `n` rows; the convolution and the scan per sequence with
+    /// its own state (slot `from` read, `to` written).
+    func mamba2(_ enc: MTLComputeCommandEncoder, w: Mamba2Weights, x: BufferSlice, out: BufferSlice, tokens n: Int,
+                sequences: [DeltaNetSequence], scratch s: Mamba2Scratch) throws {
+        let m = w.spec
+        try linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n)
+        try linear(enc, x: x, weight: w.xbc, out: BufferSlice(s.xbc), rows: n)
+        try linear(enc, x: x, weight: w.dt, out: BufferSlice(s.dtRaw), rows: n)
+        let mp = Self.mamba2Params(m, tokens: n)
+        let pg = try hybridPipeline("mamba2_gates")
+        enc.setComputePipelineState(pg)
+        bind(enc, BufferSlice(s.dtRaw), 0); bind(enc, w.headParams, 1)
+        bind(enc, BufferSlice(s.dt), 2); bind(enc, BufferSlice(s.decay), 3); set(enc, mp, index: 4)
+        grid(enc, pg, m.numHeads, n)
+        for q in sequences {
+            let xbc = BufferSlice(s.xbc, offset: q.row * m.convDim * 4), conv = BufferSlice(s.conv, offset: q.row * m.convDim * 4)
+            try causalConv(enc, x: xbc, weight: w.conv, out: conv,
+                           stateIn: BufferSlice(q.state.conv[q.from]), stateOut: BufferSlice(q.state.conv[q.to]),
+                           tokens: q.tokens, channels: m.convDim, kernel: m.convKernel, dilation: 1, bias: w.convBias)
+            var qp = mp
+            qp.tokens = UInt32(q.tokens)
+            let ps = try hybridPipeline("mamba2_scan")
+            enc.setComputePipelineState(ps)
+            bind(enc, conv, 0)
+            bind(enc, BufferSlice(s.dt, offset: q.row * m.numHeads * 4), 1)
+            bind(enc, BufferSlice(s.decay, offset: q.row * m.numHeads * 4), 2)
+            bind(enc, w.headParams, 3)
+            bind(enc, BufferSlice(q.state.recurrent[q.from]), 4); bind(enc, BufferSlice(q.state.recurrent[q.to]), 5)
+            bind(enc, BufferSlice(s.y, offset: q.row * m.innerDim * 4), 6)
+            set(enc, qp, index: 7)
+            // A speculative step's state after its first token (else never written).
+            bind(enc, BufferSlice(q.state.recurrent[q.mid ?? q.to]), 8)
+            set(enc, UInt32(q.mid == nil ? UInt32.max : 0), index: 9)
+            grid(enc, ps, m.headDim, m.numHeads)
+        }
+        let pn = try weightPipeline("mamba2_gated_norm", w.norm)
+        enc.setComputePipelineState(pn)
+        bind(enc, BufferSlice(s.y), 0); bind(enc, BufferSlice(s.z), 1)
+        enc.setBuffer(w.norm.buffer, offset: w.norm.offset, index: 2)
+        bind(enc, BufferSlice(s.normed), 3); set(enc, mp, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: m.groups, height: n, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
+    }
+}

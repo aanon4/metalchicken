@@ -10,6 +10,7 @@ final class HybridScratch: @unchecked Sendable {
     let streams, mixed, blockOut: MTLBuffer
     let hyper: HyperScratch?
     let delta: DeltaNetScratch?
+    let mamba: Mamba2Scratch?
     let attn: AttentionScratch?
     let ngram: NGramScratch?
     let mtpA, mtpB: MTLBuffer?   // [maxRows, streams * hidden]
@@ -26,9 +27,12 @@ final class HybridScratch: @unchecked Sendable {
             streams = try ctx.floatBuffer(count: 1)
             hyper = nil
         }
-        var deltaSpec: GatedDeltaNetSpec? = nil, attnSpec: AttentionSpec? = nil
+        var deltaSpec: GatedDeltaNetSpec? = nil, attnSpec: AttentionSpec? = nil, mambaSpec: Mamba2Spec? = nil
         for l in a.layers {
             switch l.mixer {
+            case .mamba2(let m):
+                guard mambaSpec == nil || mambaSpec == m else { throw ConfigError.unsupported("Mamba2 layers of different shapes") }
+                mambaSpec = m
             case .gatedDeltaNet(let d):
                 guard deltaSpec == nil || deltaSpec == d else { throw ConfigError.unsupported("DeltaNet layers of different shapes") }
                 deltaSpec = d
@@ -44,6 +48,7 @@ final class HybridScratch: @unchecked Sendable {
             }
         }
         delta = try deltaSpec.map { try DeltaNetScratch(context: ctx, spec: $0, maxTokens: t) }
+        mamba = try mambaSpec.map { try Mamba2Scratch(context: ctx, spec: $0, maxTokens: t) }
         attn = try attnSpec.map { try AttentionScratch(context: ctx, spec: $0, maxTokens: t, maxPositions: maxContext) }
         ngram = try a.ngram.map { try NGramScratch(context: ctx, spec: $0, maxTokens: t, hidden: h, streams: n) }
         if m.mtp != nil {
@@ -74,6 +79,7 @@ final class HybridResources: @unchecked Sendable {
     /// Hyper-connection models only.
     var hyper: HyperScratch { scratch.hyper! }
     var delta: DeltaNetScratch? { scratch.delta }
+    var mamba: Mamba2Scratch? { scratch.mamba }
     var attn: AttentionScratch? { scratch.attn }
     var ngram: NGramScratch? { scratch.ngram }
     let mtp: MTPResources?
@@ -97,6 +103,7 @@ final class HybridResources: @unchecked Sendable {
         for l in a.layers {
             switch l.mixer {
             case .gatedDeltaNet(let d): states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: copies)
+            case .mamba2(let m): states[l.index] = try DeltaNetState(context: ctx, spec: m, slots: copies)
             case .attention(let s): caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: maxContext)
             case .mla: throw ConfigError.unsupported("MLA layers on the general path")
             }
@@ -196,6 +203,9 @@ extension Batch {
                                      offset: norm.weightOffset)
                 }
             }
+            if let s = a.residualScale {   // Granite: the block output times residual_multiplier
+                cur.add("residual scale") { enc in try ops.scale(enc, x: y, by: s, count: n * h) }
+            }
             if hyperModel {
                 cur.add("hyper write") { enc in
                     try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper!)
@@ -242,6 +252,18 @@ extension Batch {
                         }
                         try run.ops.deltaNet(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0), tokens: run.tokens,
                                              sequences: sequences, eps: eps, scratch: r.delta!)
+                    }
+                }
+            case .mamba2(let w):
+                cur.add("Mamba2", bytes: w.byteCount * runs.count) { enc in
+                    for run in runs {
+                        let sequences = run.entries.map {
+                            Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
+                                                 state: $0.session.hybrid!.deltaStates[layer.index]!,
+                                                 from: $0.from, to: $0.to, mid: $0.mid)
+                        }
+                        try run.ops.mamba2(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0), tokens: run.tokens,
+                                           sequences: sequences, scratch: r.mamba!)
                     }
                 }
             case .attention(let w):

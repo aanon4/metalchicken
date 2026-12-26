@@ -35,6 +35,9 @@ extension ModelArchitecture {
             case .gatedDeltaNet(let d):
                 lines.append("linear attn    Gated DeltaNet, qk \(d.numKeyHeads) x \(d.keyHeadDim), "
                     + "v \(d.numValueHeads) x \(d.valueHeadDim), conv \(d.convKernel) (\(which))")
+            case .mamba2(let m):
+                lines.append("state space    Mamba2, \(m.numHeads) heads x \(m.headDim), state \(m.stateSize), "
+                    + "\(m.groups) group(s), conv \(m.convKernel)\(m.convBias ? " + bias" : "") (\(which))")
             }
         }
         if case .hyper(let n, let r) = residual { lines.append("residual       \(n) hyper-connection streams, rank \(r)") }

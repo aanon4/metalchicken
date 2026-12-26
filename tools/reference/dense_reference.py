@@ -35,6 +35,8 @@ import json
 import sys
 from pathlib import Path
 
+import os
+os.environ["USE_HUB_KERNELS"] = "NO"   # never fetch compiled kernels from the Hub
 import torch
 import transformers
 from safetensors import safe_open

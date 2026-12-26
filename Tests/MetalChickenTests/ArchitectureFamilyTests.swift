@@ -14,7 +14,8 @@ import Testing
         #expect(Set(types).count == types.count, "a model_type in two families")
         for (name, family) in [("synthetic-mla", "DeepSeek-V3"), ("synthetic-int4", "DeepSeek-V3"),
                                ("synthetic-qwen4", "Qwen4"), ("synthetic-qwen4-int4", "Qwen4"),
-                               ("synthetic-llama", "Llama"), ("synthetic-qwen2", "Llama"), ("synthetic-qwen3", "Llama")] {
+                               ("synthetic-llama", "Llama"), ("synthetic-qwen2", "Llama"), ("synthetic-qwen3", "Llama"),
+                               ("synthetic-granite", "Granite hybrid")] {
             let a = try ModelArchitecture.load(directory: Self.fixture(name))
             #expect(a.family == family && a.unsupportedFeatures.isEmpty, "\(name): \(a.unsupportedFeatures)")
             #expect(a.summary.contains("engine         supported"))
@@ -50,7 +51,7 @@ import Testing
             (attention(qwen) { $0.logitSoftcap = 50 }, "attention logit softcapping"),
             (attention(qwen) { $0.sinks = true }, "attention sinks with MLA or hyper-connections"),
             (attention(qwen) { $0.qkNorm = false }, "attention output gate without q/k norms"),
-            (attention(qwen) { $0.rope = nil }, "attention layers without rope"),
+            (attention(qwen) { $0.rope = nil }, "attention layers without rope with hyper-connections"),
             (attention(qwen) { $0.rope = otherRope }, "per-layer rope settings"),
         ]
         var q = qwen; q.activation = .geluTanh
@@ -93,11 +94,37 @@ import Testing
         cases.append((m, "llama3 rope with MLA"))
         m = mla; m.embeddingScale = 4; cases.append((m, "scaled token embeddings with MLA"))
         m = mla; m.norm.placement = .sandwich; cases.append((m, "sandwich norm placement with MLA"))
+        m = mla; m.residualScale = 0.5; cases.append((m, "residual or logit multipliers with MLA"))
+        m = mla; m.logitScale = 0.5; cases.append((m, "residual or logit multipliers with MLA"))
+        // Granite: a dt clamp (transformers clamps in prefill only), Mamba2 with
+        // hyper-connections, fused 3-D experts (until the converter splits them).
+        let granite = try ModelArchitecture.load(directory: Self.fixture("synthetic-granite"))
+        var g = granite
+        g.layers = g.layers.map { l in
+            var l = l
+            if case .mamba2(var s) = l.mixer { s.timeStepMax = 10; l.mixer = .mamba2(s) }
+            return l
+        }
+        cases.append((g, "Mamba2 time_step_limit"))
+        g = granite; g.residual = .hyper(streams: 2, rank: 4)
+        cases.append((g, "scaled token embeddings with hyper-connections; residual or logit multipliers with hyper-connections; "
+            + "Mamba2 with hyper-connections; "
+            + "attention layers without rope with hyper-connections"))
+        g = granite
+        g.layers = g.layers.map { l in
+            var l = l
+            l.ffn = .moe(MoESpec(numRoutedExperts: 4, numSharedExperts: 1, topK: 2, expertIntermediateSize: 32,
+                                 router: RouterSpec(scoring: .softmax, usesCorrectionBias: false, normalizeTopK: true,
+                                                    routedScalingFactor: 1, numGroups: 1, topKGroups: 1)))
+            return l
+        }
+        cases.append((g, "fused 3-D expert tensors (convert with quantize_int4.py)"))
 
         let ctx = try MetalContext()
         for (arch, reason) in cases {
             #expect(arch.unsupportedFeatures.joined(separator: "; ") == reason, "\(reason): \(arch.unsupportedFeatures)")
-            let dir = Self.fixture(["Qwen4": "synthetic-qwen4", "Llama": "synthetic-llama"][arch.family] ?? "synthetic-mla")
+            let dir = Self.fixture(["Qwen4": "synthetic-qwen4", "Llama": "synthetic-llama",
+                                    "Granite hybrid": "synthetic-granite"][arch.family] ?? "synthetic-mla")
             #expect {
                 _ = try MetalChicken.Model(arch: arch, store: WeightStore(directory: dir), context: ctx)
             } throws: { e in

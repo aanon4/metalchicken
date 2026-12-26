@@ -76,3 +76,26 @@ struct TokenizerTests {
         #expect(try Self.tokenizer.encode(prompt, addBOS: true) == ref.inputIDs)
     }
 }
+
+/// Split pre-tokenizers: "Isolated" keeps the text between matches as
+/// pieces; inverted "Removed" (Granite 4) keeps only the matches.
+@Suite struct SplitPreTokenizerTests {
+    static func tokenizer(behavior: String, invert: Bool) throws -> BPETokenizer {
+        // Byte-level symbols: "Ġ" is the space byte. No merges: one token per byte.
+        let json = """
+        {"model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "Ġ": 2, "!": 3}, "merges": []},
+         "added_tokens": [], "normalizer": null,
+         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": "[a-z]+"}, "behavior": "\(behavior)", "invert": \(invert)},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}]},
+         "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true}}
+        """
+        return try BPETokenizer(json: Data(json.utf8))
+    }
+
+    @Test func gapsKeptOrDropped() throws {
+        #expect(try Self.tokenizer(behavior: "Isolated", invert: false).encode("ab b!") == [0, 1, 2, 1, 3])
+        #expect(try Self.tokenizer(behavior: "Removed", invert: true).encode("ab b!") == [0, 1, 1])
+        #expect(throws: TokenizerError.self) { _ = try Self.tokenizer(behavior: "Removed", invert: false) }
+    }
+}

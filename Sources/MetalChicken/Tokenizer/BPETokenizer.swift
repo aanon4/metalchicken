@@ -215,8 +215,10 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
     }
 
     /// Builds the pre-tokenizer regex for the supported shapes:
-    /// ByteLevel(use_regex: true), or Sequence[Split(Regex, Isolated), ByteLevel(use_regex: false)].
-    static func preTokenizerRegex(_ any: Any?) throws -> NSRegularExpression {
+    /// ByteLevel(use_regex: true), or Sequence[Split(Regex, Isolated, or
+    /// Removed inverted: matches only; Granite 4), ByteLevel(use_regex: false)].
+    /// `gaps`: text between matches is kept as pieces.
+    static func preTokenizerRegex(_ any: Any?) throws -> (regex: NSRegularExpression, gaps: Bool) {
         guard let pt = any as? [String: Any], let type = pt["type"] as? String else {
             throw TokenizerError.unsupported("missing pre_tokenizer")
         }
@@ -231,19 +233,19 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
             guard (pt["use_regex"] as? Bool) ?? true else {
                 throw TokenizerError.unsupported("ByteLevel without regex and without Split")
             }
-            return try NSRegularExpression(pattern: gpt2Pattern)
+            return (try NSRegularExpression(pattern: gpt2Pattern), true)
         case "Sequence":
             let steps = (pt["pretokenizers"] as? [[String: Any]]) ?? []
-            var pattern: String? = nil
+            var pattern: String? = nil, gaps = true
             for step in steps {
                 switch step["type"] as? String {
                 case "Split":
-                    guard pattern == nil,
-                          let p = (step["pattern"] as? [String: Any])?["Regex"] as? String,
-                          (step["behavior"] as? String) == "Isolated",
-                          (step["invert"] as? Bool) != true
+                    let behavior = step["behavior"] as? String, invert = (step["invert"] as? Bool) == true
+                    guard pattern == nil, let p = (step["pattern"] as? [String: Any])?["Regex"] as? String,
+                          (behavior == "Isolated" && !invert) || (behavior == "Removed" && invert)
                     else { throw TokenizerError.unsupported("Split pre-tokenizer variant") }
                     pattern = p
+                    gaps = !invert
                 case "ByteLevel":
                     try checkByteLevel(step)
                     if (step["use_regex"] as? Bool) == true {
@@ -254,7 +256,7 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
                 }
             }
             guard let pattern else { throw TokenizerError.unsupported("Sequence without Split") }
-            return try NSRegularExpression(pattern: pattern)
+            return (try NSRegularExpression(pattern: pattern), gaps)
         default:
             throw TokenizerError.unsupported("pre_tokenizer \(type)")
         }

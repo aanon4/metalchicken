@@ -139,6 +139,7 @@ struct ModelFamily: Sendable {
         ModelFamily(name: "Llama", modelTypes: ["llama", "mistral", "qwen2", "qwen3", "mixtral", "qwen2_moe", "qwen3_moe"], parse: ModelArchitecture.parseLlama),
         ModelFamily(name: "Gemma 3", modelTypes: ["gemma3_text"], parse: ModelArchitecture.parseGemma3),
         ModelFamily(name: "gpt-oss", modelTypes: ["gpt_oss"], parse: ModelArchitecture.parseGptOss),
+        ModelFamily(name: "Granite hybrid", modelTypes: ["granitemoehybrid"], parse: ModelArchitecture.parseGraniteHybrid),
     ]
 
     static func forModelType(_ t: String) -> ModelFamily? { all.first { $0.modelTypes.contains(t) } }
@@ -204,6 +205,22 @@ struct Fields {
         guard let a = value(key) as? [Any] else { return nil }
         let s = a.compactMap { $0 as? String }
         return s.count == a.count ? s : nil
+    }
+    /// A list of numbers (nil if absent or not all numbers). transformers
+    /// writes non-finite floats as {"__float__": "Infinity"} (also
+    /// "-Infinity", "NaN").
+    func optDoubleList(_ key: String) -> [Double]? {
+        guard let a = value(key) as? [Any] else { return nil }
+        let d = a.compactMap { v -> Double? in
+            if let n = v as? NSNumber { return n.doubleValue }
+            switch (v as? [String: Any])?["__float__"] as? String {
+            case "Infinity": return .infinity
+            case "-Infinity": return -.infinity
+            case "NaN": return .nan
+            default: return nil
+            }
+        }
+        return d.count == a.count ? d : nil
     }
     /// An int, or a list of ints (eos_token_id may be either).
     func optIntList(_ key: String) -> [Int] {

@@ -86,6 +86,10 @@ extension Batch {
             try o.linear(enc, x: BufferSlice(normed, offset: first * h * 4), weight: w,
                          out: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), rows: rows,
                          outStride: w.shape[0] == v ? nil : v)
+            if let s = model.arch.logitScale {   // Granite: logits / logits_scaling
+                try ops.scale(enc, x: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), by: s,
+                              count: rows * v)
+            }
             i = j
         }
     }
