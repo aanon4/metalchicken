@@ -158,6 +158,38 @@ import Testing
         #expect(argmax(logits) == argmax(expected))
     }
 
+    /// openai/gpt-oss-20b (revision 6cee5e81; 24 layers alternating
+    /// window-128 / full attention with sinks, YaRN, 32 experts top-4 in
+    /// MXFP4), converted by `quantize_int4.py` (codes kept, scales as BF16)
+    /// into Models/gpt-oss-20b/mxfp4; reference `dense_reference.py
+    /// --layerwise Models/gpt-oss-20b/mxfp4 Models/gpt-oss-20b/reference
+    /// --long` (transformers, experts decoded exactly: equal to its own
+    /// MXFP4 decoder on the source). The long prompt passes the window.
+    static var gptOssDirectory: URL { TestPaths.models.appendingPathComponent("gpt-oss-20b/mxfp4") }
+    static var gptOssReferenceURL: URL { TestPaths.models.appendingPathComponent("gpt-oss-20b/reference/reference.json") }
+    static var gptOssEnabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1"
+            && FileManager.default.fileExists(atPath: gptOssDirectory.appendingPathComponent("config.json").path)
+            && FileManager.default.fileExists(atPath: gptOssReferenceURL.path)
+    }
+
+    @Test(.enabled(if: gptOssEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs gpt-oss-20b converted + dense_reference.py --layerwise"))
+    func gptOssMatchesReference() throws {
+        try Self.check(directory: Self.gptOssDirectory, reference: Self.gptOssReferenceURL, atol: 5e-4,
+                       name: "gpt-oss-20b")
+        let ref = try Self.reference(Self.gptOssReferenceURL)
+        let tok = try loadTokenizer(directory: Self.gptOssDirectory)
+        for c in ref.tokenizer_cases {
+            #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
+        }
+        let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
+        let model = try MetalChicken.Model(directory: Self.gptOssDirectory, context: MetalContext())
+        let logits = try model.makeSession(maxContext: 1024).forward(ids)
+        let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        #expect(c.passed, "gpt-oss-20b long-prompt logits: \(c)")
+        #expect(argmax(logits) == argmax(expected))
+    }
+
     /// tokenizer.json with its NFC normalizer, as transformers' tokenizer.
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B in the hub cache + dense_reference.py"))
     func tokenizerMatchesReference() throws {

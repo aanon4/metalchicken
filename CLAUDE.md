@@ -611,8 +611,25 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   path too, the batched one with default and thin tiles (equal bits).
   Found there: splitting an int4 shared expert across ranks at a
   non-group boundary hit a precondition; MoEWeights now refuses it.
-  Not yet checked on the real checkpoint (openai/gpt-oss-20b) or its
-  harmony tokenizer and chat template.
+  Real model: openai/gpt-oss-20b (revision 6cee5e81, Apache-2.0; 24
+  layers, 64 heads / 8 KV x 64, 32 experts top-4 MXFP4, vocab 201088;
+  hub cache, safetensors shards only, SHA-256 checked), converted by
+  `quantize_int4.py SRC Models/gpt-oss-20b/mxfp4 --source ...` (10 s,
+  14.4 GB: BF16 scales); its decoded experts equal transformers'
+  convert_moe_packed_tensors on the source (layers 0 and 23). Reference
+  `dense_reference.py --layerwise Models/gpt-oss-20b/mxfp4
+  Models/gpt-oss-20b/reference --long` (14 min, 22 GB peak; layer-wise
+  rebuilds the fused interleaved experts and biases, equal to the
+  whole-model path on both fixtures). `DenseModelTests.gptOssMatchesReference`:
+  logits 5.4e-5 (short prompt), 6.2e-5 (776 tokens, past the 128
+  window), 16 greedy tokens and tokenizer cases equal. The harmony chat
+  template renders (our Jinja) and tokenizes as transformers on 10
+  cases (system / developer, reasoning effort, thinking, tools with
+  TypeScript-style namespaces, calls, results, builtin tools, identity).
+  M1 Pro, 13.2 GB locked: decode step 32.2 ms GPU (attention 9.9, MoE
+  15.3 at ~88 GB/s, head 6.5), 512-token prefill 301 tok/s (MoE 82%).
+  Not yet: harmony channels in the server (reasoning / final split, tool
+  calls in its format; content now comes back as raw harmony text).
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

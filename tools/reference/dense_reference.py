@@ -22,7 +22,9 @@ are loaded just before it runs and dropped after it (as
 moonlight_reference.py), BF16 -> float32 and int4 dequantised exactly;
 per-expert weights (`experts.J.gate_proj` / `up_proj` / `down_proj`, or
 Mixtral's `block_sparse_moe.experts.J.w1` / `w3` / `w2`) are stacked into
-transformers' fused `experts.gate_up_proj` / `down_proj`. The tokenizer
+transformers' fused `experts.gate_up_proj` / `down_proj`.
+gpt-oss: interleaved gate / up columns, transposed, with biases; MXFP4
+experts (our FP4 layout) decoded exactly. The tokenizer
 comes from CONVERTED_DIR.
 
 --bos starts the prompts with the BOS token (Gemma expects it). --long
@@ -56,6 +58,15 @@ def dequantize_int4(packed, scale, out, inn):
     q = torch.stack([((words >> (4 * k)) & 0xF) - 8 for k in range(8)], dim=2).reshape(out, inn)
     group = inn // scale.shape[1]
     return q.to(torch.float32) * scale.to(torch.float32).repeat_interleave(group, dim=1)
+
+
+def dequantize_fp4(packed, scale, out, inn):
+    """Our MXFP4 experts: e2m1 code k of each int32 word at bits 4k, times the BF16 scale."""
+    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+    words = packed.to(torch.int64) & 0xFFFFFFFF
+    codes = torch.stack([(words >> (4 * k)) & 0xF for k in range(8)], dim=2).reshape(out, inn)
+    group = inn // scale.shape[1]
+    return lut[codes] * scale.to(torch.float32).repeat_interleave(group, dim=1)
 
 
 def load_int4(model, converted):
@@ -95,6 +106,9 @@ class LazyWeights:
                 with safe_open(str(f), framework="pt") as fh:
                     self.map.update({k: f.name for k in fh.keys()})
         self.files = {}
+        # MXFP4 experts (quantize_int4.py, gpt-oss): every packed tensor is e2m1 codes.
+        q = json.loads((self.dir / "config.json").read_text()).get("quantization_config") or {}
+        self.fp4 = any(g.get("format") == "mxfp4-bf16-pack-quantized" for g in (q.get("config_groups") or {}).values())
 
     def has(self, name):
         return name in self.map or name + "_packed" in self.map
@@ -105,6 +119,8 @@ class LazyWeights:
             return self._get(name).to(torch.float32)
         packed = self._get(name + "_packed")
         out, inn = self._get(name + "_shape").tolist()
+        if self.fp4:
+            return dequantize_fp4(packed, self._get(name + "_scale"), out, inn)
         return dequantize_int4(packed, self._get(name + "_scale"), out, inn)
 
     def _get(self, name):
@@ -118,12 +134,35 @@ EXPERT_NAMES = [("mlp.experts.{}.", "gate_proj", "up_proj", "down_proj"),
                 ("block_sparse_moe.experts.{}.", "w1", "w3", "w2")]
 
 
+def gpt_oss_expert(w, base, key, e):
+    """gpt-oss's fused expert tensor `key` (experts.gate_up_proj [E, H, 2I] with
+    gate / up columns interleaved, its bias [E, 2I], down_proj [E, I, H], its
+    bias [E, H]) from quantize_int4.py's per-expert tensors under base."""
+    def one(j, m, part):
+        return w.float(f"{base}mlp.experts.{j}.{m}.{part}")
+    if key.endswith("gate_up_proj") or key.endswith("gate_up_proj_bias"):
+        part = "bias" if key.endswith("_bias") else "weight"
+        out = []
+        for j in range(e):
+            g, u = one(j, "gate_proj", part), one(j, "up_proj", part)
+            t = torch.empty(g.shape[0] * 2, *g.shape[1:])
+            t[0::2], t[1::2] = g, u                       # rows: [2I, H] or [2I]
+            out.append(t.T if part == "weight" else t)
+        return torch.stack(out)
+    part = "bias" if key.endswith("_bias") else "weight"
+    return torch.stack([one(j, "down_proj", part).T if part == "weight" else one(j, "down_proj", part)
+                        for j in range(e)])
+
+
 def module_state(w, prefix, module):
     """The weights module (on the meta device) expects, from checkpoint names under prefix."""
     sd = {}
+    gpt_oss = type(module).__name__.startswith("GptOss")
     for key, ref in module.state_dict().items():
         name = prefix + key
-        if w.has(name):
+        if gpt_oss and ".experts." in name and not w.has(name):
+            sd[key] = gpt_oss_expert(w, prefix, key, ref.shape[0])
+        elif w.has(name):
             sd[key] = w.float(name)
         elif w.has(name.replace(".mlp.", ".block_sparse_moe.")):
             sd[key] = w.float(name.replace(".mlp.", ".block_sparse_moe."))
