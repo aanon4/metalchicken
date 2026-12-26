@@ -56,9 +56,13 @@ public struct GenerationRequest: @unchecked Sendable {   // constraint: handed o
     /// (0...TokenLogprobs.maxTop; nil: none).
     public var logprobs: Int?
     public var constraint: (any TokenConstraint)?
+    /// Lower runs first (backends that pause requests for better ones).
+    public var priority: Int
 
     public init(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
-                stopTokens: Set<Int> = [], logprobs: Int? = nil, constraint: (any TokenConstraint)? = nil) {
+                stopTokens: Set<Int> = [], logprobs: Int? = nil, constraint: (any TokenConstraint)? = nil,
+                priority: Int = 0) {
+        self.priority = priority
         self.prompt = prompt
         self.maxNewTokens = maxNewTokens
         self.sampling = sampling

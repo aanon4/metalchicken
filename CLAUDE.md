@@ -694,7 +694,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   arriving together take one 0.8 s step (53 rows): prompts under
   matmulMinRows run per-row linears and per-token experts (solo bits),
   slower than the six run one after another (~0.5 s).
-  Not yet: priorities, preemption.
+  Priorities and preemption: see below.
   Scheduler and engine meet only in manifests (2026-12-25, decisions:
   the engine decides drafts and owns sessions): `StepRunner`
   (`Engine/StepRunner.swift`) owns the batch and a session pool keyed
@@ -743,6 +743,34 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the 2 GB margin, so entries go straight to disk and hits read them back
   (also after a restart: 2.2 s for the first request). Only the last
   boundary of each prompt is saved (entries do not share rows).
+- Preemption (2026-12-25, decisions: priorities plus equal-priority time
+  slices; priority a request field, lower first, default 0, as vLLM's).
+  Manifests carry `pauses` (the runner saves the session's state at its
+  position, the same regions as a prefix snapshot at the current slot
+  (a rolled-back one after a rejected draft), plus the token history
+  and its track, then frees the session) and `Start(resume:)`
+  (restored into any free session). Saved states are pinned entries of
+  the prefix cache's store (keys [-1, id]): never dropped (memory, then
+  disk; a pinned entry with no disk room stays in memory over budget),
+  not found by prompt lookups, deleted at start (they belong to an
+  earlier process); `canPause` refuses when neither tier can hold the
+  state, and then nothing is paused. Scheduler: waiting requests in
+  (priority, waiting since) order; after normal admission, for each
+  still waiting: a better priority pauses the worst running request
+  (latest arrival among ties), else, with `timeSlice`, once it waited a
+  slice and the longest-running equal-priority request ran one (resets
+  at each start, so no ping-pong). Prompt chunks are scheduled in
+  priority order. Paused requests resume with exactly their solo tokens
+  (tested pausing at prompt chunks, decode, verify steps with accepts and
+  rejects, sampled, logprobs, on disk; sessions scrubbed; 12 mutations
+  caught, one by a hang). Server: `priority` on both endpoints;
+  `chicken serve` on by default (`--no-preemption`, `--time-slice S`,
+  0: priorities only; the store follows the prefix cache options).
+  Qwen4, 2 sessions: two 200-token low-priority requests and an urgent
+  one arriving at 3 s: its first token 11.8 s -> 3.5 s (0.5 s after
+  arriving), the others' text unchanged; three equal requests, the
+  third arriving at 0.5 s: its first token 6.3 -> 2.9 s, total 10.6 ->
+  9.8 s.
 - Chat (2026-12-25, `Chat/`, decisions: our own Jinja renderer; Qwen4's
   Python encoder translated to a template; reasoning as
   `reasoning_content`; text only). `JinjaTemplate` renders as

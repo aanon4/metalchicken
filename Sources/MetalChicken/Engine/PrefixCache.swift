@@ -21,6 +21,11 @@ import Metal
 /// so an entry is never used where it would give other bits. Files hold
 /// the prompts' token ids and their activations: they are written owner
 /// only (0600, directory 0700).
+///
+/// Pinned entries (paused requests' states, `StepRunner`) are never
+/// dropped: they leave memory only for disk, are not evicted there and are
+/// not found by prompt lookups (their keys start with a negative number);
+/// files of pinned entries left by an earlier process are deleted at start.
 public final class PrefixCache: @unchecked Sendable {
     public struct Config: Sendable {
         /// Memory for entries; nil: whatever is free (less `memoryMargin`).
@@ -60,9 +65,11 @@ public final class PrefixCache: @unchecked Sendable {
         var onDisk: URL?
         var bytes: Int
         var lastUse: UInt64
+        let pinned: Bool
         var length: Int { key.count - 1 }
-        init(key: [Int], data: Data?, onDisk: URL?, bytes: Int, lastUse: UInt64) {
+        init(key: [Int], data: Data?, onDisk: URL?, bytes: Int, lastUse: UInt64, pinned: Bool = false) {
             self.key = key; self.data = data; self.onDisk = onDisk; self.bytes = bytes; self.lastUse = lastUse
+            self.pinned = pinned
         }
     }
 
@@ -122,8 +129,7 @@ public final class PrefixCache: @unchecked Sendable {
         clock += 1
         e.lastUse = clock
         if let d = e.data {
-            stats.hits += 1
-            stats.tokensReused += e.length
+            if !e.pinned { stats.hits += 1; stats.tokensReused += e.length }
             return d
         }
         guard let url = e.onDisk else { return nil }
@@ -133,6 +139,7 @@ public final class PrefixCache: @unchecked Sendable {
             stats.misses += 1
             return nil
         }
+        if e.pinned { return d }                           // the caller removes it
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         e.data = d
         memoryUsed += e.bytes
@@ -143,11 +150,13 @@ public final class PrefixCache: @unchecked Sendable {
         return d
     }
 
-    /// Saves a state under `key` (replacing one there).
-    func insert(key: [Int], data: Data) {
+    /// Saves a state under `key` (replacing one there); `pinned`: never
+    /// dropped (see the type).
+    func insert(key: [Int], data: Data, pinned: Bool = false) {
+        precondition(pinned == (key.first ?? 0 < 0), "pinned keys start with a negative number")
         if let old = entries[key] { remove(old) }
         clock += 1
-        let e = Entry(key: key, data: data, onDisk: nil, bytes: data.count, lastUse: clock)
+        let e = Entry(key: key, data: data, onDisk: nil, bytes: data.count, lastUse: clock, pinned: pinned)
         entries[key] = e
         lengths[key.count, default: 0] += 1
         memoryUsed += data.count
@@ -158,12 +167,27 @@ public final class PrefixCache: @unchecked Sendable {
     /// Moves least-recently-used entries out of memory until at least
     /// `bytes` more are free (before allocating a session).
     func makeRoom(_ bytes: Int) {
-        let budget = memoryBudget() - bytes
-        while memoryUsed > max(budget, 0), let e = oldestInMemory(except: nil) { spill(e) }
+        shrinkMemory(to: max(memoryBudget() - bytes, 0), keep: nil)
     }
 
     /// Whether `key` is saved (in memory or on disk).
     func contains(_ key: [Int]) -> Bool { entries[key] != nil }
+
+    /// Deletes an entry (a resumed or cancelled pinned state).
+    func remove(_ key: [Int]) {
+        if let e = entries[key] { remove(e) }
+    }
+
+    /// Whether a pinned entry of `bytes` can be held: in memory's budget,
+    /// or on disk (evicting unpinned entries there if needed).
+    func canPin(_ bytes: Int) -> Bool {
+        if memoryBudget() - memoryUsed >= bytes { return true }
+        return diskDirectory != nil && diskBudget - pinnedDiskBytes >= bytes
+    }
+
+    private var pinnedDiskBytes: Int {
+        entries.values.reduce(0) { $0 + ($1.pinned && $1.onDisk != nil ? $1.bytes : 0) }
+    }
 
     var memoryBytes: Int { memoryUsed }
     var diskBytes: Int { diskUsed }
@@ -183,34 +207,52 @@ public final class PrefixCache: @unchecked Sendable {
     }
 
     private func evictMemory(keep: Entry) {
-        let budget = memoryBudget()
-        while memoryUsed > budget, let e = oldestInMemory(except: keep) { spill(e) }
-        // The entry itself does not fit: it goes too.
-        if memoryUsed > budget, keep.data != nil { spill(keep) }
+        shrinkMemory(to: memoryBudget(), keep: keep)
     }
 
-    private func oldestInMemory(except keep: Entry?) -> Entry? {
-        entries.values.filter { $0.data != nil && $0 !== keep }.min { $0.lastUse < $1.lastUse }
+    /// Spills least-recently-used entries (`keep` last) until memory use is
+    /// at most `budget` or nothing more can leave (pinned entries with no
+    /// room on disk stay).
+    private func shrinkMemory(to budget: Int, keep: Entry?) {
+        guard memoryUsed > budget else { return }
+        var order = entries.values.filter { $0.data != nil && $0 !== keep }.sorted { $0.lastUse < $1.lastUse }
+        if let k = keep, k.data != nil { order.append(k) }
+        for e in order {
+            guard memoryUsed > budget else { return }
+            _ = spill(e)
+        }
     }
 
-    /// Takes an entry out of memory: to disk if it fits there, else dropped.
-    private func spill(_ e: Entry) {
-        guard let d = e.data else { return }
-        e.data = nil
-        memoryUsed -= e.bytes
-        if e.onDisk != nil { return }                      // already written
-        guard let dir = diskDirectory, e.bytes <= diskBudget else { drop(e); return }
+    /// Takes an entry out of memory: to disk if it fits there, else dropped
+    /// (pinned entries: else kept, returning false).
+    private func spill(_ e: Entry) -> Bool {
+        guard let d = e.data else { return true }
+        if e.onDisk != nil {                               // already written
+            e.data = nil
+            memoryUsed -= e.bytes
+            return true
+        }
+        guard let dir = diskDirectory, e.bytes <= diskBudget - pinnedDiskBytes else {
+            if e.pinned { return false }
+            e.data = nil
+            memoryUsed -= e.bytes
+            drop(e)
+            return true
+        }
         while diskUsed + e.bytes > diskBudget,
-              let old = entries.values.filter({ $0.onDisk != nil && $0.data == nil && $0 !== e })
+              let old = entries.values.filter({ $0.onDisk != nil && $0.data == nil && !$0.pinned && $0 !== e })
                   .min(by: { $0.lastUse < $1.lastUse }) {
             remove(old)
         }
+        e.data = nil
+        memoryUsed -= e.bytes
         let url = dir.appendingPathComponent(Self.fileName(e.key))
         e.onDisk = url
         diskUsed += e.bytes
         stats.writtenToDisk += 1
         let key = e.key, id = identity
         writer.async { try? Self.writeFile(url, key: key, identity: id, data: d) }
+        return true
     }
 
     private func drop(_ e: Entry) {
@@ -290,7 +332,8 @@ public final class PrefixCache: @unchecked Sendable {
             guard let h = try? FileHandle(forReadingFrom: url) else { continue }
             let header = try? readHeader(h)
             try? h.close()
-            guard let header, url.lastPathComponent == Self.fileName(header.key) else {
+            // Pinned states belong to requests of an earlier process.
+            guard let header, url.lastPathComponent == Self.fileName(header.key), header.key[0] >= 0 else {
                 try? fm.removeItem(at: url)
                 continue
             }

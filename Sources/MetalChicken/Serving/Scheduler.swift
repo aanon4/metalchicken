@@ -32,6 +32,16 @@ import Foundation
 ///   its solo ones). Sessions then hold the rollback copies and the head's
 ///   cache, so fewer fit.
 ///
+/// - With `Config.preemption`, requests carry a priority (lower first).
+///   Waiting requests are admitted best priority first, then longest
+///   waiting. When some still wait, a running request is paused (its state
+///   saved by the runner, its session freed) if a waiting one has a better
+///   priority (the worst-priority running request, latest arrival among
+///   ties), or, among equal priorities, once the waiting one has waited a
+///   time slice and the running one has run one (the longest-running).
+///   A paused request waits again and resumes exactly where it was (same
+///   tokens). A request whose state cannot be held is not paused.
+///
 /// `submit` and `cancel` may be called from any thread; `step` (or
 /// `runUntilIdle`) from one thread at a time, which also delivers events.
 public final class Scheduler: @unchecked Sendable {
@@ -57,11 +67,27 @@ public final class Scheduler: @unchecked Sendable {
         /// saved prefix runs only the rest; each prompt's state at its last
         /// chunk boundary is saved (see `PrefixCache`). Same tokens.
         public var prefixCache: PrefixCache.Config?
+        /// Pausing requests for others (nil: off; see the type).
+        public var preemption: Preemption?
+
+        public struct Preemption: Sendable {
+            /// Equal-priority turns (seconds; nil: only better priorities pause).
+            public var timeSlice: Double?
+            /// Where paused states go when prefix caching is off (with it
+            /// on, its store holds them).
+            public var store: PrefixCache.Config
+            public init(timeSlice: Double? = 2, store: PrefixCache.Config = .init()) {
+                self.timeSlice = timeSlice
+                self.store = store
+            }
+        }
 
         public init(maxContext: Int, chunkTokens: Int = 512, stepTokens: Int? = nil, maxSessions: Int? = nil,
                     speculative: Bool = true, speculativeMaxDecoding: Int? = nil,
-                    draftVocabulary: Int? = Session.defaultDraftVocabulary, prefixCache: PrefixCache.Config? = nil) {
+                    draftVocabulary: Int? = Session.defaultDraftVocabulary, prefixCache: PrefixCache.Config? = nil,
+                    preemption: Preemption? = nil) {
             self.prefixCache = prefixCache
+            self.preemption = preemption
             self.maxContext = maxContext
             self.chunkTokens = chunkTokens
             self.stepTokens = stepTokens
@@ -113,6 +139,12 @@ public final class Scheduler: @unchecked Sendable {
         /// Constrained decoding: only tokens it allows (advanced with each
         /// token emitted).
         let constraint: (any TokenConstraint)?
+        /// Lower runs first.
+        let priority: Int
+        /// When it started waiting (submitted or paused) or running.
+        var since: Double
+        /// Paused: its state is with the runner.
+        var paused = false
         var fed = 0                    // prompt tokens run
         var out: [Int] = []
         /// The head's draft of the token after out.last (speculative only).
@@ -126,6 +158,10 @@ public final class Scheduler: @unchecked Sendable {
     private var cancelled = Set<Int>()         // guarded by lock
     private var running = 0                    // guarded by lock: active.count
     private var active: [Request] = []         // stepping thread only
+    /// Tests: the clock for time slices (seconds).
+    var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
+    /// Requests paused so far.
+    public private(set) var pauses = 0
     private var steps = 0
 
     public init(model: Model, config: Config, onEvent: @escaping (Event) -> Void) throws {
@@ -142,7 +178,8 @@ public final class Scheduler: @unchecked Sendable {
                                                             maxSessions: config.maxSessions,
                                                             speculative: config.speculative,
                                                             draftVocabulary: config.draftVocabulary,
-                                                            prefixCache: config.prefixCache, chunkTokens: config.chunkTokens))
+                                                            prefixCache: config.prefixCache, chunkTokens: config.chunkTokens,
+                                                            pauseStore: config.preemption?.store))
         speculative = runner.speculative
         speculateUpTo = config.speculativeMaxDecoding ?? runner.defaultSpeculativeMaxDecoding
         eos = model.arch.eosTokenIDs
@@ -158,7 +195,7 @@ public final class Scheduler: @unchecked Sendable {
     /// where the model's own choice was allowed at every step.
     public func submit(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
                        stopTokens: Set<Int> = [], logprobs: Int? = nil,
-                       constraint: (any TokenConstraint)? = nil) throws -> Int {
+                       constraint: (any TokenConstraint)? = nil, priority: Int = 0) throws -> Int {
         precondition(!prompt.isEmpty, "empty prompt")
         precondition((0...TokenLogprobs.maxTop).contains(logprobs ?? 0), "logprobs out of range")
         precondition(maxNewTokens >= 1, "maxNewTokens must be at least 1")
@@ -169,14 +206,14 @@ public final class Scheduler: @unchecked Sendable {
         let id = nextID
         nextID += 1
         waiting.append(Request(id: id, prompt: prompt, maxNewTokens: maxNewTokens, stops: stops, sampling: sampling,
-                               logprobs: logprobs, constraint: constraint))
+                               logprobs: logprobs, constraint: constraint, priority: priority, since: now()))
         return id
     }
 
     /// Queues a request (see the other `submit`).
     public func submit(_ r: GenerationRequest) throws -> Int {
         try submit(prompt: r.prompt, maxNewTokens: r.maxNewTokens, sampling: r.sampling, stopAtEOS: r.stopAtEOS,
-                   stopTokens: r.stopTokens, logprobs: r.logprobs, constraint: r.constraint)
+                   stopTokens: r.stopTokens, logprobs: r.logprobs, constraint: r.constraint, priority: r.priority)
     }
 
     /// Cancels a request (waiting or running) at the next step boundary;
@@ -240,7 +277,11 @@ public final class Scheduler: @unchecked Sendable {
             take[i] = verify ? 2 : 1
             rows += take[i]
         }
-        for (i, r) in active.enumerated() where r.fed < r.prompt.count {
+        // Better priorities first, then arrival.
+        let prompting = active.indices.filter { active[$0].fed < active[$0].prompt.count }
+            .sorted { (active[$0].priority, $0) < (active[$1].priority, $1) }
+        for i in prompting {
+            let r = active[i]
             let n = min(config.chunkTokens - r.fed % config.chunkTokens, r.prompt.count - r.fed)
             guard rows + n <= stepTokens else { break }
             take[i] = n
@@ -334,6 +375,7 @@ public final class Scheduler: @unchecked Sendable {
         waiting.removeAll { r in
             guard c.contains(r.id) else { return false }
             gone.append(r.id)
+            if r.paused { releases.append(r.id) }         // its saved state
             return true
         }
         lock.unlock()
@@ -358,26 +400,92 @@ public final class Scheduler: @unchecked Sendable {
             _ = try runner.run(StepManifest(step: steps, entries: [], releases: releases))
             releases = []
         }
+        try startWaiting()
+        // Requests still waiting: pause running ones for them (see the type).
+        guard config.preemption != nil else { return }
+        let victims = chooseVictims()
+        guard !victims.isEmpty else { return }
+        _ = try runner.run(StepManifest(step: steps, entries: [], pauses: victims.map { active[$0].id }))
+        let t = now()
+        var back: [Request] = []
+        for i in victims.sorted(by: >) {
+            var r = active.remove(at: i)
+            r.paused = true
+            r.since = t
+            back.append(r)
+        }
+        pauses += back.count
+        lock.lock()
+        waiting += back
+        running = active.count
+        lock.unlock()
+        try startWaiting()
+    }
+
+    /// The waiting request to admit next: best priority, then waiting longest.
+    private func nextWaiting() -> Int? {
+        waiting.indices.min { (waiting[$0].priority, waiting[$0].since, waiting[$0].id)
+            < (waiting[$1].priority, waiting[$1].since, waiting[$1].id) }
+    }
+
+    /// Moves waiting requests to sessions while they fit (resuming paused
+    /// ones), in `nextWaiting` order.
+    private func startWaiting() throws {
         var starts: [StepManifest.Start] = []
+        var fresh: [Int] = []
+        let t = now()
         while active.count < sessionLimit {
             lock.lock()
-            guard !waiting.isEmpty else { lock.unlock(); break }
+            guard let w = nextWaiting() else { lock.unlock(); break }
             lock.unlock()
             guard try runner.reserve() else { break }
             lock.lock()
-            let r = waiting.removeFirst()
+            var r = waiting.remove(at: w)
             running = active.count + 1
             lock.unlock()
-            starts.append(.init(requestID: r.id, prefix: runner.cachedPrefix(of: r.prompt) ?? []))
+            if r.paused {
+                starts.append(.init(requestID: r.id, resume: true))
+                r.paused = false
+            } else {
+                starts.append(.init(requestID: r.id, prefix: runner.cachedPrefix(of: r.prompt) ?? []))
+                fresh.append(r.id)
+            }
+            r.since = t
             active.append(r)
         }
         guard !starts.isEmpty else { return }
         _ = try runner.run(StepManifest(step: steps, entries: [], starts: starts))
         // Restored requests continue their prompt from the saved position
         // (a chunk boundary).
-        for i in (active.count - starts.count)..<active.count {
+        for i in active.indices where fresh.contains(active[i].id) {
             active[i].fed = runner.position(of: active[i].id) ?? 0
         }
+    }
+
+    /// Running requests to pause for the waiting ones (active indices).
+    private func chooseVictims() -> [Int] {
+        lock.lock()
+        let queue = waiting.sorted { ($0.priority, $0.since, $0.id) < ($1.priority, $1.since, $1.id) }
+        lock.unlock()
+        guard !queue.isEmpty, runner.canPauseRequests else { return [] }
+        let t = now(), slice = config.preemption?.timeSlice
+        var chosen: [Int] = []
+        for w in queue {
+            let free = active.indices.filter { !chosen.contains($0) && runner.canPause(active[$0].id) }
+            // A better priority: the worst running one, latest arrival among ties.
+            if let v = free.max(by: { (active[$0].priority, active[$0].id) < (active[$1].priority, active[$1].id) }),
+               active[v].priority > w.priority {
+                chosen.append(v)
+                continue
+            }
+            // Equal priorities: turns once both waited and ran a slice.
+            guard let slice, t - w.since >= slice else { continue }
+            if let v = free.filter({ active[$0].priority == w.priority && t - active[$0].since >= slice })
+                .min(by: { (active[$0].since, active[$0].id) < (active[$1].since, active[$1].id) }) {
+                chosen.append(v)
+            }
+        }
+        return chosen
     }
 
     /// Whether prompts are saved and looked up in the prefix cache.

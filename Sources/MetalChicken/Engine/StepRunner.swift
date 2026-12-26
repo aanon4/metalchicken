@@ -31,10 +31,14 @@ public final class StepRunner {
         /// `chunkTokens` (the caller's prompt chunks: see `PrefixCache`).
         public var prefixCache: PrefixCache.Config?
         public var chunkTokens: Int
+        /// Where paused requests' states go when prefix caching is off
+        /// (nil: then pausing is off; with prefix caching on, its store).
+        public var pauseStore: PrefixCache.Config?
 
         public init(maxContext: Int, maxRows: Int, maxSessions: Int? = nil, speculative: Bool = true,
                     draftVocabulary: Int? = Session.defaultDraftVocabulary, prefixCache: PrefixCache.Config? = nil,
-                    chunkTokens: Int = 0) {
+                    chunkTokens: Int = 0, pauseStore: PrefixCache.Config? = nil) {
+            self.pauseStore = pauseStore
             self.maxContext = maxContext
             self.maxRows = maxRows
             self.maxSessions = maxSessions
@@ -71,8 +75,13 @@ public final class StepRunner {
     public var recordDraftLogits = false
     /// Tests: fill released sessions with junk (`Session.scrub`).
     var scrubReleased = false
-    /// Saved prefixes (`Config.prefixCache`).
-    public let prefixCache: PrefixCache?
+    /// Saved prefixes and paused states (`Config.prefixCache` or
+    /// `pauseStore`).
+    public let store: PrefixCache?
+    /// The store, if prefix caching is on.
+    public var prefixCache: PrefixCache? { config.prefixCache != nil ? store : nil }
+    /// Whether requests can be paused.
+    public var canPauseRequests: Bool { store != nil }
 
     let batch: Batch
     private let draftVocabulary: Int
@@ -87,6 +96,11 @@ public final class StepRunner {
         /// prompt), for snapshot keys.
         var tokens: [Int] = []
     }
+    /// A paused request: its position and token history (the state is in
+    /// the store under `pauseKey`).
+    private struct Paused { let history: [Int]; let track: Track }
+    private var paused: [Int: Paused] = [:]
+    private static func pauseKey(_ id: Int) -> [Int] { [-1, id] }
     private var tracks: [Int: Track] = [:]
     private var steps = 0
 
@@ -98,8 +112,8 @@ public final class StepRunner {
         let v = model.arch.vocabSize
         draftVocabulary = min(config.draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
         batch = try model.makeBatch(maxRows: config.maxRows, maxContext: config.maxContext, maxWindow: 1)
-        if let pc = config.prefixCache {
-            precondition(config.chunkTokens >= 1, "prefix caching needs the chunk size")
+        if let pc = config.prefixCache ?? config.pauseStore {
+            precondition(config.chunkTokens >= 1, "the store needs the chunk size")
             // What a snapshot's bits depend on: the model's files and
             // numerics, the chunking, the context and the session layout.
             var h = SHA256()
@@ -107,9 +121,9 @@ public final class StepRunner {
             h.update(data: try model.fileIdentity)
             h.update(data: Data(try model.context.numericsFingerprint.utf8))
             h.update(data: Data("chunk \(config.chunkTokens) context \(config.maxContext) speculative \(speculative)".utf8))
-            prefixCache = try PrefixCache(config: pc, identity: h.finalize().map { String(format: "%02x", $0) }.joined())
+            store = try PrefixCache(config: pc, identity: h.finalize().map { String(format: "%02x", $0) }.joined())
         } else {
-            prefixCache = nil
+            store = nil
         }
     }
 
@@ -123,6 +137,16 @@ public final class StepRunner {
     /// Tokens in a running request's session (after a start: those restored).
     public func position(of id: Int) -> Int? { sessions[id]?.position }
 
+    /// Whether a running request's state could be saved now (pausing it).
+    public func canPause(_ id: Int) -> Bool {
+        guard let st = store, let s = sessions[id] else { return false }
+        let bytes = s.prefixRegions(length: s.position, slot: 0).reduce(0) { $0 + $1.bytes }
+        return st.canPin(bytes)
+    }
+
+    /// Requests paused (state saved, no session).
+    public var pausedCount: Int { paused.count }
+
     /// The device's default for how many decoding requests may speculate.
     public var defaultSpeculativeMaxDecoding: Int { model.context.tuning.performance.speculativeMaxDecoding }
 
@@ -134,7 +158,7 @@ public final class StepRunner {
         if let max = config.maxSessions {
             guard sessionCount < max else { return false }
         }
-        prefixCache?.makeRoom(perSessionBytes ?? 0)
+        store?.makeRoom(perSessionBytes ?? 0)
         if config.maxSessions == nil, let per = perSessionBytes {
             let d = model.context.device
             guard d.currentAllocatedSize + per <= Int(d.recommendedMaxWorkingSetSize) else { return false }
@@ -159,42 +183,80 @@ public final class StepRunner {
     public func run(_ m: StepManifest) throws -> [EntryResult] {
         // Check everything first: lifecycle, then entries against the
         // sessions as they will be.
-        for id in m.releases where sessions[id] == nil {
+        for id in m.releases where sessions[id] == nil && paused[id] == nil {
             throw ManifestError.unsupported("release of request \(id), which is not running")
         }
         let startIDs = m.starts.map(\.requestID)
-        guard Set(m.releases).count == m.releases.count, Set(startIDs).count == startIDs.count else {
-            throw ManifestError.unsupported("a request started or released twice")
+        guard Set(m.releases).count == m.releases.count, Set(startIDs).count == startIDs.count,
+              Set(m.pauses).count == m.pauses.count else {
+            throw ManifestError.unsupported("a request started, released or paused twice")
         }
-        for id in startIDs where sessions[id] != nil && !m.releases.contains(id) {
-            throw ManifestError.unsupported("request \(id) started twice")
+        for id in m.pauses {
+            guard sessions[id] != nil, !m.releases.contains(id), store != nil else {
+                throw ManifestError.unsupported("pause of request \(id), which is not running (or pausing is off)")
+            }
         }
-        guard m.starts.count <= reserved else {
+        for st in m.starts {
+            let running = sessions[st.requestID] != nil && !m.releases.contains(st.requestID)
+                && !m.pauses.contains(st.requestID)
+            let isPaused = paused[st.requestID] != nil && !m.releases.contains(st.requestID)
+            guard !running, st.resume == isPaused, !(st.resume && !st.prefix.isEmpty) else {
+                throw ManifestError.unsupported(st.resume ? "resume of request \(st.requestID), which is not paused"
+                                                : "request \(st.requestID) started twice")
+            }
+        }
+        guard m.starts.count <= reserved + m.pauses.count else {
             throw ManifestError.unsupported("\(m.starts.count) starts with \(reserved) sessions reserved")
         }
-        for st in m.starts where !st.prefix.isEmpty {
-            guard prefixCache != nil, st.prefix.count >= 2 else { throw ManifestError.unsupported("bad prefix for request \(st.requestID)") }
+        for st in m.starts where !st.prefix.isEmpty || st.resume {
+            guard st.resume || (prefixCache != nil && st.prefix.count >= 2) else {
+                throw ManifestError.unsupported("bad prefix for request \(st.requestID)")
+            }
             // Its position is known only once restored.
             guard !m.entries.contains(where: { $0.requestID == st.requestID }) else {
                 throw ManifestError.unsupported("request \(st.requestID): entries of a restored request come in a later manifest")
             }
         }
-        let released = Set(m.releases), started = Set(startIDs)
+        let released = Set(m.releases), started = Set(startIDs), pausing = Set(m.pauses)
         try check(m.entries) { id in
-            started.contains(id) ? 0 : released.contains(id) ? nil : self.sessions[id]?.position
+            started.contains(id) ? 0 : released.contains(id) || pausing.contains(id) ? nil : self.sessions[id]?.position
         }
+        let reservedBefore = reserved
         for id in m.releases {
+            if paused.removeValue(forKey: id) != nil {
+                store!.remove(Self.pauseKey(id))
+                continue
+            }
             if scrubReleased { sessions[id]!.scrub() }
             pool.append(sessions.removeValue(forKey: id)!)
             tracks[id] = nil
         }
+        for id in m.pauses {
+            // The state at the session's position, then the session is free
+            // (a start in this manifest may take it).
+            let s = sessions.removeValue(forKey: id)!
+            store!.insert(key: Self.pauseKey(id), data: s.capturePrefix(), pinned: true)
+            let history = s.hybrid.map { r in (0..<s.position).map { Int(r.history[$0]) } }
+                ?? Array(repeating: 0, count: s.position)
+            paused[id] = Paused(history: history, track: tracks.removeValue(forKey: id)!)
+            if scrubReleased { s.scrub() }
+            pool.append(s)
+        }
         for st in m.starts {
-            // Free sessions are the reserved ones: take the newest.
+            // Free sessions are the reserved ones and those just paused: take the newest.
             let s = pool.removeLast()
-            reserved -= 1
             var t = Track()
             let tokens = Array(st.prefix.dropLast())
-            if !st.prefix.isEmpty, let d = try prefixCache!.take(st.prefix), s.restorePrefix(tokens: tokens, data: d) {
+            if st.resume {
+                let p = paused.removeValue(forKey: st.requestID)!
+                let key = Self.pauseKey(st.requestID)
+                guard let d = try store!.take(key), s.restorePrefix(tokens: p.history, data: d) else {
+                    throw ManifestError.unsupported("paused state of request \(st.requestID) lost")
+                }
+                store!.remove(key)
+                t = p.track
+                t.generated = 0
+            } else if !st.prefix.isEmpty, let d = try prefixCache!.take(st.prefix), s.restorePrefix(tokens: tokens, data: d) {
                 t.tokens = tokens
             } else {
                 s.reset()
@@ -202,6 +264,9 @@ public final class StepRunner {
             sessions[st.requestID] = s
             tracks[st.requestID] = t
         }
+        // Starts take the sessions paused here first, then reserved ones;
+        // paused sessions not taken are free.
+        reserved = reservedBefore - max(0, m.starts.count - m.pauses.count)
         guard !m.entries.isEmpty else { return [] }
         return try step(m.entries)
     }

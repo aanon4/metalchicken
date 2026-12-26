@@ -191,6 +191,8 @@ public final class CompletionServer: @unchecked Sendable {
         var logprobs: Int? = nil
         /// Constrained decoding (response_format, forced tool calls).
         var grammar: Grammar? = nil
+        /// Lower runs first (a backend may pause worse requests for it).
+        var priority = 0
     }
 
     public static let maxStopStrings = 16
@@ -279,11 +281,18 @@ public final class CompletionServer: @unchecked Sendable {
         for k in ["n", "best_of"] where !absent(k) {
             guard (o[k] as? Int) == 1 else { return .failure(.badRequest("\(k) must be 1")) }
         }
+        var priority = 0
+        if !absent("priority") {
+            guard let n = o["priority"] as? Int, (-1_000_000...1_000_000).contains(n) else {
+                return .failure(.badRequest("priority must be an integer (lower runs first)"))
+            }
+            priority = n
+        }
         let sampling = temperature == 0 ? nil
             : SamplingParams(temperature: Float(temperature), topK: topK, topP: Float(topP), seed: seed)
         return .success(CompletionRequest(prompt: prompt, maxTokens: maxTokens, stream: (o["stream"] as? Bool) ?? false,
                                           ignoreEOS: (o["ignore_eos"] as? Bool) ?? false, sampling: sampling,
-                                          stops: stops))
+                                          stops: stops, priority: priority))
     }
 
     /// Validates a /v1/chat/completions body and renders its prompt.
@@ -480,7 +489,7 @@ public final class CompletionServer: @unchecked Sendable {
         }
         let id = try backend.submit(GenerationRequest(prompt: r.prompt, maxNewTokens: r.maxTokens, sampling: r.sampling,
                                                       stopAtEOS: !r.ignoreEOS, logprobs: r.logprobs,
-                                                      constraint: constraint))
+                                                      constraint: constraint, priority: r.priority))
         c.requestID = id
         router.handlers[id] = c
         defer { wake() }

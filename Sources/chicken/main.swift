@@ -26,7 +26,7 @@ func usage() -> Never {
       serve <model-dir> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
             [--name NAME] [--no-lock] [--no-speculative] [--speculate N] [--draft-vocab K]
             [--no-prefix-cache] [--prefix-cache-mb N] [--prefix-cache-disk-mb N]
-            [--prefix-cache-dir DIR]
+            [--prefix-cache-dir DIR] [--no-preemption] [--time-slice S]
                                  HTTP completions server (OpenAI-style
                                  POST /v1/completions, /v1/chat/completions
                                  if the model has a chat template,
@@ -46,7 +46,14 @@ func usage() -> Never {
                                  default 25% of free space up to 32 GB, 0:
                                  none; files hold prompt tokens, owner only)
                                  in DIR (default ~/Library/Caches/MetalChicken/
-                                 prefix), unless --no-prefix-cache
+                                 prefix), unless --no-prefix-cache;
+                                 a request with a better (lower) "priority"
+                                 pauses a worse running one, and equal ones
+                                 take turns every S seconds (default 2, 0:
+                                 priorities only) while others wait; paused
+                                 requests resume with the same tokens (state
+                                 in memory, then on disk, as the prefix
+                                 cache), unless --no-preemption
       profile <model-dir> [context]   GPU time per block of one decode step
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
@@ -178,6 +185,17 @@ do {
             prefixCache = nil
             rest.remove(at: i)
         }
+        var preemption: Scheduler.Config.Preemption? = nil
+        if let i = rest.firstIndex(of: "--no-preemption") {
+            rest.remove(at: i)
+        } else {
+            let sliceText = option("--time-slice")
+            guard let slice = sliceText.map({ Double($0) }) ?? 2, slice >= 0 else { usage() }
+            preemption = .init(timeSlice: slice > 0 ? slice : nil,
+                               store: .init(memoryBytes: cacheMB.map { $0 << 20 },
+                                            directory: diskMB == 0 ? nil : cacheDir ?? PrefixCache.defaultDirectory,
+                                            diskBytes: diskMB.map { $0 << 20 }))
+        }
         var lockWeights = true
         if let i = rest.firstIndex(of: "--no-lock") {
             lockWeights = false
@@ -198,7 +216,8 @@ do {
                 scheduler = try Scheduler(model: model,
                                           config: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
                                                         speculative: speculative, speculativeMaxDecoding: speculateUpTo,
-                                                        draftVocabulary: draftVocab, prefixCache: prefixCache),
+                                                        draftVocabulary: draftVocab, prefixCache: prefixCache,
+                                                        preemption: preemption),
                                           onEvent: onEvent)
                 return scheduler
             },
@@ -207,10 +226,12 @@ do {
         server.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         try server.start()
         let limit = sessions.map(String.init) ?? "as fit in memory, up to \(scheduler.sessionLimit)"
-        var cacheNote = ""
+        var cacheNote = preemption.map { p in
+            "; preemption: priorities" + (p.timeSlice.map { ", turns every \($0) s" } ?? "")
+        } ?? ""
         if let pc = scheduler.runner.prefixCache {
             let memory: String = cacheMB.map { "\($0) MB" } ?? "as free"
-            cacheNote = "; prefix cache: memory " + memory
+            cacheNote += "; prefix cache: memory " + memory
             if let d = pc.diskDirectory {
                 cacheNote += ", disk \(pc.diskBudget >> 20) MB in \(d.path) (\(pc.diskEntryCount) saved)"
             }
