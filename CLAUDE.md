@@ -841,8 +841,18 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   o biases, logits times logit_scale (default 0.0625, the config class's),
   tied by default; use_qk_norm (a LayerNorm with per-head weights)
   refused. Fixture `synthetic-cohere` (logit scale 0.5, seed 4705).
-  Every official checkpoint is gated (CC-BY-NC-4.0): no real model
-  checked yet (needs the gate accepted on Hugging Face).
+  Real model CohereLabs/aya-expanse-8b (revision 5062468b, CC-BY-NC-4.0,
+  gated: accepted on Hugging Face 2026-12-26; F16): the curl fetch cannot
+  reach gated repos, so it was fetched by the logged-in client shard by
+  shard (SHA-256 checked) and converted with `quantize_int4.py --shard
+  --linears --head --bf16` to Models/aya-expanse-8b/int4 (6.0 GB; the
+  head stays the tied BF16 embedding: the source config omits
+  tie_word_embeddings, CohereConfig defaults it to true, and the
+  converter read a missing key as untied; it now takes the config
+  class's default). Reference `dense_reference.py --layerwise` on that
+  copy (--long --bos): logits 4.1e-5 / 5.1e-5 (long), greedy tokens and
+  tokenizer cases equal (`HubFamilyTests`); generate 11 tok/s, 3.9 GB
+  locked.
   DeepSeek-V2 (2026-12-26, model type deepseek_v2 in
   `Families/DeepSeek.swift`, family "DeepSeek-V2"): the MLA path with
   transformers' DeepseekV2 router: softmax over all experts, never

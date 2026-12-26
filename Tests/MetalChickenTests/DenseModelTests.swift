@@ -397,6 +397,11 @@ import Testing
         // layer-wise on the int4 copy, BOS-led prompts).
         Case(id: "deepseek-ai/DeepSeek-V2-Lite-Chat@85864749cd611b4353ce1decdb286193298f64c7",
              referenceDir: "deepseek-v2-lite-chat", local: "deepseek-v2-lite-chat/int4"),
+        // CC-BY-NC-4.0 (gated: accept on Hugging Face); Cohere parallel blocks,
+        // F16 source converted shard by shard with --linears --head --bf16
+        // (head tied: the BF16 embedding); reference layer-wise on that copy.
+        Case(id: "CohereLabs/aya-expanse-8b@5062468bf9bc0c6035fd64e06274333ec127d980",
+             referenceDir: "aya-expanse-8b", local: "aya-expanse-8b/int4"),
     ]
 
     static func directory(_ c: Case) -> URL? {

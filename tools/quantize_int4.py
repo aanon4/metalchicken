@@ -140,6 +140,20 @@ QUANT_CONFIG = {
 }
 
 
+def tied_head(text: dict, cfg: dict, model_type) -> bool:
+    """tie_word_embeddings as written, else the model type's config class
+    default (transformers' built-in classes only; Cohere and StarCoder2
+    default to tied and older configs omit the key)."""
+    for c in (text, cfg):
+        if "tie_word_embeddings" in c:
+            return bool(c["tie_word_embeddings"])
+    try:
+        from transformers import CONFIG_MAPPING
+        return bool(CONFIG_MAPPING[model_type]().tie_word_embeddings)
+    except Exception:
+        return False
+
+
 def set_options(config_dir: Path, linears: bool, head: bool):
     """Records the flags and the source config's facts they depend on."""
     cfg_path = config_dir / "config.json"
@@ -151,7 +165,7 @@ def set_options(config_dir: Path, linears: bool, head: bool):
         sys.exit("--linears / --head: not for MXFP4 checkpoints (their experts stay FP4)")
     OPTIONS.update(linears=linears, head=head,
                    attention=model_type not in MLA_TYPES,
-                   tied=bool(text.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False))),
+                   tied=tied_head(text, cfg, model_type),
                    gpt_oss=model_type == "gpt_oss", mxfp4=mxfp4)
 
 
