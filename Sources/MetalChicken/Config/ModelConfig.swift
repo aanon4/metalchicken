@@ -49,8 +49,55 @@ extension ModelArchitecture {
         return a
     }
 
+    /// A config file's top-level object. Python's json writes non-finite
+    /// floats as bare NaN / Infinity / -Infinity (older transformers;
+    /// Nemotron-H's time_step_limit), which JSON does not allow: outside
+    /// strings they are read as transformers 5's {"__float__": ...} form.
+    static func configObject(_ data: Data) throws -> [String: Any]? {
+        do {
+            return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        } catch {
+            guard let fixed = pythonFloatsWrapped(data) else { throw error }
+            return try JSONSerialization.jsonObject(with: fixed) as? [String: Any]
+        }
+    }
+
+    /// `data` with bare NaN / Infinity / -Infinity tokens (outside strings)
+    /// replaced by {"__float__": "..."}; nil if there are none.
+    static func pythonFloatsWrapped(_ data: Data) -> Data? {
+        let b = [UInt8](data)
+        var out: [UInt8] = [], i = 0, inString = false, changed = false
+        out.reserveCapacity(b.count)
+        func word(_ w: String) -> Bool {
+            let u = Array(w.utf8)
+            guard i + u.count <= b.count, Array(b[i..<(i + u.count)]) == u else { return false }
+            let next = i + u.count < b.count ? b[i + u.count] : 0x20
+            return !(next == 0x5F || (next | 0x20) >= 0x61 && (next | 0x20) <= 0x7A || (0x30...0x39).contains(next))
+        }
+        while i < b.count {
+            let c = b[i]
+            if inString {
+                out.append(c)
+                if c == 0x5C, i + 1 < b.count { out.append(b[i + 1]); i += 2; continue }
+                if c == 0x22 { inString = false }
+                i += 1
+                continue
+            }
+            if c == 0x22 { inString = true; out.append(c); i += 1; continue }
+            var matched = false
+            for w in ["-Infinity", "Infinity", "NaN"] where word(w) {
+                out += Array("{\"__float__\": \"\(w)\"}".utf8)
+                i += w.utf8.count
+                matched = true; changed = true
+                break
+            }
+            if !matched { out.append(c); i += 1 }
+        }
+        return changed ? Data(out) : nil
+    }
+
     public static func parse(json data: Data) throws -> ModelArchitecture {
-        guard let top = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let top = try configObject(data) else {
             throw ConfigError.notAnObject
         }
         var wrapper: String? = nil
@@ -142,6 +189,7 @@ struct ModelFamily: Sendable {
         ModelFamily(name: "Granite hybrid", modelTypes: ["granitemoehybrid"], parse: ModelArchitecture.parseGraniteHybrid),
         ModelFamily(name: "Bamba", modelTypes: ["bamba"], parse: ModelArchitecture.parseBamba),
         ModelFamily(name: "Falcon-H1", modelTypes: ["falcon_h1"], parse: ModelArchitecture.parseFalconH1),
+        ModelFamily(name: "Nemotron-H", modelTypes: ["nemotron_h"], parse: ModelArchitecture.parseNemotronH),
     ]
 
     static func forModelType(_ t: String) -> ModelFamily? { all.first { $0.modelTypes.contains(t) } }

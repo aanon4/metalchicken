@@ -4,12 +4,13 @@ import Metal
 // MARK: - SwiGLU MLP (dense FFN and shared experts)
 
 public struct SwiGLUWeights: Sendable {
-    public let gate: GPUTensor   // [inter, hidden]
+    /// nil: an ungated MLP, down(act(up x)) (Nemotron-H).
+    public let gate: GPUTensor?  // [inter, hidden]
     public let up: GPUTensor     // [inter, hidden]
     public let down: GPUTensor   // [hidden, inter]
-    public var intermediate: Int { gate.shape[0] }
+    public var intermediate: Int { up.shape[0] }
 
-    init(gate: GPUTensor, up: GPUTensor, down: GPUTensor) {
+    init(gate: GPUTensor?, up: GPUTensor, down: GPUTensor) {
         self.gate = gate; self.up = up; self.down = down
     }
 
@@ -17,8 +18,11 @@ public struct SwiGLUWeights: Sendable {
     /// `names` gives the projections' names (a fused gate / up tensor is
     /// read as two row views).
     public init(weights: ModelWeights, prefix: String, hidden: Int, intermediate: Int,
-                quantization: WeightQuantization? = nil, names: WeightNames = .standard) throws {
-        if let gu = names.gateUp {
+                quantization: WeightQuantization? = nil, names: WeightNames = .standard, gated: Bool = true) throws {
+        if !gated {
+            gate = nil
+            up = try weights.linear("\(prefix).\(names.up)", out: intermediate, in: hidden, quantization: quantization)
+        } else if let gu = names.gateUp {
             let both = try weights.linear("\(prefix).\(gu)", out: 2 * intermediate, in: hidden, quantization: quantization)
             gate = both.rows(0..<intermediate)
             up = both.rows(intermediate..<(2 * intermediate))
@@ -60,7 +64,14 @@ extension Ops {
             try zero(enc, out: out, count: rows * w.down.shape[0])
             return
         }
-        let gate = w.gate.rows(r), up = w.up.rows(r)
+        guard let fullGate = w.gate else {   // ungated: down(act(up x))
+            try linear(enc, x: x, weight: w.up.rows(r), out: BufferSlice(s.act), rows: rows)
+            try activate(enc, BufferSlice(s.act), count: rows * r.count, activation: activation)
+            try linear(enc, x: BufferSlice(s.act), weight: w.down.columns(r), out: out, rows: rows)
+            if let o = outputScale { try scale(enc, x: out, by: o, count: rows * w.down.shape[0]) }
+            return
+        }
+        let gate = fullGate.rows(r), up = w.up.rows(r)
         if gateScale == nil && fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
             && !usesWideLinear(gate)
             && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize {

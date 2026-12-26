@@ -191,6 +191,37 @@ import Testing
         #expect(argmax(logits) == argmax(expected))
     }
 
+    /// nvidia/Nemotron-H-4B-Instruct-128K (revision f3c0b6c3, NVIDIA Open Model
+    /// License; hub cache, 2 BF16 shards 8.98 GB, SHA-256 checked; reference
+    /// `dense_reference.py MODEL_DIR Models/nemotron-h-4b/reference --long`):
+    /// 52 single-block layers (24 Mamba2, 4 NoPE attention, 24 relu2 MLPs).
+    static let nemotronHID = "nvidia/Nemotron-H-4B-Instruct-128K@f3c0b6c3b7fcb39e132b6007386e33a586d6e6cb"
+    static var nemotronHDirectory: URL? {
+        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(nemotronHID)?.directory
+    }
+    static var nemotronHReferenceURL: URL { TestPaths.models.appendingPathComponent("nemotron-h-4b/reference/reference.json") }
+    static var nemotronHEnabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" && nemotronHDirectory != nil
+            && FileManager.default.fileExists(atPath: nemotronHReferenceURL.path)
+    }
+
+    @Test(.enabled(if: nemotronHEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Nemotron-H-4B-Instruct in the hub cache + dense_reference.py"))
+    func nemotronHMatchesReference() throws {
+        let dir = try #require(Self.nemotronHDirectory)
+        try Self.check(directory: dir, reference: Self.nemotronHReferenceURL, atol: 5e-4, name: "Nemotron-H-4B")
+        let ref = try Self.reference(Self.nemotronHReferenceURL)
+        let tok = try loadTokenizer(directory: dir)
+        for c in ref.tokenizer_cases {
+            #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
+        }
+        let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let logits = try model.makeSession(maxContext: 1024).forward(ids)
+        let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        #expect(c.passed, "Nemotron-H-4B long-prompt logits: \(c)")
+        #expect(argmax(logits) == argmax(expected))
+    }
+
     /// tiiuae/Falcon-H1-0.5B-Instruct (revision 8f2587ca, Falcon LLM license;
     /// hub cache, BF16 1.04 GB, model.safetensors SHA-256 checked; reference
     /// `dense_reference.py MODEL_DIR Models/falcon-h1-0.5b/reference --long`):

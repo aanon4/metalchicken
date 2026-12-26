@@ -18,7 +18,10 @@ extension ModelArchitecture {
         if norm.kind != .rms { add("\(norm.kind.rawValue) norms") }
         if norm.placement == .post { add("post norm placement") }
         if activation == .gelu { add("activation gelu") }
-        if !gatedFFN { add("ungated FFN") }
+        // Ungated dense MLPs run on the general single-stream path (Nemotron-H).
+        if !gatedFFN && (isDeepseekShaped || residual != .single || layers.contains { $0.ffn?.isMoE == true }) {
+            add("ungated FFN with MLA, hyper-connections or experts")
+        }
         if mlpBias { add("FFN biases") }
         if finalLogitSoftcap != nil { add("final logit softcapping") }
         let hasMoE = layers.contains { if case .moe = $0.ffn { true } else { false } }

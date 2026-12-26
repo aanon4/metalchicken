@@ -58,6 +58,16 @@ kernel void swiglu(device const float *gate [[buffer(0)]],
     out[i] = glu_act(gate[i], act) * up[i];
 }
 
+// x[i] = act(x[i]) (an ungated MLP's activation; codes as glu_act).
+kernel void activate_floats(device float *x       [[buffer(0)]],
+                            constant uint &count  [[buffer(1)]],
+                            constant uint &act    [[buffer(2)]],
+                            uint i [[thread_position_in_grid]])
+{
+    if (i >= count) return;
+    x[i] = glu_act(x[i], act);
+}
+
 // x[r, c] *= v[c] over rows of `cols` (Falcon-H1's Mamba2 in_proj scales).
 kernel void scale_columns(device float *x        [[buffer(0)]],
                           device const float *v  [[buffer(1)]],

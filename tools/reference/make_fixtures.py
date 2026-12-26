@@ -199,10 +199,18 @@ def capture_forward(model, input_ids):
         return fn
 
     m = model.model
-    hooks.append(m.embed_tokens.register_forward_hook(hook_out("embed")))
+    embed = getattr(m, "embed_tokens", None) or m.embeddings   # Nemotron-H: embeddings
+    hooks.append(embed.register_forward_hook(hook_out("embed")))
     for i, layer in enumerate(m.layers):
         p = f"layers.{i}"
         hooks.append(layer.register_forward_hook(hook_in_out(p)))
+        if hasattr(layer, "block_type"):
+            # Nemotron-H: one block per layer, `norm` then `mixer`; an MLP
+            # block's are the FFN's, the others' the mixer's.
+            ffn_block = layer.block_type in ("mlp", "moe")
+            hooks.append(layer.norm.register_forward_hook(hook_out(p + (".ffn_norm" if ffn_block else ".attn_norm"))))
+            hooks.append(layer.mixer.register_forward_hook(hook_out(p + (".ffn_out" if ffn_block else ".attn_out"))))
+            continue
         hooks.append(layer.input_layernorm.register_forward_hook(hook_out(p + ".attn_norm")))
         # The token mixer: attention, or Granite's Mamba2 (`mamba`; self_attn is None there).
         mixer = getattr(layer, "self_attn", None) or getattr(layer, "mamba", None)
@@ -241,7 +249,7 @@ def capture_forward(model, input_ids):
             hooks.append(gate.register_forward_hook(gate_hook))
         if mlp is not None and hasattr(mlp, "shared_experts"):
             hooks.append(layer.mlp.shared_experts.register_forward_hook(hook_out(p + ".shared_out")))
-    final = getattr(m, "norm", None) or m.final_layernorm   # Bamba: final_layernorm
+    final = getattr(m, "norm", None) or getattr(m, "norm_f", None) or m.final_layernorm   # Bamba / Nemotron-H
     hooks.append(final.register_forward_hook(hook_out("final_norm")))
 
     with torch.inference_mode():
@@ -274,8 +282,9 @@ def write_reference(name, model, input_ids, extra_manifest):
         "input_ids": input_ids[0].tolist(),
         "rope_attention_scaling": None if getattr(m, "rotary_emb", None) is None   # NoPE (Granite 4.0-H)
         else float(getattr(m.rotary_emb, "attention_scaling", None) or m.rotary_emb.full_attention_attention_scaling),
-        "attention_scaling": next(float(l.self_attn.scaling) for l in m.layers
-                                  if getattr(l, "self_attn", None) is not None),
+        "attention_scaling": next(float((getattr(l, "self_attn", None) or l.mixer).scaling) for l in m.layers
+                                  if getattr(l, "self_attn", None) is not None
+                                  or getattr(l, "block_type", None) == "full_attention"),   # Nemotron-H: mixer
         "tensors": {k: list(v.shape) for k, v in sorted(tensors.items())},
         "notes": [
             "Activations are reshaped to [tokens, features] (batch 1).",
@@ -1042,6 +1051,39 @@ def falcon_h1_fixture(name="synthetic-falcon-h1", seed=4403, rms_norm=True):
     write_greedy(name, model, ids[0, :6].tolist(), 32)
 
 
+def nemotron_h_fixture(name="synthetic-nemotron-h", seed=4504):
+    """A random dense Nemotron-H (transformers' NemotronHForCausalLM): one
+    block per layer (Mamba2, NoPE attention or an ungated relu2 MLP, each
+    after its own norm), 2 Mamba groups, chunk 8, head_dim != hidden / heads."""
+    from transformers import NemotronHConfig, NemotronHForCausalLM
+    cfg = NemotronHConfig(
+        vocab_size=256, hidden_size=64, intermediate_size=96,
+        layers_block_type=["linear_attention", "mlp", "full_attention", "mlp", "linear_attention", "mlp"],
+        num_attention_heads=4, num_key_value_heads=2, head_dim=24,
+        mamba_num_heads=8, mamba_head_dim=16, ssm_state_size=16, n_groups=2, conv_kernel=4, chunk_size=8,
+        use_conv_bias=True, use_bias=False, mlp_hidden_act="relu2",
+        max_position_embeddings=256, layer_norm_epsilon=1e-5, bos_token_id=0, eos_token_id=1, pad_token_id=0,
+        tie_word_embeddings=False)
+    torch.manual_seed(seed)
+    model = NemotronHForCausalLM(cfg).to(torch.float32)
+    init_mamba_model(model)
+    with torch.no_grad():   # the block norms are named `norm`: usual ranges for them too
+        for n, prm in model.named_parameters():
+            if n.endswith(".norm.weight") or n.endswith("norm_f.weight"):
+                prm.copy_(1.0 + 0.2 * torch.randn_like(prm))
+    model.eval()
+    dst = FIXTURES / "models" / name
+    if dst.exists():
+        shutil.rmtree(dst)
+    model.to(torch.bfloat16).save_pretrained(dst, safe_serialization=True)
+    model = AutoModelForCausalLM.from_pretrained(dst, dtype=torch.float32)   # as saved (see bamba_fixture)
+    model.eval()
+    g = torch.Generator().manual_seed(77)
+    ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
+    write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False, "weights": "bf16 -> float32"})
+    write_greedy(name, model, ids[0, :6].tolist(), 32)
+
+
 def granite_hybrid_fixture(name="synthetic-granite", experts=0, seed=4244):
     """A random Granite 4.0-H (transformers' GraniteMoeHybridForCausalLM):
     Mamba2 layers around one NoPE attention layer, 2 Mamba groups (so heads
@@ -1339,7 +1381,7 @@ if __name__ == "__main__":
                  "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
                              "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-granite", "synthetic-granite-moe",
                              "synthetic-granite-moe-int4", "synthetic-bamba", "synthetic-falcon-h1",
-                             "synthetic-falcon-h1-gate", "tokenizers"]
+                             "synthetic-falcon-h1-gate", "synthetic-nemotron-h", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -1359,6 +1401,8 @@ if __name__ == "__main__":
         granite_hybrid_fixture()
     if "synthetic-granite-moe" in parts:
         granite_hybrid_fixture("synthetic-granite-moe", experts=8, seed=4253)
+    if "synthetic-nemotron-h" in parts:
+        nemotron_h_fixture()
     if "synthetic-falcon-h1" in parts:
         falcon_h1_fixture()
     if "synthetic-falcon-h1-gate" in parts:

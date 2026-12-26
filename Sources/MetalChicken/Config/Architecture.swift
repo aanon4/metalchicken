@@ -150,6 +150,8 @@ public enum Activation: String, Sendable, Equatable {
     case geluTanh = "gelu_pytorch_tanh"
     /// GELU, exact (erf).
     case gelu
+    /// max(x, 0)^2 (Nemotron-H's ungated MLPs).
+    case relu2
 
     /// The kernels' selector (`glu_act` in include/common.h); exact GELU
     /// has no kernel (refused by `unsupportedFeatures`).
@@ -158,6 +160,7 @@ public enum Activation: String, Sendable, Equatable {
         case .silu: 0
         case .geluTanh: 1
         case .gelu: 2
+        case .relu2: 3
         }
     }
 }

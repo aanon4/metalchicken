@@ -154,7 +154,7 @@ public final class Model: @unchecked Sendable {
                 switch l.ffn {
                 case .dense(let inter):
                     ffn = .dense(try SwiGLUWeights(weights: w, prefix: "\(p).\(names.mlp)", hidden: h, intermediate: inter,
-                                               quantization: arch.quantization, names: names))
+                                               quantization: arch.quantization, names: names, gated: arch.gatedFFN))
                 case .moe(let spec):
                     ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
                                               quantization: arch.quantization, prefix: "\(p).\(names.moeBlock)", names: names))

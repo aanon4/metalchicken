@@ -169,7 +169,7 @@ public struct ModelCatalog: Sendable {
 
         // Architecture and weight format, from config.json alone.
         if let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
-           let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+           let top = (try? ModelArchitecture.configObject(data)) ?? nil {
             let text = top["text_config"] as? [String: Any] ?? top
             modelType = text["model_type"] as? String ?? top["model_type"] as? String
             let dtype = (text["torch_dtype"] ?? text["dtype"] ?? top["torch_dtype"] ?? top["dtype"]) as? String

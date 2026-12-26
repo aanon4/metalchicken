@@ -386,6 +386,14 @@ public final class Ops: @unchecked Sendable {
     }
 
     /// out = act(gate) * up (SiLU unless given), element-wise over `count` floats.
+    /// x = act(x) over `count` floats in place.
+    public func activate(_ enc: MTLComputeCommandEncoder, _ x: BufferSlice, count: Int, activation: Activation) throws {
+        let p = try pipeline("activate_floats")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); set(enc, UInt32(count), index: 1); set(enc, activation.kernelCode, index: 2)
+        dispatch1D(enc, p, count: count)
+    }
+
     public func swiglu(_ enc: MTLComputeCommandEncoder, gate: BufferSlice, up: BufferSlice,
                        out: BufferSlice, count: Int, activation: Activation = .silu) throws {
         let p = try pipeline("swiglu")

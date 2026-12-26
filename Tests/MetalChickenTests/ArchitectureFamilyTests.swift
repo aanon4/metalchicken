@@ -16,7 +16,7 @@ import Testing
                                ("synthetic-qwen4", "Qwen4"), ("synthetic-qwen4-int4", "Qwen4"),
                                ("synthetic-llama", "Llama"), ("synthetic-qwen2", "Llama"), ("synthetic-qwen3", "Llama"),
                                ("synthetic-granite", "Granite hybrid"), ("synthetic-bamba", "Bamba"),
-                               ("synthetic-falcon-h1", "Falcon-H1")] {
+                               ("synthetic-falcon-h1", "Falcon-H1"), ("synthetic-nemotron-h", "Nemotron-H")] {
             let a = try ModelArchitecture.load(directory: Self.fixture(name))
             #expect(a.family == family && a.unsupportedFeatures.isEmpty, "\(name): \(a.unsupportedFeatures)")
             #expect(a.summary.contains("engine         supported"))
@@ -59,7 +59,7 @@ import Testing
         cases.append((q, "activation gelu_pytorch_tanh in experts; activation gelu_pytorch_tanh with hyper-connections"))
         q = qwen; q.activation = .gelu; cases.append((q, "activation gelu; activation gelu in experts; activation gelu with hyper-connections"))
         q = qwen; q.mlpBias = true; cases.append((q, "FFN biases"))
-        q = qwen; q.gatedFFN = false; cases.append((q, "ungated FFN"))
+        q = qwen; q.gatedFFN = false; cases.append((q, "ungated FFN with MLA, hyper-connections or experts"))
         q = qwen; q.embeddingScale = 8; cases.append((q, "scaled token embeddings with hyper-connections"))
         q = qwen; q.finalLogitSoftcap = 30; cases.append((q, "final logit softcapping"))
         q = qwen; q.norm.placement = .sandwich; cases.append((q, "sandwich norm placement with hyper-connections"))
@@ -117,7 +117,7 @@ import Testing
             #expect(arch.unsupportedFeatures.joined(separator: "; ") == reason, "\(reason): \(arch.unsupportedFeatures)")
             let dir = Self.fixture(["Qwen4": "synthetic-qwen4", "Llama": "synthetic-llama",
                                     "Granite hybrid": "synthetic-granite", "Bamba": "synthetic-bamba",
-                                    "Falcon-H1": "synthetic-falcon-h1"][arch.family] ?? "synthetic-mla")
+                                    "Falcon-H1": "synthetic-falcon-h1", "Nemotron-H": "synthetic-nemotron-h"][arch.family] ?? "synthetic-mla")
             #expect {
                 _ = try MetalChicken.Model(arch: arch, store: WeightStore(directory: dir), context: ctx)
             } throws: { e in
@@ -320,5 +320,47 @@ import Testing
         #expect(try Self.ropeDim(", \"partial_rotary_factor\": 1.0") == 32)   // top level: overridden
         #expect(try Self.ropeDim(", \"rope_parameters\": {\"rope_theta\": 1e4, \"partial_rotary_factor\": 1.0}") == 64)
         #expect(try Self.ropeDim(", \"rope_parameters\": {\"rope_theta\": 1e4, \"partial_rotary_factor\": 0.25}") == 16)
+    }
+}
+
+/// Nemotron-H's layer list as NemotronHConfig resolves it: hybrid_override_pattern
+/// (M Mamba2, * attention, - MLP) or layers_block_type, legacy names included.
+@Suite struct NemotronHLayerTests {
+    static func kinds(_ extra: String) throws -> [String] {
+        let json = """
+        {"model_type": "nemotron_h", "hidden_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+         "head_dim": 16, "mamba_num_heads": 8, "mamba_head_dim": 16, "n_groups": 2, "vocab_size": 100 \(extra)}
+        """
+        return try ModelArchitecture.parse(json: Data(json.utf8)).layers.map { l in
+            guard let m = l.mixers.first else { return l.ffn == nil ? "?" : "mlp" }
+            switch m.mixer {
+            case .mamba2: return l.ffn == nil ? "linear_attention" : "?"
+            case .attention: return l.ffn == nil ? "full_attention" : "?"
+            default: return "?"
+            }
+        }
+    }
+
+    @Test func layerTypes() throws {
+        // Both lists as NemotronHConfig prints them.
+        #expect(try Self.kinds(", \"hybrid_override_pattern\": \"M-*-M\"")
+                == ["linear_attention", "mlp", "full_attention", "mlp", "linear_attention"])
+        #expect(try Self.kinds(", \"layers_block_type\": [\"mamba\", \"attention\", \"mlp\"]")
+                == ["linear_attention", "full_attention", "mlp"])
+    }
+}
+
+/// Config files with Python's bare non-finite floats (json.dumps writes
+/// Infinity / -Infinity / NaN), read as transformers 5's {"__float__"} form.
+@Suite struct PythonFloatConfigTests {
+    @Test func bareInfinityIsRead() throws {
+        let json = #"{"a": [0.0, Infinity], "b": -Infinity, "c": NaN, "s": "Infinity, NaN \" -Infinity", "d": 1e5}"#
+        let fixed = try #require(ModelArchitecture.pythonFloatsWrapped(Data(json.utf8)))
+        let o = try #require(try JSONSerialization.jsonObject(with: fixed) as? [String: Any])
+        #expect((o["s"] as? String) == "Infinity, NaN \" -Infinity")
+        #expect((o["b"] as? [String: Any])?["__float__"] as? String == "-Infinity")
+        #expect((o["c"] as? [String: Any])?["__float__"] as? String == "NaN")
+        #expect(Fields(o).optDoubleList("a") == [0, .infinity])
+        #expect(ModelArchitecture.pythonFloatsWrapped(Data(#"{"a": "Infinity"}"#.utf8)) == nil)
     }
 }

@@ -762,9 +762,32 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   ms GPU (Mamba2 3.9, attention 3.8, MLP 3.3; 58 tok/s generate),
   512-token prefill 2023 tok/s. Layer restructure and Falcon-H1:
   bit-identical on every other model and kernel setting (69 snapshots
-  against the previous commit, in a worktree). Not yet: F16 weights,
-  chunked (matrix) prefill scan, Nemotron-H (mixer-only and FFN-only
-  layers: the engine runs them; untested on a checkpoint).
+  against the previous commit, in a worktree).
+  Nemotron-H (2026-12-26, `Config/Families/NemotronH.swift`, model type
+  nemotron_h; dense members): every layer one block, a norm (`norm`)
+  then its `mixer`: Mamba2 (gate then grouped norm), NoPE GQA attention
+  or an ungated MLP down(relu2(up x)) (mixer-only and FFN-only
+  `LayerSpec`s; an FFN-only layer reads `inputNorm`). Ungated dense MLPs
+  (`SwiGLUWeights.gate` nil, `activate_floats`) and `Activation.relu2`
+  (glu_act code 3) on the general single-stream path. Layers from
+  layers_block_type (legacy mamba / attention names) or
+  hybrid_override_pattern (`NemotronHLayerTests`, checked against the
+  config class). Weights under `backbone.` (roots tried in order),
+  embeddings, norm_f. MoE layers (Nemotron 3: ungated relu2 experts,
+  latent projections) are refused for now. Config files with Python's
+  bare Infinity / NaN are read (`ModelArchitecture.configObject`, also
+  in the catalog; `PythonFloatConfigTests`). Fixture
+  `synthetic-nemotron-h` (M - * - M -, 2 groups, head_dim 24). Real
+  model nvidia/Nemotron-H-4B-Instruct-128K (revision f3c0b6c3, NVIDIA
+  Open Model License; hub cache, 8.98 GB BF16, SHA-256 checked;
+  reference `dense_reference.py MODEL_DIR Models/nemotron-h-4b/reference
+  --long`, 46 s, 18 GB peak): logits 4.4e-5 / 1.3e-4 (long), greedy
+  tokens and tokenizer cases equal (`DenseModelTests.
+  nemotronHMatchesReference`). M1 Pro, 9.0 GB locked: decode step 51.7
+  ms GPU (Mamba2 22.4, MLP 21.7, head 4.9; ~160 GB/s), 512-token prefill
+  388 tok/s. Bit-identical on every other model (75 snapshots against
+  the previous commit). Not yet: Nemotron-H MoE, F16 weights, chunked
+  (matrix) prefill scan.
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),
