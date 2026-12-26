@@ -39,6 +39,18 @@ struct GreedyReference: Decodable {
         }
     }
 
+    /// The same with the unfused and the reference kernels: every kernel
+    /// setting is checked against transformers, not only against itself.
+    @Test(arguments: ReferenceHarnessTests.endToEndModels, [BatchTests.Kernels.unfused, .reference])
+    func otherKernelsMatchReferenceLogits(_ m: Model, _ k: BatchTests.Kernels) throws {
+        try #require(m.available, "model weights not downloaded")
+        let model = try BatchTests.load(m, k)
+        let ref = try ReferenceFixture(m.name)
+        let logits = try model.makeSession(maxContext: 64).forward(ref.inputIDs, logits: .all)
+        let c = Comparison(logits, try ref.activation("logits").values, atol: 1e-4, rtol: 1e-3)
+        #expect(c.passed, "\(m.name) \(k) logits: \(c)")
+    }
+
     /// Chunkings above the matrix-kernel threshold round differently but agree
     /// within tolerance (decision 2026-12-23), and the same chunking repeats
     /// bit for bit.

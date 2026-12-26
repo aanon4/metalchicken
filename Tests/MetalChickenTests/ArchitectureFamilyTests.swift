@@ -53,14 +53,17 @@ import Testing
             (attention(qwen) { $0.rope = nil }, "attention layers without rope"),
             (attention(qwen) { $0.rope = otherRope }, "per-layer rope settings"),
         ]
-        var q = qwen; q.activation = .geluTanh; cases.append((q, "activation gelu_pytorch_tanh"))
+        var q = qwen; q.activation = .geluTanh
+        cases.append((q, "activation gelu_pytorch_tanh in experts; activation gelu_pytorch_tanh with hyper-connections"))
+        q = qwen; q.activation = .gelu; cases.append((q, "activation gelu; activation gelu in experts; activation gelu with hyper-connections"))
         q = qwen; q.mlpBias = true; cases.append((q, "FFN biases"))
         q = qwen; q.gatedFFN = false; cases.append((q, "ungated FFN"))
-        q = qwen; q.embeddingScale = 8; cases.append((q, "scaled token embeddings"))
+        q = qwen; q.embeddingScale = 8; cases.append((q, "scaled token embeddings with hyper-connections"))
         q = qwen; q.finalLogitSoftcap = 30; cases.append((q, "final logit softcapping"))
-        q = qwen; q.norm.placement = .sandwich; cases.append((q, "sandwich norm placement"))
+        q = qwen; q.norm.placement = .sandwich; cases.append((q, "sandwich norm placement with hyper-connections"))
+        q = qwen; q.norm.placement = .post; cases.append((q, "post norm placement; post norm placement with hyper-connections"))
         q = qwen; q.norm.kind = .layer; cases.append((q, "layer norms"))
-        var l = llama; l.norm.weightOffset = 1; cases.append((l, "(1 + w) norms on a single residual stream"))
+        var l = llama; l.norm.placement = .sandwich; cases.append((l, "sandwich norms without their names"))
         l = llama
         l.rope.kind = .yarn(YarnSpec(factor: 2, originalMaxPositionEmbeddings: 64, betaFast: 32, betaSlow: 1, mscale: 0,
                                      mscaleAllDim: 0, attentionFactor: 1, truncate: true))
@@ -72,10 +75,12 @@ import Testing
         m = mla
         m.rope.kind = .llama3(Llama3RopeSpec(factor: 8, lowFreqFactor: 1, highFreqFactor: 4, originalMaxPositionEmbeddings: 32))
         cases.append((m, "llama3 rope with MLA"))
+        m = mla; m.embeddingScale = 4; cases.append((m, "scaled token embeddings with MLA"))
+        m = mla; m.norm.placement = .sandwich; cases.append((m, "sandwich norm placement with MLA"))
 
         let ctx = try MetalContext()
         for (arch, reason) in cases {
-            #expect(arch.unsupportedFeatures == [reason], "\(reason): \(arch.unsupportedFeatures)")
+            #expect(arch.unsupportedFeatures.joined(separator: "; ") == reason, "\(reason): \(arch.unsupportedFeatures)")
             let dir = Self.fixture(["Qwen4": "synthetic-qwen4", "Llama": "synthetic-llama"][arch.family] ?? "synthetic-mla")
             #expect {
                 _ = try MetalChicken.Model(arch: arch, store: WeightStore(directory: dir), context: ctx)
@@ -134,6 +139,44 @@ import Testing
             try parse("llama", ["rope_scaling": ["rope_type": "dynamic", "factor": 2.0]])
         }
         #expect(throws: ConfigError.badField("num_key_value_heads")) { try parse("llama", ["num_key_value_heads": 3]) }
+    }
+
+    /// Gemma 3 configs as the Hub writes them (rope_theta, rope_local_base_freq,
+    /// rope_scaling, sliding_window_pattern) and as transformers 5 does
+    /// (rope_parameters per layer type, layer_types).
+    @Test func gemma3Configs() throws {
+        func parse(_ extra: [String: Any]) throws -> ModelArchitecture {
+            var c: [String: Any] = ["model_type": "gemma3_text", "hidden_size": 64, "num_hidden_layers": 7,
+                                    "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 32,
+                                    "intermediate_size": 96, "vocab_size": 256]
+            c.merge(extra) { $1 }
+            return try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: c))
+        }
+        func attn(_ a: ModelArchitecture, _ i: Int) -> AttentionSpec {
+            guard case .attention(let s) = a.layers[i].mixer else { fatalError("not attention") }
+            return s
+        }
+        let hub = try parse(["rope_theta": 1_000_000, "rope_local_base_freq": 10_000, "sliding_window": 512,
+                             "rope_scaling": ["rope_type": "linear", "factor": 8.0], "query_pre_attn_scalar": 256,
+                             "sliding_window_pattern": 3])
+        #expect(hub.family == "Gemma 3" && hub.unsupportedFeatures.isEmpty)
+        #expect((0..<7).map { attn(hub, $0).slidingWindow } == [512, 512, nil, 512, 512, nil, 512])
+        #expect(attn(hub, 2).rope == RopeSpec(theta: 1_000_000, dim: 32, interleaved: false, kind: .linear(factor: 8)))
+        #expect(attn(hub, 0).rope == RopeSpec(theta: 10_000, dim: 32, interleaved: false, kind: .standard))
+        #expect(attn(hub, 0).softmaxScale == Float(1 / 16.0) && attn(hub, 0).qkNorm)
+        #expect(hub.embeddingScale == Float(8) && hub.norm.weightOffset == 1 && hub.norm.placement == .sandwich)
+        #expect(hub.activation == .geluTanh && hub.tieWordEmbeddings && hub.names == .gemma)
+        // Defaults: every 6th layer full, theta 1M / 10k, window 4096, scalar 256.
+        let plain = try parse([:])
+        #expect((0..<7).map { attn(plain, $0).slidingWindow != nil } == [true, true, true, true, true, false, true])
+        #expect(attn(plain, 5).rope?.theta == 1_000_000 && attn(plain, 0).rope?.theta == 10_000)
+        #expect(attn(plain, 0).slidingWindow == 4096 && attn(plain, 0).softmaxScale == Float(1 / 16.0))
+        let v5 = try parse(["layer_types": ["full_attention"] + Array(repeating: "sliding_attention", count: 6),
+                            "rope_parameters": ["full_attention": ["rope_type": "default", "rope_theta": 5.0e5],
+                                                "sliding_attention": ["rope_type": "default", "rope_theta": 2.0e4]]])
+        #expect(attn(v5, 0).slidingWindow == nil && attn(v5, 0).rope?.theta == 5e5 && attn(v5, 1).rope?.theta == 2e4)
+        #expect(throws: ConfigError.self) { try parse(["use_bidirectional_attention": true]) }
+        #expect(try parse(["final_logit_softcapping": 30]).unsupportedFeatures == ["final logit softcapping"])
     }
 
     /// The catalog shows the engine's reasons.

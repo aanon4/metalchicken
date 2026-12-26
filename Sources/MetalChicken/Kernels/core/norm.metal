@@ -8,11 +8,16 @@ struct RMSNormParams {
     uint inStride;   // elements between rows of x
     uint outStride;  // elements between rows of out
     float eps;
+    float offset;    // added to every weight ((1 + w) norms: 1)
 };
+
+// A norm weight plus the offset; exactly the weight when there is none (a
+// -0 weight stays -0).
+static inline float norm_weight(float w, constant RMSNormParams &p) { return p.offset == 0.0f ? w : p.offset + w; }
 
 constant uint kNormThreads = 256;
 
-// out = w * x / sqrt(mean(x^2) + eps), per row. One threadgroup of
+// out = (offset + w) * x / sqrt(mean(x^2) + eps), per row. One threadgroup of
 // kNormThreads per row; reduction order is fixed (deterministic).
 template <typename L>
 kernel void rms_norm(device const float *x                   [[buffer(0)]],
@@ -36,7 +41,7 @@ kernel void rms_norm(device const float *x                   [[buffer(0)]],
     for (uint s = 0; s < kNormThreads / 32; ++s) total += partial[s];
     float inv = rsqrt(total / float(p.dim) + p.eps);
     device float *outr = out + row * p.outStride;
-    for (uint i = tid; i < p.dim; i += kNormThreads) outr[i] = L::load(w, i) * (xr[i] * inv);
+    for (uint i = tid; i < p.dim; i += kNormThreads) outr[i] = norm_weight(L::load(w, i), p) * (xr[i] * inv);
 }
 
 template [[host_name("rms_norm_f32")]] kernel void rms_norm<LoadF32>(
@@ -77,7 +82,7 @@ kernel void add_rms_norm(device float *x                         [[buffer(0)]],
     for (uint s = 0; s < kNormThreads / 32; ++s) total += partial[s];
     float inv = rsqrt(total / float(p.dim) + p.eps);
     device float *outr = out + row * p.dim;
-    for (uint i = tid; i < p.dim; i += kNormThreads) outr[i] = L::load(w, i) * (xr[i] * inv);
+    for (uint i = tid; i < p.dim; i += kNormThreads) outr[i] = norm_weight(L::load(w, i), p) * (xr[i] * inv);
 }
 
 template [[host_name("add_rms_norm_f32")]] kernel void add_rms_norm<LoadF32>(

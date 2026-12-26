@@ -16,12 +16,13 @@ extension ModelArchitecture {
 
         // Whole-model switches.
         if norm.kind != .rms { add("\(norm.kind.rawValue) norms") }
-        if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement") }
-        if activation != .silu { add("activation \(activation.rawValue)") }
+        if norm.placement == .post { add("post norm placement") }
+        if activation == .gelu { add("activation gelu") }
         if !gatedFFN { add("ungated FFN") }
         if mlpBias { add("FFN biases") }
-        if embeddingScale != nil { add("scaled token embeddings") }
         if finalLogitSoftcap != nil { add("final logit softcapping") }
+        let hasMoE = layers.contains { if case .moe = $0.ffn { true } else { false } }
+        if activation != .silu && (hasMoE || mtp != nil) { add("activation \(activation.rawValue) in experts") }
 
         let mixers = layers.map(\.mixer) + (mtp?.mixers ?? [])
         let hasMLA = mixers.contains { if case .mla = $0 { true } else { false } }
@@ -29,15 +30,27 @@ extension ModelArchitecture {
             if !isDeepseekShaped { add("MLA layers alongside other mixers or with hyper-connections") }
             if norm.weightOffset != 0 { add("(1 + w) norms with MLA") }
             if case .llama3 = rope.kind { add("llama3 rope with MLA") }
+            if case .linear = rope.kind { add("linear rope with MLA") }
+            if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement with MLA") }
+            if activation != .silu { add("activation \(activation.rawValue) with MLA") }
+            if embeddingScale != nil { add("scaled token embeddings with MLA") }
         } else {
-            // The general path, as checked so far (Qwen4, Llama / Qwen2 / Qwen3).
+            // The general path, as checked so far (Qwen4, Llama / Qwen2 / Qwen3 /
+            // Mistral, Gemma 3).
             if residual == .single {
-                if norm.weightOffset != 0 { add("(1 + w) norms on a single residual stream") }
+                if norm.placement == .sandwich && (names.attnOutNorm == nil || names.ffnOutNorm == nil) {
+                    add("sandwich norms without their names")
+                }
                 if mtp != nil { add("an MTP head without hyper-connections") }
                 if ngram != nil { add("n-gram embedding without hyper-connections") }
             }
             if rope.interleaved { add("interleaved rope outside MLA models") }
             if case .yarn = rope.kind { add("YaRN rope outside MLA models") }
+            if residual != .single {
+                if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement with hyper-connections") }
+                if embeddingScale != nil { add("scaled token embeddings with hyper-connections") }
+                if activation != .silu { add("activation \(activation.rawValue) with hyper-connections") }
+            }
         }
         for m in mixers {
             guard case .attention(let a) = m else { continue }
@@ -46,7 +59,11 @@ extension ModelArchitecture {
             if a.logitSoftcap != nil { add("attention logit softcapping") }
             if a.sinks { add("attention sinks") }
             if a.rope == nil { add("attention layers without rope") }
-            else if a.rope != rope { add("per-layer rope settings") }
+            else if a.rope != rope && (hasMLA || residual != .single) { add("per-layer rope settings") }
+            if let r = a.rope {
+                if r.interleaved && !hasMLA { add("interleaved rope outside MLA models") }
+                if case .yarn = r.kind, !hasMLA { add("YaRN rope outside MLA models") }
+            }
         }
         if case .unsupported(let q) = quantization { add("quantization \(q)") }
         return out

@@ -33,9 +33,10 @@ final class HybridScratch: @unchecked Sendable {
                 guard deltaSpec == nil || deltaSpec == d else { throw ConfigError.unsupported("DeltaNet layers of different shapes") }
                 deltaSpec = d
             case .attention(var s):
-                // Layers may differ in their window (each block runs its own
-                // spec); the shared scratch needs only the shapes.
+                // Layers may differ in their window and rope (each block runs
+                // its own spec); the shared scratch needs only the shapes.
                 s.slidingWindow = nil
+                s.rope = nil
                 guard attnSpec == nil || attnSpec == s else { throw ConfigError.unsupported("attention layers of different shapes") }
                 attnSpec = s
             case .mla:
@@ -162,6 +163,7 @@ extension Batch {
         var cur = Session.Segment(label: "embed", startsLayer: true)
         cur.add("embed") { enc in
             try ops.embedding(enc, table: m.embedding, ids: idsIn, out: x, tokens: n)
+            if let s = a.embeddingScale { try ops.scale(enc, x: x, by: s, count: n * h) }
             if hyperModel {
                 try ops.hyperExpand(enc, x: x, streams: streams, tokens: n, hidden: h, count: sN)
             }
@@ -181,12 +183,19 @@ extension Batch {
             } else {
                 let delta = pending ? y : nil
                 cur.add("norm") { enc in
-                    try ops.residualNorm(enc, x: x, delta: delta, weight: w!, out: mixed, rows: n, eps: eps)
+                    try ops.residualNorm(enc, x: x, delta: delta, weight: w!, out: mixed, rows: n, eps: eps,
+                                         offset: norm.weightOffset)
                 }
             }
         }
-        // The block output in y, into the residual.
-        func write() {
+        // The block output in y (normed first with the sandwich placement), into the residual.
+        func write(_ outNorm: GPUTensor? = nil) {
+            if let outNorm {
+                cur.add("norm") { enc in
+                    try ops.normRows(enc, x: y, weight: outNorm, out: y, rows: n, dim: h, eps: eps,
+                                     offset: norm.weightOffset)
+                }
+            }
             if hyperModel {
                 cur.add("hyper write") { enc in
                     try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper!)
@@ -242,16 +251,17 @@ extension Batch {
                             Ops.AttentionSequence(row: $0.row, tokens: $0.tokens, start: $0.start,
                                                   cache: $0.session.hybrid!.attnCaches[layer.index]!)
                         }
+                        let rope = m.rope(layer: layer.index, spec: w.spec)
                         try run.ops.attention(enc, w: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
                                               tokens: run.tokens, sequences: sequences,
-                                              positions: posIn.advanced(byBytes: run.row0 * 4), invFreq: m.invFreq!,
-                                              ropeDim: a.rope.dim, norm: norm, scratch: r.attn!)
+                                              positions: posIn.advanced(byBytes: run.row0 * 4), invFreq: rope.invFreq,
+                                              ropeDim: rope.dim, norm: norm, scratch: r.attn!)
                     }
                 }
             case .mla:
                 cur.add("unsupported") { _ in throw ConfigError.unsupported("MLA layer on the general path") }
             }
-            write()
+            write(layer.attnOutNorm)
             read(layer.hyper?.ffn, layer.ffnNorm)
             switch layer.ffn {
             case .moe(let w):
@@ -266,11 +276,12 @@ extension Batch {
                     for run in runs {
                         try run.ops.swiGLUMLP(enc, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
                                               rows: run.tokens, scratch: self.mlpScratch!,
-                                              intermediate: m.plan.intermediate(w.intermediate))
+                                              intermediate: m.plan.intermediate(w.intermediate),
+                                              activation: a.activation)
                     }
                 }
             }
-            write()
+            write(layer.ffnOutNorm)
         }
         let headRows = es.reduce(0) { $0 + $1.headRows }
         if headRows > 0 {
@@ -286,7 +297,8 @@ extension Batch {
                                           hidden: h, count: sN, norm: norm, scratch: r.hyper!)
                     } else {
                         try ops.residualNorm(enc, x: rows(x, first), delta: delta.map { rows($0, first) },
-                                             weight: m.finalNorm, out: out, rows: e.headRows, eps: eps)
+                                             weight: m.finalNorm, out: out, rows: e.headRows, eps: eps,
+                                             offset: norm.weightOffset)
                     }
                 }
                 try self.encodeHead(enc, es)

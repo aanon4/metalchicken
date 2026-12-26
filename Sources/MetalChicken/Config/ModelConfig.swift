@@ -119,8 +119,8 @@ extension ModelArchitecture {
     }
 
     /// `hidden_act` (default silu).
-    static func parseActivation(_ c: Fields, key: String = "hidden_act") throws -> Activation {
-        let act = c.optString(key) ?? "silu"
+    static func parseActivation(_ c: Fields, key: String = "hidden_act", default d: String = "silu") throws -> Activation {
+        let act = c.optString(key) ?? d
         guard let a = Activation(rawValue: act) else { throw ConfigError.unsupported("\(key) '\(act)'") }
         return a
     }
@@ -137,6 +137,7 @@ struct ModelFamily: Sendable {
         ModelFamily(name: "DeepSeek-V3", modelTypes: ["deepseek_v3", "kimi_k2"], parse: ModelArchitecture.parseDeepSeek),
         ModelFamily(name: "Qwen4", modelTypes: ["qwen4_moe_text"], parse: ModelArchitecture.parseQwen4),
         ModelFamily(name: "Llama", modelTypes: ["llama", "mistral", "qwen2", "qwen3"], parse: ModelArchitecture.parseLlama),
+        ModelFamily(name: "Gemma 3", modelTypes: ["gemma3_text"], parse: ModelArchitecture.parseGemma3),
     ]
 
     static func forModelType(_ t: String) -> ModelFamily? { all.first { $0.modelTypes.contains(t) } }

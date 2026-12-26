@@ -69,7 +69,7 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
     }
 }
 
-// SwiGLU input half in one dispatch: y[r, o] = silu(gate[o] . x[r]) * (up[o] . x[r]),
+// SwiGLU input half in one dispatch: y[r, o] = act(gate[o] . x[r]) * (up[o] . x[r]) (act: glu_act, SiLU or GELU-tanh),
 // each dot product computed exactly as linear_fast does, and silu as `swiglu`,
 // so the result is bit-identical to linear_fast (gate), linear_fast (up),
 // swiglu. Gate and up share wStride. Grid as linear_fast (R rows per block).
@@ -97,7 +97,7 @@ kernel void linear_swiglu_fast(device const float *x                   [[buffer(
     for (uint c = 0; c < kLinFastOuts; ++c) {
         for (uint r = 0; r < R; ++r) {
             float g = simd_sum(accG[c][r]), u = simd_sum(accU[c][r]);
-            if (lane == 0 && c < outs && r < nr) y[(r0 + r) * p.outStride + o0 + c] = (g / (1.0f + exp(-g))) * u;
+            if (lane == 0 && c < outs && r < nr) y[(r0 + r) * p.outStride + o0 + c] = glu_act(g, p.activation) * u;
         }
     }
 }

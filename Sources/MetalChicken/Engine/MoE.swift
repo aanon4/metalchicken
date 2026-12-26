@@ -38,12 +38,12 @@ public final class SwiGLUScratch: @unchecked Sendable {
 }
 
 extension Ops {
-    /// out = down(silu(gate(x)) * up(x)). With `intermediate`, only that
+    /// out = down(act(gate(x)) * up(x)), act SiLU unless given. With `intermediate`, only that
     /// slice of the intermediate units is computed and `out` is this node's
     /// partial sum (the sum over a partition of slices is the full output).
     public func swiGLUMLP(_ enc: MTLComputeCommandEncoder, weights w: SwiGLUWeights, x: BufferSlice,
                           out: BufferSlice, rows: Int, scratch s: SwiGLUScratch,
-                          intermediate range: Range<Int>? = nil) throws {
+                          intermediate range: Range<Int>? = nil, activation: Activation = .silu) throws {
         let r = range ?? 0..<w.intermediate
         precondition(r.lowerBound >= 0 && r.upperBound <= w.intermediate, "intermediate range out of bounds")
         precondition(rows <= s.maxTokens && r.count <= s.intermediate, "MLP scratch too small")
@@ -55,12 +55,12 @@ extension Ops {
         if fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
             && !usesWideLinear(gate)
             && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize {
-            try linearSwiGLU(enc, x: x, gate: gate, up: up, out: BufferSlice(s.act), rows: rows)
+            try linearSwiGLU(enc, x: x, gate: gate, up: up, out: BufferSlice(s.act), rows: rows, activation: activation)
         } else {
             try linear(enc, x: x, weight: gate, out: BufferSlice(s.gate), rows: rows)
             try linear(enc, x: x, weight: up, out: BufferSlice(s.up), rows: rows)
             try swiglu(enc, gate: BufferSlice(s.gate), up: BufferSlice(s.up), out: BufferSlice(s.act),
-                       count: rows * r.count)
+                       count: rows * r.count, activation: activation)
         }
         try linear(enc, x: BufferSlice(s.act), weight: w.down.columns(r), out: out, rows: rows)
     }

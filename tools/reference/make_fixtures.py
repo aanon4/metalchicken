@@ -41,6 +41,8 @@ Models:
                      past a 64-key block)
   synthetic-qwen2-window
                      Qwen2 with use_sliding_window, window 4 on layers 1-2
+  synthetic-gemma3   Gemma 3 text: sandwich (1 + w) norms, scaled embeddings,
+                     GELU-tanh, sliding / full layers with their own rope
   synthetic-llama-int4, synthetic-qwen2-int4
                      those converted with quantize_int4.py --linears --head
                      (every Linear and the head int4; Qwen2's tied head
@@ -66,7 +68,7 @@ from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer, DeepseekV3Config, DeepseekV3ForCausalLM
 from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM
-from transformers import MistralConfig, MistralForCausalLM
+from transformers import MistralConfig, MistralForCausalLM, Gemma3TextConfig, Gemma3ForCausalLM
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "Tests" / "MetalChickenTests" / "Fixtures"
@@ -213,7 +215,11 @@ def capture_forward(model, input_ids):
     for h in hooks:
         h.remove()
     caps["logits"] = out.logits[0].to(torch.float32).contiguous()
-    caps["rope.inv_freq"] = m.rotary_emb.inv_freq.detach().to(torch.float32).reshape(1, -1).contiguous()
+    # Gemma 3 keeps one table per layer type: the full-attention one here.
+    inv = getattr(m.rotary_emb, "inv_freq", None)
+    if inv is None:
+        inv = m.rotary_emb.full_attention_inv_freq
+    caps["rope.inv_freq"] = inv.detach().to(torch.float32).reshape(1, -1).contiguous()
     return caps
 
 
@@ -231,7 +237,8 @@ def write_reference(name, model, input_ids, extra_manifest):
         "torch_version": torch.__version__,
         "compute_dtype": "float32",
         "input_ids": input_ids[0].tolist(),
-        "rope_attention_scaling": float(m.rotary_emb.attention_scaling),
+        "rope_attention_scaling": float(getattr(m.rotary_emb, "attention_scaling", None)
+                                        or m.rotary_emb.full_attention_attention_scaling),
         "attention_scaling": float(m.layers[0].self_attn.scaling),
         "tensors": {k: list(v.shape) for k, v in sorted(tensors.items())},
         "notes": [
@@ -432,6 +439,20 @@ def dense_family_model(name):
                           tie_word_embeddings=False, rope_parameters={"rope_type": "default",
                                                                       "rope_theta": 1000000.0})
         cls = Qwen2ForCausalLM
+    elif name == "synthetic-gemma3":
+        # Gemma 3: sandwich (1 + w) norms, scaled embeddings, GELU-tanh,
+        # q/k norms; layers sliding (window 4, theta 1e4) / full (theta 1e6,
+        # linear factor 2) / sliding; head_dim 32 != hidden / heads, and
+        # query_pre_attn_scalar 24 != head_dim; untied head (random tied
+        # models tend to repeat one token, which starves the chat tests;
+        # synthetic-qwen2 covers a tied head).
+        cfg = Gemma3TextConfig(**common, head_dim=32, query_pre_attn_scalar=24, sliding_window=4,
+                               layer_types=["sliding_attention", "full_attention", "sliding_attention"],
+                               rope_parameters={
+                                   "full_attention": {"rope_type": "linear", "factor": 2.0, "rope_theta": 1000000.0},
+                                   "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}},
+                               tie_word_embeddings=False)
+        cls = Gemma3ForCausalLM
     elif name == "synthetic-qwen3":
         cfg = Qwen3Config(**common, head_dim=32, attention_bias=True, tie_word_embeddings=False,
                           rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
@@ -442,12 +463,14 @@ def dense_family_model(name):
     model = cls(cfg).to(torch.float32)
     # As synthetic_model: useful magnitudes, weights exact in BF16. Norm
     # weights near 1, biases small.
+    # Gemma's norms store w for (1 + w): near 0 there.
+    norm_base = 0.0 if name == "synthetic-gemma3" else 1.0
     with torch.no_grad():
         for n, p in model.named_parameters():
             if n.endswith("bias"):
                 p.copy_(0.1 * torch.randn_like(p))
             elif p.dim() == 1:
-                p.copy_(1.0 + 0.1 * torch.randn_like(p))
+                p.copy_(norm_base + 0.1 * torch.randn_like(p))
             else:
                 p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
             p.copy_(p.to(torch.bfloat16).to(torch.float32))
@@ -987,7 +1010,7 @@ if __name__ == "__main__":
     torch.set_grad_enabled(False)
     parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
                              "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
-                             "synthetic-qwen2-window", "synthetic-llama-int4",
+                             "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-llama-int4",
                              "synthetic-qwen2-int4", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
@@ -1000,7 +1023,7 @@ if __name__ == "__main__":
     if "synthetic-qwen4-int4" in parts:
         synthetic_qwen4_int4_model()
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
-                 "synthetic-qwen2-window"]:
+                 "synthetic-qwen2-window", "synthetic-gemma3"]:
         if name in parts:
             dense_family_model(name)
     for name in ["synthetic-llama", "synthetic-qwen2"]:

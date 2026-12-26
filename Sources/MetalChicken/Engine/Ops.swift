@@ -130,11 +130,13 @@ public final class Ops: @unchecked Sendable {
 
     // Parameter structs mirror the kernels' structs exactly.
     struct EmbeddingParams { var tokens, hidden, vocab: UInt32 }
-    struct RMSNormParams { var rows, dim, inStride, outStride: UInt32; var eps: Float }
+    struct RMSNormParams { var rows, dim, inStride, outStride: UInt32; var eps: Float; var offset: Float = 0 }
     struct LinearParams {
         var rows, inDim, outDim, inStride, outStride, wStride: UInt32
         /// log2 of the int4 group size (0 for float weights).
         var groupShift: UInt32 = 0
+        /// linear_swiglu_fast: the gate's activation (`Activation.kernelCode`).
+        var activation: UInt32 = 0
     }
 
     /// Binds a weight's int4 scales at `index` (float weights: the weight
@@ -183,9 +185,9 @@ public final class Ops: @unchecked Sendable {
         dispatch2D(enc, p, width: table.shape[1], height: tokens)
     }
 
-    /// Row-wise RMSNorm with weight `w` of length `dim`.
+    /// Row-wise RMSNorm with weight `offset + w` (`w` of length `dim`).
     public func rmsNorm(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
-                        rows: Int, eps: Float, inStride: Int? = nil, outStride: Int? = nil) throws {
+                        rows: Int, eps: Float, inStride: Int? = nil, outStride: Int? = nil, offset: Float = 0) throws {
         let dim = w.elementCount
         let p = try weightPipeline("rms_norm", w)
         enc.setComputePipelineState(p)
@@ -193,7 +195,7 @@ public final class Ops: @unchecked Sendable {
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
         bind(enc, out, 2)
         set(enc, RMSNormParams(rows: UInt32(rows), dim: UInt32(dim), inStride: UInt32(inStride ?? dim),
-                               outStride: UInt32(outStride ?? dim), eps: eps), index: 3)
+                               outStride: UInt32(outStride ?? dim), eps: eps, offset: offset), index: 3)
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
     }
@@ -202,7 +204,7 @@ public final class Ops: @unchecked Sendable {
     /// out = rmsNorm(x). Bit-identical to `add` followed by `rmsNorm`. Rows
     /// are dense in all three buffers.
     public func addRMSNorm(_ enc: MTLComputeCommandEncoder, x: BufferSlice, delta: BufferSlice, weight w: GPUTensor,
-                           out: BufferSlice, rows: Int, eps: Float) throws {
+                           out: BufferSlice, rows: Int, eps: Float, offset: Float = 0) throws {
         let dim = w.elementCount
         let p = try weightPipeline("add_rms_norm", w)
         enc.setComputePipelineState(p)
@@ -210,7 +212,7 @@ public final class Ops: @unchecked Sendable {
         enc.setBuffer(w.buffer, offset: w.offset, index: 2)
         bind(enc, out, 3)
         set(enc, RMSNormParams(rows: UInt32(rows), dim: UInt32(dim), inStride: UInt32(dim),
-                               outStride: UInt32(dim), eps: eps), index: 4)
+                               outStride: UInt32(dim), eps: eps, offset: offset), index: 4)
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
     }
@@ -218,17 +220,25 @@ public final class Ops: @unchecked Sendable {
     /// x += delta (if any), then out = rmsNorm(x): `addRMSNorm` when
     /// `fusedDecode`, else `add` and `rmsNorm` (bit-identical). Rows are dense.
     public func residualNorm(_ enc: MTLComputeCommandEncoder, x: BufferSlice, delta: BufferSlice?, weight w: GPUTensor,
-                             out: BufferSlice, rows: Int, eps: Float) throws {
+                             out: BufferSlice, rows: Int, eps: Float, offset: Float = 0) throws {
         guard let delta else {
-            try rmsNorm(enc, x: x, weight: w, out: out, rows: rows, eps: eps)
+            try rmsNorm(enc, x: x, weight: w, out: out, rows: rows, eps: eps, offset: offset)
             return
         }
         if fusedDecode {
-            try addRMSNorm(enc, x: x, delta: delta, weight: w, out: out, rows: rows, eps: eps)
+            try addRMSNorm(enc, x: x, delta: delta, weight: w, out: out, rows: rows, eps: eps, offset: offset)
         } else {
             try add(enc, x, delta, out: x, count: rows * w.elementCount)
-            try rmsNorm(enc, x: x, weight: w, out: out, rows: rows, eps: eps)
+            try rmsNorm(enc, x: x, weight: w, out: out, rows: rows, eps: eps, offset: offset)
         }
+    }
+
+    /// x[i] *= s over `count` floats.
+    public func scale(_ enc: MTLComputeCommandEncoder, x: BufferSlice, by s: Float, count: Int) throws {
+        let p = try pipeline("scale_floats")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); set(enc, s, index: 1); set(enc, UInt32(count), index: 2)
+        dispatch1D(enc, p, count: count)
     }
 
     /// Strides of one batched matrix product (see linear_mm_batched in core/linear_mm.metal),
@@ -341,7 +351,7 @@ public final class Ops: @unchecked Sendable {
     /// bit-identical to two `linear` calls on `linear_fast` plus `swiglu`.
     /// Both weights must pass `fastLinearSupported`, with equal dtype and row stride.
     public func linearSwiGLU(_ enc: MTLComputeCommandEncoder, x: BufferSlice, gate: GPUTensor, up: GPUTensor,
-                             out: BufferSlice, rows: Int) throws {
+                             out: BufferSlice, rows: Int, activation: Activation = .silu) throws {
         precondition(gate.shape == up.shape && gate.dtype == up.dtype && gate.rowStride == up.rowStride
                      && gate.int4?.groupSize == up.int4?.groupSize
                      && fastLinearSupported(gate) && fastLinearSupported(up), "unsupported fused SwiGLU")
@@ -356,19 +366,21 @@ public final class Ops: @unchecked Sendable {
         let shift = bindScales(enc, gate, index: 5)
         _ = bindScales(enc, up, index: 6)
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim), inStride: UInt32(inDim),
-                              outStride: UInt32(outDim), wStride: UInt32(gate.rowStride), groupShift: shift), index: 4)
+                              outStride: UInt32(outDim), wStride: UInt32(gate.rowStride), groupShift: shift,
+                              activation: activation.kernelCode), index: 4)
         let simdgroups = 4, outs = simdgroups * 4   // kLinOutsPerGroup, x kLinFastOuts in include/linear.h
         enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + r - 1) / r, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
     }
 
-    /// out = silu(gate) * up, element-wise over `count` floats.
+    /// out = act(gate) * up (SiLU unless given), element-wise over `count` floats.
     public func swiglu(_ enc: MTLComputeCommandEncoder, gate: BufferSlice, up: BufferSlice,
-                       out: BufferSlice, count: Int) throws {
+                       out: BufferSlice, count: Int, activation: Activation = .silu) throws {
         let p = try pipeline("swiglu")
         enc.setComputePipelineState(p)
         bind(enc, gate, 0); bind(enc, up, 1); bind(enc, out, 2)
         set(enc, UInt32(count), index: 3)
+        set(enc, activation.kernelCode, index: 4)
         dispatch1D(enc, p, count: count)
     }
 

@@ -74,7 +74,7 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
 
     public convenience init(contentsOf url: URL, bosToken: String? = nil, eosToken: String? = nil) throws {
         var bos = bosToken, eos = eosToken
-        var llama: LlamaPipeline? = nil
+        var llama: LlamaPipeline? = nil, gemma = false
         // Pick up bos/eos (when not given) and the class from a sibling tokenizer_config.json.
         let cfgURL = url.deletingLastPathComponent().appendingPathComponent("tokenizer_config.json")
         if let data = try? Data(contentsOf: cfgURL),
@@ -86,14 +86,30 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
                 llama = LlamaPipeline(legacy: (cfg["legacy"] as? Bool) ?? false,
                                       addPrefixSpace: (cfg["add_prefix_space"] as? Bool) ?? true)
             }
+            if let c = cfg["tokenizer_class"] as? String, c == "GemmaTokenizer" || c == "GemmaTokenizerFast" {
+                gemma = true
+            }
         }
-        try self.init(json: Data(contentsOf: url), bosToken: bos, eosToken: eos, llama: llama)
+        // transformers also picks GemmaTokenizer by the model's type.
+        let configURL = url.deletingLastPathComponent().appendingPathComponent("config.json")
+        if let data = try? Data(contentsOf: configURL),
+           let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let types = [cfg["model_type"] as? String, (cfg["text_config"] as? [String: Any])?["model_type"] as? String]
+            if types.contains(where: { $0.map(Self.gemmaModelTypes.contains) ?? false }) { gemma = true; llama = nil }
+        }
+        try self.init(json: Data(contentsOf: url), bosToken: bos, eosToken: eos, llama: llama, gemma: gemma)
     }
 
-    /// `llama`: the file is read as transformers' LlamaTokenizer reads it
-    /// (ignored for byte-level files, which transformers loads as written).
+    /// Model types transformers tokenizes with GemmaTokenizer.
+    static let gemmaModelTypes: Set<String> = ["gemma", "gemma2", "gemma3", "gemma3_text"]
+
+    /// `llama`: the file is read as transformers' LlamaTokenizer reads it;
+    /// `gemma`: as its GemmaTokenizer does (spaces normalized to "▁", no
+    /// prefix, decoder without a strip; its Split-on-space pre-tokenizer
+    /// finds no spaces after that normalizer). Both are ignored for
+    /// byte-level files, which transformers loads as written.
     public init(json data: Data, bosToken: String? = nil, eosToken: String? = nil,
-                llama: LlamaPipeline? = nil) throws {
+                llama: LlamaPipeline? = nil, gemma: Bool = false) throws {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let model = root["model"] as? [String: Any]
         else { throw TokenizerError.badFormat("no model section") }
@@ -104,7 +120,11 @@ public final class BPETokenizer: Tokenizer, @unchecked Sendable {
         var pre = try TokenizerPipeline.PreTokenizer.parse(root["pre_tokenizer"])
         var decodeSteps: [TokenizerPipeline.DecodeStep]? = nil
         if !pre.isByteLevel {
-            if let llama {
+            if gemma {
+                normalizers = [.replace(" ", "\u{2581}")]
+                pre = .none
+                decodeSteps = [.replace("\u{2581}", " "), .byteFallback, .fuse]
+            } else if let llama {
                 normalizers = []
                 let prepend: TokenizerPipeline.Prepend =
                     llama.addPrefixSpace ? (llama.legacy ? .always : .first) : .never

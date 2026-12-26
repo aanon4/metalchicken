@@ -476,8 +476,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   attention_bias on q/k/v/o, mlp_bias; mistral: no biases, sliding_window
   on every layer; qwen2: q/k/v biases always; qwen2 / 3 sliding layers by
   layer_types or use_sliding_window + max_window_layers; qwen3: q/k norms).
-  Still refused: FFN biases, (1 + w) norms on one stream, YaRN outside
-  MLA, fused-name families (Phi-3). Sliding windows (2026-12-26): every
+  Still refused: FFN biases, YaRN outside MLA, fused-name families
+  (Phi-3). Sliding windows (2026-12-26): every
   indexed-attention kernel (reference, split, matrix, multi-sequence)
   takes `window` (0: none) and sees positions pos - window < j <= pos (as
   transformers' mask); split / matrix blocks wholly before the window
@@ -504,6 +504,28 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   cases. Decode 38.9 tok/s on M1 Pro (unoptimised: no dense-specific
   fusion); `chicken serve` chats with its own template and reasoning
   split. Qwen4 and MLA models bit-identical through the change.
+- Gemma 3 text (2026-12-26, `Config/Families/Gemma.swift`, model type
+  gemma3_text): sandwich placement (`WeightNames.gemma`: input /
+  post_attention / pre_feedforward / post_feedforward norms; the block
+  output is normed in place before it joins the residual), (1 + w)
+  RMSNorms on one stream (`RMSNormParams.offset`, 0 elsewhere: a weight
+  of exactly w, so all snapshots unchanged), embeddings times sqrt(hidden)
+  (`scale_floats`), gated GELU-tanh (`glu_act` in common.h: `swiglu`
+  and `linear_swiglu_fast` take the activation; dense only, refused in
+  experts), softmax scale query_pre_attn_scalar^-0.5, per-layer rope
+  (`RopeSpec.Kind.linear` for the full layers' scaling; local layers
+  theta rope_local_base_freq; `Model.rope(layer:spec:)` gives each
+  layer's table), layer types from layer_types or every
+  sliding_window_pattern-th layer full (transformers 5's rope_parameters
+  per layer type read too). Refused: softcaps, bidirectional attention.
+  Tokenizer: transformers' GemmaTokenizer rebuilds the pipeline (spaces
+  -> "▁", no prefix, decoder Replace / ByteFallback / Fuse), picked by
+  tokenizer_class or the model type in config.json. Fixture
+  `synthetic-gemma3` (sliding window 4, linear rope 2 on the full layer,
+  head_dim 32 != hidden / heads, scalar 24, untied: a random tied model
+  repeated one token) in the end-to-end list; `ModelTests` now also
+  check the unfused and reference kernel settings against transformers.
+  Not yet checked on a real checkpoint (Google's repos are gated).
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

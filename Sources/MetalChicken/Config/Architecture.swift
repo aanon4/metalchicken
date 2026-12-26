@@ -123,6 +123,16 @@ public enum Activation: String, Sendable, Equatable {
     case geluTanh = "gelu_pytorch_tanh"
     /// GELU, exact (erf).
     case gelu
+
+    /// The kernels' selector (`glu_act` in include/common.h); exact GELU
+    /// has no kernel (refused by `unsupportedFeatures`).
+    var kernelCode: UInt32 {
+        switch self {
+        case .silu: 0
+        case .geluTanh: 1
+        case .gelu: 2
+        }
+    }
 }
 
 /// The model's normalisation.
@@ -168,7 +178,12 @@ public struct WeightNames: Sendable, Equatable {
     public var linearAttention: String
     public var mlp: String
     public var inputNorm: String
-    public var postAttentionNorm: String
+    /// The norm before the FFN ("post_attention_layernorm" in Llama-style
+    /// checkpoints, "pre_feedforward_layernorm" in Gemma's).
+    public var ffnNorm: String
+    /// Sandwich placement: the norms of the attention and FFN outputs.
+    public var attnOutNorm: String? = nil
+    public var ffnOutNorm: String? = nil
     public var finalNorm: String
     /// Full name (outside the root).
     public var head: String
@@ -177,7 +192,16 @@ public struct WeightNames: Sendable, Equatable {
     public static let standard = WeightNames(
         roots: ["model."], embed: "embed_tokens", layers: "layers", attention: "self_attn",
         linearAttention: "linear_attn", mlp: "mlp", inputNorm: "input_layernorm",
-        postAttentionNorm: "post_attention_layernorm", finalNorm: "norm", head: "lm_head")
+        ffnNorm: "post_attention_layernorm", finalNorm: "norm", head: "lm_head")
+
+    /// Gemma 2 / 3: four norms per layer (sandwich placement).
+    public static let gemma: WeightNames = {
+        var n = standard
+        n.ffnNorm = "pre_feedforward_layernorm"
+        n.attnOutNorm = "post_attention_layernorm"
+        n.ffnOutNorm = "post_feedforward_layernorm"
+        return n
+    }()
 
     /// The first root whose embedding is in `contains`, else the first.
     public func root(_ contains: (String) -> Bool) -> String {
@@ -326,6 +350,9 @@ public struct RopeSpec: Sendable, Equatable {
         case yarn(YarnSpec)
         /// Llama 3.1+ frequency smoothing (only the frequencies change).
         case llama3(Llama3RopeSpec)
+        /// Position interpolation: every frequency divided by `factor`
+        /// (transformers' "linear"; Gemma 3's global layers).
+        case linear(factor: Double)
     }
     public var theta: Double
     /// Rotary dimension (the rope part of each head).
@@ -346,6 +373,7 @@ public struct RopeSpec: Sendable, Equatable {
         let half = dim / 2
         let ext = (0..<half).map { 1.0 / pow(theta, Double(2 * $0) / Double(dim)) }
         if case .llama3(let l) = kind { return ext.map(l.adjust) }
+        if case .linear(let f) = kind { return ext.map { $0 / f } }
         guard case .yarn(let y) = kind else { return ext }
         func correctionDim(_ rotations: Double) -> Double {
             Double(dim) * log(Double(y.originalMaxPositionEmbeddings) / (rotations * 2 * .pi)) / (2 * log(theta))

@@ -28,6 +28,9 @@ public final class Model: @unchecked Sendable {
         /// Single-stream models: the norms before the two blocks.
         public let attnNorm: GPUTensor!
         public let ffnNorm: GPUTensor!
+        /// Sandwich placement (Gemma): the norms of the two blocks' outputs.
+        public var attnOutNorm: GPUTensor? = nil
+        public var ffnOutNorm: GPUTensor? = nil
         /// Hyper-connection models.
         public let hyper: HyperPair?
         /// MLA layers: the attention weights (as `mixer`).
@@ -61,6 +64,14 @@ public final class Model: @unchecked Sendable {
     let moe: MoEFFN?
     /// Rope inverse frequencies (general path; MLA keeps its own).
     let invFreq: MTLBuffer?
+    /// General path: attention layers whose rope differs from the model's
+    /// (Gemma's local layers), by layer index.
+    let layerInvFreq: [Int: MTLBuffer]
+
+    /// The rope table and rotary width of an attention layer.
+    func rope(layer: Int, spec: AttentionSpec) -> (invFreq: MTLBuffer, dim: Int) {
+        (layerInvFreq[layer] ?? invFreq!, spec.rope?.dim ?? arch.rope.dim)
+    }
     /// Whether this model runs the general step (`HybridSession.swift`:
     /// attention / DeltaNet layers) rather than the MLA step.
     public var isHybrid: Bool { !arch.isDeepseekShaped }
@@ -118,10 +129,15 @@ public final class Model: @unchecked Sendable {
                                               quantization: arch.quantization, prefix: "\(p).\(names.mlp)"))
                 }
                 guard let (streams, rank) = hyperShape else {
-                    return Layer(index: l.index, mixer: mixer, ffn: ffn,
-                                 attnNorm: try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
-                                 ffnNorm: try w.tensor("\(p).\(names.postAttentionNorm).weight", shape: [h]),
-                                 hyper: nil)
+                    var layer = Layer(index: l.index, mixer: mixer, ffn: ffn,
+                                      attnNorm: try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
+                                      ffnNorm: try w.tensor("\(p).\(names.ffnNorm).weight", shape: [h]),
+                                      hyper: nil)
+                    if arch.norm.placement == .sandwich, let a = names.attnOutNorm, let f = names.ffnOutNorm {
+                        layer.attnOutNorm = try w.tensor("\(p).\(a).weight", shape: [h])
+                        layer.ffnOutNorm = try w.tensor("\(p).\(f).weight", shape: [h])
+                    }
+                    return layer
                 }
                 let pair = HyperPair(
                     attn: try HyperWeights(weights: w, prefix: "\(p).attn_hyper_connection", hidden: h, streams: streams,
@@ -155,6 +171,18 @@ public final class Model: @unchecked Sendable {
                 if case .moe(let s) = l.ffn { return s } else { return nil }
             }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
             invFreq = try context.floatBuffer(arch.rope.inverseFrequencies().map(Float.init))
+            var tables: [Int: MTLBuffer] = [:], made: [(RopeSpec, MTLBuffer)] = []
+            for l in arch.layers {
+                guard case .attention(let a) = l.mixer, let r = a.rope, r != arch.rope else { continue }
+                if let b = made.first(where: { $0.0 == r })?.1 {
+                    tables[l.index] = b
+                } else {
+                    let b = try context.floatBuffer(r.inverseFrequencies().map(Float.init))
+                    made.append((r, b))
+                    tables[l.index] = b
+                }
+            }
+            layerInvFreq = tables
             return
         }
         self.mla = mla
@@ -162,6 +190,7 @@ public final class Model: @unchecked Sendable {
         mtp = nil
         ngram = nil
         invFreq = nil
+        layerInvFreq = [:]
         embedding = try w.tensor("\(root)\(names.embed).weight", shape: [arch.vocabSize, h])
         layers = try arch.layers.map { l in
             let p = names.layer(root, l.index)
@@ -178,7 +207,7 @@ public final class Model: @unchecked Sendable {
                          mixer: .mla(try MLAWeights(weights: w, prefix: "\(p).\(names.attention)", spec: mla, hidden: h)),
                          ffn: ffn,
                          attnNorm: try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
-                         ffnNorm: try w.tensor("\(p).\(names.postAttentionNorm).weight", shape: [h]),
+                         ffnNorm: try w.tensor("\(p).\(names.ffnNorm).weight", shape: [h]),
                          hyper: nil)
         }
         finalNorm = try w.tensor("\(root)\(names.finalNorm).weight", shape: [h])

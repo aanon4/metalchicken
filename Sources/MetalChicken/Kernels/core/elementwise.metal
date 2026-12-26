@@ -46,16 +46,26 @@ kernel void scatter_rows(device const float *x              [[buffer(0)]],
     }
 }
 
-// out[i] = silu(gate[i]) * up[i]
+// out[i] = act(gate[i]) * up[i] (glu_act: 0 SiLU, 1 GELU-tanh)
 kernel void swiglu(device const float *gate [[buffer(0)]],
                    device const float *up   [[buffer(1)]],
                    device float *out        [[buffer(2)]],
                    constant uint &count     [[buffer(3)]],
+                   constant uint &act       [[buffer(4)]],
                    uint i [[thread_position_in_grid]])
 {
     if (i >= count) return;
-    float g = gate[i];
-    out[i] = (g / (1.0f + exp(-g))) * up[i];
+    out[i] = glu_act(gate[i], act) * up[i];
+}
+
+// x[i] *= s (Gemma's embedding scale).
+kernel void scale_floats(device float *x       [[buffer(0)]],
+                         constant float &s     [[buffer(1)]],
+                         constant uint &count  [[buffer(2)]],
+                         uint i [[thread_position_in_grid]])
+{
+    if (i >= count) return;
+    x[i] *= s;
 }
 
 // out[i] = a[i] + b[i]
