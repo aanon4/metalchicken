@@ -25,6 +25,9 @@ public final class Batch: @unchecked Sendable {
 
     /// How the last step was executed (diagnostics and tests).
     public internal(set) var lastStats = Session.ExecutionStats()
+    /// GPU start of the last step's first command buffer and end of its
+    /// last (host seconds; diagnostics).
+    public internal(set) var lastGPUInterval: (start: Double, end: Double) = (0, 0)
 
     // Event-gated segment chain (multi-node, host actions). Values only increase.
     let event: MTLSharedEvent

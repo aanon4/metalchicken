@@ -215,6 +215,7 @@ extension Batch {
         var stats = step.stats
         stats.syncs = step.state.syncs
         lastStats = stats
+        if let f = step.buffers.first, let l = step.buffers.last { lastGPUInterval = (f.gpuStartTime, l.gpuEndTime) }
     }
 
     /// Builds one step's work as segments separated by sync points: per layer,
