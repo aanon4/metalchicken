@@ -209,7 +209,7 @@ public final class MoEWeights: @unchecked Sendable {
 
     public init(weights: ModelWeights, layer: Int, spec: MoESpec, hidden: Int,
                 plan: PartitionPlan = .single, quantization: WeightQuantization? = nil,
-                prefix: String? = nil) throws {
+                prefix: String? = nil, names: WeightNames = .standard) throws {
         self.spec = spec
         self.plan = plan
         let p = prefix ?? "model.layers.\(layer).mlp"
@@ -218,8 +218,9 @@ public final class MoEWeights: @unchecked Sendable {
         bias = spec.router.usesCorrectionBias
             ? try weights.tensor("\(p).gate.e_score_correction_bias", shape: [e]) : nil
         // DeepSeek: "shared_experts"; Qwen: "shared_expert" with a sigmoid gate.
-        let sharedPrefix = weights.contains("\(p).shared_expert.gate_proj.weight") ? "\(p).shared_expert"
-            : "\(p).shared_experts"
+        // (Either stored form: float `weight`, or int4 `weight_packed`.)
+        let single = ["weight", "weight_packed"].contains { weights.contains("\(p).shared_expert.gate_proj.\($0)") }
+        let sharedPrefix = single ? "\(p).shared_expert" : "\(p).shared_experts"
         shared = spec.numSharedExperts > 0
             ? try SwiGLUWeights(weights: weights, prefix: sharedPrefix, hidden: hidden,
                                 intermediate: spec.sharedIntermediateSize, quantization: quantization) : nil
@@ -235,9 +236,12 @@ public final class MoEWeights: @unchecked Sendable {
         for i in 0..<e {
             let q = "\(p).experts.\(i)"
             let mats = [
-                try ExpertMatrix.load(weights, prefix: q + ".gate_proj", out: inter, in: hidden, quantization: quantization),
-                try ExpertMatrix.load(weights, prefix: q + ".up_proj", out: inter, in: hidden, quantization: quantization),
-                try ExpertMatrix.load(weights, prefix: q + ".down_proj", out: hidden, in: inter, quantization: quantization),
+                try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertGate)", out: inter, in: hidden,
+                                      quantization: quantization),
+                try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertUp)", out: inter, in: hidden,
+                                      quantization: quantization),
+                try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertDown)", out: hidden, in: inter,
+                                      quantization: quantization),
             ]
             if format == nil { format = mats[0].format }
             for m in mats where m.format != format {

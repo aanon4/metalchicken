@@ -136,7 +136,7 @@ struct ModelFamily: Sendable {
     static let all: [ModelFamily] = [
         ModelFamily(name: "DeepSeek-V3", modelTypes: ["deepseek_v3", "kimi_k2"], parse: ModelArchitecture.parseDeepSeek),
         ModelFamily(name: "Qwen4", modelTypes: ["qwen4_moe_text"], parse: ModelArchitecture.parseQwen4),
-        ModelFamily(name: "Llama", modelTypes: ["llama", "mistral", "qwen2", "qwen3"], parse: ModelArchitecture.parseLlama),
+        ModelFamily(name: "Llama", modelTypes: ["llama", "mistral", "qwen2", "qwen3", "mixtral", "qwen2_moe", "qwen3_moe"], parse: ModelArchitecture.parseLlama),
         ModelFamily(name: "Gemma 3", modelTypes: ["gemma3_text"], parse: ModelArchitecture.parseGemma3),
     ]
 

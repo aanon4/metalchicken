@@ -57,7 +57,9 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 GROUP = 32
-ROUTED = re.compile(r"(^|\.)mlp\.experts\.\d+\.(gate|up|down)_proj\.weight$")
+# Per-expert names: <p>.mlp.experts.N.{gate,up,down}_proj, or Mixtral's
+# <p>.block_sparse_moe.experts.N.{w1,w3,w2}.
+ROUTED = re.compile(r"(^|\.)(mlp\.experts\.\d+\.(gate|up|down)_proj|block_sparse_moe\.experts\.\d+\.w[123])\.weight$")
 FUSED = re.compile(r"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)$")
 TABLE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")
 VISION = re.compile(r"(^|\.)visual\.")
@@ -304,7 +306,7 @@ def finish(src: Path, dst: Path):
     quant = json.loads(json.dumps(QUANT_CONFIG))
     if OPTIONS["linears"] or OPTIONS["head"]:
         # The Linears left float.
-        ignore = ["re:.*mlp\\.gate$", "re:.*shared_expert_gate.*", "re:.*linear_attn.*", "re:.*indexer.*",
+        ignore = ["re:.*mlp\\.gate$", "re:.*block_sparse_moe\\.gate$", "re:.*shared_expert_gate.*", "re:.*linear_attn.*", "re:.*indexer.*",
                   "re:.*hyper_connection.*", "re:.*ple.*"]
         if not OPTIONS["linears"]:
             ignore += QUANT_CONFIG["ignore"][:3]

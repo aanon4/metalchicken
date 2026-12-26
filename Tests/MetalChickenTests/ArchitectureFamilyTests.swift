@@ -141,6 +141,48 @@ import Testing
         #expect(throws: ConfigError.badField("num_key_value_heads")) { try parse("llama", ["num_key_value_heads": 3]) }
     }
 
+    /// The Llama family's MoE members, configs as the Hub writes them.
+    @Test func llamaMoEConfigs() throws {
+        func parse(_ type: String, _ extra: [String: Any]) throws -> ModelArchitecture {
+            var c: [String: Any] = ["model_type": type, "hidden_size": 64, "num_hidden_layers": 4,
+                                    "num_attention_heads": 4, "num_key_value_heads": 2, "intermediate_size": 96,
+                                    "vocab_size": 256]
+            c.merge(extra) { $1 }
+            return try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: c))
+        }
+        func moe(_ a: ModelArchitecture, _ i: Int) -> MoESpec? {
+            if case .moe(let m) = a.layers[i].ffn { m } else { nil }
+        }
+        let mixtral = try parse("mixtral", ["num_local_experts": 8, "num_experts_per_tok": 2, "sliding_window": NSNull(),
+                                            "rope_theta": 1e6])
+        #expect(mixtral.family == "Llama" && mixtral.unsupportedFeatures.isEmpty && mixtral.names == .mixtral)
+        let m0 = try #require(moe(mixtral, 0))
+        #expect(m0.numRoutedExperts == 8 && m0.topK == 2 && m0.expertIntermediateSize == 96 && m0.numSharedExperts == 0)
+        #expect(m0.router.scoring == .softmax && m0.router.normalizeTopK && !m0.router.usesCorrectionBias)
+        #expect((0..<4).allSatisfy { moe(mixtral, $0) == m0 })
+        if case .attention(let a) = mixtral.layers[0].mixer { #expect(!a.qkNorm && !a.qkvBias && a.slidingWindow == nil) }
+        // Qwen3-30B-A3B's shape: num_experts, every layer sparse, renormalized.
+        let q3 = try parse("qwen3_moe", ["num_experts": 16, "num_experts_per_tok": 4, "moe_intermediate_size": 32,
+                                         "decoder_sparse_step": 1, "mlp_only_layers": [Int](), "norm_topk_prob": true,
+                                         "head_dim": 32])
+        #expect(q3.unsupportedFeatures.isEmpty && (0..<4).allSatisfy { moe(q3, $0)?.numRoutedExperts == 16 })
+        #expect(moe(q3, 0)?.router.normalizeTopK == true && moe(q3, 0)?.expertIntermediateSize == 32)
+        if case .attention(let a) = q3.layers[0].mixer { #expect(a.qkNorm && a.headDim == 32) }
+        // Qwen1.5-MoE's shape: a gated shared expert, not renormalized by default;
+        // sparse every 2nd layer except layer 3.
+        let q2 = try parse("qwen2_moe", ["num_experts": 6, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+                                         "shared_expert_intermediate_size": 64, "decoder_sparse_step": 2,
+                                         "mlp_only_layers": [3]])
+        #expect(q2.unsupportedFeatures.isEmpty)
+        #expect([moe(q2, 0) == nil, moe(q2, 1) != nil, moe(q2, 2) == nil, moe(q2, 3) == nil] == [true, true, true, true])
+        let s1 = try #require(moe(q2, 1))
+        #expect(s1.numSharedExperts == 1 && s1.sharedIntermediateSize == 64 && s1.sharedExpertGate && !s1.router.normalizeTopK)
+        if case .dense(let w) = q2.layers[0].ffn { #expect(w == 96) } else { Issue.record("layer 0 not dense") }
+        if case .attention(let a) = q2.layers[0].mixer { #expect(a.qkvBias && !a.outputBias && !a.qkNorm) }
+        #expect(throws: ConfigError.self) { try parse("mixtral", ["num_local_experts": 2, "num_experts_per_tok": 3]) }
+        #expect(throws: ConfigError.self) { try parse("qwen3_moe", ["num_experts_per_tok": 2, "moe_intermediate_size": 8]) }
+    }
+
     /// Gemma 3 configs as the Hub writes them (rope_theta, rope_local_base_freq,
     /// rope_scaling, sliding_window_pattern) and as transformers 5 does
     /// (rope_parameters per layer type, layer_types).

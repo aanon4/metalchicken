@@ -43,6 +43,8 @@ Models:
                      Qwen2 with use_sliding_window, window 4 on layers 1-2
   synthetic-gemma3   Gemma 3 text: sandwich (1 + w) norms, scaled embeddings,
                      GELU-tanh, sliding / full layers with their own rope
+  synthetic-mixtral, synthetic-qwen3-moe, synthetic-qwen2-moe
+                     the Llama family's MoE members
   synthetic-llama-int4, synthetic-qwen2-int4
                      those converted with quantize_int4.py --linears --head
                      (every Linear and the head int4; Qwen2's tied head
@@ -69,6 +71,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DeepseekV3Config, 
 from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM
 from transformers import MistralConfig, MistralForCausalLM, Gemma3TextConfig, Gemma3ForCausalLM
+from transformers import MixtralConfig, MixtralForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
+from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "Tests" / "MetalChickenTests" / "Fixtures"
@@ -453,6 +457,28 @@ def dense_family_model(name):
                                    "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}},
                                tie_word_embeddings=False)
         cls = Gemma3ForCausalLM
+    elif name == "synthetic-mixtral":
+        # Mixtral: 6 experts top-2 on every layer (softmax, renormalized).
+        cfg = MixtralConfig(**{**common, "intermediate_size": 32}, num_local_experts=6, num_experts_per_tok=2,
+                            sliding_window=None, tie_word_embeddings=False,
+                            rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
+        cls = MixtralForCausalLM
+    elif name == "synthetic-qwen3-moe":
+        # Qwen3-MoE: layer 0 dense (mlp_only_layers), 8 experts top-3
+        # renormalized, q/k norms, head_dim 32 != hidden / heads.
+        cfg = Qwen3MoeConfig(**common, head_dim=32, num_experts=8, num_experts_per_tok=3, moe_intermediate_size=32,
+                             decoder_sparse_step=1, mlp_only_layers=[0], norm_topk_prob=True,
+                             tie_word_embeddings=False,
+                             rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
+        cls = Qwen3MoeForCausalLM
+    elif name == "synthetic-qwen2-moe":
+        # Qwen2-MoE: MoE on layer 1 only (decoder_sparse_step 2), 6 experts
+        # top-2 not renormalized, a gated shared expert, q/k/v biases.
+        cfg = Qwen2MoeConfig(**common, num_experts=6, num_experts_per_tok=2, moe_intermediate_size=32,
+                             shared_expert_intermediate_size=96, decoder_sparse_step=2, norm_topk_prob=False,
+                             tie_word_embeddings=False,
+                             rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
+        cls = Qwen2MoeForCausalLM
     elif name == "synthetic-qwen3":
         cfg = Qwen3Config(**common, head_dim=32, attention_bias=True, tie_word_embeddings=False,
                           rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
@@ -584,7 +610,7 @@ def synthetic_qwen4_model():
         num_attention_heads=4, num_key_value_heads=2, head_dim=32,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
         linear_conv_kernel_dim=4,
-        num_experts=8, num_experts_per_tok=2, moe_intermediate_size=32, shared_expert_intermediate_size=32,
+        num_experts=8, num_experts_per_tok=2, moe_intermediate_size=32, shared_expert_intermediate_size=96,
         hc_count=3, hc_lowrank=16,
         indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16, indexer_compress_ratio=4, indexer_budget=8,
         ple_layer_ids=[2], ple_embed_dim=32, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=1000,
@@ -1010,7 +1036,8 @@ if __name__ == "__main__":
     torch.set_grad_enabled(False)
     parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
                              "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
-                             "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-llama-int4",
+                             "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
+                 "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
                              "synthetic-qwen2-int4", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
@@ -1023,10 +1050,11 @@ if __name__ == "__main__":
     if "synthetic-qwen4-int4" in parts:
         synthetic_qwen4_int4_model()
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
-                 "synthetic-qwen2-window", "synthetic-gemma3"]:
+                 "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral", "synthetic-qwen3-moe",
+                 "synthetic-qwen2-moe"]:
         if name in parts:
             dense_family_model(name)
-    for name in ["synthetic-llama", "synthetic-qwen2"]:
+    for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-mixtral", "synthetic-qwen2-moe"]:
         if name + "-int4" in parts:
             int4_fixture(name, name + "-int4", ["--linears", "--head"], "every Linear and the head")
     if "tokenizers" in parts:

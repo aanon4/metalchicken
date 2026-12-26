@@ -36,7 +36,9 @@ import Testing
     /// first two with every Linear and the head int4 (quantize_int4.py
     /// --linears --head).
     static let denseModels = ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
-                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-llama-int4",
+                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
+                              "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-mixtral-int4",
+                              "synthetic-qwen2-moe-int4", "synthetic-llama-int4",
                               "synthetic-qwen2-int4"].map {
         Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"), available: true)
     }

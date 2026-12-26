@@ -126,7 +126,7 @@ public final class Model: @unchecked Sendable {
                                                quantization: arch.quantization))
                 case .moe(let spec):
                     ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
-                                              quantization: arch.quantization, prefix: "\(p).\(names.mlp)"))
+                                              quantization: arch.quantization, prefix: "\(p).\(names.moeBlock)", names: names))
                 }
                 guard let (streams, rank) = hyperShape else {
                     var layer = Layer(index: l.index, mixer: mixer, ffn: ffn,
@@ -201,7 +201,7 @@ public final class Model: @unchecked Sendable {
                                                quantization: arch.quantization))
             case .moe(let spec):
                 ffn = .moe(try MoEWeights(weights: w, layer: l.index, spec: spec, hidden: h, plan: plan,
-                                          quantization: arch.quantization, prefix: "\(p).\(names.mlp)"))
+                                          quantization: arch.quantization, prefix: "\(p).\(names.moeBlock)", names: names))
             }
             return Layer(index: l.index,
                          mixer: .mla(try MLAWeights(weights: w, prefix: "\(p).\(names.attention)", spec: mla, hidden: h)),

@@ -504,6 +504,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   cases. Decode 38.9 tok/s on M1 Pro (unoptimised: no dense-specific
   fusion); `chicken serve` chats with its own template and reasoning
   split. Qwen4 and MLA models bit-identical through the change.
+- Llama-family MoE members (2026-12-26, `Families/Llama.swift`
+  `llamaFFNs`): mixtral (Mistral attention, every layer MoE, softmax
+  top-k renormalized, `WeightNames.mixtral`: block_sparse_moe, experts
+  w1 / w3 / w2), qwen3_moe (Qwen3 attention; MoE every
+  decoder_sparse_step except mlp_only_layers; norm_topk_prob, default
+  false as the config class), qwen2_moe (Qwen2 attention, plus the gated
+  shared expert). Expert count under num_experts or num_local_experts
+  (transformers 5 writes the latter). Single-stream MoE needed no engine
+  change; `WeightNames.moe` / `expertGate/Up/Down` name the blocks. The
+  shared-expert check now also finds int4 (`weight_packed`) shared
+  experts. quantize_int4.py takes Mixtral's expert names. Fixtures
+  `synthetic-mixtral`, `synthetic-qwen3-moe`, `synthetic-qwen2-moe` and
+  int4 `synthetic-mixtral-int4`, `synthetic-qwen2-moe-int4` (--linears
+  --head) in the end-to-end list; widths chosen so greedy margins are >
+  0.01 (a near-tie at 3e-5 appeared at one width). Not yet checked on a
+  real checkpoint.
 - Gemma 3 text (2026-12-26, `Config/Families/Gemma.swift`, model type
   gemma3_text): sandwich placement (`WeightNames.gemma`: input /
   post_attention / pre_feedforward / post_feedforward norms; the block

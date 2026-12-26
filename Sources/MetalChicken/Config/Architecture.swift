@@ -187,12 +187,25 @@ public struct WeightNames: Sendable, Equatable {
     public var finalNorm: String
     /// Full name (outside the root).
     public var head: String
+    /// The MoE block of a layer (Mixtral: "block_sparse_moe"; else `mlp`).
+    public var moe: String? = nil
+    /// A routed expert's gate / up / down projections (Mixtral: w1 / w3 / w2).
+    public var expertGate = "gate_proj", expertUp = "up_proj", expertDown = "down_proj"
+    public var moeBlock: String { moe ?? mlp }
 
     /// Hugging Face's usual decoder names (Llama, DeepSeek, Qwen).
     public static let standard = WeightNames(
         roots: ["model."], embed: "embed_tokens", layers: "layers", attention: "self_attn",
         linearAttention: "linear_attn", mlp: "mlp", inputNorm: "input_layernorm",
         ffnNorm: "post_attention_layernorm", finalNorm: "norm", head: "lm_head")
+
+    /// Mixtral: its MoE block and expert names.
+    public static let mixtral: WeightNames = {
+        var n = standard
+        n.moe = "block_sparse_moe"
+        (n.expertGate, n.expertUp, n.expertDown) = ("w1", "w3", "w2")
+        return n
+    }()
 
     /// Gemma 2 / 3: four norms per layer (sandwich placement).
     public static let gemma: WeightNames = {
