@@ -423,6 +423,7 @@ public final class MoEFFN: @unchecked Sendable {
         var tokens, experts, topK, groups, topKGroups, hasBias, normalize: UInt32
         var scaling: Float
         var softmax: UInt32 = 0
+        var groupMax: UInt32 = 0
     }
     struct ExpertParams {
         var tokens, topK, hidden, inter, group: UInt32
@@ -468,8 +469,14 @@ public final class MoEFFN: @unchecked Sendable {
     }
 
     public init(spec: MoESpec, hidden: Int, tuning: KernelTuning = .defaults) throws {
-        if spec.router.scoring == .softmax, spec.router.usesCorrectionBias || spec.router.numGroups > 1 {
-            throw ConfigError.unsupported("softmax router with correction bias or expert groups")
+        // Softmax routers take groups ranked by their best score only (DeepSeek-V2).
+        if spec.router.scoring == .softmax,
+           spec.router.usesCorrectionBias || (spec.router.numGroups > 1 && spec.router.groupScore != .max) {
+            throw ConfigError.unsupported("softmax router with correction bias or top-2 expert groups")
+        }
+        if spec.router.numGroups > 1,
+           spec.topK > spec.router.topKGroups * (spec.numRoutedExperts / spec.router.numGroups) {
+            throw ConfigError.unsupported("top-k above the experts of the chosen groups")
         }
         guard spec.topK <= Self.maxTopK, spec.router.numGroups <= Self.maxGroups else {
             throw ConfigError.unsupported("top-k \(spec.topK) / groups \(spec.router.numGroups) above kernel limits")
@@ -632,7 +639,8 @@ public final class MoEFFN: @unchecked Sendable {
                                   topK: UInt32(spec.topK), groups: UInt32(r.numGroups),
                                   topKGroups: UInt32(r.topKGroups), hasBias: bias != nil ? 1 : 0,
                                   normalize: r.normalizeTopK ? 1 : 0, scaling: r.routedScalingFactor,
-                                  softmax: r.scoring == .softmax ? 1 : 0), index: 4)
+                                  softmax: r.scoring == .softmax ? 1 : 0,
+                                  groupMax: r.groupScore == .max ? 1 : 0), index: 4)
         if fast {
             enc.dispatchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))

@@ -88,7 +88,7 @@ EMBED = re.compile(r"(^|\.)embed_tokens\.weight$")
 ATTENTION = re.compile(r"(^|\.)self_attn\.(q|k|v|o)_proj\.weight$")
 MLP = re.compile(r"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$")
 HEAD = re.compile(r"^lm_head\.weight$")
-MLA_TYPES = {"deepseek_v3", "kimi_k2", "kimi_k25"}
+MLA_TYPES = {"deepseek_v3", "kimi_k2", "kimi_k25", "deepseek_v2"}
 # --linears / --head, and what the source config says (set_options).
 OPTIONS = {"linears": False, "head": False, "attention": True, "tied": False, "gpt_oss": False, "mxfp4": False,
            "bf16": False}

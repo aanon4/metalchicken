@@ -18,7 +18,8 @@ import Testing
                                ("synthetic-granite", "Granite hybrid"), ("synthetic-bamba", "Bamba"),
                                ("synthetic-falcon-h1", "Falcon-H1"), ("synthetic-nemotron-h", "Nemotron-H"),
                                ("synthetic-olmo2", "Llama"), ("synthetic-phi3", "Llama"), ("synthetic-starcoder2", "Llama"),
-                               ("synthetic-glm", "Llama"), ("synthetic-glm4", "Llama")] {
+                               ("synthetic-glm", "Llama"), ("synthetic-glm4", "Llama"), ("synthetic-cohere", "Llama"),
+                               ("synthetic-deepseek-v2", "DeepSeek-V2"), ("synthetic-deepseek-v2-lite", "DeepSeek-V2")] {
             let a = try ModelArchitecture.load(directory: Self.fixture(name))
             #expect(a.family == family && a.unsupportedFeatures.isEmpty, "\(name): \(a.unsupportedFeatures)")
             #expect(a.summary.contains("engine         supported"))
@@ -224,6 +225,46 @@ import Testing
             #expect(attn(nested).rope?.dim == 4)
         }
         #expect(try parse("glm4").names.ffnOutNorm == "post_mlp_layernorm")
+        // Cohere: parallel blocks, LayerNorm without bias, interleaved full rope, logit scale.
+        let co = try parse("cohere", ["attention_bias": true])
+        #expect(co.parallelBlocks && co.norm.kind == .layer && !co.norm.bias && co.norm.eps == 1e-5)
+        #expect(co.logitScale == 0.0625 && co.tieWordEmbeddings && attn(co).rope!.interleaved && attn(co).rope?.dim == 16)
+        #expect(attn(co).qkvBias && attn(co).outputBias && co.unsupportedFeatures.isEmpty)
+        #expect(try parse("cohere", ["logit_scale": 0.5]).logitScale == 0.5)
+        #expect(throws: ConfigError.self) { try parse("cohere", ["use_qk_norm": true]) }
+    }
+
+    /// DeepSeek-V2 as transformers' DeepseekV2: softmax over all experts, no
+    /// renormalization, groups ranked by their best score only under
+    /// group_limited_greedy, MoE on every layer from first_k_dense_replace.
+    @Test func deepseekV2Router() throws {
+        func parse(_ extra: [String: Any]) throws -> ModelArchitecture {
+            var c: [String: Any] = ["model_type": "deepseek_v2", "hidden_size": 64, "num_hidden_layers": 4,
+                                    "num_attention_heads": 4, "intermediate_size": 96, "vocab_size": 256,
+                                    "kv_lora_rank": 32, "qk_nope_head_dim": 16, "qk_rope_head_dim": 8, "v_head_dim": 16,
+                                    "n_routed_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+                                    "n_shared_experts": 1, "first_k_dense_replace": 1, "moe_layer_freq": 2,
+                                    "norm_topk_prob": true, "scoring_func": "sigmoid", "n_group": 4, "topk_group": 2]
+            c.merge(extra) { $1 }
+            return try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: c))
+        }
+        func router(_ a: ModelArchitecture) -> RouterSpec? {
+            if case .moe(let m) = a.layers[1].ffn { m.router } else { nil }
+        }
+        let greedy = try parse([:])
+        #expect(greedy.family == "DeepSeek-V2" && greedy.unsupportedFeatures.isEmpty)
+        let g = try #require(router(greedy))
+        #expect(g.scoring == .softmax && !g.normalizeTopK && !g.usesCorrectionBias && g.numGroups == 1)
+        #expect(greedy.layers.map { $0.ffn?.isMoE == true } == [false, true, true, true])
+        let limited = try #require(router(try parse(["topk_method": "group_limited_greedy"])))
+        #expect(limited.numGroups == 4 && limited.topKGroups == 2 && limited.groupScore == .max)
+        #expect(throws: ConfigError.self) { try parse(["topk_method": "noaux_tc"]) }
+        // V3 keeps its own rules.
+        var v3 = ["model_type": "deepseek_v3", "topk_method": "noaux_tc"] as [String: Any]
+        v3["scoring_func"] = "sigmoid"
+        v3["moe_layer_freq"] = 1
+        let r3 = try #require(router(try parse(v3)))
+        #expect(r3.scoring == .sigmoid && r3.normalizeTopK && r3.groupScore == .sumOfTopTwo && r3.usesCorrectionBias)
     }
 
     /// The Llama family's MoE members, configs as the Hub writes them.

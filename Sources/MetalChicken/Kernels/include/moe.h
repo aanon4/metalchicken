@@ -11,6 +11,7 @@ struct RouterParams {
     uint normalize;
     float scaling;
     uint softmax;    // 1: softmax over all experts (Qwen), 0: sigmoid (DeepSeek)
+    uint groupMax;   // 1: groups ranked by their best score (DeepSeek-V2), 0: by their top-2 sum
 };
 
 // Per expert: GPU addresses of its gate [inter, hidden], up [inter, hidden]

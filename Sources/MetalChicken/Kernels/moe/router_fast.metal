@@ -28,7 +28,7 @@ kernel void router_select_fast(device const float *logits              [[buffer(
     device const float *lg = logits + t * p.experts;
     uint perGroup = p.experts / p.groups;
 
-    // Softmax (no groups, no bias): select by logit. The max is exact in any
+    // Softmax (no bias; groups by their best logit): select by logit. The max is exact in any
     // order; the exps are computed in parallel and summed in index order by
     // one lane, as the reference does, so weights are bit-identical.
     threadgroup float expv[kRouterMaxExperts];
@@ -46,7 +46,7 @@ kernel void router_select_fast(device const float *logits              [[buffer(
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Group mask: topKGroups groups by top-2 sum, lowest index on ties.
+    // Group mask: topKGroups groups by top-2 sum (or best score: groupMax), lowest index on ties.
     if (p.topKGroups >= p.groups) {
         if (lane == 0) groupMaskShared = (p.groups >= 64) ? ~0ul : ((1ul << p.groups) - 1);
     } else {
@@ -56,7 +56,7 @@ kernel void router_select_fast(device const float *logits              [[buffer(
                 float c = choice[e];
                 if (c > m1) { m2 = m1; m1 = c; } else if (c > m2) { m2 = c; }
             }
-            gscore[g] = (perGroup >= 2) ? m1 + m2 : m1;
+            gscore[g] = (perGroup >= 2 && !p.groupMax) ? m1 + m2 : m1;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0) {

@@ -82,6 +82,8 @@ import Testing
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = json
+        // A loaded test run can take longer than the default 60 s: slowness is not a failure here.
+        r.timeoutInterval = 600
         let (data, response) = try await URLSession.shared.data(for: r)
         return ((response as! HTTPURLResponse).statusCode, data)
     }

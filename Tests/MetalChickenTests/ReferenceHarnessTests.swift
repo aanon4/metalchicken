@@ -19,6 +19,11 @@ import Testing
         // synthetic-mla with int4 routed experts (Kimi K2.6's format).
         Model(name: "synthetic-int4", weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-int4"),
               available: true),
+        // DeepSeek-V2: softmax routers, group_limited_greedy with a q LoRA, and greedy with YaRN.
+        Model(name: "synthetic-deepseek-v2",
+              weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-deepseek-v2"), available: true),
+        Model(name: "synthetic-deepseek-v2-lite",
+              weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-deepseek-v2-lite"), available: true),
     ]
 
     /// Models run end to end (whole-model tests): the MLA models, the
@@ -43,7 +48,7 @@ import Testing
                               "synthetic-granite-moe", "synthetic-granite-moe-int4", "synthetic-bamba",
                               "synthetic-falcon-h1", "synthetic-falcon-h1-gate", "synthetic-nemotron-h", "synthetic-olmo2", "synthetic-phi3",
                               "synthetic-starcoder2", "synthetic-glm", "synthetic-glm4",
-                              "synthetic-llama-mlp-bias"].map {
+                              "synthetic-llama-mlp-bias", "synthetic-cohere"].map {
         Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"), available: true)
     }
 

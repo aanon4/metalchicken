@@ -32,6 +32,10 @@ extension ModelArchitecture {
             add("ungated FFN with MLA, hyper-connections or experts")
         }
         // Dense MLP biases on the general single-stream path (StarCoder2, Llama's mlp_bias).
+        if parallelBlocks && (isDeepseekShaped || residual != .single || norm.placement != .pre
+                              || layers.contains { !$0.isClassic }) {
+            add("parallel blocks outside one-stream pre-norm classic layers")
+        }
         if mlpBias && (isDeepseekShaped || residual != .single || layers.contains { $0.ffn?.isMoE == true }) {
             add("FFN biases with MLA, hyper-connections or experts")
         }

@@ -49,7 +49,6 @@ import Testing
         let logits = try model.makeSession(maxContext: 64).forward(ref.prompt_ids)
         let c = Comparison(logits, ref.last_logits, atol: atol, rtol: 0)
         #expect(c.passed, "\(name) last-token logits: \(c)")
-        print("ZZERR \(name) short: \(c)")
         #expect(argmax(logits) == argmax(ref.last_logits))
         let out = try model.makeSession(maxContext: 64)
             .generateGreedy(prompt: ref.prompt_ids, maxNewTokens: ref.generated.count, stopAtEOS: false)
@@ -376,6 +375,8 @@ import Testing
     struct Case: CustomStringConvertible, Sendable {
         let id: String          // org/name@revision
         let referenceDir: String
+        /// A converted copy under Models/ (fetch_models.sh) instead of the hub cache.
+        var local: String? = nil
         var description: String { id.components(separatedBy: "@")[0] }
     }
 
@@ -391,10 +392,19 @@ import Testing
         // MIT; 40 layers, sandwich norms, interleaved rope on half of each
         // head, q / k / v biases, fused gate / up (reference layer-wise).
         Case(id: "zai-org/GLM-4-9B-0414@645b8482494e31b6b752272bf7f7f273ef0f3caf", referenceDir: "glm-4-9b-0414"),
+        // DeepSeek License; MLA without q LoRA, YaRN, softmax router (greedy),
+        // int4 routed experts (fetch_models.sh deepseek-v2-lite; reference
+        // layer-wise on the int4 copy, BOS-led prompts).
+        Case(id: "deepseek-ai/DeepSeek-V2-Lite-Chat@85864749cd611b4353ce1decdb286193298f64c7",
+             referenceDir: "deepseek-v2-lite-chat", local: "deepseek-v2-lite-chat/int4"),
     ]
 
     static func directory(_ c: Case) -> URL? {
-        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(c.id)?.directory
+        if let l = c.local {
+            let u = TestPaths.models.appendingPathComponent(l)
+            return FileManager.default.fileExists(atPath: u.appendingPathComponent("config.json").path) ? u : nil
+        }
+        return ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(c.id)?.directory
     }
     static func referenceURL(_ c: Case) -> URL {
         TestPaths.models.appendingPathComponent("\(c.referenceDir)/reference/reference.json")
@@ -414,7 +424,6 @@ import Testing
         let model = try MetalChicken.Model(directory: dir, context: MetalContext())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let cmp = Comparison(logits, expected, atol: 1e-3, rtol: 0)
-        print("ZZERR \(c) long: \(cmp)")
         #expect(cmp.passed, "\(c) long-prompt logits: \(cmp)")
         #expect(argmax(logits) == argmax(expected))
     }

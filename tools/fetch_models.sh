@@ -1,11 +1,14 @@
 #!/bin/bash
 # Downloads test models into Models/ (git-ignored) and verifies checksums.
-# Usage: tools/fetch_models.sh [tiny] [tokenizers] [moonlight] [qwen4] [qwen3-30b]   (default: tiny)
+# Usage: tools/fetch_models.sh [tiny] [tokenizers] [moonlight] [qwen4] [qwen3-30b] [deepseek-v2-lite]
+#   (default: tiny)
 #   tokenizers: Kimi K2.6, Moonlight, Qwen4-35B-A3B, TinyLlama and Mistral v0.3 tokenizer files.
 #   qwen4: Qwen4-35B-A3B converted shard by shard (~114 GB download, ~46 GB
 #   kept) into Models/qwen4-35b-a3b/int4.
 #   qwen3-30b: Qwen3-30B-A3B likewise (~61 GB download, ~17 GB kept) into
 #   Models/qwen3-30b-a3b/int4.
+#   deepseek-v2-lite: DeepSeek-V2-Lite-Chat likewise (~31 GB download) into
+#   Models/deepseek-v2-lite-chat/int4.
 #   moonlight: Moonlight-16B-A3B BF16 (~32 GB download) into
 #   Models/moonlight-16b-a3b/bf16, then INT4 experts (~11 GB, Kimi K2's
 #   compressed-tensors format) into Models/moonlight-16b-a3b/int4.
@@ -159,6 +162,19 @@ fetch_qwen3_30b() {
         "config.json generation_config.json model.safetensors.index.json tokenizer.json tokenizer_config.json vocab.json merges.txt"
 }
 
+# DeepSeek-V2-Lite-Chat (DeepSeek License; BF16 31.4 GB): int4 routed
+# experts, shard by shard. Its .py files are never downloaded.
+DEEPSEEK_V2_LITE_REVISION=85864749cd611b4353ce1decdb286193298f64c7
+fetch_deepseek_v2_lite() {
+    local dest="$ROOT/Models/deepseek-v2-lite-chat"
+    if [ -f "$dest/int4/model.safetensors.index.json" ]; then
+        echo "DeepSeek-V2-Lite-Chat int4 model already at $dest/int4"
+        return
+    fi
+    convert_by_shard deepseek-ai/DeepSeek-V2-Lite-Chat "$DEEPSEEK_V2_LITE_REVISION" "$dest" \
+        "config.json generation_config.json model.safetensors.index.json tokenizer.json tokenizer_config.json"
+}
+
 # Moonlight-16B-A3B at a pinned revision. Shards are checked against the
 # repo's LFS SHA-256s for that revision; downloads resume. Moonshot's .py
 # files are never downloaded.
@@ -210,6 +226,7 @@ for what in "$@"; do
         moonlight) fetch_moonlight ;;
         qwen4) fetch_qwen4 ;;
         qwen3-30b) fetch_qwen3_30b ;;
+        deepseek-v2-lite) fetch_deepseek_v2_lite ;;
         *) echo "unknown model '$what'" >&2; exit 2 ;;
     esac
 done

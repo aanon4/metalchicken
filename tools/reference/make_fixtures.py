@@ -218,8 +218,9 @@ def capture_forward(model, input_ids):
         # The token mixer: attention, or Granite's Mamba2 (`mamba`; self_attn is None there).
         mixer = getattr(layer, "self_attn", None) or getattr(layer, "mamba", None)
         hooks.append(mixer.register_forward_hook(hook_out(p + ".attn_out")))
-        if not post_norm:
-            ffn_norm = getattr(layer, "post_attention_layernorm", None) or layer.pre_ff_layernorm   # Bamba
+        # Parallel blocks (Cohere) have no FFN norm either.
+        ffn_norm = getattr(layer, "post_attention_layernorm", None) or getattr(layer, "pre_ff_layernorm", None)  # Bamba
+        if not post_norm and ffn_norm is not None:
             hooks.append(ffn_norm.register_forward_hook(hook_out(p + ".ffn_norm")))
         # Granite computes its FFN inline (shared_mlp [+ block_sparse_moe]): no ffn_out there.
         mlp = getattr(layer, "mlp", None) or getattr(layer, "block_sparse_moe", None)
@@ -462,6 +463,49 @@ def synthetic_model():
     write_greedy("synthetic-mla", model, ids[0, :6].tolist(), 32)
 
 
+def deepseek_v2_model(name):
+    """A random DeepseekV2: synthetic-deepseek-v2 routes group_limited_greedy
+    (8 experts in 4 groups, 2 groups chosen, top-3) with a q LoRA;
+    synthetic-deepseek-v2-lite routes greedy (as V2-Lite) with YaRN and no q
+    LoRA, its n_group / topk_group / norm_topk_prob set but unread by V2."""
+    from transformers import DeepseekV2Config, DeepseekV2ForCausalLM
+    grouped = name == "synthetic-deepseek-v2"
+    cfg = DeepseekV2Config(
+        vocab_size=256, hidden_size=64, intermediate_size=96, moe_intermediate_size=32,
+        num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=4,
+        n_shared_experts=1 if grouped else 2, n_routed_experts=8, num_experts_per_tok=3,
+        n_group=4 if grouped else 2, topk_group=2 if grouped else 1,
+        topk_method="group_limited_greedy" if grouped else "greedy",
+        first_k_dense_replace=1, norm_topk_prob=not grouped, routed_scaling_factor=1.5,
+        q_lora_rank=24 if grouped else None, kv_lora_rank=32, qk_nope_head_dim=16, qk_rope_head_dim=8,
+        v_head_dim=16, max_position_embeddings=256,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0} if grouped else {
+            "rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0, "original_max_position_embeddings": 64,
+            "beta_fast": 32.0, "beta_slow": 1.0, "mscale": 0.707, "mscale_all_dim": 0.707},
+        rms_norm_eps=1e-6, tie_word_embeddings=False, bos_token_id=0, eos_token_id=1, pad_token_id=0)
+    torch.manual_seed(4800 if grouped else 4802)
+    model = DeepseekV2ForCausalLM(cfg).to(torch.float32)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if p.dim() == 1:
+                p.copy_(1.0 + 0.1 * torch.randn_like(p))
+            else:
+                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
+            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+    model.eval()
+    out = FIXTURES / "models" / name
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    model.to(torch.bfloat16).save_pretrained(out, safe_serialization=True)
+    model = AutoModelForCausalLM.from_pretrained(out, dtype=torch.float32)
+    model.eval()
+    g = torch.Generator().manual_seed(99)
+    ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
+    write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False})
+    write_greedy(name, model, ids[0, :6].tolist(), 32)
+
+
 def dense_family_model(name):
     """A random Llama-shaped dense model (see the module docstring)."""
     common = dict(vocab_size=256, hidden_size=64, intermediate_size=96, num_hidden_layers=3,
@@ -559,6 +603,14 @@ def dense_family_model(name):
         cfg = LlamaConfig(**common, mlp_bias=True, attention_bias=True, tie_word_embeddings=False,
                           rope_parameters={"rope_type": "default", "rope_theta": 10000.0})
         cls = LlamaForCausalLM
+    elif name == "synthetic-cohere":
+        # Cohere: parallel attention + MLP from one LayerNorm (no bias),
+        # interleaved rope, q / k / v / o biases, logits times 0.5, tied.
+        from transformers import CohereConfig, CohereForCausalLM
+        cfg = CohereConfig(**{k: v for k, v in common.items() if k != "rms_norm_eps"}, layer_norm_eps=1e-5,
+                           logit_scale=0.5, attention_bias=True, use_qk_norm=False,
+                           rope_parameters={"rope_type": "default", "rope_theta": 10000.0})
+        cls = CohereForCausalLM
     elif name == "synthetic-qwen3":
         cfg = Qwen3Config(**common, head_dim=32, attention_bias=True, tie_word_embeddings=False,
                           rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
@@ -566,7 +618,7 @@ def dense_family_model(name):
     else:
         raise ValueError(name)
     # Other seeds where 4321 gives a chat answer of one repeated token.
-    torch.manual_seed({"synthetic-olmo2": 4601}.get(name, 4321))
+    torch.manual_seed({"synthetic-olmo2": 4601, "synthetic-cohere": 4705}.get(name, 4321))
     model = cls(cfg).to(torch.float32)
     # As synthetic_model: useful magnitudes, weights exact in BF16. Norm
     # weights near 1, biases small.
@@ -1417,7 +1469,8 @@ if __name__ == "__main__":
     torch.set_grad_enabled(False)
     parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
                              "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral", "synthetic-olmo2", "synthetic-phi3", "synthetic-starcoder2",
-                             "synthetic-glm", "synthetic-glm4", "synthetic-llama-mlp-bias",
+                             "synthetic-glm", "synthetic-glm4", "synthetic-llama-mlp-bias", "synthetic-cohere",
+                             "synthetic-deepseek-v2", "synthetic-deepseek-v2-lite",
                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
                  "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
                              "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-granite", "synthetic-granite-moe",
@@ -1436,9 +1489,13 @@ if __name__ == "__main__":
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
                  "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral", "synthetic-qwen3-moe",
                  "synthetic-qwen2-moe", "synthetic-olmo2", "synthetic-phi3", "synthetic-starcoder2",
-                 "synthetic-glm", "synthetic-glm4", "synthetic-llama-mlp-bias"]:
+                 "synthetic-glm", "synthetic-glm4", "synthetic-llama-mlp-bias",
+                 "synthetic-cohere"]:
         if name in parts:
             dense_family_model(name)
+    for name in ["synthetic-deepseek-v2", "synthetic-deepseek-v2-lite"]:
+        if name in parts:
+            deepseek_v2_model(name)
     if "synthetic-granite" in parts:
         granite_hybrid_fixture()
     if "synthetic-granite-moe" in parts:

@@ -19,15 +19,33 @@ kernel void router_select(device const float *logits              [[buffer(0)]],
 
     if (p.softmax) {
         // Softmax probabilities; selection by logit (same order), lowest
-        // index on ties; weights renormalised over the chosen experts.
+        // index on ties; weights renormalised over the chosen experts if
+        // asked. Groups (DeepSeek-V2): topKGroups groups by their best
+        // logit, lowest index on ties, then top-k within them.
         float m = -INFINITY;
         for (uint e = 0; e < p.experts; ++e) m = max(m, lg[e]);
         float total = 0.0f;
         for (uint e = 0; e < p.experts; ++e) total += exp(lg[e] - m);
+        ulong sMask = (p.groups >= 64) ? ~0ul : ((1ul << p.groups) - 1);
+        if (p.topKGroups < p.groups) {
+            sMask = 0;
+            for (uint pick = 0; pick < p.topKGroups; ++pick) {
+                int best = -1;
+                float bestScore = -INFINITY;
+                for (uint g = 0; g < p.groups; ++g) {
+                    if (sMask & (1ul << g)) continue;
+                    float s = -INFINITY;
+                    for (uint e = g * perGroup; e < (g + 1) * perGroup; ++e) s = max(s, lg[e]);
+                    if (best < 0 || s > bestScore) { best = int(g); bestScore = s; }
+                }
+                sMask |= (1ul << uint(best));
+            }
+        }
         uint chosen[kMaxTopK];
         for (uint k = 0; k < p.topK; ++k) {
             int best = -1;
             for (uint e = 0; e < p.experts; ++e) {
+                if (!(sMask & (1ul << (e / perGroup)))) continue;
                 bool taken = false;
                 for (uint j = 0; j < k; ++j) taken |= (chosen[j] == e);
                 if (!taken && (best < 0 || lg[e] > lg[best])) best = int(e);

@@ -92,6 +92,39 @@ import Testing
         #expect(tied.indices[0] == [0])
     }
 
+    /// DeepSeek-V2's group_limited_greedy: groups by their best softmax
+    /// probability (the best logit), lowest index on ties, then top-k
+    /// within them; weights are the plain probabilities. Both kernels.
+    @Test(arguments: [KernelFamily.reference, .fast])
+    func softmaxGroupsUseTheirBest(_ kernels: KernelFamily) throws {
+        func select(_ row: [Float], topK: Int, topKGroups: Int) throws -> (indices: [Int32], weights: [Float]) {
+            let spec = MoESpec(numRoutedExperts: 8, numSharedExperts: 0, topK: topK, expertIntermediateSize: 1,
+                               router: RouterSpec(scoring: .softmax, usesCorrectionBias: false, normalizeTopK: false,
+                                                  routedScalingFactor: 1.5, numGroups: 2, topKGroups: topKGroups,
+                                                  groupScore: .max))
+            let ctx = try MetalContext(), ops = Ops(context: ctx)
+            let moe = try MoEFFN(spec: spec, hidden: 1)
+            moe.routerKernels = kernels
+            let lb = try ctx.floatBuffer(row)
+            let ib = try ctx.floatBuffer(count: topK), wb = try ctx.floatBuffer(count: topK)
+            try ctx.run { enc in
+                try moe.encodeSelect(enc, ops: ops, logits: BufferSlice(lb), bias: nil,
+                                     indices: BufferSlice(ib), weights: BufferSlice(wb), tokens: 1)
+            }
+            let ip = ib.contents().bindMemory(to: Int32.self, capacity: topK)
+            return (Array(UnsafeBufferPointer(start: ip, count: topK)), wb.floats(count: topK))
+        }
+        // Group 0's top-2 sum is larger, but group 1 holds the single best expert (4).
+        let row: [Float] = [2, 2, -9, -9, 3, -9, -9, -9]
+        let r = try select(row, topK: 2, topKGroups: 1)
+        #expect(r.indices == [4, 5])
+        let z = row.map { exp(Double($0)) }.reduce(0, +)
+        expectClose(r.weights, [Float(1.5 * exp(3) / z), Float(1.5 * exp(-9) / z)], atol: 1e-7, rtol: 1e-5, "weights")
+        // Group ties go to the lower group.
+        #expect(try select([1, 0, -9, -9, 1, 0, -9, -9], topK: 1, topKGroups: 1).indices == [0])
+        #expect(try select(row, topK: 2, topKGroups: 2).indices == [0, 4])
+    }
+
     @Test func weightsUseUnbiasedScoresAndNormalization() throws {
         let row: [Float] = [0.5, -1, 2, 0]
         let r = try Self.select(Self.spec(experts: 4, topK: 2, groups: 1, topKGroups: 1, normalize: false, scaling: 2),
@@ -172,9 +205,11 @@ import Testing
         let bias: Bool, ties: Bool
         var softmax = false
         var normalize = true
+        /// Softmax groups ranked by their best score (DeepSeek-V2).
+        var groupMax = false
         var testDescription: String {
             "E\(experts) top\(topK) G\(groups)/\(topKGroups)" + (bias ? " bias" : "") + (ties ? " ties" : "")
-                + (softmax ? " softmax" : "") + (normalize ? "" : " unnormalised")
+                + (softmax ? " softmax" : "") + (normalize ? "" : " unnormalised") + (groupMax ? " group max" : "")
         }
     }
     static let configs: [Config] = [
@@ -193,6 +228,13 @@ import Testing
         .init(experts: 160, topK: 6, groups: 8, topKGroups: 3, bias: true, ties: true),
         .init(experts: 1024, topK: 16, groups: 64, topKGroups: 8, bias: false, ties: true),
         .init(experts: 33, topK: 5, groups: 1, topKGroups: 1, bias: false, ties: false),
+        // DeepSeek-V2 group_limited_greedy: 160 experts in 8 groups, 3 chosen, top-6, unnormalised.
+        .init(experts: 160, topK: 6, groups: 8, topKGroups: 3, bias: false, ties: false, softmax: true,
+              normalize: false, groupMax: true),
+        .init(experts: 160, topK: 6, groups: 8, topKGroups: 3, bias: false, ties: true, softmax: true,
+              normalize: false, groupMax: true),
+        .init(experts: 64, topK: 4, groups: 64, topKGroups: 5, bias: false, ties: true, softmax: true,
+              normalize: false, groupMax: true),
     ]
 
     @Test(arguments: configs)
@@ -201,7 +243,8 @@ import Testing
         let spec = MoESpec(numRoutedExperts: c.experts, numSharedExperts: 0, topK: c.topK, expertIntermediateSize: 1,
                            router: RouterSpec(scoring: c.softmax ? .softmax : .sigmoid, usesCorrectionBias: c.bias,
                                               normalizeTopK: c.normalize, routedScalingFactor: c.softmax ? 1 : 2.5,
-                                              numGroups: c.groups, topKGroups: c.topKGroups))
+                                              numGroups: c.groups, topKGroups: c.topKGroups,
+                                              groupScore: c.groupMax ? .max : .sumOfTopTwo))
         let moe = try MoEFFN(spec: spec, hidden: 1)
         var rng = SplitMix(seed: UInt64(c.experts * 31 + c.topK))
         let t = 9

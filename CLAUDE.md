@@ -831,9 +831,39 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   1.4e-4 / 4.3e-4 (logits ~20); greedy tokens and tokenizer cases equal.
   Generate on M1 Pro (unoptimised general path): OLMo 2 1B 35 tok/s,
   StarCoder2 3B F32 11, GLM-4 9B 8. Every earlier model bit-identical (78
-  snapshots against the previous commit). Not yet: Cohere (parallel
-  blocks, LayerNorm without bias), DeepSeek-V2 (MLA with a softmax
-  router), Phi-3 longrope (Phi-3.5 / 4-mini), window on a real checkpoint.
+  snapshots against the previous commit). Not yet: Phi-3 longrope
+  (Phi-3.5 / 4-mini), window on a real checkpoint.
+  Cohere (2026-12-26, model type cohere in `Families/Llama.swift`):
+  `ModelArchitecture.parallelBlocks`: a layer's FFN reads the mixer's
+  normed input (no FFN norm loaded), its output in `branchOut`, summed
+  into y, and the sum joins the residual once; LayerNorm without bias
+  (`NormSpec.bias` false), interleaved rope on the whole head, q / k / v /
+  o biases, logits times logit_scale (default 0.0625, the config class's),
+  tied by default; use_qk_norm (a LayerNorm with per-head weights)
+  refused. Fixture `synthetic-cohere` (logit scale 0.5, seed 4705).
+  Every official checkpoint is gated (CC-BY-NC-4.0): no real model
+  checked yet (needs the gate accepted on Hugging Face).
+  DeepSeek-V2 (2026-12-26, model type deepseek_v2 in
+  `Families/DeepSeek.swift`, family "DeepSeek-V2"): the MLA path with
+  transformers' DeepseekV2 router: softmax over all experts, never
+  renormalized (norm_topk_prob, scoring_func unread), times
+  routed_scaling_factor; greedy (groups unread) or group_limited_greedy:
+  groups ranked by their best probability (`RouterSpec.groupScore .max`,
+  `RouterParams.groupMax`, both router kernels: the best logit, lowest
+  index on ties; V3 keeps the top-2 sum); MoE on every layer from
+  first_k_dense_replace (moe_layer_freq unread). Top-k above the chosen
+  groups' experts refused. Fixtures `synthetic-deepseek-v2` (grouped, q
+  LoRA) and `synthetic-deepseek-v2-lite` (greedy, YaRN, no q LoRA, with
+  the unread fields set) in the MLA list (MoE kernels, partitions);
+  router tests on constructed logits and fast vs reference exactly.
+  Real model deepseek-ai/DeepSeek-V2-Lite-Chat (revision 85864749,
+  DeepSeek License; `fetch_models.sh deepseek-v2-lite`: 31.4 GB
+  downloaded shard by shard, 10.7 GB int4 routed experts in
+  Models/deepseek-v2-lite-chat/int4); reference `dense_reference.py
+  --layerwise ... --long --bos`, 60 min): logits 5.9e-5 / 4.6e-4 (long),
+  greedy tokens and tokenizer cases equal (`HubFamilyTests`, local copy);
+  generate 23.6 tok/s on M1 Pro. Bit-identical on every
+  earlier model (96 snapshots against the previous commit).
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

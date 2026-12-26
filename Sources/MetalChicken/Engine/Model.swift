@@ -173,10 +173,13 @@ public final class Model: @unchecked Sendable {
                     let ffnNormName = mixers.isEmpty ? names.inputNorm : names.ffnNorm
                     // Post placement (OLMo 2): only the blocks' output norms.
                     let pre = arch.norm.placement != .post
+                    // Parallel blocks share the mixer's norm (no FFN norm).
+                    let ffnNormed = pre && !(arch.parallelBlocks && !mixers.isEmpty)
                     var layer = Layer(index: l.index, mixers: mixers, ffn: ffn,
                                       attnNorm: mixers.isEmpty || !pre ? nil
                                           : try w.tensor("\(p).\(names.inputNorm).weight", shape: [h]),
-                                      ffnNorm: ffn == nil || !pre ? nil : try w.tensor("\(p).\(ffnNormName).weight", shape: [h]),
+                                      ffnNorm: ffn == nil || !ffnNormed ? nil
+                                          : try w.tensor("\(p).\(ffnNormName).weight", shape: [h]),
                                       hyper: nil)
                     if arch.norm.kind == .layer && arch.norm.bias {
                         if layer.attnNorm != nil { layer.attnNormBias = try w.tensor("\(p).\(names.inputNorm).bias", shape: [h]) }

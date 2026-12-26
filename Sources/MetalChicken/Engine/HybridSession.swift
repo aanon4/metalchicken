@@ -30,7 +30,7 @@ final class HybridScratch: @unchecked Sendable {
             streams = try ctx.floatBuffer(count: 1)
             hyper = nil
         }
-        let branched = a.layers.contains { l in
+        let branched = a.parallelBlocks || a.layers.contains { l in
             l.mixers.count > 1 || l.mixers.contains { $0.inputScale != nil || $0.outputScale != nil }
         }
         branchIn = branched ? try ctx.floatBuffer(count: t * h) : nil
@@ -233,6 +233,7 @@ extension Batch {
             }
         }
         for layer in m.layers {
+            let parallel = a.parallelBlocks && !layer.mixers.isEmpty && layer.ffn != nil
             if let g = m.ngram, g.spec.layer == layer.index {
                 cur.host = {
                     g.table.embed(es.compactMap {
@@ -331,28 +332,34 @@ extension Batch {
                         }
                     }
                 }
-                write(layer.attnOutNorm)
+                if !parallel { write(layer.attnOutNorm) }
             }
             if let ffn = layer.ffn {
-                read(layer.hyper?.ffn, layer.ffnNorm, bias: layer.ffnNormBias)
+                // Parallel blocks: the FFN reads the mixer's input (still in
+                // `mixed`) into branchOut, then joins the mixer's output in y.
+                if !parallel { read(layer.hyper?.ffn, layer.ffnNorm, bias: layer.ffnNormBias) }
+                let ffnOut = parallel ? BufferSlice(r.branchOut!) : y
                 switch ffn {
                 case .moe(let w):
                     cur.add("MoE", bytes: runs.reduce(0) { $0 + w.bytesRead(tokens: $1.tokens) }) { enc in
                         for run in runs {
-                            try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
+                            try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(mixed, run.row0), out: rows(ffnOut, run.row0),
                                               tokens: run.tokens, scratch: self.moeScratch!)
                         }
                     }
                 case .dense(let w):
                     cur.add("MLP", bytes: w.byteCount * runs.count) { enc in
                         for run in runs {
-                            try run.ops.swiGLUMLP(enc, weights: w, x: rows(mixed, run.row0), out: rows(y, run.row0),
+                            try run.ops.swiGLUMLP(enc, weights: w, x: rows(mixed, run.row0), out: rows(ffnOut, run.row0),
                                                   rows: run.tokens, scratch: self.mlpScratch!,
                                                   intermediate: m.plan.intermediate(w.intermediate),
                                                   activation: a.activation, gateScale: a.mlpGateScale,
                                                   outputScale: a.mlpOutputScale)
                         }
                     }
+                }
+                if parallel {
+                    cur.add("parallel sum") { enc in try ops.add(enc, y, ffnOut, out: y, count: n * h) }
                 }
                 write(layer.ffnOutNorm)
             }

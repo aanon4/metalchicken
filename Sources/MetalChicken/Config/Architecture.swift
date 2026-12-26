@@ -46,6 +46,9 @@ public struct ModelArchitecture: Sendable, Equatable {
     public var mlpOutputScale: Float? = nil
     /// Final logits are multiplied by this (Granite: 1 / logits_scaling).
     public var logitScale: Float? = nil
+    /// Parallel blocks (Cohere): a layer's FFN reads the same normed input
+    /// as its mixer, and x + mixer + FFN is the layer's output (no FFN norm).
+    public var parallelBlocks: Bool = false
 
     public var rope: RopeSpec
     public var layers: [LayerSpec]
@@ -651,5 +654,10 @@ public struct RouterSpec: Sendable, Equatable {
     /// A bias added to the router logits (`<router>.bias`; gpt-oss), before
     /// scoring: it changes the weights as well as the selection.
     public var logitBias = false
+    /// How a group of experts is ranked for group-limited routing: the sum
+    /// of its two best scores (DeepSeek-V3) or its best score (DeepSeek-V2's
+    /// group_limited_greedy, over softmax probabilities).
+    public enum GroupScore: String, Sendable, Equatable { case sumOfTopTwo, max }
+    public var groupScore: GroupScore = .sumOfTopTwo
 }
 

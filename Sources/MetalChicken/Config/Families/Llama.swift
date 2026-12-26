@@ -25,6 +25,11 @@ extension ModelArchitecture {
     ///    (default 0.5) of each head, `attention_bias` on q / k / v (o none)
     ///  - glm4: as glm, plus norms on the block outputs (sandwich:
     ///    post_self_attn_layernorm, post_mlp_layernorm)
+    ///  - cohere: parallel blocks (attention and MLP from one input_layernorm,
+    ///    both added to x), LayerNorms without bias (`layer_norm_eps`),
+    ///    interleaved rope over the whole head, `attention_bias` on q / k / v
+    ///    / o, logits times `logit_scale` (default 0.0625), tied by default;
+    ///    `use_qk_norm` (a LayerNorm with per-head weights) refused for now
     /// and their MoE members, attention as the dense relative:
     ///  - mixtral (as mistral): every layer MoE, softmax top-k renormalized
     ///    (`num_local_experts`, experts `intermediate_size` wide;
@@ -52,7 +57,10 @@ extension ModelArchitecture {
             ?? c.optDouble("partial_rotary_factor") ?? (glm ? 0.5 : 1)
         let ropeDim = Int(Double(headDim) * partial)
         guard ropeDim > 0, ropeDim % 2 == 0, ropeDim <= headDim else { throw ConfigError.badField("partial_rotary_factor") }
-        let rope = try parseRope(c, dim: ropeDim, interleaved: glm)
+        let rope = try parseRope(c, dim: ropeDim, interleaved: glm || base == "cohere")
+        if base == "cohere" && c.optBool("use_qk_norm") == true {
+            throw ConfigError.unsupported("Cohere use_qk_norm (per-head LayerNorm)")
+        }
 
         let qkvBias: Bool, outputBias: Bool
         switch base {
@@ -119,6 +127,9 @@ extension ModelArchitecture {
             names.down = "c_proj"
             norm = NormSpec(kind: .layer, eps: Float(c.optDouble("norm_epsilon") ?? 1e-5))
         }
+        if base == "cohere" {
+            norm = NormSpec(kind: .layer, eps: Float(c.optDouble("layer_norm_eps") ?? 1e-5), bias: false)
+        }
         if base == "glm4" {
             placement = .sandwich
             names.attnOutNorm = "post_self_attn_layernorm"
@@ -130,7 +141,7 @@ extension ModelArchitecture {
             names.ffnOutNorm = "post_feedforward_layernorm"
         }
         let quantConfig = c.optObject("quantization_config")
-        return ModelArchitecture(
+        var arch = ModelArchitecture(
             family: "Llama",
             modelType: modelType,
             wrapperModelType: wrapperModelType,
@@ -138,7 +149,7 @@ extension ModelArchitecture {
             hiddenSize: hidden,
             maxPositionEmbeddings: c.optInt("max_position_embeddings") ?? 4096,
             norm: { var n = norm; n.placement = placement; return n }(),
-            tieWordEmbeddings: c.optBool("tie_word_embeddings") ?? (base == "starcoder2"),
+            tieWordEmbeddings: c.optBool("tie_word_embeddings") ?? (base == "starcoder2" || base == "cohere"),
             activation: try parseActivation(c, default: base == "starcoder2" ? "gelu_pytorch_tanh" : "silu"),
             gatedFFN: base != "starcoder2",
             mlpBias: mlpBias,
@@ -156,6 +167,13 @@ extension ModelArchitecture {
             quantMethod: quantConfig?.optString("quant_method"),
             quantization: quantConfig.map(WeightQuantization.parse),
             storedDType: c.optString("torch_dtype") ?? c.optString("dtype"))
+        if base == "cohere" {
+            arch.parallelBlocks = true
+            // CohereConfig: logit_scale 0.0625 unless given (null: none).
+            let s = c.contains("logit_scale") ? c.optDouble("logit_scale") : 0.0625
+            arch.logitScale = s.flatMap { $0 == 1 ? nil : Float($0) }
+        }
+        return arch
     }
 
     /// Each layer's FFN: dense, or for the MoE members, as their modeling

@@ -3,8 +3,15 @@ import Foundation
 extension ModelArchitecture {
     /// DeepSeek-V3 / Kimi K2: MLA on every layer, dense then MoE FFNs
     /// (sigmoid or softmax router, groups, correction bias, shared experts).
+    /// DeepSeek-V2 (as transformers' DeepseekV2): the same layers with a
+    /// softmax router over all experts, never renormalized (norm_topk_prob
+    /// and scoring_func unread), times routed_scaling_factor; topk_method
+    /// greedy (groups unused) or group_limited_greedy (groups ranked by
+    /// their best probability); MoE on every layer from
+    /// first_k_dense_replace (moe_layer_freq unread).
     static func parseDeepSeek(_ c: Fields, wrapperModelType: String?) throws -> ModelArchitecture {
         let modelType = try c.string("model_type")
+        let v2 = modelType == "deepseek_v2"
         let activation = try parseActivation(c)
         if c.optBool("attention_bias") == true {
             throw ConfigError.unsupported("attention_bias = true")
@@ -48,23 +55,25 @@ extension ModelArchitecture {
         let dense = FFNSpec.dense(intermediateSize: try c.int("intermediate_size"))
         var moe: FFNSpec? = nil
         if let routed = c.optInt("n_routed_experts"), routed > 0 {
-            let scoringStr = c.optString("scoring_func") ?? "sigmoid"
+            let scoringStr = v2 ? "softmax" : c.optString("scoring_func") ?? "sigmoid"
             guard let scoring = RouterSpec.Scoring(rawValue: scoringStr) else {
                 throw ConfigError.unsupported("scoring_func '\(scoringStr)'")
             }
             // transformers 5.x DeepseekV3 always has the correction bias and
             // drops `topk_method`; older configs say "noaux_tc".
-            let topkMethod = c.optString("topk_method") ?? "noaux_tc"
+            let topkMethod = c.optString("topk_method") ?? (v2 ? "greedy" : "noaux_tc")
             let bias: Bool
             switch topkMethod {
-            case "noaux_tc": bias = true
+            case "noaux_tc" where !v2: bias = true
             case "greedy", "group_limited_greedy": bias = false
             default: throw ConfigError.unsupported("topk_method '\(topkMethod)'")
             }
             let topK = try c.int("num_experts_per_tok")
             guard topK >= 1, topK <= routed else { throw ConfigError.badField("num_experts_per_tok") }
-            let groups = c.optInt("n_group") ?? 1
-            let topKGroups = c.optInt("topk_group") ?? 1
+            // V2's greedy ignores the groups.
+            let grouped = !v2 || topkMethod == "group_limited_greedy"
+            let groups = grouped ? c.optInt("n_group") ?? 1 : 1
+            let topKGroups = grouped ? c.optInt("topk_group") ?? 1 : 1
             guard groups >= 1, routed % groups == 0, topKGroups >= 1, topKGroups <= groups else {
                 throw ConfigError.badField("n_group/topk_group")
             }
@@ -76,13 +85,14 @@ extension ModelArchitecture {
                 router: RouterSpec(
                     scoring: scoring,
                     usesCorrectionBias: bias,
-                    normalizeTopK: c.optBool("norm_topk_prob") ?? false,
+                    normalizeTopK: v2 ? false : c.optBool("norm_topk_prob") ?? false,
                     routedScalingFactor: Float(c.optDouble("routed_scaling_factor") ?? 1),
                     numGroups: groups,
-                    topKGroups: topKGroups)))
+                    topKGroups: topKGroups,
+                    groupScore: v2 ? .max : .sumOfTopTwo)))
         }
         let firstDense = c.optInt("first_k_dense_replace") ?? 0
-        let freq = max(c.optInt("moe_layer_freq") ?? 1, 1)
+        let freq = v2 ? 1 : max(c.optInt("moe_layer_freq") ?? 1, 1)
         let layers = (0..<numLayers).map { i in
             LayerSpec(index: i, mixer: attention, ffn: (moe != nil && i >= firstDense && i % freq == 0) ? moe! : dense)
         }
@@ -91,7 +101,7 @@ extension ModelArchitecture {
         let quant = quantConfig?.optString("quant_method")
 
         return ModelArchitecture(
-            family: "DeepSeek-V3",
+            family: v2 ? "DeepSeek-V2" : "DeepSeek-V3",
             modelType: modelType,
             wrapperModelType: wrapperModelType,
             vocabSize: try c.int("vocab_size"),
