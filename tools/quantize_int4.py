@@ -11,6 +11,8 @@ Usage: quantize_int4.py SRC_DIR DST_DIR             whole checkpoint
                                                     converted file by file)
        quantize_int4.py --finish SRC_DIR DST_DIR    index + config afterwards
        quantize_int4.py --selftest
+Whole conversions and --finish take --source ORG/NAME@REVISION (the hub
+repo converted): written to metalchicken.json for MetalChicken's catalog.
 
 Routed experts come per expert (`<p>.experts.E.{gate,up,down}_proj.weight`,
 DeepSeek) or fused (`<p>.experts.gate_up_proj` [E, 2I, H], gate rows first,
@@ -247,6 +249,9 @@ def convert_shard(src_file: Path, dst: Path, stats=None):
     return stats
 
 
+SOURCE = None   # "org/name@revision" from --source
+
+
 def finish(src: Path, dst: Path):
     """Writes the index (from the converted files' headers) and the config."""
     config = json.loads((src / "config.json").read_text())
@@ -269,6 +274,10 @@ def finish(src: Path, dst: Path):
         if (src / f).exists():
             shutil.copy2(src / f, dst / f)
     install_chat_template(src, dst, config)
+    if SOURCE:
+        repo, _, rev = SOURCE.partition("@")
+        info = {"source": repo, "revision": rev or None, "format": "int4"}
+        (dst / "metalchicken.json").write_text(json.dumps(info, indent=2) + "\n")
     return total
 
 
@@ -311,6 +320,12 @@ def main(src: Path, dst: Path):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
+    if "--source" in a:
+        i = a.index("--source")
+        if i + 1 >= len(a) or "/" not in a[i + 1]:
+            sys.exit("--source takes ORG/NAME[@REVISION]")
+        SOURCE = a[i + 1]
+        del a[i:i + 2]
     if a == ["--selftest"]:
         selftest()
         selftest_int8()

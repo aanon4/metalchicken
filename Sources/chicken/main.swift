@@ -10,6 +10,11 @@ func usage() -> Never {
 
     commands:
       info                       print the Metal device and its kernel tuning
+      models [--all] [--dir D]   models on this Mac (Hugging Face's cache and
+                                 ~/Library/Application Support/MetalChicken/
+                                 Models): those this engine can run here, and
+                                 with --all the others with the reason;
+                                 --dir adds a folder of converted models
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir>        parse config.json and summarise the weights
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
@@ -76,13 +81,56 @@ func lockInMemory(_ model: Model) {
     FileHandle.standardError.write(Data(msg.utf8))
 }
 
+/// A model argument: a folder, else a name from the catalog (`chicken
+/// models`: "org/name", "org/name@revision" or a converted folder's name).
 func modelDir(_ i: Int) -> URL {
     guard args.count > i else { usage() }
-    return URL(fileURLWithPath: args[i], isDirectory: true)
+    var isDir: ObjCBool = false
+    if FileManager.default.fileExists(atPath: args[i], isDirectory: &isDir), isDir.boolValue {
+        return URL(fileURLWithPath: args[i], isDirectory: true)
+    }
+    let catalog = ModelCatalog(gpuBudget: gpuBudget())
+    guard let e = catalog.resolve(args[i]) else {
+        FileHandle.standardError.write(Data("no model folder or catalog entry '\(args[i])' (see chicken models)\n".utf8))
+        exit(1)
+    }
+    if let why = e.support.reason {
+        FileHandle.standardError.write(Data("\(e.id) cannot run here: \(why)\n".utf8))
+        exit(1)
+    }
+    return e.directory
+}
+
+func gpuBudget() -> Int {
+    (try? MetalContext()).map { Int($0.device.recommendedMaxWorkingSetSize) } ?? 0
 }
 
 do {
     switch args.first {
+    case "models":
+        var rest = Array(args.dropFirst())
+        let all = rest.contains("--all")
+        rest.removeAll { $0 == "--all" }
+        var dirs = [ModelCatalog.defaultModelsDirectory]
+        while let i = rest.firstIndex(of: "--dir"), i + 1 < rest.count {
+            dirs.append(URL(fileURLWithPath: rest[i + 1], isDirectory: true))
+            rest.removeSubrange(i...(i + 1))
+        }
+        guard rest.isEmpty else { usage() }
+        let catalog = ModelCatalog(modelsDirectories: dirs, gpuBudget: gpuBudget())
+        print("Hugging Face cache: \(ModelCatalog.defaultHuggingFaceCache.path)")
+        print("converted models:   \(ModelCatalog.defaultModelsDirectory.path)")
+        let shown = catalog.entries.filter { all || $0.support.isSupported }
+        if shown.isEmpty { print(all ? "(none)" : "(none this engine can run here; --all lists the others)") }
+        for e in shown {
+            let rev = e.revision.map { "@" + String($0.prefix(8)) } ?? ""
+            let size = ModelCatalog.size(e.gpuBytes)
+            let mark = e.support.isSupported ? "+" : "-"
+            print("\(mark) \(e.name)\(rev)  [\(e.source == .huggingFace ? "hub" : "converted"), \(e.format), \(size) GPU]"
+                  + (e.isMain ? " main" : ""))
+            print("    \(e.directory.path)")
+            if let why = e.support.reason { print("    not runnable: \(why)") }
+        }
     case "info":
         let ctx = try MetalContext()
         print(ctx.deviceSummary)

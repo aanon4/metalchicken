@@ -54,6 +54,21 @@ read it before making structural decisions.
   calls, grammars and the byte vocabulary stay on its side. A
   constraint is never used concurrently with itself (one mask job per
   request; a test wrapper checks).
+- `Sources/MetalChicken/Catalog/` — `ModelCatalog` (2026-12-25, for the
+  menu bar front end; decisions: background agent + menu app, unlock
+  weights after 5 idle minutes, local only for now (remote access later),
+  one model at a time, models shared with Hugging Face's cache): entries
+  from the hub cache ($HF_HUB_CACHE, $HF_HOME/hub, ~/.cache/huggingface/
+  hub; snapshots of symlinks, read only) and our converted models
+  (~/Library/Application Support/MetalChicken/Models, folders up to two
+  levels deep with config.json; `metalchicken.json` names the source repo
+  and revision, written by `quantize_int4.py --source ORG/NAME@REV`).
+  Each entry: format, disk and GPU bytes (n-gram tables excluded), and
+  supported or the reasons (architecture, weight scheme, F16, missing
+  weight files, no tokenizer, GPU working set minus a 1 GB session
+  reserve). Reads only small files. `chicken models [--all] [--dir D]`;
+  model arguments take a catalog name ("org/name", "@revision", a folder
+  path under the models folder) as well as a folder.
 - `Sources/MetalChicken/Common/` — order-keeping JSON (`JSONObject`,
   parser, `JSONText.quoted`) shared by chat, server and grammars
   (`JinjaObject` is an alias)

@@ -103,7 +103,8 @@ for e in json.load(open(sys.argv[1])):
         rm -f "$src/$name"
         touch "$dest/done/$name"
     done < "$dest/SHA256SUMS"
-    "$ROOT/.venv/bin/python" -I "$ROOT/tools/quantize_int4.py" --finish "$src" "$out"
+    "$ROOT/.venv/bin/python" -I "$ROOT/tools/quantize_int4.py" --finish "$src" "$out" \
+        --source "Qwen/Qwen4-35B-A3B@$QWEN4_REVISION"
     echo "Qwen4 int4 model ready at $out"
 }
 
@@ -140,7 +141,8 @@ for e in json.load(open(sys.argv[1])):
     echo "$TIKTOKEN_SHA256  $src/tiktoken.model" | shasum -a 256 -c -
     echo "BF16 model ready at $src"
     if [ ! -f "$dest/int4/model.safetensors.index.json" ]; then
-        "$ROOT/.venv/bin/python" -I "$ROOT/tools/quantize_int4.py" "$src" "$dest/int4"
+        "$ROOT/.venv/bin/python" -I "$ROOT/tools/quantize_int4.py" "$src" "$dest/int4" \
+            --source "moonshotai/Moonlight-16B-A3B@$MOONLIGHT_REVISION"
     fi
     echo "INT4 model ready at $dest/int4"
 }
