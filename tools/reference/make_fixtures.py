@@ -214,6 +214,13 @@ def capture_forward(model, input_ids):
             hooks.append(layer.mlp.register_forward_hook(hook_out(p + ".ffn_out")))
         if hasattr(layer, "shared_mlp"):
             hooks.append(layer.shared_mlp.register_forward_hook(hook_out(p + ".shared_out")))
+        if getattr(layer, "block_sparse_moe", None) is not None:
+            # Granite MoE: the FFN output is block_sparse_moe + shared_mlp (run in that order).
+            hooks.append(layer.block_sparse_moe.register_forward_hook(hook_out(p + ".moe_out")))
+
+            def ffn_hook(_m, _inp, out, p=p):
+                save(p + ".ffn_out", caps[p + ".moe_out"] + out.reshape(-1, out.shape[-1]).to(torch.float32))
+            hooks.append(layer.shared_mlp.register_forward_hook(ffn_hook))
         # Leaf projections and norms inside the mixer (MLA internals).
         for name, sub in mixer.named_children():
             if isinstance(sub, torch.nn.Linear) or "norm" in name:
@@ -783,6 +790,31 @@ def int4_fixture(src_name, dst_name, flags, what):
             deq[base] = dequantize_int4(t, tensors[base + "_scale"], shape, group)
         elif not n.endswith((".weight_scale", ".weight_shape")):
             deq[n] = t.to(torch.float32)
+    if cfg.get("model_type") == "granitemoehybrid":
+        # transformers reads Granite's experts fused: [E, 2I, H] gate rows first, [E, H, I].
+        import re
+        per = re.compile(r"^(.*\.block_sparse_moe\.)experts\.(\d+)\.(gate|up|down)_proj\.weight$")
+        parts = {}
+        for n in list(deq):
+            m = per.match(n)
+            if m:
+                parts.setdefault(m.group(1), {})[(int(m.group(2)), m.group(3))] = deq.pop(n)
+        for p, d in parts.items():
+            experts = range(1 + max(e for e, _ in d))
+            deq[p + "input_linear.weight"] = torch.stack([torch.cat([d[(e, "gate")], d[(e, "up")]]) for e in experts])
+            deq[p + "output_linear.weight"] = torch.stack([d[(e, "down")] for e in experts])
+        # The converter's split is the source's layout: each re-fused tensor is
+        # the source's within int4 rounding (a gate / up swap or a wrong expert
+        # would be off by about the weights' own size).
+        from safetensors.torch import load_file
+        source = {}
+        for f in sorted(src.glob("*.safetensors")):
+            source.update(load_file(str(f)))
+        for p in parts:
+            for n in ("input_linear.weight", "output_linear.weight"):
+                ref, got = source[p + n].float(), deq[p + n]
+                rel = ((got - ref).norm(dim=-1) / ref.norm(dim=-1)).max().item()
+                assert rel < 0.2, (p + n, rel)
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         plain = {k: v for k, v in cfg.items() if k != "quantization_config"}
@@ -919,21 +951,24 @@ def gpt_oss_fixtures():
                "routed experts MXFP4, dequantised by transformers' convert_moe_packed_tensors")
 
 
-def granite_hybrid_fixture(name="synthetic-granite"):
-    """A random dense Granite 4.0-H (transformers' GraniteMoeHybridForCausalLM):
+def granite_hybrid_fixture(name="synthetic-granite", experts=0, seed=4244):
+    """A random Granite 4.0-H (transformers' GraniteMoeHybridForCausalLM):
     Mamba2 layers around one NoPE attention layer, 2 Mamba groups (so heads
     map to groups), the multipliers away from 1, and a Mamba chunk of 8 so
-    transformers' chunked scan spans chunks (padding included)."""
+    transformers' chunked scan spans chunks (padding included). `experts`:
+    routed experts (top 2, intermediate 32) beside the shared MLP (Granite
+    Tiny's shape); 0: dense."""
     cfg = GraniteMoeHybridConfig(
-        vocab_size=256, hidden_size=64, intermediate_size=96, shared_intermediate_size=96, num_hidden_layers=4,
-        num_attention_heads=4, num_key_value_heads=2, num_local_experts=0, num_experts_per_tok=0,
+        vocab_size=256, hidden_size=64, intermediate_size=32 if experts else 96, shared_intermediate_size=96,
+        num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, num_local_experts=experts,
+        num_experts_per_tok=2 if experts else 0,
         layer_types=["mamba", "mamba", "attention", "mamba"], position_embedding_type="nope",
         mamba_n_heads=8, mamba_d_head=16, mamba_d_state=16, mamba_n_groups=2, mamba_d_conv=4, mamba_expand=2,
         mamba_chunk_size=8, mamba_conv_bias=True, mamba_proj_bias=False,
         embedding_multiplier=3.0, residual_multiplier=0.5, attention_multiplier=0.125, logits_scaling=2.5,
         max_position_embeddings=256, rms_norm_eps=1e-5, bos_token_id=0, eos_token_id=1, pad_token_id=0,
         tie_word_embeddings=False)   # a random tied model repeats one token (chat tests need text)
-    torch.manual_seed(4244)
+    torch.manual_seed(seed)
     model = GraniteMoeHybridForCausalLM(cfg).to(torch.float32)
     with torch.no_grad():
         for n, p in model.named_parameters():
@@ -1222,7 +1257,8 @@ if __name__ == "__main__":
                              "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
                  "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
-                             "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-granite", "tokenizers"]
+                             "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-granite", "synthetic-granite-moe",
+                             "synthetic-granite-moe-int4", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -1238,13 +1274,15 @@ if __name__ == "__main__":
                  "synthetic-qwen2-moe"]:
         if name in parts:
             dense_family_model(name)
-    for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-mixtral", "synthetic-qwen2-moe"]:
+    if "synthetic-granite" in parts:
+        granite_hybrid_fixture()
+    if "synthetic-granite-moe" in parts:
+        granite_hybrid_fixture("synthetic-granite-moe", experts=8, seed=4253)
+    for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe"]:
         if name + "-int4" in parts:
             int4_fixture(name, name + "-int4", ["--linears", "--head"], "every Linear and the head")
     if "synthetic-gpt-oss" in parts:
         gpt_oss_fixtures()
-    if "synthetic-granite" in parts:
-        granite_hybrid_fixture()
     if "tokenizers" in parts:
         tiktoken_tokenizer("kimi-k2.6")
         tiktoken_tokenizer("moonlight-16b-a3b")

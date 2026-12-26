@@ -62,7 +62,6 @@ extension ModelArchitecture {
                 if residualScale != nil || logitScale != nil { add("residual or logit multipliers with hyper-connections") }
             }
         }
-        if hasMoE && names.fusedExperts { add("fused 3-D expert tensors (convert with quantize_int4.py)") }
         for m in mixers {
             guard case .mamba2(let s) = m else { continue }
             if residual != .single { add("Mamba2 with hyper-connections") }

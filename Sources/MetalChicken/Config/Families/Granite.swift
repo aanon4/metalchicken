@@ -87,7 +87,8 @@ extension ModelArchitecture {
         names.down = "output_linear"
         names.moe = "block_sparse_moe"
         names.router = "router.layer"
-        names.fusedExperts = true
+        (names.fusedExpertGateUp, names.fusedExpertDown) = ("input_linear", "output_linear")
+        names.layerSharedExpert = "shared_mlp"
 
         guard (c.optString("hidden_act") ?? "silu") == "silu" else { throw ConfigError.unsupported("hidden_act") }
         let logitsScaling = c.optDouble("logits_scaling") ?? 1

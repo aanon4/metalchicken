@@ -133,7 +133,12 @@ class LazyWeights:
 
 
 EXPERT_NAMES = [("mlp.experts.{}.", "gate_proj", "up_proj", "down_proj"),
-                ("block_sparse_moe.experts.{}.", "w1", "w3", "w2")]
+                ("block_sparse_moe.experts.{}.", "w1", "w3", "w2"),
+                ("block_sparse_moe.experts.{}.", "gate_proj", "up_proj", "down_proj")]   # Granite, converted
+# Checkpoint names transformers renames on load (Granite MoE: conversion_mapping.py).
+RENAMED = [("block_sparse_moe.experts.gate_up_proj", "block_sparse_moe.input_linear.weight"),
+           ("block_sparse_moe.experts.down_proj", "block_sparse_moe.output_linear.weight"),
+           ("block_sparse_moe.router.weight", "block_sparse_moe.router.layer.weight")]
 
 
 def gpt_oss_expert(w, base, key, e):
@@ -168,9 +173,11 @@ def module_state(w, prefix, module):
             sd[key] = w.float(name)
         elif w.has(name.replace(".mlp.", ".block_sparse_moe.")):
             sd[key] = w.float(name.replace(".mlp.", ".block_sparse_moe."))
+        elif any(key == a and w.has(prefix + b) for a, b in RENAMED):
+            sd[key] = w.float(prefix + next(b for a, b in RENAMED if key == a))
         elif key.endswith("experts.gate_up_proj") or key.endswith("experts.down_proj"):
             base = prefix + key[: -len("experts.gate_up_proj" if "gate_up" in key else "experts.down_proj")]
-            base = base[: -len("mlp.")]
+            base = base[: -len("block_sparse_moe." if base.endswith("block_sparse_moe.") else "mlp.")]
             for pat, g, u, d in EXPERT_NAMES:
                 if w.has(base + pat.format(0) + g + ".weight"):
                     break

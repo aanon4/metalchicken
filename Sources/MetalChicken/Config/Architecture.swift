@@ -220,10 +220,15 @@ public struct WeightNames: Sendable, Equatable {
     /// `gate` and `up` (Granite: input_linear).
     public var gate = "gate_proj", up = "up_proj", down = "down_proj"
     public var gateUp: String? = nil
-    /// Routed experts stored as fused 3-D tensors ([E, 2 * inter, hidden]
-    /// gate / up and [E, hidden, inter] down under `gateUp` / `down`)
-    /// rather than one tensor per expert (Granite MoE).
-    public var fusedExperts = false
+    /// Routed experts stored as fused 3-D tensors in the MoE block:
+    /// `<gateUp>.weight` [E, 2 * inter, hidden] (gate rows first) and
+    /// `<down>.weight` [E, hidden, inter] (Granite MoE: input_linear /
+    /// output_linear). Read as per-expert views when present; else one
+    /// tensor per expert (as quantize_int4.py writes them).
+    public var fusedExpertGateUp: String? = nil, fusedExpertDown: String? = nil
+    /// A shared expert beside the MoE block rather than in it: `<layer>.<name>`,
+    /// with the MLP names (`gate` / `up` / `down` / `gateUp`) (Granite: shared_mlp).
+    public var layerSharedExpert: String? = nil
     public var moeBlock: String { moe ?? mlp }
 
     /// Hugging Face's usual decoder names (Llama, DeepSeek, Qwen).

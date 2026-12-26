@@ -55,7 +55,8 @@ import Testing
     static let models = ReferenceHarnessTests.models
     /// The MLA models plus the general path's MoE fixtures (MoE kernel tests).
     static let moeModels = models + ["synthetic-mixtral", "synthetic-qwen3-moe", "synthetic-qwen2-moe",
-                                     "synthetic-qwen2-moe-int4", "synthetic-gpt-oss", "synthetic-gpt-oss-mxfp4"].map {
+                                     "synthetic-qwen2-moe-int4", "synthetic-gpt-oss", "synthetic-gpt-oss-mxfp4",
+                                     "synthetic-granite-moe", "synthetic-granite-moe-int4"].map {
         ReferenceHarnessTests.Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"),
                                     available: true)
     }

@@ -191,6 +191,45 @@ import Testing
         #expect(argmax(logits) == argmax(expected))
     }
 
+    /// ibm-granite/granite-4.0-h-tiny (revision 791e0d3d, Apache-2.0; hub
+    /// cache, BF16 13.9 GB, the 3 shards SHA-256 checked): 64 experts top-6
+    /// stored fused (read as per-expert views) beside a shared MLP. References
+    /// `dense_reference.py --layerwise MODEL_DIR Models/granite-4.0-h-tiny/reference
+    /// --long`; int4 (`quantize_int4.py MODEL_DIR Models/granite-4.0-h-tiny/int4`,
+    /// experts split and quantised) likewise into reference-int4.
+    static let graniteTinyID = "ibm-granite/granite-4.0-h-tiny@791e0d3d28c86e106c9b6e0b4cecdee0375b6124"
+    static var graniteTinyDirectory: URL? {
+        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(graniteTinyID)?.directory
+    }
+    static var graniteTinyInt4: URL { TestPaths.models.appendingPathComponent("granite-4.0-h-tiny/int4") }
+    static func graniteTinyReference(_ kind: String) -> URL {
+        TestPaths.models.appendingPathComponent("granite-4.0-h-tiny/\(kind)/reference.json")
+    }
+    static var graniteTinyEnabled: Bool {
+        ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" && graniteTinyDirectory != nil
+            && FileManager.default.fileExists(atPath: graniteTinyReference("reference").path)
+            && FileManager.default.fileExists(atPath: graniteTinyReference("reference-int4").path)
+    }
+
+    @Test(.enabled(if: graniteTinyEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Granite 4.0-H-Tiny + its references"),
+          arguments: ["reference", "reference-int4"])
+    func graniteTinyMatchesReference(_ kind: String) throws {
+        let dir = kind == "reference" ? Self.graniteTinyDirectory! : Self.graniteTinyInt4
+        let url = Self.graniteTinyReference(kind)
+        try Self.check(directory: dir, reference: url, atol: 5e-4, name: "Granite-4.0-H-Tiny \(kind)")
+        let ref = try Self.reference(url)
+        let tok = try loadTokenizer(directory: dir)
+        for c in ref.tokenizer_cases {
+            #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
+        }
+        let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let logits = try model.makeSession(maxContext: 1024).forward(ids)
+        let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        #expect(c.passed, "Granite-4.0-H-Tiny \(kind) long-prompt logits: \(c)")
+        #expect(argmax(logits) == argmax(expected))
+    }
+
     /// openai/gpt-oss-20b (revision 6cee5e81; 24 layers alternating
     /// window-128 / full attention with sinks, YaRN, 32 experts top-4 in
     /// MXFP4), converted by `quantize_int4.py` (codes kept, scales as BF16)

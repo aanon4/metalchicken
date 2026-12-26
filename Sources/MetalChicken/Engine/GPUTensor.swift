@@ -72,6 +72,12 @@ public struct GPUTensor: @unchecked Sendable {
                          int4: int4.map { Int4Scales(scales: $0.scales.advanced(byBytes: o.scales), groupSize: $0.groupSize) })
     }
 
+    /// The same contiguous float elements under another shape (no copy).
+    public func reshaped(_ newShape: [Int]) -> GPUTensor {
+        precondition(isContiguous && int4 == nil && newShape.reduce(1, *) == elementCount, "bad reshape of \(name)")
+        return GPUTensor(name: name, dtype: dtype, shape: newShape, slice: slice)
+    }
+
     /// View of rows `r` of a 2-D tensor (no copy).
     public func rows(_ r: Range<Int>) -> GPUTensor {
         precondition(shape.count == 2 && r.lowerBound >= 0 && r.upperBound <= shape[0], "row range out of bounds")

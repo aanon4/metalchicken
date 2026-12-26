@@ -22,8 +22,10 @@ connection and MLA projections stay float.
 
 Routed experts come per expert (`<p>.experts.E.{gate,up,down}_proj.weight`,
 DeepSeek) or fused (`<p>.experts.gate_up_proj` [E, 2I, H], gate rows first,
-and `<p>.experts.down_proj` [E, H, I], Qwen4 as published); both are written
-per expert. Per quantised Linear `<p>.weight` [out, in] the output holds
+and `<p>.experts.down_proj` [E, H, I], Qwen4 as published; Granite MoE's
+`<p>.block_sparse_moe.input_linear.weight` / `output_linear.weight`, the
+same layout); all are written per expert (Granite's as
+`<p>.block_sparse_moe.experts.E.{gate,up,down}_proj`). Per quantised Linear `<p>.weight` [out, in] the output holds
   <p>.weight_packed  I32  [out, in/8]   8 values per word, value k of a word
                                         at bits 4k..4k+3 (low nibble first),
                                         each stored as q+8 (q in -8..7)
@@ -76,6 +78,7 @@ GROUP = 32
 # <p>.block_sparse_moe.experts.N.{w1,w3,w2}.
 ROUTED = re.compile(r"(^|\.)(mlp\.experts\.\d+\.(gate|up|down)_proj|block_sparse_moe\.experts\.\d+\.w[123])\.weight$")
 FUSED = re.compile(r"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)$")
+GRANITE_FUSED = re.compile(r"(^|\.)block_sparse_moe\.(input_linear|output_linear)\.weight$")
 TABLE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")
 VISION = re.compile(r"(^|\.)visual\.")
 MTP = re.compile(r"^mtp\.")
@@ -317,12 +320,18 @@ def transform(name: str, t: torch.Tensor, stats, get=None):
         assert t.ndim == 2, name
         return int4_outputs(name[: -len("weight")], t, stats), []
     m = FUSED.search(name)
-    if m:
+    gm = GRANITE_FUSED.search(name)
+    if m or gm:
         assert t.ndim == 3, name
-        prefix = name[: -len(m.group(2))]          # "...mlp.experts."
+        if gm:                                     # "...block_sparse_moe." + "experts."
+            prefix = name[: -len(gm.group(2) + ".weight")] + "experts."
+            kind = "gate_up_proj" if gm.group(2) == "input_linear" else "down_proj"
+        else:
+            prefix = name[: -len(m.group(2))]      # "...mlp.experts."
+            kind = m.group(2)
         out = []
         for e in range(t.shape[0]):
-            if m.group(2) == "gate_up_proj":
+            if kind == "gate_up_proj":
                 inter = t.shape[1] // 2
                 out += int4_outputs(f"{prefix}{e}.gate_proj.", t[e, :inter], stats)
                 out += int4_outputs(f"{prefix}{e}.up_proj.", t[e, inter:], stats)

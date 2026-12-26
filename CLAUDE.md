@@ -652,9 +652,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `WeightNames.gateUp` (fused [2I, H] gate / up as row views, gate
   first; Granite's shared_mlp input_linear / output_linear; also for
   Phi-3 later), layer types "mamba" / "attention" or transformers 5's
-  "linear_attention" / "full_attention". MoE Granite (Tiny / Small:
-  fused 3-D experts, `WeightNames.fusedExperts`) is refused until the
-  converter splits them. Tokenizer: Split pre-tokenizer "Removed" +
+  "linear_attention" / "full_attention". Tokenizer: Split pre-tokenizer "Removed" +
   invert (matches only; Granite's) besides "Isolated". Config floats
   written as {"__float__": "Infinity"} by transformers are read.
   Fixture `synthetic-granite` (transformers' class; layers M M A M, 2
@@ -679,8 +677,32 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   caught). Granite 1B on M1 Pro: decode step 38.4 -> 21.0 ms GPU (Mamba2
   26.0 -> 8.4: now its projections; generate 22 -> 35 tok/s), 512-token
   prefill 108 -> 952 tok/s (Mamba2 125 -> 7.7 ms per layer, 51% of the
-  chunk; MLP 42%). Not yet: chunked (matrix) prefill scan, Granite MoE,
-  Bamba / Nemotron-H / Falcon-H1.
+  chunk; MLP 42%).
+  Granite MoE (2026-12-26; Tiny / Small): experts stored fused
+  (`block_sparse_moe.input_linear.weight` [E, 2I, H], gate rows first;
+  `output_linear.weight` [E, H, I]; `WeightNames.fusedExpertGateUp /
+  Down`) are read as per-expert row views (`GPUTensor.reshaped`), so the
+  BF16 checkpoint runs from the hub cache; per-expert tensors (as
+  quantize_int4.py now writes Granite's, `block_sparse_moe.experts.E.
+  {gate,up,down}_proj`) are used when there are no fused ones. The
+  shared MLP sits beside the block (`WeightNames.layerSharedExpert`
+  "shared_mlp", fused gate / up) and is a plain sum; router "router.layer",
+  top-k then softmax (= our softmax renormalized). save_pretrained
+  writes the published names. Fixtures `synthetic-granite-moe` (8
+  experts top 2) and `synthetic-granite-moe-int4` (--linears --head; the
+  shared MLP stays float; the fixture script checks the converter's
+  split against the source's fused tensors) in the end-to-end and MoE
+  kernel lists; `dense_reference.py --layerwise` takes Granite's names
+  (hub or converted; equal to the whole-model path on the fixtures).
+  Real model ibm-granite/granite-4.0-h-tiny (revision 791e0d3d,
+  Apache-2.0, 13.9 GB BF16; int4 5.2 GB in Models/granite-4.0-h-tiny/int4,
+  20 s): logits BF16 3.6e-5 / 7.8e-5 (long), int4 2.9e-5 / 3.8e-4,
+  greedy tokens and tokenizer cases equal (`DenseModelTests.
+  graniteTinyMatchesReference`; layer-wise references 37 s BF16, 7 min
+  int4). M1 Pro: decode step BF16 22.3 ms GPU (MoE 10.7, Mamba2 8.5),
+  int4 19.1 (MoE 6.9); 512-token prefill ~680 tok/s both (MoE 57%,
+  Mamba2 36%). Not yet: chunked (matrix) prefill scan, Bamba /
+  Nemotron-H / Falcon-H1.
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

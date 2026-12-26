@@ -245,11 +245,16 @@ public final class MoEWeights: @unchecked Sendable {
         routerBias = spec.router.logitBias ? try weights.tensor("\(p).\(names.router).bias", shape: [e]) : nil
         // DeepSeek: "shared_experts"; Qwen: "shared_expert" with a sigmoid gate.
         // (Either stored form: float `weight`, or int4 `weight_packed`.)
+        // Or beside the block (`names.layerSharedExpert`, Granite), with the MLP names.
+        let layerShared = names.layerSharedExpert.flatMap { s -> String? in
+            p.hasSuffix(".\(names.moeBlock)") ? "\(p.dropLast(names.moeBlock.count + 1)).\(s)" : nil
+        }
         let single = ["weight", "weight_packed"].contains { weights.contains("\(p).shared_expert.gate_proj.\($0)") }
-        let sharedPrefix = single ? "\(p).shared_expert" : "\(p).shared_experts"
+        let sharedPrefix = layerShared ?? (single ? "\(p).shared_expert" : "\(p).shared_experts")
         shared = spec.numSharedExperts > 0
             ? try SwiGLUWeights(weights: weights, prefix: sharedPrefix, hidden: hidden,
-                                intermediate: spec.sharedIntermediateSize, quantization: quantization) : nil
+                                intermediate: spec.sharedIntermediateSize, quantization: quantization,
+                                names: layerShared == nil ? .standard : names) : nil
         sharedGate = spec.sharedExpertGate
             ? try weights.tensor("\(p).shared_expert_gate.weight", shape: [1, hidden]) : nil
 
@@ -278,9 +283,23 @@ public final class MoEWeights: @unchecked Sendable {
         var buffers: [ObjectIdentifier: MTLBuffer] = [:]
         var format: ExpertFormat? = nil
         var int4: [ExpertMatrix] = []
+        // Fused 3-D experts (Granite), viewed per expert as [E * rows, cols].
+        var fused: (gateUp: GPUTensor, down: GPUTensor)? = nil
+        if let gu = names.fusedExpertGateUp, let dn = names.fusedExpertDown, weights.contains("\(p).\(gu).weight") {
+            let a = try weights.tensor("\(p).\(gu).weight", shape: [e, 2 * inter, hidden])
+            let b = try weights.tensor("\(p).\(dn).weight", shape: [e, hidden, inter])
+            for t in [a, b] where t.dtype != .bf16 && t.dtype != .f32 { throw EngineError.unsupportedDType(t.name, t.dtype) }
+            guard !spec.expertBias else { throw ConfigError.unsupported("expert biases with fused 3-D experts") }
+            fused = (a.reshaped([e * 2 * inter, hidden]), b.reshaped([e * hidden, inter]))
+        }
         for i in 0..<e {
             let q = "\(p).experts.\(i)"
-            let mats = [
+            let mats = try fused.map { f -> [ExpertMatrix] in
+                let format: ExpertFormat = f.gateUp.dtype == .bf16 ? .bf16 : .f32
+                return [ExpertMatrix(values: f.gateUp.rows((2 * i * inter)..<((2 * i + 1) * inter)), scales: nil, format: format),
+                        ExpertMatrix(values: f.gateUp.rows(((2 * i + 1) * inter)..<((2 * i + 2) * inter)), scales: nil, format: format),
+                        ExpertMatrix(values: f.down.rows((i * hidden)..<((i + 1) * hidden)), scales: nil, format: format)]
+            } ?? [
                 try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertGate)", out: inter, in: hidden,
                                       quantization: quantization),
                 try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertUp)", out: inter, in: hidden,

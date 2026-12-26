@@ -97,7 +97,7 @@ import Testing
         m = mla; m.residualScale = 0.5; cases.append((m, "residual or logit multipliers with MLA"))
         m = mla; m.logitScale = 0.5; cases.append((m, "residual or logit multipliers with MLA"))
         // Granite: a dt clamp (transformers clamps in prefill only), Mamba2 with
-        // hyper-connections, fused 3-D experts (until the converter splits them).
+        // hyper-connections.
         let granite = try ModelArchitecture.load(directory: Self.fixture("synthetic-granite"))
         var g = granite
         g.layers = g.layers.map { l in
@@ -110,15 +110,6 @@ import Testing
         cases.append((g, "scaled token embeddings with hyper-connections; residual or logit multipliers with hyper-connections; "
             + "Mamba2 with hyper-connections; "
             + "attention layers without rope with hyper-connections"))
-        g = granite
-        g.layers = g.layers.map { l in
-            var l = l
-            l.ffn = .moe(MoESpec(numRoutedExperts: 4, numSharedExperts: 1, topK: 2, expertIntermediateSize: 32,
-                                 router: RouterSpec(scoring: .softmax, usesCorrectionBias: false, normalizeTopK: true,
-                                                    routedScalingFactor: 1, numGroups: 1, topKGroups: 1)))
-            return l
-        }
-        cases.append((g, "fused 3-D expert tensors (convert with quantize_int4.py)"))
 
         let ctx = try MetalContext()
         for (arch, reason) in cases {
