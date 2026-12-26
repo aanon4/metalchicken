@@ -57,6 +57,9 @@ extension ModelArchitecture {
         if case .yarn(let y) = self.rope.kind {
             rope += ", YaRN factor \(y.factor) orig \(y.originalMaxPositionEmbeddings) attn factor \(y.attentionFactor)"
         }
+        if case .longrope(let l) = self.rope.kind {
+            rope += ", longrope from \(l.originalMaxPositionEmbeddings) attn factor \(l.attentionFactor)"
+        }
         lines.append("rope           \(rope)")
         let dense: [Int] = layers.filter { l in l.ffn.map { !$0.isMoE } ?? false }.map(\.index)
         lines.append("dense layers   \(dense.isEmpty ? "none" : dense.map(String.init).joined(separator: ","))")

@@ -18,6 +18,9 @@ import Testing
         let tokenizer_cases: [Case]
         var long_prompt_ids: [Int]? = nil
         var long_last_logits: [Float]? = nil
+        var cross_prompt_ids: [Int]? = nil
+        var cross_generated: [Int]? = nil
+        var cross_last_logits: [Float]? = nil
     }
 
     static let id = "Qwen/Qwen3-1.7B@70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
@@ -386,6 +389,11 @@ import Testing
         // MIT; fused qkv_proj / gate_up_proj, sliding window 2047 (the long
         // prompt is inside it: synthetic-phi3 covers the window).
         Case(id: "microsoft/Phi-3-mini-4k-instruct@f39ac1d28e925b323eae81227eaba4464caced4e", referenceDir: "phi3-mini-4k"),
+        // MIT; longrope (short factors to position 4096, long from it; the
+        // cross case decodes across it). Phi-4-mini adds rope on 3/4 of each
+        // head, a tied head and a GPT-4o-style byte-level tokenizer.
+        Case(id: "microsoft/Phi-3.5-mini-instruct@2fe192450127e6a83f7441aef6e3ca586c338b77", referenceDir: "phi3.5-mini"),
+        Case(id: "microsoft/Phi-4-mini-instruct@cfbefacb99257ffa30c83adab238a50856ac3083", referenceDir: "phi4-mini"),
         // BigCode OpenRAIL-M; F32 weights, LayerNorms with biases, ungated
         // GELU MLP with biases, Digits + ByteLevel pre-tokenizer.
         Case(id: "bigcode/starcoder2-3b@733247c55e3f73af49ce8e9c7949bf14af205928", referenceDir: "starcoder2-3b"),
@@ -431,5 +439,22 @@ import Testing
         let cmp = Comparison(logits, expected, atol: 1e-3, rtol: 0)
         #expect(cmp.passed, "\(c) long-prompt logits: \(cmp)")
         #expect(argmax(logits) == argmax(expected))
+        // dense_reference.py --cross: decoding one token at a time across
+        // position N (longrope's switch), as transformers' generate.
+        if let prompt = ref.cross_prompt_ids, let gen = ref.cross_generated, let last = ref.cross_last_logits {
+            let s = try model.makeSession(maxContext: prompt.count + gen.count + 8)
+            var step = try s.forward(prompt)
+            var got: [Int] = []
+            for i in 0..<gen.count {
+                got.append(argmax(step))
+                if i == gen.count - 1 {
+                    let cmp = Comparison(step, last, atol: 1e-3, rtol: 0)
+                    #expect(cmp.passed, "\(c) logits past the switch: \(cmp)")
+                } else {
+                    step = try s.forward([gen[i]])
+                }
+            }
+            #expect(got == gen, "\(c) tokens across the switch")
+        }
     }
 }

@@ -33,6 +33,7 @@ extension Ops {
     struct RopeParams {
         var rows, heads, dim, inStride, inHeadStride, outStride, outHeadStride, interleaved: UInt32
         var attnFactor: Float
+        var longFrom: UInt32 = .max
     }
 
     func hybridPipeline(_ name: String) throws -> MTLComputePipelineState { try pipeline(name) }
@@ -135,14 +136,14 @@ extension Ops {
     /// into `out`, cos / sin times `attnFactor` (YaRN's attention factor).
     public func ropeHalf(_ enc: MTLComputeCommandEncoder, x: BufferSlice, out: BufferSlice? = nil, positions: BufferSlice,
                          invFreq: MTLBuffer, rows: Int, heads: Int, headStride: Int, dim: Int, rowStride: Int,
-                         attnFactor: Float = 1, interleaved: Bool = false) throws {
+                         attnFactor: Float = 1, interleaved: Bool = false, longFrom: Int? = nil) throws {
         let p = try pipeline("rope")
         enc.setComputePipelineState(p)
         bind(enc, x, 0); bind(enc, out ?? x, 1); bind(enc, positions, 2); enc.setBuffer(invFreq, offset: 0, index: 3)
         set(enc, RopeParams(rows: UInt32(rows), heads: UInt32(heads), dim: UInt32(dim), inStride: UInt32(rowStride),
                             inHeadStride: UInt32(headStride), outStride: UInt32(rowStride),
                             outHeadStride: UInt32(headStride), interleaved: interleaved ? 1 : 0,
-                            attnFactor: attnFactor), index: 4)
+                            attnFactor: attnFactor, longFrom: longFrom.map { UInt32($0) } ?? .max), index: 4)
         let tw = min(p.threadExecutionWidth, max(dim / 2, 1))
         enc.dispatchThreads(MTLSize(width: dim / 2, height: heads, depth: rows),
                             threadsPerThreadgroup: MTLSize(width: tw, height: 1, depth: 1))
@@ -690,6 +691,10 @@ extension Ops {
     struct AttentionSequence {
         let row, tokens, start: Int
         let cache: AttentionCache
+        /// The session's context: longrope takes its long factors at every
+        /// position when this passes the switch (llama.cpp's rule; mixing
+        /// sets by position breaks the text past it), else the short ones.
+        var context: Int = 0
     }
 
     /// Indexed attention over the rows of several sequences side by side
@@ -703,13 +708,40 @@ extension Ops {
         let row = kvh * hd
         let af = Float(a.rope?.attentionFactor ?? 1)   // YaRN: cos / sin scaled, as transformers
         // NoPE layers (Granite 4.0-H): no rotary encoding at all.
+        // longrope: 0 (every position long) for a session whose context passes
+        // the switch, else nil (short).
+        func longFrom(_ q: AttentionSequence) -> Int? {
+            guard let f = a.rope?.longFrom, q.context > f else { return nil }
+            return 0
+        }
         func rope(_ enc: MTLComputeCommandEncoder, x: BufferSlice, positions: BufferSlice, invFreq: MTLBuffer, rows: Int,
-                  heads: Int, headStride: Int, dim: Int, rowStride: Int, attnFactor: Float) throws {
+                  heads: Int, headStride: Int, dim: Int, rowStride: Int, attnFactor: Float, longFrom: Int? = nil) throws {
             guard let r = a.rope else { return }
             // Interleaved (GLM): pairs (2i, 2i + 1) by inv_freq[i], kept in place, as transformers.
             try ropeHalf(enc, x: x, positions: positions, invFreq: invFreq, rows: rows, heads: heads,
                          headStride: headStride, dim: dim, rowStride: rowStride, attnFactor: attnFactor,
-                         interleaved: r.interleaved)
+                         interleaved: r.interleaved, longFrom: longFrom)
+        }
+        // Rope over all n rows: one dispatch, or (longrope) one per run of
+        // consecutive sequences with the same factor set.
+        func ropeAll(_ enc: MTLComputeCommandEncoder, x: BufferSlice, heads: Int, rowStride: Int) throws {
+            guard a.rope?.longFrom != nil else {
+                return try rope(enc, x: x, positions: positions, invFreq: invFreq, rows: n, heads: heads,
+                                headStride: hd, dim: ropeDim, rowStride: rowStride, attnFactor: af)
+            }
+            precondition(sequences.first?.row == 0 && sequences.last.map { $0.row + $0.tokens } == n
+                         && zip(sequences, sequences.dropFirst()).allSatisfy { $0.row + $0.tokens == $1.row },
+                         "sequences must tile the rows")
+            var i = 0
+            while i < sequences.count {
+                var j = i
+                while j + 1 < sequences.count, longFrom(sequences[j + 1]) == longFrom(sequences[i]) { j += 1 }
+                let r0 = sequences[i].row, r1 = sequences[j].row + sequences[j].tokens
+                try rope(enc, x: x.advanced(byBytes: r0 * rowStride * 4), positions: positions.advanced(byBytes: r0 * 4),
+                         invFreq: invFreq, rows: r1 - r0, heads: heads, headStride: hd, dim: ropeDim,
+                         rowStride: rowStride, attnFactor: af, longFrom: longFrom(sequences[i]))
+                i = j + 1
+            }
         }
         // q = q_proj(x) (+ bias), then the per-head norm (from the gated
         // projection's q halves, or in place), then rope.
@@ -723,8 +755,7 @@ extension Ops {
                          dim: hd * qUnit, eps: norm.eps, offset: norm.weightOffset,
                          inStride: a.outputGate ? 2 * hd : hd * qUnit, outStride: hd * qUnit)
         }
-        try rope(enc, x: BufferSlice(s.q), positions: positions, invFreq: invFreq, rows: n, heads: heads,
-                     headStride: hd, dim: ropeDim, rowStride: heads * hd, attnFactor: af)
+        try ropeAll(enc, x: BufferSlice(s.q), heads: heads, rowStride: heads * hd)
         // Keys and values: k_proj (+ bias), [norm], rope; v_proj (+ bias).
         // One sequence: straight into its cache. Several: computed for all
         // rows in s.out (the same per-row operations), then scattered to
@@ -746,7 +777,8 @@ extension Ops {
                 if let b = w.kBias { try addBias(enc, x: kSlot, bias: b, rows: n) }
             }
             try rope(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
-                         rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af)
+                         rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af,
+                         longFrom: longFrom(q))
             let vSlot = BufferSlice(q.cache.values, offset: q.start * row * 4)
             try linear(enc, x: x, weight: w.v, out: vSlot, rows: n)
             if let b = w.vBias { try addBias(enc, x: vSlot, bias: b, rows: n) }
@@ -757,8 +789,7 @@ extension Ops {
                 try normRows(enc, x: BufferSlice(s.out), weight: kn, out: BufferSlice(s.out), rows: n * kvh / kUnit,
                              dim: hd * kUnit, eps: norm.eps, offset: norm.weightOffset)
             }
-            try rope(enc, x: BufferSlice(s.out), positions: positions, invFreq: invFreq, rows: n, heads: kvh,
-                         headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af)
+            try ropeAll(enc, x: BufferSlice(s.out), heads: kvh, rowStride: row)
             try scatter(row) { $0.keys }
             try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n)
             if let b = w.vBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }

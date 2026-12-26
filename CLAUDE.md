@@ -831,8 +831,39 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   1.4e-4 / 4.3e-4 (logits ~20); greedy tokens and tokenizer cases equal.
   Generate on M1 Pro (unoptimised general path): OLMo 2 1B 35 tok/s,
   StarCoder2 3B F32 11, GLM-4 9B 8. Every earlier model bit-identical (78
-  snapshots against the previous commit). Not yet: Phi-3 longrope
-  (Phi-3.5 / 4-mini), window on a real checkpoint.
+  snapshots against the previous commit). Not yet: window on a real
+  checkpoint.
+  Longrope (2026-12-26; Phi-3.5, Phi-4-mini): `RopeSpec.Kind.longrope`
+  (`LongRopeSpec`: short / long per-pair divisors, switch at
+  original_max_position_embeddings, attention factor sqrt(1 + ln f / ln
+  orig) in both sets, f default max / orig positions). Phi3Config's
+  reading (`parseRope(phi3:)`): types "su" / "yarn" mean longrope, its
+  top-level original_max_position_embeddings (default 4096) wins over
+  rope_scaling's. The frequency buffer holds the short set then the long
+  (`frequencyTable()`); the `rope` kernel reads the long half from
+  `RopeParams.longFrom` (0 or never). Decision 2026-12-26: a session
+  whose context passes the switch takes the long factors at every
+  position, else the short (llama.cpp's rule), so results do not depend
+  on chunking. transformers picks a set per forward call, so its cached
+  generate mixes short keys with long queries past the switch and the
+  text breaks (Phi-3.5 at 4088 + 16 tokens: "opening the sl.\n.\n." vs
+  "opening the sluice gate, and the wheel" all long); tried first, per
+  position (= transformers' generate), and dropped for that. Batched steps
+  rope q (and batched k) per run of sessions with the same set
+  (`AttentionSequence.context`); other models keep one dispatch.
+  Refused with MLA, hyper-connections or an indexer. Fixture
+  `synthetic-phi3-longrope` (switch at 16, rope on 3/4 of each head):
+  reference transformers with the long set forced (`force_long_rope`),
+  `short.json` the short set's logits (`LongRopeTests`: context 16 vs
+  17, mixed-context batches keep solo bits). `dense_reference.py --cross
+  N` (prompt of N - 8 tokens, 16 cached greedy steps across N, long set
+  forced). Real models microsoft/Phi-3.5-mini-instruct (revision
+  2fe19245, MIT) and microsoft/Phi-4-mini-instruct (cfbefacb, MIT; rope on
+  3/4 of each head, tied head, byte-level GPT-4o-style tokenizer) from the
+  hub cache: logits short / 800 tokens / across 4096: Phi-3.5 1.8e-4 /
+  1.9e-4 / 2.6e-4, Phi-4-mini 1.7e-4 / 1.1e-4 / 4.4e-4; greedy tokens and
+  tokenizer cases equal (`HubFamilyTests`); generate ~18 tok/s on M1 Pro.
+  Every earlier model bit-identical (105 snapshots).
   Cohere (2026-12-26, model type cohere in `Families/Llama.swift`):
   `ModelArchitecture.parallelBlocks`: a layer's FFN reads the mixer's
   normed input (no FFN norm loaded), its output in `branchOut`, summed

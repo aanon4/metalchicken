@@ -291,7 +291,8 @@ extension Batch {
                         for run in runs {
                             let sequences = run.entries.map {
                                 Ops.AttentionSequence(row: $0.row, tokens: $0.tokens, start: $0.start,
-                                                      cache: $0.session.hybrid!.attnCaches[layer.index]!)
+                                                      cache: $0.session.hybrid!.attnCaches[layer.index]!,
+                                                      context: $0.session.maxContext)
                             }
                             let rope = m.rope(layer: layer.index, spec: w.spec)
                             try run.ops.attention(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0),

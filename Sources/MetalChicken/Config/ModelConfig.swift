@@ -117,12 +117,15 @@ extension ModelArchitecture {
 
     /// Rope from `rope_parameters` (transformers 5.x) or `rope_theta` +
     /// `rope_scaling` (older configs): default, YaRN or llama3.
-    static func parseRope(_ c: Fields, dim: Int, interleaved: Bool) throws -> RopeSpec {
+    /// `phi3`: Phi3Config's reading: types "su" and "yarn" mean longrope, and
+    /// its top-level original_max_position_embeddings (default 4096) wins.
+    static func parseRope(_ c: Fields, dim: Int, interleaved: Bool, phi3: Bool = false) throws -> RopeSpec {
         let ropeParams = c.optObject("rope_parameters")
         let ropeScaling = c.optObject("rope_scaling")
         let theta = ropeParams?.optDouble("rope_theta") ?? c.optDouble("rope_theta") ?? 10000
         let ropeSource = ropeParams ?? ropeScaling
-        let ropeType = ropeSource?.optString("rope_type") ?? ropeSource?.optString("type") ?? "default"
+        var ropeType = ropeSource?.optString("rope_type") ?? ropeSource?.optString("type") ?? "default"
+        if phi3 && (ropeType == "su" || ropeType == "yarn") { ropeType = "longrope" }
         let kind: RopeSpec.Kind
         switch ropeType {
         case "default":
@@ -159,6 +162,22 @@ extension ModelArchitecture {
                 throw ConfigError.badField("rope_scaling")
             }
             kind = .llama3(l)
+        case "longrope":
+            guard let s = ropeSource else { throw ConfigError.missingField("rope_scaling") }
+            // transformers' standardize_rope_params: a top-level value wins.
+            let maxPositions = try c.int("max_position_embeddings")
+            let origMax = c.optInt("original_max_position_embeddings") ?? (phi3 ? 4096 : nil)
+                ?? s.optInt("original_max_position_embeddings") ?? maxPositions
+            func factors(_ k: String) throws -> [Double] {
+                guard let a = s.optDoubleList(k), a.count == dim / 2, a.allSatisfy({ $0 > 0 }) else { throw ConfigError.badField("rope_scaling.\(k)") }
+                return a
+            }
+            let factor = s.optDouble("factor") ?? Double(maxPositions) / Double(origMax)
+            let attn = s.optDouble("attention_factor")
+                ?? (factor <= 1 ? 1 : (1 + log(factor) / log(Double(origMax))).squareRoot())
+            guard origMax > 0 else { throw ConfigError.badField("original_max_position_embeddings") }
+            kind = .longrope(LongRopeSpec(shortFactor: try factors("short_factor"), longFactor: try factors("long_factor"),
+                                          originalMaxPositionEmbeddings: origMax, attentionFactor: attn))
         default:
             throw ConfigError.unsupported("rope type '\(ropeType)'")
         }

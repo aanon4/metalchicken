@@ -57,7 +57,7 @@ extension ModelArchitecture {
             ?? c.optDouble("partial_rotary_factor") ?? (glm ? 0.5 : 1)
         let ropeDim = Int(Double(headDim) * partial)
         guard ropeDim > 0, ropeDim % 2 == 0, ropeDim <= headDim else { throw ConfigError.badField("partial_rotary_factor") }
-        let rope = try parseRope(c, dim: ropeDim, interleaved: glm || base == "cohere")
+        let rope = try parseRope(c, dim: ropeDim, interleaved: glm || base == "cohere", phi3: base == "phi3")
         if base == "cohere" && c.optBool("use_qk_norm") == true {
             throw ConfigError.unsupported("Cohere use_qk_norm (per-head LayerNorm)")
         }

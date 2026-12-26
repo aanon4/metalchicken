@@ -225,7 +225,7 @@ public final class Model: @unchecked Sendable {
             moe = try arch.layers.lazy.compactMap { l -> MoESpec? in
                 if case .moe(let s) = l.ffn { return s } else { return nil }
             }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
-            invFreq = try context.floatBuffer(arch.rope.inverseFrequencies().map(Float.init))
+            invFreq = try context.floatBuffer(arch.rope.frequencyTable())
             var tables: [Int: MTLBuffer] = [:], made: [(RopeSpec, MTLBuffer)] = []
             for l in arch.layers {
                 guard let a = l.mixers.lazy.compactMap({ b -> AttentionSpec? in
@@ -234,7 +234,7 @@ public final class Model: @unchecked Sendable {
                 if let b = made.first(where: { $0.0 == r })?.1 {
                     tables[l.index] = b
                 } else {
-                    let b = try context.floatBuffer(r.inverseFrequencies().map(Float.init))
+                    let b = try context.floatBuffer(r.frequencyTable())
                     made.append((r, b))
                     tables[l.index] = b
                 }

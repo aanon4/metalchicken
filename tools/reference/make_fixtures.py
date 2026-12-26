@@ -323,6 +323,18 @@ def write_greedy(name, model, prompt_ids, steps):
     print(f"wrote {path} (min margin {min(margins):.4g})")
 
 
+def force_long_rope(model):
+    """Longrope's long factors at every position (the engine's rule for a
+    session whose context passes the switch): the rotary module's short set
+    replaced by the long one, so its per-call choice no longer matters."""
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+    rot = model.model.rotary_emb
+    orig = model.config.rope_parameters["original_max_position_embeddings"]
+    long, _ = ROPE_INIT_FUNCTIONS["longrope"](model.config, None, seq_len=orig + 1)
+    rot.original_inv_freq = long.clone()
+    rot.inv_freq.copy_(long)
+
+
 # Cases for sentencepiece-style (byte fallback) tokenizers: spaces at the
 # start and after added tokens (Metaspace "first" vs legacy prepending), "▁"
 # written in text, scalars missing from the vocabulary (byte fallback),
@@ -582,6 +594,20 @@ def dense_family_model(name):
         cfg = Phi3Config(**common, sliding_window=5, tie_word_embeddings=False,
                          rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5})
         cls = Phi3ForCausalLM
+    elif name == "synthetic-phi3-longrope":
+        # Phi-3.5 / Phi-4-mini rope: longrope on 3/4 of each head (6 pairs),
+        # switch at 16. The engine takes the long factors at every position
+        # for sessions whose context passes it (the tests' do), so the
+        # reference is transformers with the long set forced; `short.json`
+        # holds the prompt's last logits with the short set (context <= 16).
+        from transformers import Phi3Config, Phi3ForCausalLM
+        g = torch.Generator().manual_seed(7)
+        short = (1 + 0.5 * torch.rand(6, generator=g)).tolist()
+        long = (1 + 7 * torch.rand(6, generator=g)).tolist()
+        cfg = Phi3Config(**common, head_dim=16, original_max_position_embeddings=16, tie_word_embeddings=True,
+                         rope_parameters={"rope_type": "longrope", "rope_theta": 10000.0,
+                                          "partial_rotary_factor": 0.75, "short_factor": short, "long_factor": long})
+        cls = Phi3ForCausalLM
     elif name == "synthetic-starcoder2":
         # StarCoder2: LayerNorms with biases, ungated GELU-tanh MLP with
         # biases, q / k / v / o biases, a sliding window of 6, tied head.
@@ -643,7 +669,18 @@ def dense_family_model(name):
     model.eval()
     g = torch.Generator().manual_seed(99)
     ids = torch.randint(2, cfg.vocab_size, (1, 12), generator=g)
+    if name == "synthetic-phi3-longrope":
+        with torch.inference_mode():
+            short = model(input_ids=ids, use_cache=False).logits[0, -1].to(torch.float32)
+        force_long_rope(model)
+        (FIXTURES / "reference" / name).mkdir(parents=True, exist_ok=True)
     write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False})
+    if name == "synthetic-phi3-longrope":
+        with torch.inference_mode():
+            long = model(input_ids=ids, use_cache=False).logits[0, -1].to(torch.float32)
+        print(f"short vs long logits differ by {float((short - long).abs().max()):.3g}")
+        (FIXTURES / "reference" / name / "short.json").write_text(json.dumps(
+            {"prompt_ids": ids[0].tolist(), "last_logits": short.tolist()}) + "\n")
     write_greedy(name, model, ids[0, :6].tolist(), 80 if name == "synthetic-mistral" else 32)
 
 
@@ -1468,7 +1505,7 @@ def qwen4_tokenizer(name="qwen4-35b-a3b"):
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
     parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
-                             "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral", "synthetic-olmo2", "synthetic-phi3", "synthetic-starcoder2",
+                             "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral", "synthetic-olmo2", "synthetic-phi3", "synthetic-phi3-longrope", "synthetic-starcoder2",
                              "synthetic-glm", "synthetic-glm4", "synthetic-llama-mlp-bias", "synthetic-cohere",
                              "synthetic-deepseek-v2", "synthetic-deepseek-v2-lite",
                              "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral",
@@ -1488,7 +1525,7 @@ if __name__ == "__main__":
         synthetic_qwen4_int4_model()
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
                  "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral", "synthetic-qwen3-moe",
-                 "synthetic-qwen2-moe", "synthetic-olmo2", "synthetic-phi3", "synthetic-starcoder2",
+                 "synthetic-qwen2-moe", "synthetic-olmo2", "synthetic-phi3", "synthetic-phi3-longrope", "synthetic-starcoder2",
                  "synthetic-glm", "synthetic-glm4", "synthetic-llama-mlp-bias",
                  "synthetic-cohere"]:
         if name in parts:

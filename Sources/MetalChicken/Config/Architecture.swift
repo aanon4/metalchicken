@@ -478,6 +478,11 @@ public struct RopeSpec: Sendable, Equatable {
         /// Position interpolation: every frequency divided by `factor`
         /// (transformers' "linear"; Gemma 3's global layers).
         case linear(factor: Double)
+        /// LongRoPE (Phi-3.5, Phi-4-mini): per-pair frequency divisors, the
+        /// long set for sessions whose context passes
+        /// `originalMaxPositionEmbeddings`, else the short set; cos / sin
+        /// times the attention factor in both.
+        case longrope(LongRopeSpec)
     }
     public var theta: Double
     /// Rotary dimension (the rope part of each head).
@@ -489,7 +494,28 @@ public struct RopeSpec: Sendable, Equatable {
     /// Multiplier applied to cos/sin (YaRN "attention_factor"); 1 for standard rope.
     public var attentionFactor: Double {
         if case .yarn(let y) = kind { return y.attentionFactor }
+        if case .longrope(let l) = kind { return l.attentionFactor }
         return 1
+    }
+
+    /// longrope's switch: a session whose context passes it takes the
+    /// second half of `frequencyTable()` (the long set) at every position;
+    /// nil when there is one set.
+    public var longFrom: Int? {
+        if case .longrope(let l) = kind { return l.originalMaxPositionEmbeddings }
+        return nil
+    }
+
+    /// What the rope kernels read: `inverseFrequencies()`, then for longrope
+    /// the long set (dim / 2 values each).
+    public func frequencyTable() -> [Float] {
+        var t = inverseFrequencies().map(Float.init)
+        if case .longrope(let l) = kind { t += base().enumerated().map { Float($0.element / l.longFactor[$0.offset]) } }
+        return t
+    }
+
+    private func base() -> [Double] {
+        (0..<dim / 2).map { 1.0 / pow(theta, Double(2 * $0) / Double(dim)) }
     }
 
     /// Inverse frequency per rotated pair (dim/2 values), matching
@@ -499,6 +525,7 @@ public struct RopeSpec: Sendable, Equatable {
         let ext = (0..<half).map { 1.0 / pow(theta, Double(2 * $0) / Double(dim)) }
         if case .llama3(let l) = kind { return ext.map(l.adjust) }
         if case .linear(let f) = kind { return ext.map { $0 / f } }
+        if case .longrope(let l) = kind { return ext.enumerated().map { $0.element / l.shortFactor[$0.offset] } }
         guard case .yarn(let y) = kind else { return ext }
         func correctionDim(_ rotations: Double) -> Double {
             Double(dim) * log(Double(y.originalMaxPositionEmbeddings) / (rotations * 2 * .pi)) / (2 * log(theta))
@@ -533,6 +560,20 @@ public struct Llama3RopeSpec: Sendable, Equatable {
         let smooth = (old / wavelen - lowFreqFactor) / (highFreqFactor - lowFreqFactor)
         return (1 - smooth) * invFreq / factor + smooth * invFreq
     }
+}
+
+/// transformers' longrope: inv_freq[i] = 1 / (factor[i] * theta^(2i / dim)),
+/// the long factors when the session's context passes
+/// `originalMaxPositionEmbeddings`, else the short ones (llama.cpp's rule;
+/// transformers picks a set per forward call, so its cached generate mixes
+/// short keys with long queries past the switch, and the text breaks).
+public struct LongRopeSpec: Sendable, Equatable {
+    public var shortFactor: [Double]
+    public var longFactor: [Double]
+    public var originalMaxPositionEmbeddings: Int
+    /// cos / sin multiplier: attention_factor, else sqrt(1 + ln(factor) /
+    /// ln(original)) for factor > 1 (factor default max / original positions).
+    public var attentionFactor: Double
 }
 
 public struct YarnSpec: Sendable, Equatable {

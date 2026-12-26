@@ -76,6 +76,7 @@ extension ModelArchitecture {
             if norm.weightOffset != 0 { add("(1 + w) norms with MLA") }
             if case .llama3 = rope.kind { add("llama3 rope with MLA") }
             if case .linear = rope.kind { add("linear rope with MLA") }
+            if case .longrope = rope.kind { add("longrope with MLA") }
             if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement with MLA") }
             if activation != .silu { add("activation \(activation.rawValue) with MLA") }
             if embeddingScale != nil { add("scaled token embeddings with MLA") }
@@ -95,6 +96,7 @@ extension ModelArchitecture {
             }
             if rope.interleaved && residual != .single { add("interleaved rope with hyper-connections") }
             if case .yarn = rope.kind, residual != .single { add("YaRN rope with hyper-connections") }
+            if case .longrope = rope.kind, residual != .single { add("longrope with hyper-connections") }
             if residual != .single {
                 if gptOssMoE { add("expert biases, clamped experts or router logit bias with hyper-connections") }
                 if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement with hyper-connections") }
@@ -124,6 +126,8 @@ extension ModelArchitecture {
             if let r = a.rope {
                 if r.interleaved && !hasMLA && residual != .single { add("interleaved rope with hyper-connections") }
                 if case .yarn = r.kind, !hasMLA, residual != .single { add("YaRN rope with hyper-connections") }
+                if case .longrope = r.kind, !hasMLA, residual != .single { add("longrope with hyper-connections") }
+                if case .longrope = r.kind, a.indexer != nil { add("longrope with an indexer") }
             }
         }
         if case .unsupported(let q) = quantization { add("quantization \(q)") }

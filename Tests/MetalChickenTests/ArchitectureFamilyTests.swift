@@ -17,7 +17,7 @@ import Testing
                                ("synthetic-llama", "Llama"), ("synthetic-qwen2", "Llama"), ("synthetic-qwen3", "Llama"),
                                ("synthetic-granite", "Granite hybrid"), ("synthetic-bamba", "Bamba"),
                                ("synthetic-falcon-h1", "Falcon-H1"), ("synthetic-nemotron-h", "Nemotron-H"),
-                               ("synthetic-olmo2", "Llama"), ("synthetic-phi3", "Llama"), ("synthetic-starcoder2", "Llama"),
+                               ("synthetic-olmo2", "Llama"), ("synthetic-phi3", "Llama"), ("synthetic-phi3-longrope", "Llama"), ("synthetic-starcoder2", "Llama"),
                                ("synthetic-glm", "Llama"), ("synthetic-glm4", "Llama"), ("synthetic-cohere", "Llama"),
                                ("synthetic-deepseek-v2", "DeepSeek-V2"), ("synthetic-deepseek-v2-lite", "DeepSeek-V2")] {
             let a = try ModelArchitecture.load(directory: Self.fixture(name))
@@ -129,6 +129,56 @@ import Testing
                 (e as? ConfigError) == .unsupported(reason)
             }
         }
+    }
+
+    /// Phi-3 longrope read as Phi3Config and transformers' longrope init do
+    /// (values from tools: transformers 5.x on the same configs): "su" /
+    /// "yarn" aliases, the top-level original length wins (default 4096),
+    /// factor and attention factor defaults, short then long frequencies.
+    @Test func phi3Longrope() throws {
+        func parse(_ extra: [String: Any]) throws -> RopeSpec {
+            var c: [String: Any] = ["model_type": "phi3", "hidden_size": 64, "num_hidden_layers": 1,
+                                    "num_attention_heads": 4, "num_key_value_heads": 2, "intermediate_size": 96,
+                                    "vocab_size": 32, "rms_norm_eps": 1e-5]
+            c.merge(extra) { $1 }
+            return try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: c)).rope
+        }
+        let cases: [([String: Any], Int, Double, [Float], [Float])] = [
+            (["max_position_embeddings": 128, "original_max_position_embeddings": 32,
+              "rope_scaling": ["type": "su", "short_factor": [1, 2, 3, 4, 5, 6, 7, 8], "long_factor": Array(repeating: 2, count: 8),
+                               "original_max_position_embeddings": 8]],
+             32, 1.1832159566199232, [1.0, 0.15811388194561005, 0.03333333507180214], [0.5, 0.15811388194561005, 0.05000000074505806]),
+            (["max_position_embeddings": 131072,
+              "rope_scaling": ["type": "yarn", "short_factor": Array(repeating: 1.5, count: 8),
+                               "long_factor": Array(repeating: 4, count: 8), "factor": 8.0]],
+             4096, 1.118033988749895, [0.6666666865348816, 0.21081849932670593, 0.06666667014360428], [0.25, 0.07905694097280502, 0.02500000037252903]),
+            (["max_position_embeddings": 64, "original_max_position_embeddings": 64, "partial_rotary_factor": 0.5,
+              "rope_scaling": ["rope_type": "longrope", "short_factor": [1, 1, 1, 1], "long_factor": [3, 3, 3, 3],
+                               "attention_factor": 0.9]],
+             64, 0.9, [1.0, 0.10000000149011612, 0.009999999776482582], [0.3333333432674408, 0.03333333507180214, 0.0033333334140479565]),
+        ]
+        for (extra, from, factor, short, long) in cases {
+            let r = try parse(extra)
+            #expect(r.longFrom == from)
+            #expect(abs(r.attentionFactor - factor) < 1e-12)
+            let t = r.frequencyTable(), half = r.dim / 2
+            #expect(t.count == 2 * half)
+            for i in 0..<3 {
+                #expect(abs(t[i] - short[i]) <= 1e-6 * short[i])
+                #expect(abs(t[half + i] - long[i]) <= 1e-6 * long[i])
+            }
+        }
+        // Wrong lengths are refused; other rope kinds have one set.
+        #expect(throws: ConfigError.self) {
+            try parse(["max_position_embeddings": 64,
+                       "rope_scaling": ["type": "longrope", "short_factor": [1, 1], "long_factor": [1, 1]]])
+        }
+        #expect(try parse([:]).longFrom == nil)
+        // Elsewhere longrope is refused where the kernels do not take it.
+        var mla = try ModelArchitecture.load(directory: Self.fixture("synthetic-mla"))
+        mla.rope.kind = .longrope(LongRopeSpec(shortFactor: [1], longFactor: [1], originalMaxPositionEmbeddings: 4,
+                                               attentionFactor: 1))
+        #expect(mla.unsupportedFeatures.contains("longrope with MLA"))
     }
 
     /// The Llama-family adapter sets each member's switches as transformers'

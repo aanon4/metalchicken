@@ -136,6 +136,7 @@ public final class MLAAttention: @unchecked Sendable {
     struct RopeParams {
         var rows, heads, dim, inStride, inHeadStride, outStride, outHeadStride, interleaved: UInt32
         var attnFactor: Float
+        var longFrom: UInt32 = .max
     }
     struct AbsorbParams { var tokens, heads, nope, vDim, qkHead, kvLora: UInt32 }
     struct AttnParams {

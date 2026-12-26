@@ -3,7 +3,7 @@
 transformers' built-in classes in float32 (no remote code).
 
 Usage (from the repo root; run with -I, paths as arguments):
-  .venv/bin/python -I tools/reference/dense_reference.py MODEL_DIR OUT_DIR [--int4 CONVERTED_DIR] [--bos] [--long]
+  .venv/bin/python -I tools/reference/dense_reference.py MODEL_DIR OUT_DIR [--int4 CONVERTED_DIR] [--bos] [--long] [--cross N]
   .venv/bin/python -I tools/reference/dense_reference.py --layerwise CONVERTED_DIR OUT_DIR [--bos] [--long]
 
 With --int4, every Linear that quantize_int4.py stored int4 in
@@ -29,7 +29,12 @@ comes from CONVERTED_DIR.
 
 --bos starts the prompts with the BOS token (Gemma expects it). --long
 adds `long_prompt_ids` (a prompt of ~700 tokens, past a 512-token sliding
-window) and `long_last_logits`.
+window) and `long_last_logits`. --cross N adds `cross_prompt_ids` (N - 8
+tokens), `cross_generated` (16 greedy tokens decoded one at a time with the
+KV cache: positions N - 8 .. N + 7, past longrope's switch at N) and
+`cross_last_logits` (the step that chose the last one), with longrope's
+long factors at every position (the engine's rule for a session whose
+context passes the switch; transformers alone would mix the sets).
 """
 import json
 import sys
@@ -238,7 +243,7 @@ LONG_TEXT = ("In the village by the river, every morning began with the miller o
              "and the wheel turning slowly as the water found its way through. ")
 
 
-def main(model_dir, out_dir, int4=None, bos=False, long=False, layerwise=False):
+def main(model_dir, out_dir, int4=None, bos=False, long=False, layerwise=False, cross=None):
     torch.set_grad_enabled(False)
     model_dir, out_dir = Path(model_dir), Path(out_dir)
     tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
@@ -269,6 +274,32 @@ def main(model_dir, out_dir, int4=None, bos=False, long=False, layerwise=False):
                                               use_cache=False).logits[0, -1].to(torch.float32).tolist()
         extra["long_prompt_ids"] = long_ids
         print(f"long prompt: {len(long_ids)} tokens")
+    if cross:
+        from transformers import DynamicCache
+        if model.config.rope_parameters.get("rope_type") == "longrope":
+            from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+            rot = model.model.rotary_emb
+            orig = model.config.rope_parameters["original_max_position_embeddings"]
+            long_freq, _ = ROPE_INIT_FUNCTIONS["longrope"](model.config, None, seq_len=orig + 1)
+            rot.original_inv_freq = long_freq.clone()
+            rot.inv_freq.copy_(long_freq)
+        text = LONG_TEXT
+        while len(tok.encode(text, add_special_tokens=False)) < cross:
+            text += LONG_TEXT
+        cross_ids = (lead + tok.encode(text, add_special_tokens=False))[:cross - 8]
+        cache, x, pos, gen_c, margins_c = DynamicCache(config=model.config), torch.tensor([cross_ids]), 0, [], []
+        with torch.inference_mode():
+            for _ in range(16):
+                last = model(input_ids=x, past_key_values=cache, use_cache=True,
+                             position_ids=torch.arange(pos, pos + x.shape[1])[None]).logits[0, -1].to(torch.float32)
+                pos += x.shape[1]
+                top = torch.topk(last, 2)
+                gen_c.append(int(top.indices[0]))
+                margins_c.append(float(top.values[0] - top.values[1]))
+                x = torch.tensor([[gen_c[-1]]])
+        extra.update(cross_prompt_ids=cross_ids, cross_generated=gen_c, cross_margins=margins_c,
+                     cross_last_logits=last.tolist())
+        print(f"cross: {len(cross_ids)} prompt tokens, {tok.decode(gen_c)!r} (min margin {min(margins_c):.4g})")
     cases = [{"text": t, "ids": tok.encode(t, add_special_tokens=False)} for t in TOKENIZER_CASES]
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "reference.json").write_text(json.dumps({
@@ -290,7 +321,12 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     flags = {f for f in ("--bos", "--long", "--layerwise") if f in a}
     a = [x for x in a if x not in flags]
-    kw = {"bos": "--bos" in flags, "long": "--long" in flags, "layerwise": "--layerwise" in flags}
+    cross = None
+    if "--cross" in a:
+        i = a.index("--cross")
+        cross = int(a[i + 1])
+        del a[i:i + 2]
+    kw = {"bos": "--bos" in flags, "long": "--long" in flags, "layerwise": "--layerwise" in flags, "cross": cross}
     if kw["layerwise"] and len(a) != 2:
         sys.exit(__doc__)
     if len(a) == 4 and a[2] == "--int4":

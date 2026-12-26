@@ -21,6 +21,7 @@ struct RopeParams {
     uint outHeadStride;
     uint interleaved;    // 1: pairs (2i, 2i+1); 0: pairs (i, i + dim/2)
     float attnFactor;    // YaRN cos/sin multiplier
+    uint longFrom;       // positions from here read invFreq[dim/2 + i] (longrope: 0 or never)
 };
 
 // Rotates `dim` dims per head by angle position * invFreq[i]. May run in
@@ -37,7 +38,8 @@ kernel void rope(device const float *in        [[buffer(0)]],
     uint half_ = p.dim / 2;
     if (i >= half_ || h >= p.heads || r >= p.rows) return;
     // Match transformers: angle = float32(pos) * float32(inv_freq).
-    float angle = float(positions[r]) * invFreq[i];
+    uint set_ = uint(positions[r]) >= p.longFrom ? half_ : 0;
+    float angle = float(positions[r]) * invFreq[set_ + i];
     float c = cos(angle) * p.attnFactor, s = sin(angle) * p.attnFactor;
     uint a = p.interleaved ? 2 * i : i;
     uint b = p.interleaved ? 2 * i + 1 : i + half_;
