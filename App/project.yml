@@ -1,0 +1,68 @@
+# Generated Xcode project for the menu bar app and its background helper:
+#   cd App && xcodegen && open MetalChicken.xcodeproj
+# The .xcodeproj is not checked in; this file is the source of truth.
+name: MetalChicken
+options:
+  bundleIdPrefix: dev.metalchicken
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
+    CODE_SIGN_STYLE: Automatic
+    # Empty: sign to run locally (ad hoc). Set your team in Xcode, or pass
+    # DEVELOPMENT_TEAM=... to xcodebuild, for a Development certificate.
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: YES
+packages:
+  MetalChicken:
+    path: ..
+targets:
+  MetalChickenMenu:
+    type: application
+    platform: macOS
+    sources:
+      - MenuApp
+      - Shared
+      - path: Helper/dev.metalchicken.helper.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
+    dependencies:
+      - package: MetalChicken
+        product: MetalChicken
+      - target: chickend
+        embed: true
+        copy:
+          destination: executables
+    info:
+      path: MenuApp/Info.plist
+      properties:
+        LSUIElement: true
+        CFBundleDisplayName: MetalChicken
+        CFBundleShortVersionString: "0.1"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.metalchicken.MetalChicken
+        PRODUCT_NAME: MetalChicken
+        PRODUCT_MODULE_NAME: MetalChickenMenu
+  chickend:
+    type: tool
+    platform: macOS
+    sources:
+      - Helper
+      - Shared
+    dependencies:
+      - package: MetalChicken
+        product: MetalChicken
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.metalchicken.helper
+        PRODUCT_NAME: chickend
+        SKIP_INSTALL: YES
+        # An Info.plist in the binary gives the signature its identifier.
+        GENERATE_INFOPLIST_FILE: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
