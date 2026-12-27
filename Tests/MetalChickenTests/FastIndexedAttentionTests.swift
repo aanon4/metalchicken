@@ -30,8 +30,13 @@ import Testing
     /// Attention output for `positions` tokens, run in `chunks`.
     /// `matrixRows`: the smallest chunk computed on the matrix kernel
     /// (default `Ops.matmulMinRows`; .max: split kernel only).
+    /// `cache`: the caches' format; `.roundedF32` holds the BF16-rounded
+    /// values in float32 (what a BF16 cache's loads give).
+    enum CacheFormat { case f32, bf16, roundedF32 }
+
     static func run(_ sh: Shape, positions: Int, chunks: [Int], fast: Bool, splitTokens: Int? = nil,
-                    simdgroups: Int? = nil, minThreadgroups: Int? = nil, matrixRows: Int? = nil) throws -> [Float] {
+                    simdgroups: Int? = nil, minThreadgroups: Int? = nil, matrixRows: Int? = nil,
+                    cache: CacheFormat = .f32) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         if let m = matrixRows { ops.matmulMinRows = m }
         let spec = AttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
@@ -46,7 +51,16 @@ import Testing
         if let minThreadgroups { scratch.splitMinThreadgroups = minThreadgroups }
         let (kv, vv, qAll) = inputs(sh, positions: positions)
         let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim
-        let keys = try ctx.floatBuffer(kv), values = try ctx.floatBuffer(vv)
+        func buffer(_ a: [Float]) throws -> MTLBuffer {
+            switch cache {
+            case .f32: return try ctx.floatBuffer(a)
+            case .roundedF32: return try ctx.floatBuffer(a.map { Float(bitPattern: UInt32(Self.bf16Round($0)) << 16) })
+            case .bf16:
+                let u = a.map(Self.bf16Round)
+                return try #require(ctx.device.makeBuffer(bytes: u, length: u.count * 2, options: .storageModeShared))
+            }
+        }
+        let keys = try buffer(kv), values = try buffer(vv)
         let q = try ctx.floatBuffer(count: maxChunk * qRow)
         let out = try ctx.floatBuffer(count: maxChunk * qRow)
         let maxGroups = max(positions / (sh.ratio ?? 1), 1)
@@ -68,12 +82,85 @@ import Testing
                 try ops.qsaAttention(enc, q: BufferSlice(q), keys: keys, values: values,
                                      selected: sh.ratio == nil ? nil : sel, out: out, tokens: n, start: start,
                                      spec: spec, ratio: sh.ratio ?? 1, groups: groups, scratch: scratch,
-                                     sinks: sinks)
+                                     sinks: sinks, bf16: cache == .bf16)
             }
             result += out.floats(count: n * qRow)
             start += n
         }
         return result
+    }
+
+    /// float32 to bfloat16 bits, rounded to nearest even (as bf16_round).
+    static func bf16Round(_ x: Float) -> UInt16 {
+        let u = x.bitPattern
+        if x.isNaN { return UInt16(truncatingIfNeeded: (u >> 16) | 0x40) }
+        return UInt16(truncatingIfNeeded: (u &+ 0x7FFF &+ ((u >> 16) & 1)) >> 16)
+    }
+
+    /// Every kernel (reference, decode / split, matrix) on a BF16 cache gives
+    /// exactly its bits on a float32 cache of the rounded values, for decode,
+    /// prefill and mixed chunks; and stays close to the float32 cache.
+    @Test(arguments: shapes.indices)
+    func bf16CacheReadsAsRoundedFloats(_ i: Int) throws {
+        let sh = Self.shapes[i], n = 140
+        for (chunks, fast, rows) in [([n], false, nil), ([n], true, Int.max), ([n], true, nil),
+                                     ([70, 1, 1, 52, 16], true, nil)] as [([Int], Bool, Int?)] {
+            let bf = try Self.run(sh, positions: n, chunks: chunks, fast: fast, matrixRows: rows, cache: .bf16)
+            let rounded = try Self.run(sh, positions: n, chunks: chunks, fast: fast, matrixRows: rows, cache: .roundedF32)
+            #expect(bf.map(\.bitPattern) == rounded.map(\.bitPattern), "shape \(i) chunks \(chunks) fast \(fast)")
+            let f32 = try Self.run(sh, positions: n, chunks: chunks, fast: fast, matrixRows: rows)
+            expectClose(bf, f32, atol: 3e-2, rtol: 3e-2, "shape \(i): BF16 rounding only")
+            #expect(bf != f32, "the values were rounded")
+        }
+    }
+
+    /// scatter_rows_bf16 (what fills a BF16 cache) rounds to nearest, ties
+    /// to even, as bf16Round: halfway cases both ways, values just off
+    /// halfway, signs, subnormals, infinities and NaN (kept a NaN).
+    @Test func scatterRoundsToNearestEven() throws {
+        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        var bits: [UInt32] = [0x3F80_8000, 0x3F81_8000, 0x3F80_8001, 0x3F80_7FFF, 0xBF80_8000, 0xBF81_8000,
+                              0x0000_8000, 0x0001_8000, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000,
+                              0x7F80_0001, 0x0000_0000, 0x8000_0000, 0x3F7F_FFFF]
+        var rng = SplitMix(seed: 5)
+        while bits.count < 4 * 64 { bits.append(UInt32(truncatingIfNeeded: rng.next())) }
+        let x = bits.map { Float(bitPattern: $0) }
+        let src = try ctx.floatBuffer(x)
+        let dst = try #require(ctx.device.makeBuffer(length: x.count * 2, options: .storageModeShared))
+        try ctx.run { enc in
+            try ops.scatterRows(enc, BufferSlice(src), width: 64, rows: 4,
+                                targets: [(0, 1, BufferSlice(dst, offset: 3 * 128)), (1, 3, BufferSlice(dst))], bf16: true)
+        }
+        let got = Array(UnsafeBufferPointer(start: dst.contents().bindMemory(to: UInt16.self, capacity: x.count),
+                                            count: x.count))
+        let want = Array(x[64...].map(Self.bf16Round)) + x[..<64].map(Self.bf16Round)
+        for i in 0..<x.count where got[i] != want[i] {
+            let isNaN = Float(bitPattern: UInt32(got[i]) << 16).isNaN
+            #expect(isNaN && Float(bitPattern: UInt32(want[i]) << 16).isNaN, "element \(i): \(got[i]) vs \(want[i])")
+        }
+        #expect(got[3 * 64 + 0] == 0x3F80 && got[3 * 64 + 1] == 0x3F82 && got[3 * 64 + 2] == 0x3F81
+                && got[3 * 64 + 3] == 0x3F80, "ties to even, off-halfway to nearest")
+    }
+
+    /// Long contexts (tokens past 1024 positions: the merge sums blocks in
+    /// several subsets) against the reference kernel, float and BF16
+    /// caches, with a window and sinks; the merge's bits do not depend on
+    /// how many tokens a step holds.
+    @Test(arguments: [Shape(heads: 8, kvHeads: 2, headDim: 64, ratio: nil),
+                      Shape(heads: 6, kvHeads: 2, headDim: 40, ratio: 3),
+                      Shape(heads: 4, kvHeads: 2, headDim: 128, ratio: nil, window: 1100, sinks: true)])
+    func longContextMatchesReference(_ sh: Shape) throws {
+        let n = 1500, prompt = 1480
+        let chunks = [prompt] + Array(repeating: 1, count: n - prompt)
+        for cache in [CacheFormat.f32, .bf16] {
+            let ref = try Self.run(sh, positions: n, chunks: [n], fast: false, cache: cache)
+            let fast = try Self.run(sh, positions: n, chunks: chunks, fast: true, cache: cache)
+            let tail = (prompt * sh.heads * sh.headDim)...
+            expectClose(Array(fast[tail]), Array(ref[tail]), atol: 2e-5, rtol: 1e-4, "\(cache)")
+            let together = try Self.run(sh, positions: n, chunks: [prompt, n - prompt], fast: true, matrixRows: .max,
+                                        cache: cache)
+            #expect(Array(together[tail]) == Array(fast[tail]), "\(cache): tokens per step")
+        }
     }
 
     /// Random caches (padded to whole key blocks with random rows: the

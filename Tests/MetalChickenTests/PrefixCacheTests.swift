@@ -71,6 +71,27 @@ import Testing
         }
     }
 
+    /// BF16 attention caches are saved and restored as stored (half the
+    /// bytes): hits give solo tokens, greedy and sampled.
+    @Test(arguments: ["synthetic-llama", "synthetic-gpt-oss", "synthetic-qwen4"])
+    func bf16CacheHitsGiveSoloTokens(_ name: String) throws {
+        var t = KernelTuning.defaults
+        t.numerics.kvCacheBF16 = true
+        let model = try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"),
+                                           context: MetalContext(tuning: t))
+        let (a, b, _) = Self.prompts(try ReferenceFixture(name).inputIDs)
+        for sampling in [nil, SamplingParams(temperature: 0.9, topK: 30, seed: 4)] {
+            for dir in [nil, Self.tempDir()] as [URL?] {
+                let log = SchedulerTests.Log()
+                let s = try Self.scheduler(model, dir, memory: dir == nil ? nil : 0, log: log)
+                _ = try Self.run(s, log, a, 6, sampling: sampling)
+                #expect(try Self.run(s, log, b, 8, sampling: sampling)
+                        == SchedulerTests.solo(model, b, 8, sampling: sampling, stopAtEOS: false), "\(name)")
+                #expect(s.prefixCacheStats?.hits == 1)
+            }
+        }
+    }
+
     /// Speculative sessions: the head's cache is restored too (draft
     /// logits are solo's: hashes compared with an uncached run).
     @Test(arguments: SchedulerSpeculativeTests.models)

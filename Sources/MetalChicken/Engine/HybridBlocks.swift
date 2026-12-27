@@ -637,8 +637,14 @@ public struct AttentionWeights: Sendable {
 /// rewritten when those positions are fed again, so no slots are needed.
 final class AttentionCache: @unchecked Sendable {
     /// [paddedPositions(maxPositions), kvHeads * headDim]: whole key blocks,
-    /// so the prefill matrix kernel may read 8-key tiles past the last position.
+    /// so the prefill matrix kernel may read 8-key tiles past the last
+    /// position. BF16 (`numerics.kvCacheBF16`) or float32 elements.
     let keys, values: MTLBuffer
+    let bf16: Bool
+    /// Bytes per key / value element.
+    var elementBytes: Int { bf16 ? 2 : 4 }
+    /// The kernels' name suffix for the element format.
+    var format: String { bf16 ? "bf16" : "f32" }
     let rawIndexKeys, indexKeys: MTLBuffer?   // [maxPositions, d], [maxGroups, d]
     let maxGroups: Int
     /// Bytes per position of keys / values, of raw index keys, and
@@ -649,11 +655,17 @@ final class AttentionCache: @unchecked Sendable {
         return (n + k - 1) / k * k
     }
     init(context c: MetalContext, spec a: AttentionSpec, maxPositions: Int) throws {
-        keyRowBytes = a.numKVHeads * a.headDim * 4
+        bf16 = c.tuning.numerics.kvCacheBF16
+        let e = bf16 ? 2 : 4
+        keyRowBytes = a.numKVHeads * a.headDim * e
         indexRowBytes = (a.indexer?.headDim ?? 0) * 4
         compressRatio = a.indexer?.compressRatio ?? 0
-        keys = try c.floatBuffer(count: Self.paddedPositions(maxPositions) * a.numKVHeads * a.headDim)
-        values = try c.floatBuffer(count: Self.paddedPositions(maxPositions) * a.numKVHeads * a.headDim)
+        let bytes = Self.paddedPositions(maxPositions) * a.numKVHeads * a.headDim * e
+        guard let k = c.device.makeBuffer(length: bytes, options: .storageModeShared),
+              let v = c.device.makeBuffer(length: bytes, options: .storageModeShared) else {
+            throw EngineError.bufferCreationFailed("attention cache")
+        }
+        keys = k; values = v
         if let ix = a.indexer {
             maxGroups = maxPositions / ix.compressRatio
             rawIndexKeys = try c.floatBuffer(count: maxPositions * ix.headDim)
@@ -666,6 +678,9 @@ final class AttentionCache: @unchecked Sendable {
 
 final class AttentionScratch: @unchecked Sendable {
     let qg, q, out: MTLBuffer
+    /// A chunk's new keys and values as float32 [tokens, 2, kvHeads *
+    /// headDim] (keys rows first), rounded into a BF16 cache by scatter.
+    let kv: MTLBuffer?
     let indexQRaw, indexQ, scores: MTLBuffer?
     let selected: MTLBuffer?
     let maxGroups: Int
@@ -708,6 +723,40 @@ final class AttentionScratch: @unchecked Sendable {
         a.numKVHeads > 0 && a.numHeads % a.numKVHeads == 0 && a.numHeads / a.numKVHeads <= 32 && a.headDim <= 512
     }
 
+    /// Decode kernel (attention/decode.metal): threads per threadgroup (=
+    /// kQSADecodeThreads), head dims at most (kQSADecodeMaxDim), query heads
+    /// per threadgroup at most (its largest NH).
+    static let decodeThreads = 64, decodeMaxDim = 256, decodeMaxHeads = 8
+    /// Merge (attention/split.metal): block subsets for `blocks` blocks (=
+    /// qsa_merge_subsets; the sum order depends on it, never on the launch),
+    /// and threads for a merge whose tokens have up to `blocks` blocks.
+    static func mergeSubsets(_ blocks: Int, headDim hd: Int) -> Int {
+        min(max(blocks / 8, 1), min(1024 / hd, 64))
+    }
+    static func mergeThreads(_ blocks: Int, headDim hd: Int) -> Int {
+        max(32, (mergeSubsets(blocks, headDim: hd) * hd + 31) / 32 * 32)
+    }
+    /// Whether decode-sized chunks run the decode kernel (else split-key).
+    static func decodeSupported(_ a: AttentionSpec) -> Bool {
+        splitSupported(a) && a.headDim % 4 == 0 && a.headDim <= decodeMaxDim
+    }
+    /// A decode dispatch of `threadgroups` (KV heads x blocks x tokens):
+    /// head groups per KV head (at most decodeMaxHeads heads each, and
+    /// enough to reach `splitMinThreadgroups`), the kernel's NH (a power of
+    /// two >= heads per group) and dims per thread. Any head grouping gives
+    /// the same bits.
+    func decodeShape(_ a: AttentionSpec, threadgroups: Int) -> (headGroups: Int, nh: Int, dpt: Int, kind: String) {
+        let perKV = a.numHeads / a.numKVHeads
+        var hg = max(headGroups(perKV, threadgroups: threadgroups),
+                     (perKV + Self.decodeMaxHeads - 1) / Self.decodeMaxHeads)
+        let hpg = (perKV + hg - 1) / hg
+        hg = (perKV + hpg - 1) / hpg
+        let nh = [1, 2, 4, 8].first { $0 >= hpg }!
+        let dpt = a.headDim <= 64 ? 1 : a.headDim <= 128 ? 2 : 4
+        // The score algorithm by heads per KV head (8 lanes per key up to 2).
+        return (hg, nh, dpt, perKV <= 2 ? "g" : "h")
+    }
+
     init(context c: MetalContext, spec a: AttentionSpec, maxTokens t: Int, maxPositions: Int,
          splitTokens group: Int? = nil) throws {
         kernels = c.tuning.numerics.attentionKernels
@@ -722,6 +771,7 @@ final class AttentionScratch: @unchecked Sendable {
         } else {
             maxBlocks = 0; splitTokens = 0; partO = nil; partML = nil
         }
+        kv = c.tuning.numerics.kvCacheBF16 ? try c.floatBuffer(count: t * 2 * a.numKVHeads * a.headDim) : nil
         qg = try c.floatBuffer(count: t * a.numHeads * a.headDim * 2)
         q = try c.floatBuffer(count: t * a.numHeads * a.headDim)
         out = try c.floatBuffer(count: t * a.numHeads * a.headDim)
@@ -811,12 +861,28 @@ extension Ops {
         // q = q_proj(x) (+ bias), then the per-head norm (from the gated
         // projection's q halves, or in place), then rope.
         let qOut = a.qkNorm ? s.qg : s.q
+        // One sequence's new keys and values: straight into a float32 cache,
+        // or (BF16 cache) finished in float rows of s.kv and rounded into the
+        // cache by `storeKV`.
+        func kSlot(_ q: AttentionSequence) -> BufferSlice {
+            q.cache.bf16 ? BufferSlice(s.kv!) : BufferSlice(q.cache.keys, offset: q.start * row * 4)
+        }
+        func vSlot(_ q: AttentionSequence) -> BufferSlice {
+            q.cache.bf16 ? BufferSlice(s.kv!, offset: q.tokens * row * 4) : BufferSlice(q.cache.values, offset: q.start * row * 4)
+        }
+        func storeKV(_ q: AttentionSequence) throws {
+            guard q.cache.bf16 else { return }
+            let e = q.cache.elementBytes
+            try scatterRows(enc, kSlot(q), width: row, rows: q.tokens,
+                            targets: [(0, q.tokens, BufferSlice(q.cache.keys, offset: q.start * row * e))], bf16: true)
+            try scatterRows(enc, vSlot(q), width: row, rows: q.tokens,
+                            targets: [(0, q.tokens, BufferSlice(q.cache.values, offset: q.start * row * e))], bf16: true)
+        }
         // One sequence: q, k and v projections in one dispatch where they
-        // allow it (k straight into the cache unless it is normed first).
+        // allow it (k straight into its slot unless it is normed first).
         if sequences.count == 1, let q = sequences.first {
-            let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
-            try linears(enc, x: x, [(w.q, BufferSlice(qOut)), (w.k, w.kNorm != nil ? BufferSlice(s.out) : kSlot),
-                                    (w.v, BufferSlice(q.cache.values, offset: q.start * row * 4))], rows: n)
+            try linears(enc, x: x, [(w.q, BufferSlice(qOut)), (w.k, w.kNorm != nil ? BufferSlice(s.out) : kSlot(q)),
+                                    (w.v, vSlot(q))], rows: n)
         } else {
             try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n)
         }
@@ -832,16 +898,16 @@ extension Ops {
         }
         if !fusedPrep { try ropeAll(enc, x: BufferSlice(s.q), heads: heads, rowStride: heads * hd) }
         // Keys and values: k_proj (+ bias), [norm], rope; v_proj (+ bias).
-        // One sequence: straight into its cache. Several: computed for all
+        // One sequence: into its slots (above). Several: computed for all
         // rows in s.out (the same per-row operations), then scattered to
-        // each cache in one dispatch.
-        func scatter(_ width: Int, _ cache: (AttentionCache) -> MTLBuffer) throws {
+        // each cache in one dispatch (rounded into BF16 caches).
+        func scatter(_ width: Int, bf16: Bool = false, _ cache: (AttentionCache) -> MTLBuffer) throws {
             try scatterRows(enc, BufferSlice(s.out), width: width, rows: n, targets: sequences.map {
-                ($0.row, $0.tokens, BufferSlice(cache($0.cache), offset: $0.start * width * 4))
-            })
+                ($0.row, $0.tokens, BufferSlice(cache($0.cache), offset: $0.start * width * (bf16 ? 2 : 4)))
+            }, bf16: bf16)
         }
         if fusedPrep, let q = sequences.first, let r = a.rope {
-            let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
+            let kSlot = kSlot(q)
             let kIn = w.kNorm != nil ? BufferSlice(s.out) : kSlot
             if let b = w.kBias { try addBias(enc, x: kIn, bias: b, rows: n) }
             try headNormRope(enc, q: BufferSlice(qOut), qOut: BufferSlice(s.q), qInStride: a.outputGate ? 2 * hd : hd,
@@ -849,10 +915,10 @@ extension Ops {
                              headDim: hd, eps: norm.eps, offset: norm.weightOffset, positions: positions,
                              invFreq: invFreq, ropeDim: ropeDim, attnFactor: af, interleaved: r.interleaved,
                              longFrom: longFrom(q))
-            let vSlot = BufferSlice(q.cache.values, offset: q.start * row * 4)
-            if let b = w.vBias { try addBias(enc, x: vSlot, bias: b, rows: n) }
+            if let b = w.vBias { try addBias(enc, x: vSlot(q), bias: b, rows: n) }
+            try storeKV(q)
         } else if sequences.count == 1, let q = sequences.first {
-            let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
+            let kSlot = kSlot(q)
             if let kn = w.kNorm {
                 if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
                 try normRows(enc, x: BufferSlice(s.out, offset: q.row * row * 4), weight: kn, out: kSlot,
@@ -863,8 +929,8 @@ extension Ops {
             try rope(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
                          rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af,
                          longFrom: longFrom(q))
-            let vSlot = BufferSlice(q.cache.values, offset: q.start * row * 4)
-            if let b = w.vBias { try addBias(enc, x: vSlot, bias: b, rows: n) }
+            if let b = w.vBias { try addBias(enc, x: vSlot(q), bias: b, rows: n) }
+            try storeKV(q)
         } else {
             try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
             if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
@@ -873,10 +939,12 @@ extension Ops {
                              dim: hd * kUnit, eps: norm.eps, offset: norm.weightOffset)
             }
             try ropeAll(enc, x: BufferSlice(s.out), heads: kvh, rowStride: row)
-            try scatter(row) { $0.keys }
+            let bf16 = sequences.first?.cache.bf16 ?? false
+            precondition(sequences.allSatisfy { $0.cache.bf16 == bf16 }, "caches of one step share a format")
+            try scatter(row, bf16: bf16) { $0.keys }
             try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n)
             if let b = w.vBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
-            try scatter(row) { $0.values }
+            try scatter(row, bf16: bf16) { $0.values }
         }
 
         var indexer: (ix: IndexerSpec, qn: MTLBuffer, scores: MTLBuffer, sel: MTLBuffer, ikn: GPUTensor)? = nil
@@ -947,7 +1015,8 @@ extension Ops {
                 try qsaAttention(enc, q: BufferSlice(s.q, offset: q.row * heads * hd * 4), keys: q.cache.keys,
                                  values: q.cache.values, selected: s.selected, out: s.out, tokens: q.tokens,
                                  start: q.start, spec: a, ratio: sel.ratio, groups: sel.groups, scratch: s,
-                                 outRow: q.row, selectedOffset: q.row * s.maxGroups, sinks: w.sinks?.buffer)
+                                 outRow: q.row, selectedOffset: q.row * s.maxGroups, sinks: w.sinks?.buffer,
+                                 bf16: q.cache.bf16)
             }
         }
         if a.outputGate {
@@ -971,9 +1040,10 @@ extension Ops {
     func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                       selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: AttentionSpec,
                       ratio: Int, groups: Int, scratch s: AttentionScratch, outRow: Int = 0,
-                      selectedOffset: Int = 0, sinks: MTLBuffer? = nil) throws {
+                      selectedOffset: Int = 0, sinks: MTLBuffer? = nil, bf16: Bool = false) throws {
         precondition(a.sinks == (sinks != nil), "attention sinks: spec and weights disagree")
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
+        let fmt = bf16 ? "bf16" : "f32"
         let outBase = outRow * heads * hd * 4
         let useIndexer: UInt32 = selected != nil && groups > 0 ? 1 : 0
         let fast: Bool = switch s.kernels {
@@ -988,12 +1058,15 @@ extension Ops {
             // Dims per lane: the smallest instantiated power of two with 32 R >= headDim.
             let rows = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
             let matrix = n >= matmulMinRows && hd % 8 == 0
-            let ps = try hybridPipeline(matrix ? "qsa_attention_mm" : "qsa_attention_split_r\(rows)")
+            let decode = !matrix && AttentionScratch.decodeSupported(a)
             let pm = try hybridPipeline("qsa_attention_merge")
             var t0 = 0
             while t0 < n {
                 let g = min(s.splitTokens, n - t0)
                 let blocks = (start + t0 + g - 1) / AttentionScratch.splitKeys + 1
+                let shape = s.decodeShape(a, threadgroups: kvh * blocks * g)
+                let ps = try hybridPipeline(matrix ? "qsa_attention_mm_\(fmt)"
+                    : decode ? "qsa_attention_decode_\(shape.kind)\(shape.nh)_d\(shape.dpt)_\(fmt)" : "qsa_attention_split_r\(rows)_\(fmt)")
                 var params = QSASplitParams(tokens: UInt32(g), heads: UInt32(heads), kvHeads: UInt32(kvh),
                                             headDim: UInt32(hd), startPos: UInt32(start + t0), ratio: UInt32(ratio),
                                             hasIndexer: useIndexer, groups: UInt32(max(groups, 1)),
@@ -1009,6 +1082,12 @@ extension Ops {
                     let tt = AttentionScratch.mmTokens
                     enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: (g + tt - 1) / tt),
                                              threadsPerThreadgroup: MTLSize(width: 32 * tt, height: 1, depth: 1))
+                } else if decode {
+                    params.headGroups = UInt32(shape.headGroups)
+                    set(enc, params, index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: kvh * shape.headGroups, height: blocks, depth: g),
+                                             threadsPerThreadgroup: MTLSize(width: AttentionScratch.decodeThreads,
+                                                                            height: 1, depth: 1))
                 } else {
                     let hg = s.headGroups(heads / kvh, threadgroups: kvh * blocks * g)
                     params.headGroups = UInt32(hg)
@@ -1022,11 +1101,12 @@ extension Ops {
                 set(enc, params, index: 3)
                 enc.setBuffer(sinks ?? partML, offset: 0, index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: heads, height: g, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                         threadsPerThreadgroup: MTLSize(width: AttentionScratch.mergeThreads(blocks, headDim: hd),
+                                                                        height: 1, depth: 1))
                 t0 += g
             }
         } else {
-            let pa = try hybridPipeline("qsa_attention")
+            let pa = try hybridPipeline("qsa_attention_\(fmt)")
             enc.setComputePipelineState(pa)
             bind(enc, q, 0); bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(values), 2)
             bind(enc, selected.map { BufferSlice($0, offset: selectedOffset) } ?? q, 3)
@@ -1094,17 +1174,30 @@ extension Ops {
                                     maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale,
                                     window: UInt32(a.slidingWindow ?? 0), sinks: sinks != nil ? 1 : 0)
         let r = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
-        let ps = try hybridPipeline("qsa_attention_split_multi_r\(r)")
-        enc.setComputePipelineState(ps)
+        let bf16 = sequences.first?.cache.bf16 ?? false
+        precondition(sequences.allSatisfy { $0.cache.bf16 == bf16 }, "caches of one step share a format")
+        let fmt = bf16 ? "bf16" : "f32"
         bind(enc, BufferSlice(s.q), 0)
         enc.setBytes(&table, length: table.count * MemoryLayout<QSASequence>.stride, index: 1)
         enc.setBytes(&count, length: 4, index: 2)
         bind(enc, BufferSlice(partO), 4); bind(enc, BufferSlice(partML), 5)
-        let hg = s.headGroups(heads / kvh, threadgroups: kvh * blocks * n)
-        params.headGroups = UInt32(hg)
-        set(enc, params, index: 6)
-        enc.dispatchThreadgroups(MTLSize(width: kvh * hg, height: blocks, depth: n),
-                                 threadsPerThreadgroup: MTLSize(width: s.splitThreads(ps), height: 1, depth: 1))
+        if AttentionScratch.decodeSupported(a) {
+            let shape = s.decodeShape(a, threadgroups: kvh * blocks * n)
+            let ps = try hybridPipeline("qsa_attention_decode_multi_\(shape.kind)\(shape.nh)_d\(shape.dpt)_\(fmt)")
+            enc.setComputePipelineState(ps)
+            params.headGroups = UInt32(shape.headGroups)
+            set(enc, params, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: kvh * shape.headGroups, height: blocks, depth: n),
+                                     threadsPerThreadgroup: MTLSize(width: AttentionScratch.decodeThreads, height: 1, depth: 1))
+        } else {
+            let ps = try hybridPipeline("qsa_attention_split_multi_r\(r)_\(fmt)")
+            enc.setComputePipelineState(ps)
+            let hg = s.headGroups(heads / kvh, threadgroups: kvh * blocks * n)
+            params.headGroups = UInt32(hg)
+            set(enc, params, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: kvh * hg, height: blocks, depth: n),
+                                     threadsPerThreadgroup: MTLSize(width: s.splitThreads(ps), height: 1, depth: 1))
+        }
         let pm = try hybridPipeline("qsa_attention_merge_multi")
         enc.setComputePipelineState(pm)
         bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1); bind(enc, BufferSlice(s.out), 2)
@@ -1113,7 +1206,8 @@ extension Ops {
         enc.setBytes(&count, length: 4, index: 5)
         enc.setBuffer(sinks ?? partML, offset: 0, index: 6)
         enc.dispatchThreadgroups(MTLSize(width: heads, height: n, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: AttentionScratch.mergeThreads(blocks, headDim: hd),
+                                                                height: 1, depth: 1))
     }
 }
 

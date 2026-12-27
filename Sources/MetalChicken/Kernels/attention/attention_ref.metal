@@ -30,10 +30,11 @@ constant uint kQSAMaxDimPerLane = 16;   // headDim <= 512
 // position order. With sinks, head h's sink logit is one more softmax
 // term with a zero value (as transformers: it only adds to the
 // denominator), taken first. One simdgroup per (head, token); lane i owns
-// dims i, i + 32, ...
-kernel void qsa_attention(device const float *q          [[buffer(0)]],
-                          device const float *kCache     [[buffer(1)]],
-                          device const float *vCache     [[buffer(2)]],
+// dims i, i + 32, ... KV: the cache's element format (LoadF32 / LoadBF16).
+template <typename KV>
+kernel void qsa_attention(device const float *q                    [[buffer(0)]],
+                          device const typename KV::storage *kCache [[buffer(1)]],
+                          device const typename KV::storage *vCache [[buffer(2)]],
                           device const uchar *selected   [[buffer(3)]],
                           device float *out              [[buffer(4)]],
                           constant QSAParams &p          [[buffer(5)]],
@@ -63,17 +64,27 @@ kernel void qsa_attention(device const float *q          [[buffer(0)]],
             uint g = j / p.ratio;
             if (g < complete && selected[t * p.groups + g] == 0) continue;
         }
-        device const float *k = kCache + j * row + kv * p.headDim;
+        device const typename KV::storage *k = kCache + j * row + kv * p.headDim;
         float d = 0.0f;
-        for (uint m = 0; m < per; ++m) { uint e = lane + 32 * m; if (e < p.headDim) d += qv[m] * k[e]; }
+        for (uint m = 0; m < per; ++m) { uint e = lane + 32 * m; if (e < p.headDim) d += qv[m] * KV::load(k, e); }
         float s = simd_sum(d) * p.scale;
         float newMax = max(runMax, s);
         float corr = exp(runMax - newMax), w = exp(s - newMax);
         runSum = runSum * corr + w;
-        device const float *v = vCache + j * row + kv * p.headDim;
-        for (uint m = 0; m < per; ++m) { uint e = lane + 32 * m; if (e < p.headDim) acc[m] = acc[m] * corr + w * v[e]; }
+        device const typename KV::storage *v = vCache + j * row + kv * p.headDim;
+        for (uint m = 0; m < per; ++m) {
+            uint e = lane + 32 * m;
+            if (e < p.headDim) acc[m] = acc[m] * corr + w * KV::load(v, e);
+        }
         runMax = newMax;
     }
     device float *o = out + (t * p.heads + h) * p.headDim;
     for (uint m = 0; m < per; ++m) { uint e = lane + 32 * m; if (e < p.headDim) o[e] = acc[m] / runSum; }
 }
+
+template [[host_name("qsa_attention_f32")]] kernel void qsa_attention<LoadF32>(
+    device const float *, device const float *, device const float *, device const uchar *, device float *,
+    constant QSAParams &, device const float *, uint2, uint);
+template [[host_name("qsa_attention_bf16")]] kernel void qsa_attention<LoadBF16>(
+    device const float *, device const ushort *, device const ushort *, device const uchar *, device float *,
+    constant QSAParams &, device const float *, uint2, uint);

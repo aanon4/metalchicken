@@ -1087,9 +1087,49 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   context 33 87 -> 26 us, 1000 307 -> 111, 4000 908 -> 440; Qwen3-30B
   (4 KV heads) context 33 ~85 -> 28. Decode step: Qwen3-30B-A3B 31.5 ->
   27.8 ms, Qwen3-1.7B 23.5 -> 21.2, Qwen4 40.6 -> 38.9, gpt-oss-20b 32.0
-  -> 31.0, TinyLlama 13.8 -> 13.4. Long context is still slow (Qwen3-30B
+  -> 31.0, TinyLlama 13.8 -> 13.4. Long context was still slow (Qwen3-30B
   at 4000: 0.76 ms per layer, ~11 GB/s of fp32 cache): a full simdgroup
   per score.
+  Decode attention kernel and BF16 KV cache (2026-12-26,
+  `attention/decode.metal`, `qsa_attention_decode[_multi]_{h,g}N_dD_
+  {f32,bf16}`): decode-sized chunks (tokens < matmulMinRows; headDim % 4
+  == 0, <= 256) run one 64-thread threadgroup per (KV head x head group,
+  key block, token), writing the split kernel's partials. Scores: a
+  thread per key (queries staged 64 dims at a time in threadgroup memory,
+  float4 key loads, the heads' FMAs per load), or with at most 2 query
+  heads per KV head (`g`, chosen by heads per KV head, never by the head
+  grouping, so groupings keep their bits) 8 lanes per key, each 8-lane
+  group reading 128 contiguous bytes, partials by xor shuffles. Block max
+  and sum by simd_max / simd_sum over the two simdgroups; values a
+  thread per dim (tid + 64 i), four keys per step with their weights as a
+  float4. The merge now sums blocks in subsets (`qsa_merge_subsets`:
+  blocks / 8, at most 1024 / headDim and 64; from the token's block count
+  only, so the launch size never changes a bit; subsets added in order;
+  M by simd_max): 35 -> 9 us at context 4000, 65 -> 10 at 8000. Kernel
+  plus merge alone, float cache, us at context 1000 / 4000 / 8000 (was
+  the split kernel at 4000): Qwen3-30B shape 46 / 126 / 270 (777),
+  Qwen3-1.7B 39 / 183 / 371 (444), Qwen4 77 / 191 / 320 (775), gpt-oss
+  41 / 125 / 249 (1030); context 32 ~20-38 (26-85). Tried: a thread per
+  key for every shape (1.7B and gpt-oss faster with 8 lanes per key, the
+  8-head shapes slower), q fully in threadgroup memory (v1: 262 at 4000
+  on 30B). Close to the old kernels (snapshots of the 72 general-path
+  attention settings moved by at most 5.5e-6; MLA, Mamba and reference
+  settings unchanged).
+  BF16 cache (`numerics.kvCacheBF16`, default off): keys and values
+  stored as BF16 (`scatter_rows_bf16`, round to nearest even,
+  `bf16_round` in common.h; the single-sequence paths stage k / v in
+  float in `AttentionScratch.kv`, then scatter), read as float by every
+  attention kernel (reference, decode, split, matrix: `KV` template
+  parameter, `kv_load4`, bf16 simdgroup fragments converted
+  element-wise); half the cache memory and of the prefix / pause
+  snapshots (`keyRowBytes`). Each kernel on a BF16 cache gives exactly its
+  bits on a float cache of the rounded values (tested), batching keeps
+  solo bits (`BatchTests.Kernels.bf16Cache`), prefix hits give solo
+  tokens. Not faster yet (us at 4000: 30B 142, 1.7B 144, Qwen4 244,
+  gpt-oss 146): the kernel is not bandwidth-bound. Against transformers'
+  float runs it moves fixture logits by relative RMS 4e-4 to 4e-3 (int4
+  MoE fixtures 2.5e-2 / 4e-2: one token's near-tie expert choice flips
+  and attention carries it on).
   Fused general-path decode (2026-12-26, `Ops.fusedDecode`; one
   sequence): `linear_fast_multi` (core/linear.metal, `Ops.linears`): up
   to three linears over one x in one dispatch (attention q, k, v), each

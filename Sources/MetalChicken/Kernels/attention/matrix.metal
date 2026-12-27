@@ -17,10 +17,26 @@
 constant uint kQSAMMTokens = 4;   // simdgroups (tokens) per threadgroup (Ops.qsaMMTokens)
 constant uint kQSAMMCols = 64;    // dims per staged chunk; = kQSASplitKeys (one buffer serves both)
 
+// An 8 x 8 fragment of the KV cache as float (BF16 fragments converted
+// element by element: the same shape keeps each thread's elements).
+static inline void kv_fragment(thread simdgroup_float8x8 &f, device const float *p, uint stride, ulong2 origin,
+                               bool transpose) {
+    simdgroup_load(f, p, stride, origin, transpose);
+}
+static inline void kv_fragment(thread simdgroup_float8x8 &f, device const ushort *p, uint stride, ulong2 origin,
+                               bool transpose) {
+    simdgroup_bfloat8x8 b;
+    simdgroup_load(b, (device const bfloat *)p, stride, origin, transpose);
+    f.thread_elements()[0] = float(b.thread_elements()[0]);
+    f.thread_elements()[1] = float(b.thread_elements()[1]);
+}
+
 // Grid: (kvHeads, blocks, ceil(tokens / kQSAMMTokens)) x (32 * kQSAMMTokens).
-kernel void qsa_attention_mm(device const float *q          [[buffer(0)]],
-                             device const float *kCache     [[buffer(1)]],
-                             device const float *vCache     [[buffer(2)]],
+// KV: the cache's element format (LoadF32 / LoadBF16).
+template <typename KV>
+kernel void qsa_attention_mm(device const float *q                    [[buffer(0)]],
+                             device const typename KV::storage *kCache [[buffer(1)]],
+                             device const typename KV::storage *vCache [[buffer(2)]],
                              device const uchar *selected   [[buffer(3)]],
                              device float *partO            [[buffer(4)]],
                              device float *partML           [[buffer(5)]],
@@ -43,8 +59,8 @@ kernel void qsa_attention_mm(device const float *q          [[buffer(0)]],
     uint nk = (live + 7) / 8;                        // key fragments read
     uint complete = (pos + 1) / p.ratio;
     uint perKV = p.heads / p.kvHeads, row = p.kvHeads * p.headDim;
-    device const float *kBase = kCache + j0 * row + kv * p.headDim;
-    device const float *vBase = vCache + j0 * row + kv * p.headDim;
+    device const typename KV::storage *kBase = kCache + j0 * row + kv * p.headDim;
+    device const typename KV::storage *vBase = vCache + j0 * row + kv * p.headDim;
 
     for (uint h0 = 0; h0 < perKV; h0 += 8) {
         uint rowsValid = min(8u, perKV - h0);
@@ -69,7 +85,7 @@ kernel void qsa_attention_mm(device const float *q          [[buffer(0)]],
                 for (uint f = 0; f < 8; ++f) {
                     if (f < nk) {
                         simdgroup_float8x8 kf;
-                        simdgroup_load(kf, kBase + c0 + 8 * d, row, ulong2(0, 8 * f), true);
+                        kv_fragment(kf, kBase + c0 + 8 * d, row, ulong2(0, 8 * f), true);
                         simdgroup_multiply_accumulate(S[f], qf, kf, S[f]);
                     }
                 }
@@ -124,7 +140,7 @@ kernel void qsa_attention_mm(device const float *q          [[buffer(0)]],
                 for (uint d = 0; d < 8; ++d) {
                     if (8 * d < cw) {
                         simdgroup_float8x8 vf;
-                        simdgroup_load(vf, vBase + (8 * f) * row + c0 + 8 * d, row);
+                        kv_fragment(vf, vBase + (8 * f) * row + c0 + 8 * d, row, ulong2(0, 0), false);
                         simdgroup_multiply_accumulate(O[d], P[f], vf, O[d]);
                     }
                 }
@@ -142,3 +158,10 @@ kernel void qsa_attention_mm(device const float *q          [[buffer(0)]],
         }
     }
 }
+
+template [[host_name("qsa_attention_mm_f32")]] kernel void qsa_attention_mm<LoadF32>(
+    device const float *, device const float *, device const float *, device const uchar *, device float *,
+    device float *, constant QSASplitParams &, uint3, uint, uint);
+template [[host_name("qsa_attention_mm_bf16")]] kernel void qsa_attention_mm<LoadBF16>(
+    device const float *, device const ushort *, device const ushort *, device const uchar *, device float *,
+    device float *, constant QSASplitParams &, uint3, uint, uint);

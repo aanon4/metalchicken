@@ -40,6 +40,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var matmulWideMaxOutputs = 8
         /// Attention: `MLAAttention`, and general attention (`Ops.attention`).
         public var attentionKernels: KernelFamily = .fast
+        /// General attention's KV cache (`AttentionCache`) in BF16 (rounded
+        /// to nearest even when written; read as float), else float32.
+        /// Half the cache memory and the bytes decode reads per key.
+        public var kvCacheBF16 = false
         /// Gated DeltaNet recurrence: `Ops.deltaNet`.
         public var deltaNetKernels: KernelFamily = .fast
         /// Chunks of at least this many tokens run the fast DeltaNet

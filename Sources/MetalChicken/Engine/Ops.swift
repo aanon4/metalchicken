@@ -534,12 +534,13 @@ public final class Ops: @unchecked Sendable {
 
     /// Copies rows of `x` ([rows, width] floats) to several buffers in one
     /// dispatch: `targets` (source row, row count, destination) cover the
-    /// rows. The destinations are declared resident and written.
+    /// rows. The destinations are declared resident and written; `bf16`:
+    /// they hold BF16 elements (rounded to nearest even).
     func scatterRows(_ enc: MTLComputeCommandEncoder, _ x: BufferSlice, width: Int, rows: Int,
-                     targets: [(srcRow: Int, rows: Int, dst: BufferSlice)]) throws {
+                     targets: [(srcRow: Int, rows: Int, dst: BufferSlice)], bf16: Bool = false) throws {
         guard rows > 0, !targets.isEmpty else { return }
         precondition(targets.count <= Self.maxScatterTargets, "too many scatter targets")
-        let p = try pipeline("scatter_rows")
+        let p = try pipeline(bf16 ? "scatter_rows_bf16" : "scatter_rows")
         enc.setComputePipelineState(p)
         bind(enc, x, 0)
         var table = targets.map {
