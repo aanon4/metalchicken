@@ -1,0 +1,21 @@
+{
+  "recipe": 1,
+  "extends": "llama",
+  "family": "Llama",
+  "modelTypes": ["smollm3"],
+  "description": "SmolLM3 (transformers' SmolLM3Config): Llama with rope off where no_rope_layers is 0 (by default every no_rope_layer_interval-th layer). Drafted by `chicken draft` and checked against transformers; sliding windows refused (not checked).",
+  "let": {
+    "tieDefault": true,
+    "maxPositionsDefault": 32768,
+    "noRopeLayers": {"$config": "no_rope_layers", "type": "list",
+      "default": {"$map": {"$range": "$numLayers"}, "as": "layer",
+        "to": {"$if": {"$eq": [{"$mod": [{"$add": ["$layer", 1]}, {"$config": "no_rope_layer_interval", "type": "int", "default": 4}]}, 0]},
+               "then": 0, "else": 1}}},
+    "ropes": {"$map": {"$range": "$numLayers"}, "as": "layer",
+      "to": {"$if": {"$eq": [{"$at": ["$noRopeLayers", "$layer"]}, 0]}, "then": null, "else": "$rope"}}
+  },
+  "checks": {
+    "noSlidingWindow": {"$if": {"$config": "use_sliding_window", "type": "bool", "default": false},
+      "then": {"$unsupported": "use_sliding_window (SmolLM3 windows not checked)"}}
+  }
+}

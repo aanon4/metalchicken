@@ -38,7 +38,27 @@ import Testing
     static func allChecksPass(_ draft: Drafter.Draft) {
         #expect(draft.gaps.isEmpty)
         #expect(draft.recipeGeneral)
-        for c in draft.checks { #expect(!c.contains("DIFFER") && !c.contains("disagree") && !c.contains("differs"), "\(c)") }
+        // ("recipe default of" lines report keys config.json may leave out.)
+        for c in draft.checks where !c.hasPrefix("recipe default of") {
+            #expect(!c.contains("DIFFER") && !c.contains("disagree") && !c.contains("differs"), "\(c)")
+        }
+    }
+
+    /// The drafted and the bundled recipe read the real config alike
+    /// (family aside: a draft names the class).
+    static func sameAsBundled(_ p: DraftProbe, _ d: Drafter.Draft) throws {
+        let raw = try rawConfig(p)
+        let drafted = try ModelArchitecture.parse(json: raw, recipes: book(with: d)).jsonValue
+        let bundled = try ModelArchitecture.parse(json: raw, recipes: RecipeBook.bundled.get()).jsonValue
+        #expect(drafted.setting(["family"], .null) == bundled.setting(["family"], .null))
+    }
+
+    /// Each probe's bundled recipe claims it and needs no change.
+    @Test(arguments: ["qwen3_5", "smollm3", "granite"])
+    func bundledRecipesMatchTheProbes(_ name: String) throws {
+        let p = try Self.probe(name)
+        let r = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), context: MetalContext()).run()
+        #expect(r.base.claimsType && r.changes.isEmpty && r.failingLayers == nil, "\(name): \(r.changeDescriptions)")
     }
 
     /// Qwen3.5's recipes hidden: from the qwen-hybrid piece (its FFN let
@@ -50,10 +70,7 @@ import Testing
         #expect(r.changeDescriptions == ["layers[*].mixer.gatedDeltaNet.outputGate = \"silu\""])
         Self.allChecksPass(d)
         #expect(d.recipeName == "qwen3_5_text")
-        let raw = try Self.rawConfig(p)
-        let drafted = try ModelArchitecture.parse(json: raw, recipes: Self.book(with: d)).jsonValue
-        let bundled = try ModelArchitecture.parse(json: raw, recipes: RecipeBook.bundled.get()).jsonValue
-        #expect(drafted.setting(["family"], .null) == bundled.setting(["family"], .null))
+        try Self.sameAsBundled(p, d)
         #expect(try Self.instance(d).recipe == "qwen3_5_text")
     }
 
@@ -73,11 +90,19 @@ import Testing
     /// derived from no_rope_layer_interval when absent); layer_types,
     /// unread, is pinned to the probed values.
     @Test func draftsSmolLM3() throws {
-        let (p, _, r, d) = try Self.draft("smollm3")
+        let (p, _, r, d) = try Self.draft("smollm3", hide: ["smollm3"])
         #expect(r.base.recipe == "llama")
         #expect(r.changeDescriptions == ["layers[i].mixer.attention.rope = null where no_rope_layers[i] == 0"])
         Self.allChecksPass(d)
+        try Self.sameAsBundled(p, d)
         let book = try Self.book(with: d)
+        // Defaults as SmolLM3Config's, not Llama's: a config without
+        // tie_word_embeddings is tied.
+        #expect(d.checks.contains("recipe default of tie_word_embeddings set to the class's (true, let tieDefault)"))
+        var untied = p.rawConfig
+        untied["tie_word_embeddings"] = nil
+        #expect(try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: RValue.obj(untied).json),
+                                            recipes: book).tieWordEmbeddings)
         let a = try ModelArchitecture.parse(json: Self.rawConfig(p), recipes: book)
         let noRope = a.layers.indices.filter { i in
             if case .attention(let s) = a.layers[i].mixer { return s.rope == nil }
@@ -110,7 +135,7 @@ import Testing
     /// Granite 4.1 (dense): four scalars wrong at once (embedding, residual
     /// and logit multipliers, attention scale), found by the scalar descent.
     @Test func draftsGranite() throws {
-        let (p, _, r, d) = try Self.draft("granite")
+        let (p, _, r, d) = try Self.draft("granite", hide: ["granite"])
         #expect(r.base.recipe == "llama")
         #expect(Set(r.changeDescriptions) == [
             "embeddingScale = identity(embedding_multiplier)", "residualScale = identity(residual_multiplier)",
@@ -118,6 +143,7 @@ import Testing
             "layers[*].mixer.attention.softmaxScale = identity(attention_multiplier)",
         ])
         Self.allChecksPass(d)
+        try Self.sameAsBundled(p, d)
         let a = try ModelArchitecture.parse(json: Self.rawConfig(p), recipes: Self.book(with: d))
         #expect(a.embeddingScale == 12 && a.residualScale == 0.22 && a.logitScale == 0.1)
         if case .attention(let s) = a.layers[0].mixer { #expect(s.softmaxScale == 0.015625) } else { Issue.record("no attention") }

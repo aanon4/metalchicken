@@ -52,6 +52,7 @@ import Testing
         let logits = try model.makeSession(maxContext: 64).forward(ref.prompt_ids)
         let c = Comparison(logits, ref.last_logits, atol: atol, rtol: 0)
         #expect(c.passed, "\(name) last-token logits: \(c)")
+        print("LOGITS \(name) short: \(c)")
         #expect(argmax(logits) == argmax(ref.last_logits))
         let out = try model.makeSession(maxContext: 64)
             .generateGreedy(prompt: ref.prompt_ids, maxNewTokens: ref.generated.count, stopAtEOS: false)
@@ -385,7 +386,11 @@ import Testing
         var description: String { id.components(separatedBy: "@")[0] }
     }
 
-    static let cases: [Case] = [
+    static let cases: [Case] = Self.only.map { o in all.filter { c in o.split(separator: ",").contains { c.id.contains($0) } } } ?? all
+    /// METALCHICKEN_HUB_CASES: only the cases whose id contains one of its
+    /// comma-separated parts.
+    static var only: String? { ProcessInfo.processInfo.environment["METALCHICKEN_HUB_CASES"] }
+    static let all: [Case] = [
         // Apache-2.0; 16 layers, post norms, whole-projection q/k norms.
         Case(id: "allenai/OLMo-2-0425-1B-Instruct@48d788eca847d4d7548f375ad03d3c9312f6139e", referenceDir: "olmo2-1b"),
         // MIT; fused qkv_proj / gate_up_proj, sliding window 2047 (the long
@@ -425,6 +430,12 @@ import Testing
         // attention on one stream, SiLU-gated DeltaNet output, dense SwiGLU,
         // tied head; A_log F32 beside a BF16 dt_bias).
         Case(id: "Qwen/Qwen3.5-0.8B@2fc06364715b967f1860aea9cf38778875588b17", referenceDir: "qwen3.5-0.8b"),
+        // SmolLM3 (recipe drafted by `chicken draft`): Llama with rope off on
+        // every fourth layer, tied head.
+        Case(id: "HuggingFaceTB/SmolLM3-3B@fcdab600285a1a9288ed2b08a38e2499bb9cca79", referenceDir: "smollm3-3b"),
+        // Granite 4.1 dense (drafted): Llama with embedding, residual,
+        // attention and logit multipliers.
+        Case(id: "ibm-granite/granite-4.1-3b@c0650403e44e78ec0262dab1c90914c65b196c4e", referenceDir: "granite-4.1-3b"),
     ]
 
     static func directory(_ c: Case) -> URL? {
@@ -453,6 +464,7 @@ import Testing
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let cmp = Comparison(logits, expected, atol: c.longAtol, rtol: 0)
         #expect(cmp.passed, "\(c) long-prompt logits: \(cmp)")
+        print("LOGITS \(c) long (\(ids.count) tokens): \(cmp)")
         #expect(argmax(logits) == argmax(expected))
         // dense_reference.py --cross: decoding one token at a time across
         // position N (longrope's switch), as transformers' generate.

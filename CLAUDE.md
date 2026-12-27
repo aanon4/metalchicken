@@ -525,7 +525,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   mamba_* keys), mamba-layers (hybrid layer lists), qwen-hybrid (Qwen4
   and Qwen3.5: DeltaNet / gated attention layers from layer_types or
   full_attention_interval, (1 + w) norms, `model.language_model.` roots,
-  one FFN per layer). 25 model types in 24 files, plus the 8 pieces. `RecipeBook(directories:)` (unique names and model types),
+  one FFN per layer). 27 model types in 26 files, plus the 8 pieces. `RecipeBook(directories:)` (unique names and model types),
   `RecipeBook.bundled`; `ModelArchitecture.parse(json:recipes:)` /
   `load(directory:recipes:)` (default the bundled book);
   `supportedFamilies` lists the book's families. `RecipeTests`: the 83
@@ -555,7 +555,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   REV, or metalchicken.json for converted models), repo ignoring case,
   revision exactly (another revision: no instance, read by model_type).
   `load(directory:recipes:instances:)` reads through the instance;
-  `parse(json:recipes:instance:)`. 22 bundled instances, one per model
+  `parse(json:recipes:instance:)`. 24 bundled instances, one per model
   checked against transformers here (none needs overrides). User folders:
   ~/Library/Application Support/MetalChicken/Recipes and /Instances
   ($METALCHICKEN_RECIPES / $METALCHICKEN_INSTANCES), added to the
@@ -604,7 +604,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `DraftTests` rediscover Qwen3.5's SiLU DeltaNet gate with its recipes
   hidden (drafted recipe = bundled on the real config), SmolLM3 (llama,
   rope off where no_rope_layers is 0) and Granite dense (llama with
-  four multipliers); 7 of 8 mutations caught (the survivor equivalent:
+  four multipliers), each drafted recipe equal to the bundled one on
+  the real config, and every probe's bundled recipe needs no change;
+  defaults: for each key the recipe reads that config.json sets, the
+  recipe must read the config without it as with the class's default,
+  else a `...Default` let is overridden by trial (SmolLM3's tie and
+  context) or it is reported; 8 of 9 mutations caught (the survivor equivalent:
   base order only). A draft is not a check: the real weights still go
   against transformers (dense_reference.py) before an instance's
   verified entry.
@@ -1176,6 +1181,24 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   XML form: served, auto mode makes parallel calls, forced single calls
   parse. Generate ~79 tok/s on M1 Pro. Larger members (2B, 4B, 35B-A3B)
   need only instance files once checked.
+- SmolLM3 and Granite dense (2026-12-27, `Recipes/smollm3.json`,
+  `granite.json`; family Llama; tidied from `chicken draft`'s output, no
+  engine change): smollm3 is llama with rope off where no_rope_layers is
+  0 (absent: every no_rope_layer_interval-th layer, default 4), tied and
+  32768 positions by default, use_sliding_window refused (not checked);
+  granite is llama with embedding_multiplier, residual_multiplier,
+  attention_multiplier as the softmax scale and logits / logits_scaling
+  (all default 1), 2048 positions by default. Real models (hub cache,
+  Apache-2.0; `HubFamilyTests`, references `dense_reference.py --long`):
+  HuggingFaceTB/SmolLM3-3B (fcdab600) logits 1.2e-4 / 9.3e-5 (799
+  tokens), ibm-granite/granite-4.1-3b (c0650403) 4.8e-5 / 7.1e-5; greedy
+  tokens and tokenizer cases equal. `METALCHICKEN_HUB_CASES=a,b` runs only
+  the cases whose id contains a part; the test prints each LOGITS
+  comparison. SmolLM3's template renders as transformers (4 cases:
+  tools, results, thinking on / off, /no_think); served, reasoning split,
+  parallel Hermes calls (its template drops assistant calls and renders
+  results as user turns, so given results it calls again). Granite 4.1
+  served: answers, calls tools. Generate ~25 / 22 tok/s on M1 Pro.
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

@@ -1,0 +1,22 @@
+{
+  "instance": 1,
+  "repo": "ibm-granite/granite-4.1-3b",
+  "revision": "c0650403e44e78ec0262dab1c90914c65b196c4e",
+  "recipe": "granite",
+  "description": "Granite 4.1 3B (dense): 40 GQA layers (40 / 8 heads x 64), embedding / residual / attention / logit multipliers, tied head; recipe drafted by `chicken draft`",
+  "license": "Apache-2.0",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32 (dense_reference.py --long)",
+      "date": "2026-12-27",
+      "test": "HubFamilyTests",
+      "logits": {
+        "short": 4.8e-05,
+        "long": 7.1e-05
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

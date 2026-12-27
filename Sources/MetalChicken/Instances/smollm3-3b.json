@@ -1,0 +1,22 @@
+{
+  "instance": 1,
+  "repo": "HuggingFaceTB/SmolLM3-3B",
+  "revision": "fcdab600285a1a9288ed2b08a38e2499bb9cca79",
+  "recipe": "smollm3",
+  "description": "SmolLM3 3B: 36 GQA layers (16 / 4 heads), rope off on every fourth layer, tied head; recipe drafted by `chicken draft`",
+  "license": "Apache-2.0",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32 (dense_reference.py --long)",
+      "date": "2026-12-27",
+      "test": "HubFamilyTests",
+      "logits": {
+        "short": 1.2e-04,
+        "long": 9.3e-05
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

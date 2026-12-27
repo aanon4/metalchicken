@@ -110,6 +110,14 @@ extension RValue {
         return .obj(o)
     }
 
+    var isScalar: Bool {
+        switch self { case .num, .str, .bool: true; default: false }
+    }
+
+    func sameKind(_ o: RValue) -> Bool {
+        switch (self, o) { case (.num, .num), (.str, .str), (.bool, .bool): true; default: false }
+    }
+
     /// The first path where two values differ (nil: equal).
     func firstDifference(_ other: RValue, at path: String = "") -> String? {
         if canonical == other.canonical { return nil }

@@ -123,6 +123,62 @@ extension Drafter {
         return out
     }
 
+    /// The recipe on the real raw config with its text part changed.
+    func evaluateRaw(_ r: Recipe, changing: (inout [String: Any]) -> Void) throws -> RValue {
+        var (root, outer, wrapper) = realParts(resolved: false)
+        changing(&root)
+        if var o = outer { changing(&o); outer = o }    // keys read through to the wrapper too
+        return try r.evaluateReading(root: root, outer: outer, wrapperModelType: wrapper).0.jsonValue
+    }
+
+    /// Defaults: the tiny config writes every key, so the search never sees
+    /// what the recipe makes of an absent one. For each key the recipe reads
+    /// that config.json sets and the class has a default for, the recipe
+    /// must read the config without it as with the class's default; where
+    /// it does not, a let that makes it so (found by trial, the real
+    /// config's reading unchanged) is overridden, else it is reported.
+    func matchDefaults(base: String, lets: [String: RValue], architecture: [String: RValue]) -> ([String: RValue], [String]) {
+        var lets = lets
+        var notes: [String] = []
+        func recipe(_ l: [String: RValue]) -> Recipe? {
+            try? Self.extending(base, lets: l, architecture: architecture, book: book)
+        }
+        guard let r0 = recipe(lets), let (_, reads) = try? evaluateReal(r0, resolved: false),
+              let real = try? evaluateRaw(r0, changing: { _ in }),
+              let (tiny, _) = try? evaluate(r0, config: probe.tinyConfig) else { return (lets, notes) }
+        // Token ids: the class's defaults say nothing about a checkpoint.
+        for k in reads.sorted() where probe.rawText[k] != nil && !k.hasSuffix("_token_id") {
+            guard let d = probe.defaults[k], !d.isNull, let r = recipe(lets) else { continue }
+            func pair(_ r: Recipe) -> (RValue, RValue)? {
+                guard let absent = try? evaluateRaw(r, changing: { $0[k] = nil }),
+                      let given = try? evaluateRaw(r, changing: { $0[k] = d.json }) else { return nil }
+                return (absent, given)
+            }
+            guard let (absent, given) = pair(r), absent.canonical != given.canonical else { continue }
+            let ev = RecipeEvaluator(recipe: r, root: probe.rawText.filter { $0.key != k }.mapValues(\.json), outer: nil,
+                                     wrapperModelType: nil)
+            var fixed = false
+            for name in r.lets.keys.sorted() {
+                guard let v = try? ev.value(named: name), v.isScalar, v.sameKind(d), v != d else { continue }
+                var trial = lets
+                trial[name] = d
+                // Only a default: the real and tiny configs read as before.
+                if let t = recipe(trial), let (a, g) = pair(t), a.canonical == g.canonical,
+                   (try? evaluateRaw(t, changing: { _ in }))?.canonical == real.canonical,
+                   (try? evaluate(t, config: probe.tinyConfig))?.0.canonical == tiny.canonical {
+                    lets = trial
+                    fixed = true
+                    notes.append("recipe default of \(k) set to the class's (\(d.canonical), let \(name))")
+                    break
+                }
+            }
+            if !fixed {
+                notes.append("recipe default of \(k) DIFFERS from the class's (\(d.canonical)): a config.json without it reads otherwise")
+            }
+        }
+        return (lets, notes)
+    }
+
     // MARK: emitting
 
     public func emit(_ result: Result) throws -> Draft {
@@ -224,6 +280,9 @@ extension Drafter {
                     + "\(probe.className) (base \(base.recipe))"
                     + (result.changes.isEmpty ? "." : ": " + result.changes.map(\.description).joined(separator: "; ") + ".")),
             ]
+            let (fixed, notes) = matchDefaults(base: base.recipe, lets: lets, architecture: archOverrides)
+            lets = fixed
+            checks += notes
             if !lets.isEmpty { o["let"] = .obj(lets) }
             if !archOverrides.isEmpty { o["architecture"] = .obj(archOverrides) }
             // Pins: what the recipe does not read but the computation
