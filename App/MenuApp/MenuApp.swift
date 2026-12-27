@@ -8,22 +8,44 @@ import SwiftUI
 // as a login item on first launch; this app only shows and controls it.
 // Headless use (scripts, checks): MetalChicken --register | --unregister |
 // --snapshot | --catalog | --select ID | --download ID | --cancel ID |
-// --delete ID | --unload | --free (IDs: instance:format)
+// --delete ID | --unload | --free (IDs: instance:format) | --watch SECONDS
+// (prints each pushed snapshot's phase, downloads and catalog version)
 
 final class ReplyBox<T>: @unchecked Sendable { var value: T? }
 
-/// The XPC connection to the helper.
+/// Receives the helper's pushes on the app's connection.
+final class ClientEndpoint: NSObject, ChickenClient, @unchecked Sendable {
+    let handler: @Sendable (Data) -> Void
+    init(_ handler: @escaping @Sendable (Data) -> Void) { self.handler = handler }
+    func changed(snapshot: Data) { handler(snapshot) }
+}
+
+/// The XPC connection to the helper. `onPush` gets the snapshots a
+/// subscription sends; `onLost` is called when the connection breaks (the
+/// helper exited or was replaced: subscribe again).
 final class HelperLink: @unchecked Sendable {
     private let lock = NSLock()
     private var connection: NSXPCConnection?
+    var onPush: (@Sendable (ModelHost.Snapshot) -> Void)?
+    var onLost: (@Sendable () -> Void)?
 
     private func proxy(_ onError: @escaping @Sendable (String) -> Void) -> ChickenControl? {
         lock.lock()
         defer { lock.unlock() }
         if connection == nil {
             let c = NSXPCConnection(machServiceName: Control.machService)
+            // Only our helper (signed by our team, when we have one).
+            c.setCodeSigningRequirement(Control.peerRequirement(Control.helperIdentifier))
             c.remoteObjectInterface = NSXPCInterface(with: ChickenControl.self)
-            c.invalidationHandler = { [weak self] in self?.lock.withLock { self?.connection = nil } }
+            c.exportedInterface = NSXPCInterface(with: ChickenClient.self)
+            c.exportedObject = ClientEndpoint { [weak self] data in
+                if let s = try? JSONDecoder().decode(ModelHost.Snapshot.self, from: data) { self?.onPush?(s) }
+            }
+            c.interruptionHandler = { [weak self] in self?.onLost?() }
+            c.invalidationHandler = { [weak self] in
+                self?.lock.withLock { self?.connection = nil }
+                self?.onLost?()
+            }
             c.resume()
             connection = c
         }
@@ -41,6 +63,11 @@ final class HelperLink: @unchecked Sendable {
         }
         _ = done.wait(timeout: .now() + timeout)
         return box.value
+    }
+
+    /// Asks the helper to push changes from now on; the current snapshot.
+    func subscribe() -> ModelHost.Snapshot? {
+        call { p, r in p.subscribe(reply: r) }.flatMap { try? JSONDecoder().decode(ModelHost.Snapshot.self, from: $0) }
     }
 
     func snapshot() -> ModelHost.Snapshot? {
@@ -94,16 +121,19 @@ final class Model: ObservableObject {
     private var fetchingCatalog = false
     let link = HelperLink()
     let agent = SMAppService.agent(plistName: Control.agentPlist)
-    private var timer: Timer?
+    private var subscribing = false
+    /// Seconds before trying to subscribe again while the helper does not answer.
+    private var retryDelay: TimeInterval = 1
 
     init() {
         if agent.status != .enabled {
             do { try agent.register() } catch { message = "Could not register the helper: \(error.localizedDescription)" }
         }
-        poll()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.poll() }
-        }
+        link.onPush = { [weak self] s in Task { @MainActor in self?.apply(s) } }
+        // The helper exited or was replaced: launchd starts it again for the
+        // next message, so subscribe again.
+        link.onLost = { [weak self] in Task { @MainActor in self?.subscribe() } }
+        subscribe()
     }
 
     var helperState: String {
@@ -116,22 +146,41 @@ final class Model: ObservableObject {
         }
     }
 
-    func poll() {
+    /// Subscribes to the helper's changes; while it does not answer, tries
+    /// again after a growing delay (1 s to 10 s).
+    func subscribe() {
+        guard !subscribing else { return }
+        subscribing = true
         let link = self.link
         Task.detached {
-            let s = link.snapshot()
+            let s = link.subscribe()
             await MainActor.run {
-                // Fetch the catalog when there is none yet (the helper may
-                // not have answered at launch), when the helper says it
-                // changed, or when a download stopped (a failed one too).
-                if let s, s.catalogVersion != self.catalogVersion || self.entries.isEmpty
-                    || Set(self.snapshot?.downloads.map(\.id) ?? []) != Set(s.downloads.map(\.id)) {
-                    self.refreshCatalog(version: s.catalogVersion)
+                self.subscribing = false
+                if let s {
+                    self.retryDelay = 1
+                    self.apply(s)
+                } else {
+                    self.snapshot = nil
+                    let wait = self.retryDelay
+                    self.retryDelay = min(10, self.retryDelay * 2)
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(wait))
+                        self.subscribe()
+                    }
                 }
-                self.snapshot = s
-                if let s, !self.editing { self.draft = s.settings }
             }
         }
+    }
+
+    /// A snapshot from the helper. Fetches the catalog when there is none
+    /// yet, when the helper says it changed, or when a download stopped.
+    func apply(_ s: ModelHost.Snapshot) {
+        if s.catalogVersion != catalogVersion || entries.isEmpty
+            || Set(snapshot?.downloads.map(\.id) ?? []) != Set(s.downloads.map(\.id)) {
+            refreshCatalog(version: s.catalogVersion)
+        }
+        snapshot = s
+        if !editing { draft = s.settings }
     }
 
     func refreshCatalog(version: Int? = nil) {
@@ -154,8 +203,7 @@ final class Model: ObservableObject {
         Task.detached {
             let m = work(link)
             await MainActor.run {
-                self.message = m
-                self.poll()
+                self.message = m       // the change itself arrives as a push
                 if refresh { self.refreshCatalog() }
             }
         }
@@ -426,7 +474,7 @@ struct MetalChickenApp: App {
         exit(0)
     }
 
-    static func headless(_ cmd: String, _ arg: String?) -> String {
+    nonisolated static func headless(_ cmd: String, _ arg: String?) -> String {
         let link = HelperLink()
         let agent = SMAppService.agent(plistName: Control.agentPlist)
         func json<T: Encodable>(_ v: T?) -> String {
@@ -446,6 +494,24 @@ struct MetalChickenApp: App {
         case "--download": return arg.map { link.download($0) ?? "queued" } ?? "--download needs instance:format"
         case "--cancel": return arg.map { link.cancelDownload($0) ? "cancelled" : "no answer from the helper" } ?? "--cancel needs instance:format"
         case "--delete": return arg.map { link.delete($0) ?? "deleted" } ?? "--delete needs instance:format"
+        case "--watch":
+            let until = Date().addingTimeInterval(TimeInterval(arg ?? "") ?? 10)
+            let start = Date()
+            @Sendable func line(_ s: ModelHost.Snapshot) -> String {
+                let d = s.downloads.map { "\($0.id) \($0.state.rawValue) \($0.progress.map { "\($0.phase.rawValue) \($0.done)/\($0.total)" } ?? "")" }
+                return String(format: "%6.2fs ", Date().timeIntervalSince(start))
+                    + "\(s.status.phase.rawValue)\(s.pending ? " pending" : "") model=\(s.modelID ?? "-") catalog=\(s.catalogVersion) downloads=\(d)"
+            }
+            link.onPush = { s in print("push " + line(s)); fflush(stdout) }
+            link.onLost = { [link] in       // as the menu does: subscribe again
+                DispatchQueue.global().async {
+                    print("lost; " + (link.subscribe().map { "subscribed again " + line($0) } ?? "no answer")); fflush(stdout)
+                }
+            }
+            guard let first = link.subscribe() else { return "no answer from the helper" }
+            print("subscribed " + line(first)); fflush(stdout)
+            while Date() < until { RunLoop.current.run(until: min(until, Date().addingTimeInterval(0.2))) }
+            return "done"
         case "--unload": return link.unload() ? "unloaded" : "no answer from the helper"
         case "--free": return link.freeMemory() ? "released" : "nothing released"
         default: return "unknown option \(cmd)"

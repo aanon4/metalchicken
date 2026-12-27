@@ -147,6 +147,21 @@ public final class ModelHost: @unchecked Sendable {
     private var catalogVersion = 0
     private var watcher: DirectoryWatcher?
     private var cancelled: Set<String> = []
+    private var changeHandler: (@Sendable () -> Void)?
+
+    /// Called (on any thread, possibly often: front ends coalesce) after
+    /// anything `snapshot()` shows changes: the service's status (token
+    /// counts alone excepted, as `ModelService.onChange`), the model
+    /// selected, queued loads, settings, downloads and their progress, the
+    /// catalog version.
+    public var onChange: (@Sendable () -> Void)? {
+        get { lock.withLock { changeHandler } }
+        set { lock.withLock { changeHandler = newValue } }
+    }
+
+    private func changed() { lock.withLock { changeHandler }?() }
+
+    private func attach(_ s: ModelService) { s.onChange = { [weak self] _ in self?.changed() } }
 
     public init(settingsFile: URL = ModelHost.defaultSettingsFile,
                 catalog: (@Sendable () -> ModelCatalog)? = nil,
@@ -166,6 +181,7 @@ public final class ModelHost: @unchecked Sendable {
         }
         settings = s
         service = ModelService(config: s.serviceConfig())
+        attach(service)
     }
 
     /// Loads the saved model if configured (in the background).
@@ -200,7 +216,10 @@ public final class ModelHost: @unchecked Sendable {
         if w == nil { log?("cannot watch \(directories.map(\.path))") }
     }
 
-    func catalogChanged() { lock.withLock { catalogVersion += 1 } }
+    func catalogChanged() {
+        lock.withLock { catalogVersion += 1 }
+        changed()
+    }
 
     /// Starts serving the copy `id` ("instance:format", or an instance's
     /// name: its first copy that runs here), replacing any model; returns
@@ -214,6 +233,7 @@ public final class ModelHost: @unchecked Sendable {
         }
         save()
         queueLoad(entry)
+        changed()
     }
 
     /// Stops serving; the model is not loaded at the next start.
@@ -228,6 +248,7 @@ public final class ModelHost: @unchecked Sendable {
             s.unload()
             self?.log?("unloaded")
         }
+        changed()
     }
 
     @discardableResult
@@ -249,7 +270,9 @@ public final class ModelHost: @unchecked Sendable {
             service = ModelService(config: n.serviceConfig())
             return (modelID != nil, old)
         }
+        if old != nil { attach(lock.withLock { service }) }
         save()
+        defer { changed() }
         guard let old else { return }
         queue { old.unload() }
         if reload, let id = lock.withLock({ modelID }), let entry = makeCatalog().resolve(id) {
@@ -280,13 +303,16 @@ public final class ModelHost: @unchecked Sendable {
         }
         guard queued else { return }
         log?("download \(id) queued")
+        changed()
         fetches.async { [weak self] in self?.runDownload(id, inst, format) }
     }
 
     private func runDownload(_ id: String, _ inst: ModelInstance, _ format: String) {
         @Sendable func set(_ f: (inout Download) -> Void) {
             lock.withLock { if let i = downloads.firstIndex(where: { $0.id == id }) { f(&downloads[i]) } }
+            changed()
         }
+        defer { changed() }
         if lock.withLock({ cancelled.contains(id) }) { return }
         set { $0.state = .running }
         do {
@@ -313,6 +339,7 @@ public final class ModelHost: @unchecked Sendable {
             cancelled.insert(id)
             downloads.removeAll { $0.id == id && $0.state != .running }
         }
+        changed()
     }
 
     /// Deletes a copy's folder (not while it is served or loading).
@@ -343,7 +370,10 @@ public final class ModelHost: @unchecked Sendable {
         lock.withLock { pendingWork += 1 }
         loads.async { [weak self] in
             work()
-            if let self { self.lock.withLock { self.pendingWork -= 1 } }
+            if let self {
+                self.lock.withLock { self.pendingWork -= 1 }
+                self.changed()
+            }
         }
     }
 

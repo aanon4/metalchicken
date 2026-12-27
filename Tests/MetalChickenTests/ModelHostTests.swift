@@ -246,6 +246,76 @@ import Testing
         #expect(quiet.snapshot().catalogVersion == v + 2)
     }
 
+    /// Every change `snapshot()` shows is followed by `onChange`: after
+    /// each action settles, the snapshot taken at the last notification is
+    /// the host's state (what a front end that only listens would show).
+    @Test func onChangeReportsEveryChange() async throws {
+        final class Recorder: @unchecked Sendable {
+            let lock = NSLock()
+            var last: ModelHost.Snapshot?
+            var count = 0
+            var all: [ModelHost.Snapshot] = []
+        }
+        let t = try Setup()
+        let host = t.host()
+        let rec = Recorder()
+        host.onChange = { [weak host] in
+            guard let snap = host?.snapshot() else { return }
+            rec.lock.withLock { rec.last = snap; rec.count += 1; rec.all.append(snap) }
+        }
+        // Idle time and token counts move without notifications (by design).
+        func shown(_ s: ModelHost.Snapshot?) -> ModelHost.Snapshot? {
+            guard var s else { return nil }
+            s.status.idleSeconds = nil
+            s.status.tokensGenerated = 0
+            return s
+        }
+        func settled(_ what: String, _ loc: SourceLocation = #_sourceLocation) async throws {
+            host.waitForLoads()
+            host.waitForDownloads()
+            try await Task.sleep(for: .milliseconds(200))     // the service's own thread
+            let (last, n) = rec.lock.withLock { (rec.last, rec.count) }
+            #expect(n > 0, "\(what): no notification", sourceLocation: loc)
+            #expect(shown(last) == shown(host.snapshot()), "\(what)", sourceLocation: loc)
+            rec.lock.withLock { rec.count = 0 }
+        }
+
+        // What the call itself changed is reported before it returns.
+        func now() -> ModelHost.Snapshot? { rec.lock.withLock { rec.last } }
+        try host.select(t.id("mla"))
+        #expect(now()?.modelID == t.id("mla") && now()?.settings.model == t.id("mla"))
+        try await settled("select")
+        #expect(host.snapshot().status.phase == .ready)
+        _ = try await Self.complete(host)
+        try await settled("request")
+        var s = host.snapshot().settings
+        s.context = 128
+        try host.update(s)
+        try await settled("serving setting")
+        _ = try await Self.complete(host)       // the new service's status changes
+        try await settled("request after reload")
+        s.loadAtStart = false
+        try host.update(s)
+        try await settled("plain setting")
+        host.unload()
+        #expect(now()?.modelID == nil)
+        try await settled("unload")
+
+        try host.download(t.id("llama"))
+        #expect(now()?.downloads.first?.id == "llama:bf16")
+        try await settled("download")
+        #expect(rec.lock.withLock { rec.all.contains { $0.downloads.first?.progress != nil } })
+        try host.delete(t.id("llama"))
+        try await settled("delete")
+        t.hub.corrupt = ["model.safetensors"]
+        try host.download(t.id("llama"))
+        try await settled("failed download")
+        host.cancelDownload(t.id("llama"))
+        try await settled("forget failed download")
+        host.catalogChanged()
+        try await settled("catalog")
+    }
+
     /// Old settings files (missing keys) and unknown keys still load.
     @Test func settingsDecodeLeniently() throws {
         let s = try JSONDecoder().decode(ModelHost.Settings.self, from: Data(#"{"port": 9000, "future": 1}"#.utf8))

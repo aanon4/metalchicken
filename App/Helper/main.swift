@@ -17,7 +17,21 @@ setvbuf(stderr, nil, _IOLBF, 0)
 
 final class Service: NSObject, ChickenControl {
     let host: ModelHost
-    init(host: ModelHost) { self.host = host }
+    let pusher: Pusher
+    init(host: ModelHost) {
+        self.host = host
+        pusher = Pusher(host: host)
+        super.init()
+        host.onChange = { [pusher] in pusher.changed() }
+    }
+
+    func subscribe(reply: @escaping @Sendable (Data) -> Void) {
+        if let c = NSXPCConnection.current() {
+            pusher.add(c)
+            log("pid \(c.processIdentifier) subscribed")
+        }
+        reply(Self.json(host.snapshot()))
+    }
 
     static func json<T: Encodable>(_ v: T) -> Data { (try? JSONEncoder().encode(v)) ?? Data() }
 
@@ -51,33 +65,59 @@ final class Service: NSObject, ChickenControl {
     }
 }
 
-final class Delegate: NSObject, NSXPCListenerDelegate {
-    static let clientRequirement: String = {
-        let id = "identifier \"\(Control.appIdentifier)\""
-        guard let team = ownTeam() else { return id }
-        return "anchor apple generic and \(id) and certificate leaf[subject.OU] = \"\(team)\""
-    }()
+/// Pushes snapshots to subscribed connections: on each host change, at
+/// most every `interval` (a change inside the interval is sent at its
+/// end, as the snapshot of that moment).
+final class Pusher: @unchecked Sendable {
+    let host: ModelHost
+    let interval: TimeInterval = 0.2
+    private let queue = DispatchQueue(label: "chickend.push")
+    private var clients: [ObjectIdentifier: ChickenClient] = [:]
+    private var lastSent = Date.distantPast
+    private var scheduled = false
 
-    /// The team that signed this helper (nil when ad hoc).
-    static func ownTeam() -> String? {
-        var code: SecCode?
-        var staticCode: SecStaticCode?
-        var info: CFDictionary?
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
-              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess
-        else { return nil }
-        return (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String
+    init(host: ModelHost) { self.host = host }
+
+    func add(_ c: NSXPCConnection) {
+        let key = ObjectIdentifier(c)
+        guard let proxy = c.remoteObjectProxyWithErrorHandler({ [weak self] _ in self?.remove(key) }) as? ChickenClient
+        else { return }
+        queue.async { self.clients[key] = proxy }
     }
 
+    func remove(_ key: ObjectIdentifier) { queue.async { self.clients[key] = nil } }
+
+    func changed() {
+        queue.async {
+            guard !self.scheduled else { return }
+            self.scheduled = true
+            let wait = max(0, self.interval - Date().timeIntervalSince(self.lastSent))
+            self.queue.asyncAfter(deadline: .now() + wait) { self.send() }
+        }
+    }
+
+    private func send() {
+        scheduled = false
+        lastSent = Date()
+        guard !clients.isEmpty else { return }
+        let data = Service.json(host.snapshot())
+        for c in clients.values { c.changed(snapshot: data) }
+    }
+}
+
+final class Delegate: NSObject, NSXPCListenerDelegate {
     let service: Service
     init(service: Service) { self.service = service }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection c: NSXPCConnection) -> Bool {
         // Only the menu app: its identifier, signed by our own team when we
         // have one (an ad hoc build can only name the identifier).
-        c.setCodeSigningRequirement(Self.clientRequirement)
+        c.setCodeSigningRequirement(Control.peerRequirement(Control.appIdentifier))
         c.exportedInterface = NSXPCInterface(with: ChickenControl.self)
         c.exportedObject = service
+        c.remoteObjectInterface = NSXPCInterface(with: ChickenClient.self)
+        let (pusher, key) = (service.pusher, ObjectIdentifier(c))
+        c.invalidationHandler = { [weak pusher] in pusher?.remove(key) }
+        c.interruptionHandler = { [weak pusher] in pusher?.remove(key) }
         c.resume()
         return true
     }
