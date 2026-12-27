@@ -48,6 +48,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var deltaNetChunkFrom = 16
         /// Mamba2 scan: `Ops.mamba2` (fast: state rows in registers).
         public var mamba2Kernels: KernelFamily = .fast
+        /// Chunks of at least this many tokens run the fast Mamba2 scan in
+        /// groups of 32 tokens on matrix units (recurrent/mamba2_chunked)
+        /// where shapes allow; 0: never.
+        public var mamba2ChunkFrom = 16
         /// Routed experts: `MoEFFN`.
         public var expertKernels: KernelFamily = .fast
         /// Tokens from which routed experts run batched by expert.
@@ -142,6 +146,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")
         try require(n.matmulWideMaxOutputs >= 0, "matmulWideMaxOutputs must be >= 0")
         try require(n.deltaNetChunkFrom >= 0, "deltaNetChunkFrom must be >= 0")
+        try require(n.mamba2ChunkFrom >= 0, "mamba2ChunkFrom must be >= 0")
         try require(p.attentionTokensPerGroup >= 1, "attentionTokensPerGroup must be >= 1")
         try require(p.attentionPairedFrom >= 1 && p.attentionNarrowFrom >= 1, "attention thresholds must be >= 1")
         for (name, threads) in [("attentionWideThreads", p.attentionWideThreads),

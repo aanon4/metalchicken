@@ -37,6 +37,7 @@ public final class Ops: @unchecked Sendable {
     /// recurrence (`deltanet_chunk_*`) where shapes allow; 0: never.
     public var deltaNetChunkFrom: Int
     public var mamba2Kernels: KernelFamily
+    public var mamba2ChunkFrom: Int
     /// Matrix linears whose 64 x 64 tiles number at least this many use
     /// `linear_mm64` (bit-identical to `linear_mm`); fewer underfill the
     /// GPU. `Int.max`: never.
@@ -66,6 +67,7 @@ public final class Ops: @unchecked Sendable {
         v.deltaNetKernels = deltaNetKernels
         v.deltaNetChunkFrom = deltaNetChunkFrom
         v.mamba2Kernels = mamba2Kernels
+        v.mamba2ChunkFrom = mamba2ChunkFrom
         v.linearLargeTileFrom = linearLargeTileFrom
         v.perRowLinears = perRowLinears || linears
         v.perTokenExperts = perTokenExperts || experts
@@ -88,6 +90,7 @@ public final class Ops: @unchecked Sendable {
         deltaNetKernels = t.numerics.deltaNetKernels
         deltaNetChunkFrom = t.numerics.deltaNetChunkFrom
         mamba2Kernels = t.numerics.mamba2Kernels
+        mamba2ChunkFrom = t.numerics.mamba2ChunkFrom
         linearLargeTileFrom = t.performance.linearLargeTileFrom
     }
 

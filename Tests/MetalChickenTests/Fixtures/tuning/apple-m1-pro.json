@@ -7,6 +7,7 @@
     "expertKernels" : "fast",
     "linearKernels" : "fast",
     "linearWideRatio" : 8,
+    "mamba2ChunkFrom" : 16,
     "mamba2Kernels" : "fast",
     "matmulMinRows" : 16,
     "matmulWideMaxOutputs" : 8

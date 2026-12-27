@@ -29,13 +29,15 @@ import Testing
     /// state; returns the outputs and the final recurrent and conv state.
     /// `mid`: a 2-token chunk whose state after its first token goes to a
     /// third slot (returned as the last element).
-    /// `kernels`: the scan's kernel family (`Ops.mamba2Kernels`).
+    /// `kernels`: the scan's kernel family (`Ops.mamba2Kernels`); chunks of
+    /// `chunkFrom` tokens or more run the chunked scan (0: never).
     static func run(_ s: GPUOpsTests.Setup, _ l: Layer, x: [Float], chunks: [Int], midChunk: Int? = nil,
-                    kernels: KernelFamily = .fast) throws
+                    kernels: KernelFamily = .fast, chunkFrom: Int = 0) throws
         -> (out: [Float], recurrent: [Float], conv: [Float], mid: [Float]) {
         let m = l.weights.spec, h = s.hidden
         var ops = s.ops
         ops.mamba2Kernels = kernels
+        ops.mamba2ChunkFrom = chunkFrom
         let tokens = chunks.reduce(0, +)
         let state = try DeltaNetState(context: s.ctx, spec: m, slots: 3)
         for i in 0..<3 { state.clear(slot: i) }
@@ -76,6 +78,26 @@ import Testing
             // transformers runs the chunked SSD algorithm (chunks of 8) for the
             // prompt; ours is the per-token recurrence: equal to rounding.
             expectClose(got, try s.expected("\(p).attn_out"), atol: 2e-5, rtol: 1e-4, "\(p) Mamba2 output")
+        }
+    }
+
+    /// The chunked scan (one partial group of the fixture's tokens, or
+    /// groups after a per-token chunk) against transformers and the
+    /// per-token scan; the state it leaves continues as the per-token one.
+    @Test(arguments: models)
+    func chunkedScanMatchesTransformers(_ model: ReferenceHarnessTests.Model) throws {
+        let s = try GPUOpsTests.Setup(model)
+        for l in try Self.layers(s) {
+            let p = "layers.\(l.index)"
+            let x = try s.expected("\(p).attn_norm")
+            #expect(s.ops.usesChunkedMamba2(l.weights.spec, tokens: 16))
+            let c = try Self.run(s, l, x: x, chunks: [s.tokens], chunkFrom: 1)
+            expectClose(c.out, try s.expected("\(p).attn_out"), atol: 2e-5, rtol: 1e-4, "\(p) chunked output")
+            let f = try Self.run(s, l, x: x, chunks: [s.tokens])
+            #expect(c.out != f.out, "the chunked kernels ran")
+            expectClose(c.recurrent, f.recurrent, atol: 1e-5, rtol: 1e-4, "\(p) chunked state")
+            let split = try Self.run(s, l, x: x, chunks: [2, s.tokens - 2], chunkFrom: 3)
+            expectClose(split.out, try s.expected("\(p).attn_out"), atol: 2e-5, rtol: 1e-4, "\(p) per token, then chunked")
         }
     }
 

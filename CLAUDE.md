@@ -29,7 +29,7 @@ read it before making structural decisions.
   (split-key decode + merges), `matrix` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
-  reference / fast / fused / chunked, Mamba2), `hyper/` (hyper-
+  reference / fast / fused / chunked, Mamba2, Mamba2 chunked), `hyper/` (hyper-
   connections, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
   softplus; `load.h` element loaders `LoadF32/BF16/Int4` (int4: plain
   decode, the reference); `load8.h` 8-wide loaders `Load8F32/BF16/Int4`
@@ -722,6 +722,34 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   26.0 -> 8.4: now its projections; generate 22 -> 35 tok/s), 512-token
   prefill 108 -> 952 tok/s (Mamba2 125 -> 7.7 ms per layer, 51% of the
   chunk; MLP 42%).
+  Chunked scan (2026-12-26, `recurrent/mamba2_chunked`,
+  `numerics.mamba2ChunkFrom` (16) tokens and up; stateSize % 8 with
+  stateSize / 8 in 1-32, headDim % 8; not with a mid state): the SSD form
+  in groups of 32 tokens (from the chunk's start, as DeltaNet's chunked
+  kernels): M = (C B^T) . exp(g_t - g_s) dt_s (causal, D on the
+  diagonal), Y = diag(G) C S0^T + M X, S^T = G_L S0^T + B^T diag(w) X.
+  `mamba2_chunk_cb` (C B^T per token group and B / C group, padded copies
+  of a partial last group's C and B), `mamba2_chunk_decay` (M, diag(G), w
+  per token group and head), `mamba2_chunk_state` (groups in order; one
+  threadgroup per 8 state rows of a head, its 4 simdgroups split the
+  state columns with S^T in registers, C S^T partials summed in
+  simdgroup order, one simdgroup per 8-token block for M X and the
+  store). Close to the reference (`Mamba2ScanTests`: 5 shapes, partial
+  groups and row blocks; `Mamba2Tests.chunkedScanMatchesTransformers` on
+  every Mamba2 fixture; 18 mutations, 2 equivalent survivors). Scan
+  alone, 512 tokens: Granite shape 3.0 -> 0.87 ms, Bamba 7.5 -> 2.2,
+  Nemotron-H (8 groups) 3.9 -> 1.5. A first version (one threadgroup per
+  32 rows doing all columns, decay terms per threadgroup) gave only 2x:
+  the chain per simdgroup was the limit. The Mamba2 block is now its
+  projections (Granite 512 tokens: z / xbc / out 1.4 ms each at ~3.5
+  TFLOPS, scan 0.9). 512-token prefill: Granite 1B 955 -> 1100 tok/s,
+  Tiny int4 690 -> 760, Falcon-H1 0.5B 2028 -> 2311, Nemotron-H 4B 391 ->
+  419, Bamba 174 -> 183, Nemotron 3 Nano 298 -> 306. Long-prompt logits
+  vs transformers: Granite 1B 1.4e-4 -> 6.9e-5, Nemotron-H 1.3e-4 ->
+  5.8e-5, Falcon-H1 2.2e-4 -> 1.1e-4, Bamba 1.8e-4 -> 2.8e-4, Nano 1.3e-3
+  -> 1.2e-3; Granite Tiny BF16 7.8e-5 -> 5.1e-4 and int4 3.8e-4 -> 7.3e-5
+  (the two trade places: near-tie expert choices, as on Nano). Only the
+  Mamba2 models' snapshots changed (30 of 117).
   Granite MoE (2026-12-26; Tiny / Small): experts stored fused
   (`block_sparse_moe.input_linear.weight` [E, 2I, H], gate rows first;
   `output_linear.weight` [E, H, I]; `WeightNames.fusedExpertGateUp /
@@ -826,8 +854,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   nemotronHMatchesReference`). M1 Pro, 9.0 GB locked: decode step 51.7
   ms GPU (Mamba2 22.4, MLP 21.7, head 4.9; ~160 GB/s), 512-token prefill
   388 tok/s. Bit-identical on every other model (75 snapshots against
-  the previous commit). Not yet: F16 weights, chunked (matrix) prefill
-  scan.
+  the previous commit). Not yet: F16 weights (the chunked
+  prefill scan came later: see Mamba2 above).
   Nemotron-H MoE (2026-12-26, Nemotron 3): "moe" blocks (pattern E) are
   FFN-only layers whose `mixer` is DeepSeek-V3's router (`gate`, sigmoid
   + e_score_correction_bias, n_group by top-2 sums, renormalized,
