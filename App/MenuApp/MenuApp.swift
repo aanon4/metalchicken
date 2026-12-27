@@ -270,13 +270,18 @@ struct StatusView: View {
     }
 }
 
+extension VerticalAlignment {
+    /// A model row's icon and name share their first text baseline.
+    private enum RowTitle: AlignmentID {
+        static func defaultValue(in d: ViewDimensions) -> CGFloat { d[.top] }
+    }
+    static let rowTitle = VerticalAlignment(RowTitle.self)
+}
+
 /// One row per instance: its formats (a picker when there are several),
 /// the chosen format's copy here (use / delete) or its download (start /
 /// progress / cancel).
 struct ModelList: View {
-    /// The title line's height (name and picker), shared with the row's
-    /// icon so the two are centred on one line.
-    static let titleHeight: CGFloat = 20
 
     let entries: [ModelCatalog.Entry]
     let snapshot: ModelHost.Snapshot?
@@ -318,7 +323,7 @@ struct ModelList: View {
         let serving = snapshot?.modelID == id
         // Not here, offered, not already downloading: the cloud downloads it.
         let canDownload = copy == nil && download == nil && e.formats.contains(f)
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .rowTitle, spacing: 8) {
             VStack(spacing: 6) {
                 Button {
                     if serving {
@@ -334,7 +339,7 @@ struct ModelList: View {
                         .foregroundStyle(copy?.support.isSupported == true || canDownload ? Color.accentColor : .secondary)
                 }
                 .buttonStyle(.borderless)
-                .frame(height: Self.titleHeight)      // centred on the name beside it
+                .alignmentGuide(.rowTitle) { $0[.firstTextBaseline] }   // on the name's baseline
                 .disabled(!serving && copy?.support.isSupported != true && !canDownload)
                 .help(serving ? "Stop serving (unload)" : copy != nil ? "Serve this model"
                       : canDownload ? "Download \(f)" : download != nil ? "Downloading" : "Not offered for download")
@@ -348,6 +353,7 @@ struct ModelList: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text(e.id).fontWeight(copy?.support.isSupported == true ? .medium : .regular)
+                        .alignmentGuide(.rowTitle) { $0[.firstTextBaseline] }
                     Spacer(minLength: 4)
                     let formats = Array(Set(e.formats + e.copies.map(\.format))).sorted()
                     if formats.count > 1 {
@@ -360,7 +366,6 @@ struct ModelList: View {
                         Text(f).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                .frame(height: Self.titleHeight)
                 Text("\(e.repo)" + (e.license.map { " · \($0)" } ?? "") + (e.gated ? " · gated" : ""))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 if let c = copy {
