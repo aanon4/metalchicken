@@ -390,12 +390,15 @@ struct ModelList: View {
         }
     }
 
-    /// "Phase file · X of Y": the sizes always shown in full, the file name
+    /// "[Phase] file · X of Y" (no phase word while downloading): the sizes
+    /// always shown in full, the file name
     /// shortened in the middle to fit.
     @ViewBuilder func progressLine(_ p: ModelFetcher.Progress?) -> some View {
         if let p {
             HStack(spacing: 0) {
-                Text("\(p.phase.rawValue.capitalized) \(p.file)").lineLimit(1).truncationMode(.middle)
+                // Downloading is what the row shows anyway; other phases are named.
+                Text(p.phase == .downloading ? p.file : "\(p.phase.rawValue.capitalized) \(p.file)")
+                    .lineLimit(1).truncationMode(.middle)
                 Text(" · \(size(Int(p.done))) of \(size(Int(p.total)))").lineLimit(1).fixedSize()
             }
             .font(.caption).foregroundStyle(.secondary)
