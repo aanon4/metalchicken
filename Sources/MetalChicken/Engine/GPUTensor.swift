@@ -198,6 +198,18 @@ public final class ModelWeights: @unchecked Sendable {
                          int4: .init(scales: scales.slice, groupSize: group))
     }
 
+    /// A small tensor copied as F32 into a buffer of its own (whatever its
+    /// stored float type), for kernels that take one type for several
+    /// tensors stored in different ones.
+    public func floatCopy(_ name: String, shape: [Int]) throws -> GPUTensor {
+        let v = try store.floats(name)
+        guard v.count == shape.reduce(1, *) else { throw EngineError.shapeMismatch(name, expected: shape, actual: [v.count]) }
+        guard let b = device.makeBuffer(bytes: v, length: v.count * 4, options: .storageModeShared) else {
+            throw EngineError.bufferCreationFailed(name)
+        }
+        return GPUTensor(name: name, dtype: .f32, shape: shape, slice: BufferSlice(b))
+    }
+
     public func tensor(_ name: String, shape: [Int]? = nil,
                        alignment: Int = ModelWeights.defaultAlignment) throws -> GPUTensor {
         let file = try store.file(for: name)

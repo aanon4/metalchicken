@@ -39,8 +39,9 @@ template [[host_name("norm_rows_f32")]] kernel void norm_rows<LoadF32>(
 template [[host_name("norm_rows_bf16")]] kernel void norm_rows<LoadBF16>(
     device const float *, device const ushort *, device float *, constant NormRowsParams &, uint, uint, uint, uint);
 
-// norm_rows, then times sigmoid(g[row * gStride + i]) (norm_rows then
-// mul_sigmoid, fused: Ops.fusedDecode). One threadgroup per row.
+// norm_rows, then times sigmoid(g[row * gStride + i]), or silu(g) with
+// `act` 1 (norm_rows then mul_sigmoid, fused: Ops.fusedDecode). One
+// threadgroup per row.
 template <typename L>
 kernel void norm_rows_gate(device const float *x               [[buffer(0)]],
                            device const typename L::storage *w [[buffer(1)]],
@@ -48,6 +49,7 @@ kernel void norm_rows_gate(device const float *x               [[buffer(0)]],
                            constant NormRowsParams &p          [[buffer(3)]],
                            device const float *g               [[buffer(4)]],
                            constant uint &gStride              [[buffer(5)]],
+                           constant uint &act                  [[buffer(6)]],
                            uint row  [[threadgroup_position_in_grid]],
                            uint tid  [[thread_position_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]],
@@ -64,16 +66,16 @@ kernel void norm_rows_gate(device const float *x               [[buffer(0)]],
     device const float *gr = g + row * gStride;
     for (uint i = tid; i < p.dim; i += kRowThreads) {
         float n = (xr[i] * inv) * (p.offset + L::load(w, wb + i));
-        o[i] = n * sigmoid_f(gr[i]);
+        o[i] = act == 1 ? n * silu_f(gr[i]) : n * sigmoid_f(gr[i]);
     }
 }
 
 template [[host_name("norm_rows_gate_f32")]] kernel void norm_rows_gate<LoadF32>(
     device const float *, device const float *, device float *, constant NormRowsParams &, device const float *,
-    constant uint &, uint, uint, uint, uint);
+    constant uint &, constant uint &, uint, uint, uint, uint);
 template [[host_name("norm_rows_gate_bf16")]] kernel void norm_rows_gate<LoadBF16>(
     device const float *, device const ushort *, device float *, constant NormRowsParams &, device const float *,
-    constant uint &, uint, uint, uint, uint);
+    constant uint &, constant uint &, uint, uint, uint, uint);
 
 // ---- elementwise -----------------------------------------------------------------
 
@@ -86,16 +88,17 @@ kernel void scale_silu(device float *x            [[buffer(0)]],
     if (i < count) x[i] = silu_f(x[i] * scale);
 }
 
-struct MulSigmoidParams { uint rows, cols, xStride, gStride; };
+struct MulSigmoidParams { uint rows, cols, xStride, gStride, act; };
 
-// x[r, c] *= sigmoid(g[r, c]). Grid: (cols, rows).
+// x[r, c] *= sigmoid(g[r, c]), or silu(g[r, c]) with act 1. Grid: (cols, rows).
 kernel void mul_sigmoid(device float *x                 [[buffer(0)]],
                         device const float *g           [[buffer(1)]],
                         constant MulSigmoidParams &p    [[buffer(2)]],
                         uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.cols || gid.y >= p.rows) return;
-    x[gid.y * p.xStride + gid.x] *= sigmoid_f(g[gid.y * p.gStride + gid.x]);
+    float gv = g[gid.y * p.gStride + gid.x];
+    x[gid.y * p.xStride + gid.x] *= p.act == 1 ? silu_f(gv) : sigmoid_f(gv);
 }
 
 // x += a + b. Grid: count.

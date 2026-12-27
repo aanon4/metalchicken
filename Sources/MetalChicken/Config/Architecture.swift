@@ -406,6 +406,14 @@ public struct GatedDeltaNetSpec: Sendable, Equatable {
     public var keyHeadDim: Int
     public var valueHeadDim: Int
     public var convKernel: Int
+    /// The activation of z in the gated output norm: norm(core) * act(z).
+    public enum Gate: UInt32, Sendable, Equatable {
+        /// Qwen4 (its output_gate_type).
+        case sigmoid = 0
+        /// Qwen3-Next / Qwen3.5 (RMSNormGated's SiLU).
+        case silu = 1
+    }
+    public var outputGate: Gate = .sigmoid
 
     public var keyDim: Int { numKeyHeads * keyHeadDim }
     public var valueDim: Int { numValueHeads * valueHeadDim }

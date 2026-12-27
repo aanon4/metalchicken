@@ -14,7 +14,8 @@ import Foundation
 // Operations (arguments in brackets are a list):
 //   config    key | [keys] (first present; dotted paths reach into
 //             objects), type: int | number | bool | string | list | object
-//             (another type counts as absent), default, required
+//             (another type counts as absent), default, required (absent
+//             and no default, or a null one: missingField)
 //   has       key: present in the config, null included
 //   first     [values]: the first that is not null
 //   if        condition, then, else (default null)
@@ -160,8 +161,9 @@ final class RecipeEvaluator {
                 if !v.isNull { return v }
                 if o["required"] == .bool(true), !raw(k).isNull { throw ConfigError.badField(k) }
             }
-            if o["required"] == .bool(true) { throw ConfigError.missingField(keys[0]) }
-            return try o["default"].map(eval) ?? .null
+            let d = try o["default"].map(eval) ?? .null
+            if d.isNull, o["required"] == .bool(true) { throw ConfigError.missingField(keys[0]) }
+            return d
         case "has":
             guard let k = arg.string else { throw fail("$has takes a key") }
             let parts = k.split(separator: ".").map(String.init)

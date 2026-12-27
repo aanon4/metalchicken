@@ -128,6 +128,21 @@ extension RouterSpec.GroupScore: Codable {
     public init(from d: Decoder) throws { self = try caseName(d, Self.self) }
     public func encode(to e: Encoder) throws { var c = e.singleValueContainer(); try c.encode(rawValue) }
 }
+extension GatedDeltaNetSpec.Gate: Codable {
+    static let names: [(Self, String)] = [(.sigmoid, "sigmoid"), (.silu, "silu")]
+    public init(from d: Decoder) throws {
+        let s = try d.singleValueContainer().decode(String.self)
+        guard let v = Self.names.first(where: { $0.1 == s })?.0 else {
+            throw DecodingError.dataCorrupted(.init(codingPath: d.codingPath, debugDescription: "unknown value '\(s)'"))
+        }
+        self = v
+    }
+    public func encode(to e: Encoder) throws {
+        var c = e.singleValueContainer()
+        try c.encode(Self.names.first { $0.0 == self }!.1)
+    }
+}
+
 extension Mamba2Spec.OutputNorm: Codable {
     static let names: [(Self, String)] = [(.gateThenNorm, "gateThenNorm"), (.normThenGate, "normThenGate"),
                                           (.gateOnly, "gateOnly")]
@@ -449,12 +464,14 @@ extension GatedDeltaNetSpec: Codable {
         self.init(numKeyHeads: try r.req("numKeyHeads"), numValueHeads: try r.req("numValueHeads"),
                   keyHeadDim: try r.req("keyHeadDim"), valueHeadDim: try r.req("valueHeadDim"),
                   convKernel: try r.req("convKernel"))
+        outputGate = try r.get("outputGate", .sigmoid)
         try r.finish()
     }
     public func encode(to e: Encoder) throws {
         let w = ObjectWriter(e)
         try w.put("numKeyHeads", numKeyHeads); try w.put("numValueHeads", numValueHeads)
         try w.put("keyHeadDim", keyHeadDim); try w.put("valueHeadDim", valueHeadDim); try w.put("convKernel", convKernel)
+        try w.put("outputGate", outputGate, default: .sigmoid)
     }
 }
 

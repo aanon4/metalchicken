@@ -1,0 +1,23 @@
+{
+  "recipe": 1,
+  "extends": "qwen-hybrid",
+  "family": "Qwen3.5",
+  "modelTypes": ["qwen3_5_text"],
+  "description": "Qwen3.5 dense text (Qwen3_5TextConfig; the text_config of qwen3_5): the Qwen hybrid layout on one residual stream with a SwiGLU MLP per layer and the DeltaNet output gated by SiLU (RMSNormGated; Qwen4's is sigmoid); layer types default to every 4th full; rope on a quarter of each head unless partial_rotary_factor says otherwise. Defaults are the config class's. The MTP layer (mtp.*) is not read: the engine runs MTP heads with hyper-connections only.",
+  "let": {
+    "heads": {"$config": "num_attention_heads", "type": "int", "default": 16},
+    "kvHeads": {"$config": "num_key_value_heads", "type": "int", "default": 4},
+    "headDimDefault": 256,
+    "partialDefault": 0.25,
+    "keyHeadsDefault": 16,
+    "valueHeadsDefault": 32,
+    "keyHeadDimDefault": 128,
+    "valueHeadDimDefault": 128,
+    "convKernelDefault": 4,
+    "intervalDefault": 4,
+    "deltaNetGate": "silu",
+    "maxPositionsDefault": 32768,
+    "intermediate": {"$config": "intermediate_size", "type": "int", "default": 12288},
+    "ffn": {"dense": {"intermediateSize": "$intermediate"}}
+  }
+}

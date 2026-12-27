@@ -204,7 +204,7 @@ def capture_forward(model, input_ids):
     for i, layer in enumerate(m.layers):
         p = f"layers.{i}"
         hooks.append(layer.register_forward_hook(hook_in_out(p)))
-        if hasattr(layer, "block_type"):
+        if hasattr(layer, "block_type") and hasattr(layer, "mixer"):
             # Nemotron-H: one block per layer, `norm` then `mixer`; an MLP
             # block's are the FFN's, the others' the mixer's.
             ffn_block = layer.block_type in ("mlp", "moe")
@@ -224,8 +224,9 @@ def capture_forward(model, input_ids):
         post_norm = not hasattr(layer, "input_layernorm")
         if not post_norm:
             hooks.append(layer.input_layernorm.register_forward_hook(hook_out(p + ".attn_norm")))
-        # The token mixer: attention, or Granite's Mamba2 (`mamba`; self_attn is None there).
-        mixer = getattr(layer, "self_attn", None) or getattr(layer, "mamba", None)
+        # The token mixer: attention, Granite's Mamba2 (`mamba`; self_attn is None there)
+        # or Qwen3.5's Gated DeltaNet (`linear_attn`).
+        mixer = getattr(layer, "self_attn", None) or getattr(layer, "mamba", None) or getattr(layer, "linear_attn", None)
         hooks.append(mixer.register_forward_hook(hook_out(p + ".attn_out")))
         # Parallel blocks (Cohere) have no FFN norm either.
         ffn_norm = getattr(layer, "post_attention_layernorm", None) or getattr(layer, "pre_ff_layernorm", None)  # Bamba
@@ -1102,6 +1103,69 @@ def gpt_oss_fixtures():
                "routed experts MXFP4, dequantised by transformers' convert_moe_packed_tensors")
 
 
+def qwen3_5_fixture(name="synthetic-qwen3_5", moe=False, seed=4356):
+    """A random Qwen3.5 text model (transformers' Qwen3_5ForCausalLM /
+    Qwen3_5MoeForCausalLM): Gated DeltaNet and output-gated attention layers
+    (L L F L F), per-head (1 + w) q / k norms, partial half-split rope (a
+    quarter of each head; M-RoPE sections, which reduce to plain rope for
+    text), (1 + w) RMSNorms; dense SwiGLU, or softmax top-2 of 8 experts
+    plus a sigmoid-gated shared expert. A 40-token prompt so prefill runs
+    the chunked DeltaNet kernels over more than one group."""
+    common = dict(
+        vocab_size=256, hidden_size=64, num_hidden_layers=5,
+        layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention", "full_attention"],
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25,
+                         "mrope_interleaved": True, "mrope_section": [2, 1, 1]},
+        max_position_embeddings=512, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        bos_token_id=1, eos_token_id=1, pad_token_id=None)
+    if moe:
+        from transformers import Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM
+        cfg = Qwen3_5MoeTextConfig(**common, num_experts=8, num_experts_per_tok=2, moe_intermediate_size=32,
+                                   shared_expert_intermediate_size=96)
+        cls = Qwen3_5MoeForCausalLM
+    else:
+        from transformers import Qwen3_5TextConfig, Qwen3_5ForCausalLM
+        cfg = Qwen3_5TextConfig(**common, intermediate_size=96)
+        cls = Qwen3_5ForCausalLM
+    torch.manual_seed(seed)
+    model = cls(cfg).to(torch.float32)
+    # As synthetic-qwen4: (1 + w) RMSNorms small weights, the gated norm w near 1.
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if n.endswith("A_log"):
+                p.copy_(torch.empty_like(p).uniform_(0.5, 4.0).log())
+            elif n.endswith("dt_bias"):
+                p.copy_(0.5 * torch.randn_like(p))
+            elif p.dim() == 1:
+                plain = n.endswith("linear_attn.norm.weight")
+                p.copy_((1.0 if plain else 0.0) + 0.1 * torch.randn_like(p))
+            else:
+                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
+            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+    model.eval()
+    dst = FIXTURES / "models" / name
+    if dst.exists():
+        shutil.rmtree(dst)
+    model.to(torch.bfloat16).save_pretrained(dst, safe_serialization=True)
+    # As the published checkpoints: A_log and the gated norm's weight F32
+    # beside BF16 dt_bias (same values: they were rounded to BF16 above).
+    from safetensors.torch import load_file, save_file
+    for f in dst.glob("*.safetensors"):
+        t = load_file(f)
+        t = {k: (v.to(torch.float32) if k.endswith("linear_attn.A_log") or k.endswith("linear_attn.norm.weight") else v)
+             for k, v in t.items()}
+        save_file(t, f, metadata={"format": "pt"})
+    model = AutoModelForCausalLM.from_pretrained(dst, dtype=torch.float32)
+    model.eval()
+    g = torch.Generator().manual_seed(77)
+    ids = torch.randint(2, cfg.vocab_size, (1, 40), generator=g)
+    write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False, "weights": "bf16 -> float32"})
+    write_greedy(name, model, ids[0, :10].tolist(), 32)
+
+
 def init_mamba_model(model):
     """Random weights for a Mamba2 hybrid, A_log / dt_bias / D / norms in their
     usual ranges, rounded to BF16."""
@@ -1572,6 +1636,10 @@ if __name__ == "__main__":
         falcon_h1_fixture("synthetic-falcon-h1-gate", seed=4416, rms_norm=False)
     if "synthetic-bamba" in parts:
         bamba_fixture()
+    if "synthetic-qwen3_5" in parts:
+        qwen3_5_fixture()
+    if "synthetic-qwen3_5-moe" in parts:
+        qwen3_5_fixture("synthetic-qwen3_5-moe", moe=True, seed=4375)
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe"]:
         if name + "-int4" in parts:
             int4_fixture(name, name + "-int4", ["--linears", "--head"], "every Linear and the head")

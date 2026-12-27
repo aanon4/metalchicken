@@ -20,7 +20,8 @@ import Testing
                                ("synthetic-nemotron-h-latent", "Nemotron-H"),
                                ("synthetic-olmo2", "Llama"), ("synthetic-phi3", "Llama"), ("synthetic-phi3-longrope", "Llama"), ("synthetic-starcoder2", "Llama"),
                                ("synthetic-glm", "Llama"), ("synthetic-glm4", "Llama"), ("synthetic-cohere", "Llama"),
-                               ("synthetic-deepseek-v2", "DeepSeek-V2"), ("synthetic-deepseek-v2-lite", "DeepSeek-V2")] {
+                               ("synthetic-deepseek-v2", "DeepSeek-V2"), ("synthetic-deepseek-v2-lite", "DeepSeek-V2"),
+                               ("synthetic-qwen3_5", "Qwen3.5"), ("synthetic-qwen3_5-moe", "Qwen3.5")] {
             let a = try ModelArchitecture.load(directory: Self.fixture(name))
             #expect(a.family == family && a.unsupportedFeatures.isEmpty, "\(name): \(a.unsupportedFeatures)")
             #expect(a.summary.contains("engine         supported"))

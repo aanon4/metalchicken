@@ -14,7 +14,7 @@ extension Ops {
     struct HyperParams { var tokens, hidden, streams: UInt32 }
     struct ConvParams { var tokens, channels, taps, dilation, stateRows: UInt32; var bias: UInt32 = 0 }
     struct DeltaParams { var tokens, kHeads, vHeads, kDim, vDim, convDim: UInt32 }
-    struct MulSigmoidParams { var rows, cols, xStride, gStride: UInt32 }
+    struct MulSigmoidParams { var rows, cols, xStride, gStride: UInt32; var act: UInt32 = 0 }
     struct CompressParams { var firstGroup, groups, ratio, dim, ropeDim: UInt32; var eps, offset: Float }
     struct ScoreParams { var tokens, heads, dim, ratio, groups, startPos: UInt32; var scale: Float }
     struct SelectParams { var tokens, groups, budgetGroups, startPos, ratio: UInt32 }
@@ -77,11 +77,13 @@ extension Ops {
 
     /// RMSNorm of `dim`-wide rows times (offset + w); the weight may hold
     /// several dim-wide parts (row r uses part r % parts). With `gate`
-    /// (values, row stride) the result is then multiplied by sigmoid(gate)
-    /// in the same dispatch (bit-identical to `mulSigmoid` after it).
+    /// (values, row stride) the result is then multiplied by sigmoid(gate),
+    /// or silu(gate) with `silu`, in the same dispatch (bit-identical to
+    /// `mulSigmoid` after it).
     public func normRows(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
                          rows: Int, dim: Int, eps: Float, offset: Float,
-                         inStride: Int? = nil, outStride: Int? = nil, gate: (BufferSlice, Int)? = nil) throws {
+                         inStride: Int? = nil, outStride: Int? = nil, gate: (BufferSlice, Int)? = nil,
+                         silu: Bool = false) throws {
         precondition(w.elementCount % dim == 0, "norm weight is not a whole number of rows")
         let p = try weightPipeline(gate == nil ? "norm_rows" : "norm_rows_gate", w)
         enc.setComputePipelineState(p)
@@ -89,7 +91,7 @@ extension Ops {
         set(enc, NormRowsParams(rows: UInt32(rows), dim: UInt32(dim), groups: UInt32(w.elementCount / dim),
                                 inStride: UInt32(inStride ?? dim), outStride: UInt32(outStride ?? dim),
                                 eps: eps, offset: offset), index: 3)
-        if let (g, stride) = gate { bind(enc, g, 4); set(enc, UInt32(stride), index: 5) }
+        if let (g, stride) = gate { bind(enc, g, 4); set(enc, UInt32(stride), index: 5); set(enc, UInt32(silu ? 1 : 0), index: 6) }
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
@@ -101,14 +103,14 @@ extension Ops {
         grid(enc, p, count)
     }
 
-    /// x[r, c] *= sigmoid(g[r, c]).
+    /// x[r, c] *= sigmoid(g[r, c]), or silu(g[r, c]) with `silu`.
     public func mulSigmoid(_ enc: MTLComputeCommandEncoder, x: BufferSlice, gate: BufferSlice, rows: Int, cols: Int,
-                           xStride: Int? = nil, gateStride: Int? = nil) throws {
+                           xStride: Int? = nil, gateStride: Int? = nil, silu: Bool = false) throws {
         let p = try hybridPipeline("mul_sigmoid")
         enc.setComputePipelineState(p)
         bind(enc, x, 0); bind(enc, gate, 1)
         set(enc, MulSigmoidParams(rows: UInt32(rows), cols: UInt32(cols), xStride: UInt32(xStride ?? cols),
-                                  gStride: UInt32(gateStride ?? cols)), index: 2)
+                                  gStride: UInt32(gateStride ?? cols), act: silu ? 1 : 0), index: 2)
         grid(enc, p, cols, rows)
     }
 
@@ -343,11 +345,17 @@ public struct DeltaNetWeights: Sendable {
         b = try w.tensor("\(p).in_proj_b.weight", shape: [d.numValueHeads, hidden])
         a = try w.tensor("\(p).in_proj_a.weight", shape: [d.numValueHeads, hidden])
         conv = try w.tensor("\(p).conv1d.weight", shape: [d.convDim, 1, d.convKernel])
-        aLog = try w.tensor("\(p).A_log", shape: [d.numValueHeads])
-        dtBias = try w.tensor("\(p).dt_bias", shape: [d.numValueHeads])
+        let aLog = try w.tensor("\(p).A_log", shape: [d.numValueHeads])
+        let dtBias = try w.tensor("\(p).dt_bias", shape: [d.numValueHeads])
+        if aLog.dtype == dtBias.dtype {
+            self.aLog = aLog; self.dtBias = dtBias
+        } else {
+            // The gate kernels take one type for both (Qwen3.5 stores A_log F32, dt_bias BF16).
+            self.aLog = try w.floatCopy("\(p).A_log", shape: [d.numValueHeads])
+            self.dtBias = try w.floatCopy("\(p).dt_bias", shape: [d.numValueHeads])
+        }
         norm = try w.tensor("\(p).norm.weight", shape: [d.valueHeadDim])
         out = try w.tensor("\(p).out_proj.weight", shape: [hidden, d.valueDim])
-        guard aLog.dtype == dtBias.dtype else { throw ConfigError.unsupported("\(p): A_log and dt_bias dtypes differ") }
     }
 
     init(spec: GatedDeltaNetSpec, qkv: GPUTensor, z: GPUTensor, b: GPUTensor, a: GPUTensor, conv: GPUTensor,
@@ -492,11 +500,12 @@ extension Ops {
         if fusedDecode {
             try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
                          rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0,
-                         gate: (BufferSlice(s.z), d.valueHeadDim))
+                         gate: (BufferSlice(s.z), d.valueHeadDim), silu: d.outputGate == .silu)
         } else {
             try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
                          rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0)
-            try mulSigmoid(enc, x: BufferSlice(s.normed), gate: BufferSlice(s.z), rows: n, cols: d.valueDim)
+            try mulSigmoid(enc, x: BufferSlice(s.normed), gate: BufferSlice(s.z), rows: n, cols: d.valueDim,
+                           silu: d.outputGate == .silu)
         }
         try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
     }

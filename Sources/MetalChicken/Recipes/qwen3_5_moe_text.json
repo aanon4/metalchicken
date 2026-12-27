@@ -1,0 +1,20 @@
+{
+  "recipe": 1,
+  "extends": "qwen3_5_text",
+  "modelTypes": ["qwen3_5_moe_text"],
+  "description": "Qwen3.5 MoE text (Qwen3_5MoeTextConfig; the text_config of qwen3_5_moe, Qwen3.6 too): the dense recipe with every layer MoE: softmax over num_experts, top num_experts_per_tok always renormalized, experts moe_intermediate_size wide, plus a sigmoid-gated shared expert (shared_expert_intermediate_size). Defaults are the config class's.",
+  "let": {
+    "kvHeads": {"$config": "num_key_value_heads", "type": "int", "default": 2},
+    "numExperts": {"$config": "num_experts", "type": "int", "default": 256},
+    "topK": {"$config": "num_experts_per_tok", "type": "int", "default": 8},
+    "sharedSize": {"$config": "shared_expert_intermediate_size", "type": "int", "default": 512},
+    "ffn": {"moe": {
+      "numRoutedExperts": "$numExperts", "numSharedExperts": {"$if": {"$gt": ["$sharedSize", 0]}, "then": 1, "else": 0},
+      "topK": "$topK", "expertIntermediateSize": {"$config": "moe_intermediate_size", "type": "int", "default": 512},
+      "router": {"scoring": "softmax", "normalizeTopK": true},
+      "sharedIntermediateSize": "$sharedSize", "sharedExpertGate": {"$gt": ["$sharedSize", 0]}}}
+  },
+  "checks": {
+    "i_topK": {"$require": {"$and": [{"$ge": ["$topK", 1]}, {"$le": ["$topK", "$numExperts"]}]}, "field": "num_experts_per_tok"}
+  }
+}

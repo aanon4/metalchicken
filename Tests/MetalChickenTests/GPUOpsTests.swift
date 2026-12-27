@@ -60,7 +60,7 @@ import Testing
                                      "synthetic-qwen2-moe-int4", "synthetic-gpt-oss", "synthetic-gpt-oss-mxfp4",
                                      "synthetic-granite-moe", "synthetic-granite-moe-int4",
                                      "synthetic-nemotron-h-moe", "synthetic-nemotron-h-latent",
-                                     "synthetic-nemotron-h-moe-int4"].map {
+                                     "synthetic-nemotron-h-moe-int4", "synthetic-qwen3_5-moe"].map {
         ReferenceHarnessTests.Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"),
                                     available: true)
     }

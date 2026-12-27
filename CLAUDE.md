@@ -503,7 +503,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   operations are listed at the top of RecipeEval.swift): `{"$op": arg,
   ...named}`, `"$name"` a let value (lazy, once; a recipe that extends
   another replaces a let and every use sees it), `"@key.path"` a raw
-  config value, `{"$config": keys, "type", "default", "required"}`,
+  config value, `{"$config": keys, "type", "default", "required"}`
+  (required fails only when the value is absent and the default is
+  absent or null, so an abstract piece can leave a default to a let),
   arithmetic, comparisons, `$if` / `$switch` (cases inline or a let's
   object; only the chosen case is evaluated), `$map` / `$range` /
   `$chars` / `$repeat`, `$require` / `$unsupported` / `$bad` /
@@ -520,8 +522,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   quantization), decoder (GQA layers: heads, rope, biases, q/k norms,
   windows, norms, FFN list), layer-types (sliding layers from
   layer_types or a pattern), moe-common, qwen-moe, mamba2 (the mixer from
-  mamba_* keys), mamba-layers (hybrid layer lists). 23 model types in
-  22 files, plus the 7 pieces. `RecipeBook(directories:)` (unique names and model types),
+  mamba_* keys), mamba-layers (hybrid layer lists), qwen-hybrid (Qwen4
+  and Qwen3.5: DeltaNet / gated attention layers from layer_types or
+  full_attention_interval, (1 + w) norms, `model.language_model.` roots,
+  one FFN per layer). 25 model types in 24 files, plus the 8 pieces. `RecipeBook(directories:)` (unique names and model types),
   `RecipeBook.bundled`; `ModelArchitecture.parse(json:recipes:)` /
   `load(directory:recipes:)` (default the bundled book);
   `supportedFamilies` lists the book's families. `RecipeTests`: the 83
@@ -549,7 +553,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   REV, or metalchicken.json for converted models), repo ignoring case,
   revision exactly (another revision: no instance, read by model_type).
   `load(directory:recipes:instances:)` reads through the instance;
-  `parse(json:recipes:instance:)`. 21 bundled instances, one per model
+  `parse(json:recipes:instance:)`. 22 bundled instances, one per model
   checked against transformers here (none needs overrides). User folders:
   ~/Library/Application Support/MetalChicken/Recipes and /Instances
   ($METALCHICKEN_RECIPES / $METALCHICKEN_INSTANCES), added to the
@@ -1098,6 +1102,37 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   greedy tokens and tokenizer cases equal (`HubFamilyTests`, local copy);
   generate 23.6 tok/s on M1 Pro. Bit-identical on every
   earlier model (96 snapshots against the previous commit).
+- Qwen3.5 (2026-12-27, `Recipes/qwen3_5_text.json`, qwen3_5_moe_text;
+  family "Qwen3.5"; recipe only, from the survey of popular hub models):
+  Qwen4's Gated DeltaNet and output-gated attention (same weight names,
+  same q_proj gate layout, (1 + w) norms, per-head q / k norms, partial
+  half-split rope; text M-RoPE is plain rope) on one residual stream,
+  with a dense SwiGLU MLP or softmax top-k (always renormalised) experts
+  plus the sigmoid-gated shared expert. No hyper-connections, n-gram
+  table or indexer; the MTP head is not read. One engine switch:
+  `GatedDeltaNetSpec.outputGate` (`.sigmoid` Qwen4's output_gate_type,
+  `.silu` Qwen3-Next / 3.5's RMSNormGated; `norm_rows_gate` and
+  `mul_sigmoid` take the activation, sigmoid keeps its bits: all 125
+  snapshots unchanged, real Qwen4 included). DeltaNet's A_log and dt_bias
+  of different stored types are copied to F32 (`ModelWeights.floatCopy`;
+  Qwen3.5 stores A_log F32 beside a BF16 dt_bias). qwen-hybrid is the
+  piece both read (the Qwen4 recipe now extends it; its description
+  unchanged). Fixtures `synthetic-qwen3_5` (L L F L F, dense) and
+  `synthetic-qwen3_5-moe` (8 experts top 2, shared expert) from
+  transformers' Qwen3_5ForCausalLM / Qwen3_5MoeForCausalLM, A_log and
+  the gated norm stored F32 as published; seeds picked for greedy
+  margins >= 0.01 (a first MoE seed passed every block alone, 5e-7, but
+  accumulated error tipped one close expert choice end to end: 2.4e-4)
+  in the end-to-end and MoE kernel lists; with the gate left sigmoid
+  every fixture test fails. Real model Qwen/Qwen3.5-0.8B (revision
+  2fc06364, Apache-2.0; hub cache; reference `dense_reference.py
+  MODEL_DIR Models/qwen3.5-0.8b/reference --long`): logits 4.0e-5 / 6.8e-5
+  (799 tokens), greedy tokens and tokenizer cases equal (`HubFamilyTests`);
+  its chat template renders as transformers (5 cases: tools, parallel
+  calls, results, reasoning, thinking off) and its calls are Qwen4's
+  XML form: served, auto mode makes parallel calls, forced single calls
+  parse. Generate ~79 tok/s on M1 Pro. Larger members (2B, 4B, 35B-A3B)
+  need only instance files once checked.
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

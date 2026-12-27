@@ -421,6 +421,10 @@ import Testing
         // choices (10 with margins < 1e-5). Measured 1.3e-3.
         Case(id: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c3174f68ad409e1c2aa60daeb46e32d1c606",
              referenceDir: "nemotron-3-nano-30b-a3b", local: "nemotron-3-nano-30b-a3b/int4", longAtol: 2e-3),
+        // Apache-2.0; Qwen3.5 (recipe only: Qwen4's DeltaNet and gated
+        // attention on one stream, SiLU-gated DeltaNet output, dense SwiGLU,
+        // tied head; A_log F32 beside a BF16 dt_bias).
+        Case(id: "Qwen/Qwen3.5-0.8B@2fc06364715b967f1860aea9cf38778875588b17", referenceDir: "qwen3.5-0.8b"),
     ]
 
     static func directory(_ c: Case) -> URL? {

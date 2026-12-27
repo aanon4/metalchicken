@@ -48,7 +48,8 @@ import Testing
                               "synthetic-granite-moe", "synthetic-granite-moe-int4", "synthetic-bamba",
                               "synthetic-falcon-h1", "synthetic-falcon-h1-gate", "synthetic-nemotron-h", "synthetic-nemotron-h-moe", "synthetic-nemotron-h-latent", "synthetic-nemotron-h-moe-int4", "synthetic-olmo2", "synthetic-phi3", "synthetic-phi3-longrope",
                               "synthetic-starcoder2", "synthetic-glm", "synthetic-glm4",
-                              "synthetic-llama-mlp-bias", "synthetic-cohere"].map {
+                              "synthetic-llama-mlp-bias", "synthetic-cohere", "synthetic-qwen3_5",
+                              "synthetic-qwen3_5-moe"].map {
         Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"), available: true)
     }
 
