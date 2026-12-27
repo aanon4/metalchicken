@@ -1,0 +1,101 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Bamba",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 2,
+          "headDim" : 16,
+          "normEps" : 1e-05,
+          "numHeads" : 8,
+          "stateSize" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 2,
+          "headDim" : 16,
+          "normEps" : 1e-05,
+          "numHeads" : 8,
+          "stateSize" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 8,
+            "theta" : 500
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 2,
+          "headDim" : 16,
+          "normEps" : 1e-05,
+          "numHeads" : 8,
+          "stateSize" : 16
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "bamba",
+  "names" : {
+    "ffnNorm" : "pre_ff_layernorm",
+    "finalNorm" : "final_layernorm",
+    "mlp" : "feed_forward"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 8,
+    "theta" : 500
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

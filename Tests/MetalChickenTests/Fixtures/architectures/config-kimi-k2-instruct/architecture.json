@@ -1,0 +1,1676 @@
+{
+  "bosTokenID" : 163584,
+  "eosTokenIDs" : [
+    163585
+  ],
+  "family" : "DeepSeek-V3",
+  "format" : 1,
+  "hiddenSize" : 7168,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 18432
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 2048,
+          "numRoutedExperts" : 384,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.827,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 512,
+          "numHeads" : 64,
+          "qLoraRank" : 1536,
+          "qkNopeHeadDim" : 128,
+          "qkRopeHeadDim" : 64,
+          "softmaxScale" : 0.1308608,
+          "vHeadDim" : 128
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 131072,
+  "modelType" : "kimi_k2",
+  "norm" : {
+    "eps" : 1e-06
+  },
+  "quantMethod" : "fp8",
+  "quantization" : {
+    "unsupported" : "fp8"
+  },
+  "rope" : {
+    "dim" : 64,
+    "interleaved" : true,
+    "scaling" : {
+      "yarn" : {
+        "attentionFactor" : 1,
+        "betaFast" : 1,
+        "betaSlow" : 1,
+        "factor" : 32,
+        "mscale" : 1,
+        "mscaleAllDim" : 1,
+        "originalMaxPositionEmbeddings" : 4096
+      }
+    },
+    "theta" : 50000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 163840
+}

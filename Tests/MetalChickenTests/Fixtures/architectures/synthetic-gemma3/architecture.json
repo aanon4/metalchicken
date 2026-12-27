@@ -1,0 +1,104 @@
+{
+  "activation" : "gelu_pytorch_tanh",
+  "bosTokenID" : 0,
+  "embeddingScale" : 8,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Gemma 3",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 32,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 32,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4,
+          "softmaxScale" : 0.20412415
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 32,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 32,
+            "scaling" : {
+              "linear" : {
+                "factor" : 2
+              }
+            },
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.20412415
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 32,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 32,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4,
+          "softmaxScale" : 0.20412415
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "gemma3_text",
+  "names" : {
+    "attnOutNorm" : "post_attention_layernorm",
+    "ffnNorm" : "pre_feedforward_layernorm",
+    "ffnOutNorm" : "post_feedforward_layernorm"
+  },
+  "norm" : {
+    "eps" : 1e-05,
+    "placement" : "sandwich",
+    "weightOffset" : 1
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 32,
+    "scaling" : {
+      "linear" : {
+        "factor" : 2
+      }
+    },
+    "theta" : 1000000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

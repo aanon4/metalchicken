@@ -132,7 +132,7 @@ import Testing
             try ModelArchitecture.parse(json: Data(unknown.utf8))
         } throws: { e in
             guard case ConfigError.unsupported(let m) = e else { return false }
-            return m.hasPrefix("model_type 'falcon' (supported: ")
+            return m.hasPrefix("model_type 'falcon' (no recipe; supported: ")
         }
         var cfg = try JSONSerialization.jsonObject(
             with: Data(contentsOf: TestPaths.config("tinydeepseekv3-3m"))) as! [String: Any]

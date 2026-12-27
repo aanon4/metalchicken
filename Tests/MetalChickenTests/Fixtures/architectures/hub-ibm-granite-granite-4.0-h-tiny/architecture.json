@@ -1,0 +1,1065 @@
+{
+  "bosTokenID" : 100257,
+  "embeddingScale" : 12,
+  "eosTokenIDs" : [
+    100257
+  ],
+  "family" : "Granite hybrid",
+  "format" : 1,
+  "hiddenSize" : 1536,
+  "layers" : [
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 12,
+          "numKVHeads" : 4,
+          "softmaxScale" : 0.0078125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 12,
+          "numKVHeads" : 4,
+          "softmaxScale" : 0.0078125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 12,
+          "numKVHeads" : 4,
+          "softmaxScale" : 0.0078125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 12,
+          "numKVHeads" : 4,
+          "softmaxScale" : 0.0078125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 64,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 1024,
+          "topK" : 6
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 1,
+          "headDim" : 64,
+          "normEps" : 1e-05,
+          "numHeads" : 48,
+          "stateSize" : 128
+        }
+      }
+    }
+  ],
+  "logitScale" : 0.16666667,
+  "maxPositionEmbeddings" : 131072,
+  "modelType" : "granitemoehybrid",
+  "names" : {
+    "down" : "output_linear",
+    "fusedExpertDown" : "output_linear",
+    "fusedExpertGateUp" : "input_linear",
+    "gateUp" : "input_linear",
+    "layerSharedExpert" : "shared_mlp",
+    "mlp" : "shared_mlp",
+    "moe" : "block_sparse_moe",
+    "router" : "router.layer"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 100256,
+  "residualScale" : 0.22,
+  "rope" : {
+    "dim" : 128,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "tieWordEmbeddings" : true,
+  "vocabSize" : 100352
+}

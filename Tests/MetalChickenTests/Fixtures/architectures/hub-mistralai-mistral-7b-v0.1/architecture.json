@@ -1,0 +1,662 @@
+{
+  "bosTokenID" : 1,
+  "eosTokenIDs" : [
+    2
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "hiddenSize" : 4096,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 14336
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 32,
+          "numKVHeads" : 8,
+          "rope" : {
+            "dim" : 128,
+            "theta" : 10000
+          },
+          "slidingWindow" : 4096,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 32768,
+  "modelType" : "mistral",
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "rope" : {
+    "dim" : 128,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 32000
+}

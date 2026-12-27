@@ -1,0 +1,119 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 6,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 6,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 6,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "mixtral",
+  "names" : {
+    "expertDown" : "w2",
+    "expertGate" : "w1",
+    "expertUp" : "w3",
+    "moe" : "block_sparse_moe"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "quantMethod" : "compressed-tensors",
+  "quantization" : {
+    "int4Grouped" : {
+      "groupSize" : 32,
+      "ignore" : [
+        "re:.*mlp\\.gate$",
+        "re:.*block_sparse_moe\\.gate$",
+        "re:.*shared_expert_gate.*",
+        "re:.*linear_attn.*",
+        "re:.*indexer.*",
+        "re:.*hyper_connection.*",
+        "re:.*ple.*"
+      ]
+    }
+  },
+  "rope" : {
+    "dim" : 16,
+    "theta" : 1000000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

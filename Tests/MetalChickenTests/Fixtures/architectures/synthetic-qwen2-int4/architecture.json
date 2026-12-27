@@ -1,0 +1,97 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "qwen2",
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "quantMethod" : "compressed-tensors",
+  "quantization" : {
+    "int4Grouped" : {
+      "groupSize" : 32,
+      "ignore" : [
+        "re:.*mlp\\.gate$",
+        "re:.*shared_expert_gate.*",
+        "re:.*linear_attn.*",
+        "re:.*indexer.*",
+        "re:.*hyper_connection.*",
+        "re:.*ple.*"
+      ]
+    }
+  },
+  "rope" : {
+    "dim" : 16,
+    "theta" : 1000000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

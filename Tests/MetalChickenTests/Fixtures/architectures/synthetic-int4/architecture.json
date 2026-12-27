@@ -1,0 +1,118 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "DeepSeek-V3",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 32,
+          "numHeads" : 4,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 8,
+          "softmaxScale" : 0.26464227,
+          "vHeadDim" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "numGroups" : 2,
+            "routedScalingFactor" : 2,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 32,
+          "numHeads" : 4,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 8,
+          "softmaxScale" : 0.26464227,
+          "vHeadDim" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "numGroups" : 2,
+            "routedScalingFactor" : 2,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 32,
+          "numHeads" : 4,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 8,
+          "softmaxScale" : 0.26464227,
+          "vHeadDim" : 16
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "deepseek_v3",
+  "norm" : {
+    "eps" : 1e-06
+  },
+  "padTokenID" : 0,
+  "quantMethod" : "compressed-tensors",
+  "quantization" : {
+    "int4Grouped" : {
+      "groupSize" : 32,
+      "ignore" : [
+        "re:.*self_attn.*",
+        "re:.*shared_experts.*",
+        "re:.*mlp\\.(gate|up|gate_up|down)_proj.*",
+        "re:.*lm_head.*"
+      ]
+    }
+  },
+  "rope" : {
+    "dim" : 8,
+    "interleaved" : true,
+    "scaling" : {
+      "yarn" : {
+        "attentionFactor" : 1,
+        "betaFast" : 32,
+        "betaSlow" : 1,
+        "factor" : 4,
+        "mscale" : 1,
+        "mscaleAllDim" : 1,
+        "originalMaxPositionEmbeddings" : 64
+      }
+    },
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

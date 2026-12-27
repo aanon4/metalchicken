@@ -1,0 +1,1215 @@
+{
+  "eosTokenIDs" : [
+    200002,
+    199999,
+    200012
+  ],
+  "family" : "gpt-oss",
+  "format" : 1,
+  "hiddenSize" : 2880,
+  "layers" : [
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 128,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 7
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 2880,
+          "numRoutedExperts" : 32,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 4
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 64,
+          "numKVHeads" : 8,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 64,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.125
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 131072,
+  "modelType" : "gpt_oss",
+  "names" : {
+    "router" : "router"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 199999,
+  "quantMethod" : "compressed-tensors",
+  "quantization" : {
+    "int4Grouped" : {
+      "fp4" : true,
+      "groupSize" : 32,
+      "ignore" : [
+        "re:.*self_attn.*",
+        "re:.*shared_experts.*",
+        "re:.*mlp\\.(gate|up|gate_up|down)_proj.*",
+        "re:.*lm_head.*"
+      ]
+    }
+  },
+  "rope" : {
+    "dim" : 64,
+    "scaling" : {
+      "yarn" : {
+        "attentionFactor" : 1.3465735902799727,
+        "betaFast" : 32,
+        "betaSlow" : 1,
+        "factor" : 32,
+        "mscale" : 0,
+        "mscaleAllDim" : 0,
+        "originalMaxPositionEmbeddings" : 4096,
+        "truncate" : false
+      }
+    },
+    "theta" : 150000
+  },
+  "vocabSize" : 201088
+}

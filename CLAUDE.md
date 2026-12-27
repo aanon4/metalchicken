@@ -473,10 +473,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (silu, gelu_pytorch_tanh, gelu), gated FFN, FFN biases, embedding
   scale, final logit softcap, `names` (`WeightNames`: decoder roots tried
   in order, block names), `residual` (.single or .hyper), `ngram`, `mtp`.
-  A family adapter (`Config/Families/`: DeepSeek.swift, Qwen4.swift;
-  registered in `ModelFamily.all` by model_type) maps config.json onto it
-  and describes what it sees rather than refusing it; malformed configs
-  still throw. `ModelArchitecture.unsupportedFeatures`
+  A recipe (below; Swift family adapters until 2026-12-27) maps
+  config.json onto it and describes what it sees rather than refusing it;
+  malformed configs still throw. `ModelArchitecture.unsupportedFeatures`
   (`Engine/Support.swift`) names the switches the engine cannot run yet:
   `Model` refuses with that list, the catalog shows it ("not supported
   yet: ...") and `chicken inspect` prints it; a switch leaves the list
@@ -497,7 +496,45 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   "ffn"}. `chicken inspect DIR --json`. `ArchitectureJSONTests`: every
   architecture here (fixtures, config fixtures, Models/, the hub cache:
   86) round-trips equal and byte-stable.
-  Llama-shaped dense family (2026-12-25, `Config/Families/Llama.swift`:
+  Recipes (2026-12-27, `Config/Recipe.swift`, `RecipeEval.swift`,
+  `RecipeValue.swift`; `Recipes/*.json`, bundled resources): every model
+  type is read by a recipe now; the Swift adapters (`Config/Families/`)
+  are gone. A recipe is the architecture JSON with expressions in it (the
+  operations are listed at the top of RecipeEval.swift): `{"$op": arg,
+  ...named}`, `"$name"` a let value (lazy, once; a recipe that extends
+  another replaces a let and every use sees it), `"@key.path"` a raw
+  config value, `{"$config": keys, "type", "default", "required"}`,
+  arithmetic, comparisons, `$if` / `$switch` (cases inline or a let's
+  object; only the chosen case is evaluated), `$map` / `$range` /
+  `$chars` / `$repeat`, `$require` / `$unsupported` / `$bad` /
+  `$missing` (ConfigErrors, as the adapters threw), and helpers for
+  transformers' conventions: `$rope` (rope_parameters / rope_scaling:
+  default, linear, YaRN, llama3, longrope; Phi-3's reading),
+  `$quantization`, `$yarnMscale`. Files: recipe (format 1), description,
+  extends (a name or a list, merged in order: lets and checks replaced
+  by name, a null check removed; architecture objects merged deeply,
+  other values replaced), family (inherited), modelTypes (not
+  inherited), let, checks (evaluated in name order), architecture.
+  Unknown keys and malformed JSON are RecipeErrors naming the file.
+  Abstract pieces: common (vocab, positions, tie, activation, tokens,
+  quantization), decoder (GQA layers: heads, rope, biases, q/k norms,
+  windows, norms, FFN list), layer-types (sliding layers from
+  layer_types or a pattern), moe-common, qwen-moe, mamba2 (the mixer from
+  mamba_* keys), mamba-layers (hybrid layer lists). 23 model types in
+  22 files, plus the 7 pieces. `RecipeBook(directories:)` (unique names and model types),
+  `RecipeBook.bundled`; `ModelArchitecture.parse(json:recipes:)` /
+  `load(directory:recipes:)` (default the bundled book);
+  `supportedFamilies` lists the book's families. `RecipeTests`: the 83
+  folders of `Fixtures/architectures` (config.json, generation_config.json,
+  and the description the adapters gave, written before they were
+  removed; fixtures, config fixtures, Models/ and hub-cache models) are
+  read to exactly that description, every model type covered; evaluator,
+  merge, refusal and recipe-mistake cases on inline recipes. Mutations:
+  6 of 8 caught (2 survivors change defaults no recorded config leaves
+  unset, which the adapters did not test either). A model architecturally
+  like one here needs a recipe file (often a few lets over `decoder`),
+  not Swift.
+  Llama-shaped dense family (2026-12-25, `Recipes/llama.json` and its siblings:
   llama, mistral, qwen2, qwen3; covers Llama 2 / 3.x, SmolLM, Mistral,
   Qwen2 / 2.5, Qwen3) runs on the general path: one residual stream
   (pre-norms, the pending block output added by the next norm as in the
@@ -537,8 +574,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   cases. Decode 38.9 tok/s on M1 Pro (unoptimised: no dense-specific
   fusion); `chicken serve` chats with its own template and reasoning
   split. Qwen4 and MLA models bit-identical through the change.
-- Llama-family MoE members (2026-12-26, `Families/Llama.swift`
-  `llamaFFNs`): mixtral (Mistral attention, every layer MoE, softmax
+- Llama-family MoE members (2026-12-26, `Recipes/mixtral.json`,
+  qwen2_moe, qwen3_moe): mixtral (Mistral attention, every layer MoE, softmax
   top-k renormalized, `WeightNames.mixtral`: block_sparse_moe, experts
   w1 / w3 / w2), qwen3_moe (Qwen3 attention; MoE every
   decoder_sparse_step except mlp_only_layers; norm_topk_prob, default
@@ -566,7 +603,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   tok/s (step 30.3 ms GPU: attention 16.6, MoE 8.6, head 3.4; the
   attention projections are the general path's, unoptimised), 512-token
   prefill 295 tok/s (MoE 60%).
-- Gemma 3 text (2026-12-26, `Config/Families/Gemma.swift`, model type
+- Gemma 3 text (2026-12-26, `Recipes/gemma3_text.json`, model type
   gemma3_text): sandwich placement (`WeightNames.gemma`: input /
   post_attention / pre_feedforward / post_feedforward norms; the block
   output is normed in place before it joins the residual), (1 + w)
@@ -602,7 +639,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   with `JSONObject.parseDictionaries` (our parser, strings decoded by
   us; an object whose keys collide canonically comes back as a
   JSONObject so nothing is lost); JSONObject keys compare exactly.
-- gpt-oss (2026-12-26, `Config/Families/GptOss.swift`, model type
+- gpt-oss (2026-12-26, `Recipes/gpt_oss.json`, model type
   gpt_oss) on the general path, one stream: attention sinks (a learned
   logit per head in each softmax, value zero: `AttentionSpec.sinks`,
   `<attn>.sinks` read as F32 into `AttentionWeights.sinks`; the reference
@@ -688,7 +725,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the result, forced calls and schema JSON valid, reasoning streamed
   first.
 - Mamba2 and Granite 4.0-H (2026-12-26, `Engine/Mamba2.swift`,
-  `Kernels/recurrent/mamba2.metal`, `Config/Families/Granite.swift`, model
+  `Kernels/recurrent/mamba2.metal`, `Recipes/granitemoehybrid.json`, model
   type granitemoehybrid): `MixerSpec.mamba2(Mamba2Spec)` (heads x
   headDim, state, groups, conv kernel + bias, dt clamp) on the general
   path. in_proj read as three row views (z, x B C, dt); the existing
@@ -787,7 +824,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   int4). M1 Pro: decode step BF16 22.3 ms GPU (MoE 10.7, Mamba2 8.5),
   int4 19.1 (MoE 6.9); 512-token prefill ~680 tok/s both (MoE 57%,
   Mamba2 36%).
-  Bamba (2026-12-26, `Config/Families/Bamba.swift`, model type bamba;
+  Bamba (2026-12-26, `Recipes/bamba.json`, model type bamba;
   Mamba2 config reading shared with Granite, `parseMamba2`): the same
   Mamba2 mixer, plain pre-norm layers (input_layernorm, pre_ff_layernorm,
   `feed_forward` SwiGLU, final_layernorm), GQA attention with half-split
@@ -811,7 +848,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   are 128000 / 128001): generation stops on '#' there as in transformers.
   M1 Pro, 18.5 GB locked: decode step 116 ms GPU (MLP 69, Mamba2 39, ~160
   GB/s), 512-token prefill 164 tok/s.
-  Falcon-H1 (2026-12-26, `Config/Families/FalconH1.swift`, model type
+  Falcon-H1 (2026-12-26, `Recipes/falcon_h1.json`, model type
   falcon_h1): every layer runs Mamba2 and attention side by side on the
   normed input (two `MixerBranch`es: input times ssm_in /
   attention_in_multiplier, outputs times ssm_out / attention_out, summed
@@ -844,7 +881,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   512-token prefill 2023 tok/s. Layer restructure and Falcon-H1:
   bit-identical on every other model and kernel setting (69 snapshots
   against the previous commit, in a worktree).
-  Nemotron-H (2026-12-26, `Config/Families/NemotronH.swift`, model type
+  Nemotron-H (2026-12-26, `Recipes/nemotron_h.json`, model type
   nemotron_h; dense members): every layer one block, a norm (`norm`)
   then its `mixer`: Mamba2 (gate then grouped norm), NoPE GQA attention
   or an ungated MLP down(relu2(up x)) (mixer-only and FFN-only
@@ -918,7 +955,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   changed, the repeated rows were cache hits). Super (247 GB) does not fit
   here: latent checked on the fixture only.
 - Small Llama-shaped members (2026-12-26, branch families; all in
-  `Families/Llama.swift`): olmo2, phi3, starcoder2, glm, glm4. Engine
+  `Recipes/`): olmo2, phi3, starcoder2, glm, glm4. Engine
   switches, each on the general single-stream path only: post norm
   placement (OLMo 2: no norm before a block, `HybridSession.read` copies
   x; output norms by name), q / k norms over the whole projection
@@ -993,7 +1030,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   1.9e-4 / 2.6e-4, Phi-4-mini 1.7e-4 / 1.1e-4 / 4.4e-4; greedy tokens and
   tokenizer cases equal (`HubFamilyTests`); generate ~18 tok/s on M1 Pro.
   Every earlier model bit-identical (105 snapshots).
-  Cohere (2026-12-26, model type cohere in `Families/Llama.swift`):
+  Cohere (2026-12-26, model type cohere, `Recipes/cohere.json`):
   `ModelArchitecture.parallelBlocks`: a layer's FFN reads the mixer's
   normed input (no FFN norm loaded), its output in `branchOut`, summed
   into y, and the sum joins the residual once; LayerNorm without bias
@@ -1014,7 +1051,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   tokenizer cases equal (`HubFamilyTests`); generate 11 tok/s, 3.9 GB
   locked.
   DeepSeek-V2 (2026-12-26, model type deepseek_v2 in
-  `Families/DeepSeek.swift`, family "DeepSeek-V2"): the MLA path with
+  `Recipes/deepseek_v2.json`, family "DeepSeek-V2"): the MLA path with
   transformers' DeepseekV2 router: softmax over all experts, never
   renormalized (norm_topk_prob, scoring_func unread), times
   routed_scaling_factor; greedy (groups unread) or group_limited_greedy:

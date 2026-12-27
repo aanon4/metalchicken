@@ -1,0 +1,1167 @@
+{
+  "bosTokenID" : 248044,
+  "eosTokenIDs" : [
+    248044,
+    248046
+  ],
+  "family" : "Qwen4",
+  "format" : 1,
+  "hiddenSize" : 2048,
+  "layers" : [
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "keyHeadDim" : 128,
+          "numKeyHeads" : 16,
+          "numValueHeads" : 32,
+          "valueHeadDim" : 128
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 512,
+          "numRoutedExperts" : 256,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "topK" : 8
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 1048576,
+  "modelType" : "qwen4_moe_text",
+  "mtp" : {
+    "mixers" : [
+      {
+        "attention" : {
+          "headDim" : 256,
+          "indexer" : {
+            "budget" : 2048,
+            "compressRatio" : 4,
+            "headDim" : 128,
+            "numHeads" : 4,
+            "numKVHeads" : 1
+          },
+          "numHeads" : 16,
+          "numKVHeads" : 2,
+          "outputGate" : true,
+          "qkNorm" : true,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000000
+          },
+          "softmaxScale" : 0.0625
+        }
+      }
+    ],
+    "numLayers" : 1
+  },
+  "names" : {
+    "roots" : [
+      "model.language_model.",
+      "model."
+    ]
+  },
+  "ngram" : {
+    "convKernel" : 4,
+    "embedDim" : 2048,
+    "headsPerNgram" : 8,
+    "layer" : 1,
+    "ngramSize" : 3,
+    "resetTokenID" : 248044,
+    "tableShards" : 128
+  },
+  "norm" : {
+    "eps" : 1e-06,
+    "weightOffset" : 1
+  },
+  "quantMethod" : "compressed-tensors",
+  "quantization" : {
+    "int4Grouped" : {
+      "groupSize" : 32,
+      "ignore" : [
+        "re:.*self_attn.*",
+        "re:.*shared_experts.*",
+        "re:.*mlp\\.(gate|up|gate_up|down)_proj.*",
+        "re:.*lm_head.*"
+      ],
+      "int8Rows" : [
+        "re:.*\\.ngram_embedding\\.shard_\\d+$"
+      ]
+    }
+  },
+  "residual" : {
+    "hyper" : {
+      "rank" : 256,
+      "streams" : 4
+    }
+  },
+  "rope" : {
+    "dim" : 64,
+    "theta" : 10000000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 248320,
+  "wrapperModelType" : "qwen4_moe"
+}

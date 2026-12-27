@@ -31,7 +31,7 @@ import Testing
             Issue.record("parsed an unknown family")
         } catch let e as ConfigError {
             #expect(e.description.contains("model_type 'falcon'") && e.description.contains("Qwen4: qwen4_moe_text")
-                    && e.description.contains("Llama: llama, mistral, qwen2, qwen3"))
+                    && e.description.contains("Llama: ") && e.description.contains("mistral"))
         }
     }
 

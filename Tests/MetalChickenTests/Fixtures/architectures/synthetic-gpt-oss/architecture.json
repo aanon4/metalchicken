@@ -1,0 +1,196 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "gpt-oss",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 1
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 64,
+          "numRoutedExperts" : 6,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 32,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 32,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 4,
+          "softmaxScale" : 0.17677669
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 1
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 64,
+          "numRoutedExperts" : 6,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 32,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 32,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "softmaxScale" : 0.17677669
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertActivation" : {
+            "clampedSwiGLU" : {
+              "alpha" : 1.702,
+              "limit" : 1
+            }
+          },
+          "expertBias" : true,
+          "expertIntermediateSize" : 64,
+          "numRoutedExperts" : 6,
+          "router" : {
+            "logitBias" : true,
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 32,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 32,
+            "scaling" : {
+              "yarn" : {
+                "attentionFactor" : 1.3465735902799727,
+                "betaFast" : 32,
+                "betaSlow" : 1,
+                "factor" : 32,
+                "mscale" : 0,
+                "mscaleAllDim" : 0,
+                "originalMaxPositionEmbeddings" : 4096,
+                "truncate" : false
+              }
+            },
+            "theta" : 150000
+          },
+          "sinks" : true,
+          "slidingWindow" : 4,
+          "softmaxScale" : 0.17677669
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "gpt_oss",
+  "names" : {
+    "router" : "router"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "quantMethod" : "compressed-tensors",
+  "quantization" : {
+    "int4Grouped" : {
+      "groupSize" : 32,
+      "ignore" : [
+        "re:.*self_attn.*",
+        "re:.*shared_experts.*",
+        "re:.*mlp\\.(gate|up|gate_up|down)_proj.*",
+        "re:.*lm_head.*"
+      ]
+    }
+  },
+  "rope" : {
+    "dim" : 32,
+    "scaling" : {
+      "yarn" : {
+        "attentionFactor" : 1.3465735902799727,
+        "betaFast" : 32,
+        "betaSlow" : 1,
+        "factor" : 32,
+        "mscale" : 0,
+        "mscaleAllDim" : 0,
+        "originalMaxPositionEmbeddings" : 4096,
+        "truncate" : false
+      }
+    },
+    "theta" : 150000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

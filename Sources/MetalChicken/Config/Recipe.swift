@@ -182,4 +182,15 @@ public struct RecipeBook: Sendable {
 
     public func recipe(modelType: String) -> Recipe? { recipes.first { $0.modelTypes.contains(modelType) } }
     public func recipe(named name: String) -> Recipe? { recipes.first { $0.name == name } }
+
+    /// Families (in the order their first recipe comes) and the model types
+    /// each reads.
+    public var families: [(name: String, modelTypes: [String])] {
+        var order: [String] = [], types: [String: [String]] = [:]
+        for r in recipes where !r.modelTypes.isEmpty {
+            if types[r.family] == nil { order.append(r.family) }
+            types[r.family, default: []] += r.modelTypes
+        }
+        return order.map { ($0, types[$0]!) }
+    }
 }

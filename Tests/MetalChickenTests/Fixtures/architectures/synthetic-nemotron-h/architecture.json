@@ -1,0 +1,103 @@
+{
+  "activation" : "relu2",
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Nemotron-H",
+  "format" : 1,
+  "gatedFFN" : false,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 2,
+          "headDim" : 16,
+          "normEps" : 1e-05,
+          "numHeads" : 8,
+          "stateSize" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "attention" : {
+          "headDim" : 24,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "softmaxScale" : 0.20412415
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 2,
+          "headDim" : 16,
+          "normEps" : 1e-05,
+          "numHeads" : 8,
+          "stateSize" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixers" : [
+
+      ]
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "nemotron_h",
+  "names" : {
+    "attention" : "mixer",
+    "embed" : "embeddings",
+    "finalNorm" : "norm_f",
+    "inputNorm" : "norm",
+    "mamba" : "mixer",
+    "mlp" : "mixer",
+    "roots" : [
+      "backbone.",
+      "model."
+    ]
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 24,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

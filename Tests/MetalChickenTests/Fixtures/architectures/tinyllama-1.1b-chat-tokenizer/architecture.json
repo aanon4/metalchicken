@@ -1,0 +1,440 @@
+{
+  "bosTokenID" : 1,
+  "eosTokenIDs" : [
+    2
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "hiddenSize" : 2048,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 5632
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 64,
+          "numHeads" : 32,
+          "numKVHeads" : 4,
+          "rope" : {
+            "dim" : 64,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.125
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 2048,
+  "modelType" : "llama",
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "rope" : {
+    "dim" : 64,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 32000
+}

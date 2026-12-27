@@ -1,0 +1,151 @@
+{
+  "bosTokenID" : 1000,
+  "eosTokenIDs" : [
+    1001
+  ],
+  "family" : "DeepSeek-V3",
+  "format" : 1,
+  "hiddenSize" : 216,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 432
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 64,
+          "numHeads" : 8,
+          "qLoraRank" : 64,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 16,
+          "softmaxScale" : 0.17677669,
+          "vHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 128,
+          "numRoutedExperts" : 4,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.5,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 1
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 64,
+          "numHeads" : 8,
+          "qLoraRank" : 64,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 16,
+          "softmaxScale" : 0.17677669,
+          "vHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 128,
+          "numRoutedExperts" : 4,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.5,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 1
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 64,
+          "numHeads" : 8,
+          "qLoraRank" : 64,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 16,
+          "softmaxScale" : 0.17677669,
+          "vHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 128,
+          "numRoutedExperts" : 4,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.5,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 1
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 64,
+          "numHeads" : 8,
+          "qLoraRank" : 64,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 16,
+          "softmaxScale" : 0.17677669,
+          "vHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 128,
+          "numRoutedExperts" : 4,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "routedScalingFactor" : 2.5,
+            "scoring" : "sigmoid",
+            "usesCorrectionBias" : true
+          },
+          "topK" : 1
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 64,
+          "numHeads" : 8,
+          "qLoraRank" : 64,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 16,
+          "softmaxScale" : 0.17677669,
+          "vHeadDim" : 32
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 2048,
+  "modelType" : "deepseek_v3",
+  "norm" : {
+    "eps" : 1e-06
+  },
+  "padTokenID" : 1000,
+  "rope" : {
+    "dim" : 16,
+    "interleaved" : true,
+    "theta" : 10000
+  },
+  "storedDType" : "float32",
+  "tieWordEmbeddings" : true,
+  "vocabSize" : 1024
+}

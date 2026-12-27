@@ -1,0 +1,90 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 24,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 12,
+            "interleaved" : true,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.20412415
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 24,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 12,
+            "interleaved" : true,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.20412415
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 24,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 12,
+            "interleaved" : true,
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.20412415
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "glm",
+  "names" : {
+    "gateUp" : "gate_up_proj"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 12,
+    "interleaved" : true,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

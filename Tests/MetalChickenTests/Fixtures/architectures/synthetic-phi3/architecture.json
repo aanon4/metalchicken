@@ -1,0 +1,87 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 8,
+            "theta" : 10000
+          },
+          "slidingWindow" : 5,
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 8,
+            "theta" : 10000
+          },
+          "slidingWindow" : 5,
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 8,
+            "theta" : 10000
+          },
+          "slidingWindow" : 5,
+          "softmaxScale" : 0.25
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "phi3",
+  "names" : {
+    "fusedQKV" : "qkv_proj",
+    "gateUp" : "gate_up_proj"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 8,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

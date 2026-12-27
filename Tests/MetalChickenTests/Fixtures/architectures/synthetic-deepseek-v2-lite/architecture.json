@@ -1,0 +1,104 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "DeepSeek-V2",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 32,
+          "numHeads" : 4,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 8,
+          "softmaxScale" : 0.24609782,
+          "vHeadDim" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 2,
+          "router" : {
+            "groupScore" : "max",
+            "normalizeTopK" : false,
+            "routedScalingFactor" : 1.5,
+            "scoring" : "softmax"
+          },
+          "topK" : 3
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 32,
+          "numHeads" : 4,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 8,
+          "softmaxScale" : 0.24609782,
+          "vHeadDim" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 2,
+          "router" : {
+            "groupScore" : "max",
+            "normalizeTopK" : false,
+            "routedScalingFactor" : 1.5,
+            "scoring" : "softmax"
+          },
+          "topK" : 3
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 32,
+          "numHeads" : 4,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 8,
+          "softmaxScale" : 0.24609782,
+          "vHeadDim" : 16
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "deepseek_v2",
+  "norm" : {
+    "eps" : 1e-06
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 8,
+    "interleaved" : true,
+    "scaling" : {
+      "yarn" : {
+        "attentionFactor" : 1,
+        "betaFast" : 32,
+        "betaSlow" : 1,
+        "factor" : 4,
+        "mscale" : 0.707,
+        "mscaleAllDim" : 0.707,
+        "originalMaxPositionEmbeddings" : 64
+      }
+    },
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

@@ -1,0 +1,100 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "DeepSeek-V2",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 32,
+          "numHeads" : 4,
+          "qLoraRank" : 24,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 8,
+          "softmaxScale" : 0.20412415,
+          "vHeadDim" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 1,
+          "router" : {
+            "groupScore" : "max",
+            "normalizeTopK" : false,
+            "numGroups" : 4,
+            "routedScalingFactor" : 1.5,
+            "scoring" : "softmax",
+            "topKGroups" : 2
+          },
+          "topK" : 3
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 32,
+          "numHeads" : 4,
+          "qLoraRank" : 24,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 8,
+          "softmaxScale" : 0.20412415,
+          "vHeadDim" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 1,
+          "router" : {
+            "groupScore" : "max",
+            "normalizeTopK" : false,
+            "numGroups" : 4,
+            "routedScalingFactor" : 1.5,
+            "scoring" : "softmax",
+            "topKGroups" : 2
+          },
+          "topK" : 3
+        }
+      },
+      "mixer" : {
+        "mla" : {
+          "kvLoraRank" : 32,
+          "numHeads" : 4,
+          "qLoraRank" : 24,
+          "qkNopeHeadDim" : 16,
+          "qkRopeHeadDim" : 8,
+          "softmaxScale" : 0.20412415,
+          "vHeadDim" : 16
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "deepseek_v2",
+  "norm" : {
+    "eps" : 1e-06
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 8,
+    "interleaved" : true,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

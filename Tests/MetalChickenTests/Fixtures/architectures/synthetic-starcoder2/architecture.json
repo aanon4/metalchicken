@@ -1,0 +1,98 @@
+{
+  "activation" : "gelu_pytorch_tanh",
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "gatedFFN" : false,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 100000
+          },
+          "slidingWindow" : 6,
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 100000
+          },
+          "slidingWindow" : 6,
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "outputBias" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 100000
+          },
+          "slidingWindow" : 6,
+          "softmaxScale" : 0.25
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "mlpBias" : true,
+  "modelType" : "starcoder2",
+  "names" : {
+    "down" : "c_proj",
+    "up" : "c_fc"
+  },
+  "norm" : {
+    "eps" : 1e-05,
+    "kind" : "layer"
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 16,
+    "theta" : 100000
+  },
+  "storedDType" : "bfloat16",
+  "tieWordEmbeddings" : true,
+  "vocabSize" : 256
+}

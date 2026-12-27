@@ -1,0 +1,97 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 32,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "outputBias" : true,
+          "qkNorm" : true,
+          "qkNormWhole" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 32,
+            "theta" : 500000
+          },
+          "softmaxScale" : 0.17677669
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 32,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "outputBias" : true,
+          "qkNorm" : true,
+          "qkNormWhole" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 32,
+            "theta" : 500000
+          },
+          "softmaxScale" : 0.17677669
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 32,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "outputBias" : true,
+          "qkNorm" : true,
+          "qkNormWhole" : true,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 32,
+            "theta" : 500000
+          },
+          "softmaxScale" : 0.17677669
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "olmo2",
+  "names" : {
+    "attnOutNorm" : "post_attention_layernorm",
+    "ffnOutNorm" : "post_feedforward_layernorm"
+  },
+  "norm" : {
+    "eps" : 1e-05,
+    "placement" : "post"
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 32,
+    "theta" : 500000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

@@ -1,0 +1,92 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 6,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : false,
+            "scoring" : "softmax"
+          },
+          "sharedExpertGate" : true,
+          "sharedIntermediateSize" : 96,
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "qkvBias" : true,
+          "rope" : {
+            "dim" : 16,
+            "theta" : 1000000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "qwen2_moe",
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 16,
+    "theta" : 1000000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

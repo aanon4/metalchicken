@@ -1,8 +1,9 @@
 import Foundation
 
 // Turns a Hugging Face config.json into the architecture description
-// (`Architecture.swift`) through the adapter of the model's family
-// (`ModelFamily`). Nothing downstream reads config.json directly.
+// (`Architecture.swift`) through the recipe for its model_type
+// (`Recipe.swift`, `Recipes/*.json`). Nothing downstream reads
+// config.json directly.
 
 public enum ConfigError: Error, CustomStringConvertible, Equatable {
     case notAnObject
@@ -32,7 +33,7 @@ extension ModelArchitecture {
     /// Qwen4 lists <|im_end|> there but not in config.json), after config's.
     public static func load(directory: URL, recipes: RecipeBook? = nil) throws -> ModelArchitecture {
         let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
-        var a = try recipes.map { try parse(json: config, recipes: $0) } ?? parse(json: config)
+        var a = try parse(json: config, recipes: recipes ?? RecipeBook.bundled.get())
         let gen = directory.appendingPathComponent("generation_config.json")
         if FileManager.default.fileExists(atPath: gen.path) {
             guard let g = try JSONSerialization.jsonObject(with: Data(contentsOf: gen)) as? [String: Any] else {
@@ -110,22 +111,15 @@ extension ModelArchitecture {
         let (root, outer, wrapper) = try configParts(data)
         guard let modelType = root["model_type"] as? String else { throw ConfigError.missingField("model_type") }
         guard let recipe = recipes.recipe(modelType: modelType) else {
-            throw ConfigError.unsupported("model_type '\(modelType)' (no recipe; recipes read: "
-                + recipes.recipes.filter { !$0.modelTypes.isEmpty }.map { $0.modelTypes.joined(separator: ", ") }
-                    .joined(separator: ", ") + ")")
+            throw ConfigError.unsupported("model_type '\(modelType)' (no recipe; supported: "
+                + recipes.families.map { "\($0.name): \($0.modelTypes.joined(separator: ", "))" }
+                    .joined(separator: "; ") + ")")
         }
         return try recipe.evaluate(root: root, outer: outer, wrapperModelType: wrapper)
     }
 
     public static func parse(json data: Data) throws -> ModelArchitecture {
-        let (root, outer, wrapper) = try configParts(data)
-        let c = Fields(root, outer: outer)
-        let modelType = try c.string("model_type")
-        guard let family = ModelFamily.forModelType(modelType) else {
-            throw ConfigError.unsupported("model_type '\(modelType)' (supported: "
-                + ModelFamily.all.map { "\($0.name): \($0.modelTypes.joined(separator: ", "))" }.joined(separator: "; ") + ")")
-        }
-        return try family.parse(c, wrapper)
+        try parse(json: data, recipes: RecipeBook.bundled.get())
     }
 
     /// Rope from `rope_parameters` (transformers 5.x) or `rope_theta` +
@@ -211,40 +205,12 @@ extension ModelArchitecture {
         return RopeSpec(theta: theta, dim: dim, interleaved: interleaved, kind: kind)
     }
 
-    /// `hidden_act` (default silu).
-    static func parseActivation(_ c: Fields, key: String = "hidden_act", default d: String = "silu") throws -> Activation {
-        let act = c.optString(key) ?? d
-        guard let a = Activation(rawValue: act) else { throw ConfigError.unsupported("\(key) '\(act)'") }
-        return a
-    }
-
-}
-
-/// One family's adapter: the `model_type`s it reads and how.
-struct ModelFamily: Sendable {
-    let name: String
-    let modelTypes: [String]
-    let parse: @Sendable (Fields, _ wrapperModelType: String?) throws -> ModelArchitecture
-
-    static let all: [ModelFamily] = [
-        ModelFamily(name: "DeepSeek-V3", modelTypes: ["deepseek_v3", "kimi_k2", "deepseek_v2"], parse: ModelArchitecture.parseDeepSeek),
-        ModelFamily(name: "Qwen4", modelTypes: ["qwen4_moe_text"], parse: ModelArchitecture.parseQwen4),
-        ModelFamily(name: "Llama", modelTypes: ["llama", "mistral", "qwen2", "qwen3", "mixtral", "qwen2_moe", "qwen3_moe", "olmo2", "phi3", "starcoder2", "glm", "glm4", "cohere"], parse: ModelArchitecture.parseLlama),
-        ModelFamily(name: "Gemma 3", modelTypes: ["gemma3_text"], parse: ModelArchitecture.parseGemma3),
-        ModelFamily(name: "gpt-oss", modelTypes: ["gpt_oss"], parse: ModelArchitecture.parseGptOss),
-        ModelFamily(name: "Granite hybrid", modelTypes: ["granitemoehybrid"], parse: ModelArchitecture.parseGraniteHybrid),
-        ModelFamily(name: "Bamba", modelTypes: ["bamba"], parse: ModelArchitecture.parseBamba),
-        ModelFamily(name: "Falcon-H1", modelTypes: ["falcon_h1"], parse: ModelArchitecture.parseFalconH1),
-        ModelFamily(name: "Nemotron-H", modelTypes: ["nemotron_h"], parse: ModelArchitecture.parseNemotronH),
-    ]
-
-    static func forModelType(_ t: String) -> ModelFamily? { all.first { $0.modelTypes.contains(t) } }
 }
 
 extension ModelArchitecture {
-    /// Family names and the `model_type`s each reads.
+    /// Family names and the `model_type`s each reads (by the bundled recipes).
     public static var supportedFamilies: [(name: String, modelTypes: [String])] {
-        ModelFamily.all.map { ($0.name, $0.modelTypes) }
+        (try? RecipeBook.bundled.get())?.families ?? []
     }
 }
 

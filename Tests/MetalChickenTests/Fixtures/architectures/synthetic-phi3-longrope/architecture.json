@@ -1,0 +1,173 @@
+{
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Llama",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 12,
+            "scaling" : {
+              "longrope" : {
+                "attentionFactor" : 1.4142135623730951,
+                "longFactor" : [
+                  2.4496021270751953,
+                  5.408154487609863,
+                  3.557213068008423,
+                  6.958878517150879,
+                  6.984601974487305,
+                  4.856546401977539
+                ],
+                "originalMaxPositionEmbeddings" : 16,
+                "shortFactor" : [
+                  1.2674612998962402,
+                  1.099401593208313,
+                  1.3296058177947998,
+                  1.3284451961517334,
+                  1.1163808107376099,
+                  1.2125307321548462
+                ]
+              }
+            },
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 12,
+            "scaling" : {
+              "longrope" : {
+                "attentionFactor" : 1.4142135623730951,
+                "longFactor" : [
+                  2.4496021270751953,
+                  5.408154487609863,
+                  3.557213068008423,
+                  6.958878517150879,
+                  6.984601974487305,
+                  4.856546401977539
+                ],
+                "originalMaxPositionEmbeddings" : 16,
+                "shortFactor" : [
+                  1.2674612998962402,
+                  1.099401593208313,
+                  1.3296058177947998,
+                  1.3284451961517334,
+                  1.1163808107376099,
+                  1.2125307321548462
+                ]
+              }
+            },
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "rope" : {
+            "dim" : 12,
+            "scaling" : {
+              "longrope" : {
+                "attentionFactor" : 1.4142135623730951,
+                "longFactor" : [
+                  2.4496021270751953,
+                  5.408154487609863,
+                  3.557213068008423,
+                  6.958878517150879,
+                  6.984601974487305,
+                  4.856546401977539
+                ],
+                "originalMaxPositionEmbeddings" : 16,
+                "shortFactor" : [
+                  1.2674612998962402,
+                  1.099401593208313,
+                  1.3296058177947998,
+                  1.3284451961517334,
+                  1.1163808107376099,
+                  1.2125307321548462
+                ]
+              }
+            },
+            "theta" : 10000
+          },
+          "softmaxScale" : 0.25
+        }
+      }
+    }
+  ],
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "phi3",
+  "names" : {
+    "fusedQKV" : "qkv_proj",
+    "gateUp" : "gate_up_proj"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 12,
+    "scaling" : {
+      "longrope" : {
+        "attentionFactor" : 1.4142135623730951,
+        "longFactor" : [
+          2.4496021270751953,
+          5.408154487609863,
+          3.557213068008423,
+          6.958878517150879,
+          6.984601974487305,
+          4.856546401977539
+        ],
+        "originalMaxPositionEmbeddings" : 16,
+        "shortFactor" : [
+          1.2674612998962402,
+          1.099401593208313,
+          1.3296058177947998,
+          1.3284451961517334,
+          1.1163808107376099,
+          1.2125307321548462
+        ]
+      }
+    },
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "tieWordEmbeddings" : true,
+  "vocabSize" : 256
+}

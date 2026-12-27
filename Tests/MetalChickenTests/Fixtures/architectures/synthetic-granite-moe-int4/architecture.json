@@ -1,0 +1,152 @@
+{
+  "bosTokenID" : 0,
+  "embeddingScale" : 3,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Granite hybrid",
+  "format" : 1,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 96,
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 2,
+          "headDim" : 16,
+          "normEps" : 1e-05,
+          "numHeads" : 8,
+          "stateSize" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 96,
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 2,
+          "headDim" : 16,
+          "normEps" : 1e-05,
+          "numHeads" : 8,
+          "stateSize" : 16
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 96,
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "attention" : {
+          "headDim" : 16,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "softmaxScale" : 0.125
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "moe" : {
+          "expertIntermediateSize" : 32,
+          "numRoutedExperts" : 8,
+          "numSharedExperts" : 1,
+          "router" : {
+            "normalizeTopK" : true,
+            "scoring" : "softmax"
+          },
+          "sharedIntermediateSize" : 96,
+          "topK" : 2
+        }
+      },
+      "mixer" : {
+        "mamba2" : {
+          "convBias" : true,
+          "convKernel" : 4,
+          "groups" : 2,
+          "headDim" : 16,
+          "normEps" : 1e-05,
+          "numHeads" : 8,
+          "stateSize" : 16
+        }
+      }
+    }
+  ],
+  "logitScale" : 0.4,
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "granitemoehybrid",
+  "names" : {
+    "down" : "output_linear",
+    "fusedExpertDown" : "output_linear",
+    "fusedExpertGateUp" : "input_linear",
+    "gateUp" : "input_linear",
+    "layerSharedExpert" : "shared_mlp",
+    "mlp" : "shared_mlp",
+    "moe" : "block_sparse_moe",
+    "router" : "router.layer"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "quantMethod" : "compressed-tensors",
+  "quantization" : {
+    "int4Grouped" : {
+      "groupSize" : 32,
+      "ignore" : [
+        "re:.*mlp\\.gate$",
+        "re:.*block_sparse_moe\\.gate$",
+        "re:.*shared_expert_gate.*",
+        "re:.*linear_attn.*",
+        "re:.*indexer.*",
+        "re:.*hyper_connection.*",
+        "re:.*ple.*"
+      ]
+    }
+  },
+  "residualScale" : 0.5,
+  "rope" : {
+    "dim" : 16,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}
