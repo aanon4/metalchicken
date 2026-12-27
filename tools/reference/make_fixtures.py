@@ -1334,7 +1334,7 @@ def granite_hybrid_fixture(name="synthetic-granite", experts=0, seed=4244):
     write_greedy(name, model, ids[0, :6].tolist(), 32)
 
 
-def check_fused_experts(src, converted):
+def check_fused_experts(src, converted, flags=()):
     """The published Qwen4 checkpoint fuses experts (gate_up_proj [E, 2I, H],
     down_proj [E, H, I]); save_pretrained writes them per expert. Builds the
     fused layout from `src`, checks transformers loads it to the same logits
@@ -1372,7 +1372,7 @@ def check_fused_experts(src, converted):
             l1 = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32).eval()(input_ids=ids).logits
             l2 = AutoModelForCausalLM.from_pretrained(a, dtype=torch.float32).eval()(input_ids=ids).logits
         assert torch.equal(l1, l2), "fused layout loads differently"
-        subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), str(a), str(b)],
+        subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), *flags, str(a), str(b)],
                        check=True, capture_output=True)
         names = sorted(f.name for f in b.glob("*.safetensors"))
         assert names == sorted(f.name for f in converted.glob("*.safetensors")), names
@@ -1382,24 +1382,26 @@ def check_fused_experts(src, converted):
     print("fused experts: transformers logits identical, conversion identical")
 
 
-def synthetic_qwen4_int4_model():
-    """synthetic-qwen4 through tools/quantize_int4.py: int4 routed experts and
-    the int8-per-row n-gram table in its own file. The reference is
-    transformers on the exactly dequantised weights."""
+def synthetic_qwen4_int4_model(name="synthetic-qwen4-int4", flags=()):
+    """synthetic-qwen4 through tools/quantize_int4.py `flags`: int4 routed
+    experts (with --linears / --head also attention, shared experts,
+    DeltaNet's qkv / z / out and the head) and the int8-per-row n-gram table
+    in its own file. The reference is transformers on the exactly
+    dequantised weights."""
     import subprocess
     import tempfile
     from safetensors import safe_open
     deterministic_indexer()
     src = FIXTURES / "models" / "synthetic-qwen4"
-    dst = FIXTURES / "models" / "synthetic-qwen4-int4"
+    dst = FIXTURES / "models" / name
     if dst.exists():
         for f in dst.iterdir():
             f.unlink()
-    subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), str(src), str(dst)], check=True)
+    subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "quantize_int4.py"), *flags, str(src), str(dst)], check=True)
     cfg = json.loads((dst / "config.json").read_text())
     group = cfg["quantization_config"]["config_groups"]["group_0"]["weights"]["group_size"]
     assert (dst / "ngram-model.safetensors").exists()
-    check_fused_experts(src, dst)
+    check_fused_experts(src, dst, flags)
 
     tensors = {}
     for f in sorted(dst.glob("*.safetensors")):
@@ -1426,14 +1428,14 @@ def synthetic_qwen4_int4_model():
     model.eval()
     ref = json.loads((FIXTURES / "reference" / "synthetic-qwen4" / "manifest.json").read_text())
     ids = torch.tensor([ref["input_ids"]])
-    out_dir = FIXTURES / "reference" / "synthetic-qwen4-int4"
+    out_dir = FIXTURES / "reference" / name
     out_dir.mkdir(parents=True, exist_ok=True)
     with torch.inference_mode():
         logits = model(input_ids=ids, use_cache=False).logits[0].to(torch.float32).contiguous()
     save_file({"input_ids": ids[0].to(torch.int32).contiguous(), "logits": logits},
               str(out_dir / "forward.safetensors"), metadata={"generator": "make_fixtures.py"})
     (out_dir / "manifest.json").write_text(json.dumps({
-        "model": "synthetic-qwen4-int4",
+        "model": name,
         "transformers_version": transformers.__version__,
         "torch_version": torch.__version__,
         "compute_dtype": "float32",
@@ -1441,11 +1443,12 @@ def synthetic_qwen4_int4_model():
         "prompt": None,
         "prompt_prefixed_with_bos": True,
         "tensors": {"input_ids": list(ids[0].shape), "logits": list(logits.shape)},
-        "notes": ["routed experts int4 (group %d) and n-gram table int8 per row, dequantised exactly to"
-                  " float32; deterministic indexer selection." % group],
+        "notes": ["%s int4 (group %d) and n-gram table int8 per row, dequantised exactly to"
+                  " float32; deterministic indexer selection."
+                  % ("every Linear and the head" if flags else "routed experts", group)],
     }, indent=1) + "\n")
     print(f"wrote {out_dir}")
-    write_greedy("synthetic-qwen4-int4", model, ids[0, :10].tolist(), 24)
+    write_greedy(name, model, ids[0, :10].tolist(), 24)
 
 
 def split_whitespaces_or_nonwhitespaces(s, max_len):
@@ -1610,6 +1613,8 @@ if __name__ == "__main__":
         synthetic_qwen4_model()
     if "synthetic-qwen4-int4" in parts:
         synthetic_qwen4_int4_model()
+    if "synthetic-qwen4-linears-int4" in parts:
+        synthetic_qwen4_int4_model("synthetic-qwen4-linears-int4", ["--linears", "--head"])
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral",
                  "synthetic-qwen2-window", "synthetic-gemma3", "synthetic-mixtral", "synthetic-qwen3-moe",
                  "synthetic-qwen2-moe", "synthetic-olmo2", "synthetic-phi3", "synthetic-phi3-longrope", "synthetic-starcoder2",
@@ -1643,6 +1648,9 @@ if __name__ == "__main__":
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe"]:
         if name + "-int4" in parts:
             int4_fixture(name, name + "-int4", ["--linears", "--head"], "every Linear and the head")
+    if "synthetic-qwen3_5-int4" in parts:
+        int4_fixture("synthetic-qwen3_5", "synthetic-qwen3_5-int4", ["--linears", "--head"],
+                     "every Linear (DeltaNet's qkv / z / out too) and the head")
     if "synthetic-nemotron-h-moe-int4" in parts:
         # Experts only, as the real Nemotron 3 conversion (fetch_models.sh nemotron3-nano).
         int4_fixture("synthetic-nemotron-h-moe", "synthetic-nemotron-h-moe-int4", [], "the routed experts")

@@ -22,7 +22,7 @@ extension Converter {
     }
 
     /// quantization_config as quantize_int4.py writes it.
-    func quantizationConfig(hasTable: Bool) -> JSONObject {
+    func quantizationConfig(hasTable: Bool, deltaNet: Bool = false) -> JSONObject {
         let null = NSNull()
         func weights(_ extra: [(String, Any)]) -> JSONObject { JSONObject(extra) }
         var g0w = weights([("actorder", null), ("block_structure", null), ("dynamic", false), ("group_size", Quantize.group),
@@ -50,6 +50,7 @@ extension Converter {
                       #"re:.*indexer.*"#, #"re:.*hyper_connection.*"#, #"re:.*ple.*"#]
             if !options.linears { ignore += standard.prefix(3) } else if !quantizeAttention { ignore.append(#"re:.*self_attn.*"#) }
             if !options.head { ignore.append(#"re:.*lm_head.*"#) }
+            if deltaNet, let i = ignore.firstIndex(of: #"re:.*linear_attn.*"#) { ignore[i] = #"re:.*linear_attn\.in_proj_(a|b)$"# }
         }
         return JSONObject([("config_groups", groups), ("format", "pack-quantized"), ("ignore", ignore),
                            ("kv_cache_scheme", null), ("quant_method", "compressed-tensors"),
@@ -68,7 +69,7 @@ extension Converter {
             throw ConversionError.refused("config.json is not an object")
         }
         config.pairs.removeAll { $0.0 == "auto_map" }
-        var weightMap: [(String, String)] = [], total = 0, hasTable = false, quantized = false
+        var weightMap: [(String, String)] = [], total = 0, hasTable = false, quantized = false, deltaNet = false
         let files = try fm.contentsOfDirectory(atPath: dst.path).filter { $0.hasSuffix(".safetensors") }.sorted()
         for f in files {
             let st = try SafeTensorsFile(url: dst.appendingPathComponent(f))
@@ -76,13 +77,14 @@ extension Converter {
                 weightMap.append((k, f))
                 hasTable = hasTable || Self.matches(Self.table, k)
                 quantized = quantized || k.hasSuffix(".weight_packed")
+                deltaNet = deltaNet || Self.matches(Self.deltaNetPacked, k)
             }
             total += st.fileSize
         }
         weightMap.sort { $0.0.utf8.lexicographicallyPrecedes($1.0.utf8) }
         quantized = quantized || hasTable
         if quantized {
-            config = config.setting("quantization_config", quantizationConfig(hasTable: hasTable))
+            config = config.setting("quantization_config", quantizationConfig(hasTable: hasTable, deltaNet: deltaNet))
         } else {
             config.pairs.removeAll { $0.0 == "quantization_config" }
         }

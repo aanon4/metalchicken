@@ -149,7 +149,7 @@ public final class Model: @unchecked Sendable {
                                                                 fusedQKV: names.fusedQKV))
                     case .gatedDeltaNet(let d):
                         mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).\(names.linearAttention)",
-                                                                   spec: d, hidden: h))
+                                                                   spec: d, hidden: h, quantization: arch.quantization))
                     case .mamba2(let m):
                         mixer = .mamba2(try Mamba2Weights(weights: w, prefix: "\(p).\(names.mamba)", spec: m, hidden: h,
                                                           quantization: arch.quantization))

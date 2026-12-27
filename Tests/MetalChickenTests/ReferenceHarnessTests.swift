@@ -32,6 +32,9 @@ import Testing
         Model(name: Qwen4ReferenceTests.name, weights: Qwen4ReferenceTests.weights, available: true),
         Model(name: "synthetic-qwen4-int4", weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4"),
               available: true),
+        // Every Linear int4 (DeltaNet's qkv / z / out, attention, shared experts, MTP) and the head.
+        Model(name: "synthetic-qwen4-linears-int4",
+              weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-linears-int4"), available: true),
     ] + denseModels
 
     /// Random dense models built with transformers' Llama, Qwen2, Qwen3,
@@ -49,7 +52,7 @@ import Testing
                               "synthetic-falcon-h1", "synthetic-falcon-h1-gate", "synthetic-nemotron-h", "synthetic-nemotron-h-moe", "synthetic-nemotron-h-latent", "synthetic-nemotron-h-moe-int4", "synthetic-olmo2", "synthetic-phi3", "synthetic-phi3-longrope",
                               "synthetic-starcoder2", "synthetic-glm", "synthetic-glm4",
                               "synthetic-llama-mlp-bias", "synthetic-cohere", "synthetic-qwen3_5",
-                              "synthetic-qwen3_5-moe"].map {
+                              "synthetic-qwen3_5-moe", "synthetic-qwen3_5-int4"].map {
         Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"), available: true)
     }
 

@@ -89,7 +89,11 @@ MTP = re.compile(r"^mtp\.")
 EMBED = re.compile(r"(^|\.)embed_tokens\.weight$")
 ATTENTION = re.compile(r"(^|\.)self_attn\.(q|k|v|o)_proj\.weight$")
 MLP = re.compile(r"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$")
+# Gated DeltaNet's large projections (its b / a projections stay float).
+DELTANET = re.compile(r"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$")
 HEAD = re.compile(r"^lm_head\.weight$")
+DELTANET_PACKED = re.compile(r"(^|\.)linear_attn\.[a-z_]+\.weight_packed$")
+DELTANET_FLOAT = "re:.*linear_attn\\.in_proj_(a|b)$"   # ignored when the rest of DeltaNet is int4
 MLA_TYPES = {"deepseek_v3", "kimi_k2", "kimi_k25", "deepseek_v2"}
 # --linears / --head, and what the source config says (set_options).
 OPTIONS = {"linears": False, "head": False, "attention": True, "tied": False, "gpt_oss": False, "mxfp4": False,
@@ -358,7 +362,7 @@ def transform(name: str, t: torch.Tensor, stats, get=None):
             else:
                 out += int4_outputs(f"{prefix}{e}.down_proj.", t[e], stats)
         return out, []
-    if OPTIONS["linears"] and ((OPTIONS["attention"] and ATTENTION.search(name)) or MLP.search(name)):
+    if OPTIONS["linears"] and ((OPTIONS["attention"] and ATTENTION.search(name)) or MLP.search(name) or DELTANET.search(name)):
         assert t.ndim == 2, name
         return int4_outputs(name[: -len("weight")], t, stats), []
     if OPTIONS["head"] and HEAD.search(name):
@@ -436,6 +440,8 @@ def finish(src: Path, dst: Path):
             ignore.append("re:.*self_attn.*")
         if not OPTIONS["head"]:
             ignore.append("re:.*lm_head.*")
+        if any(DELTANET_PACKED.search(k) for k in weight_map):
+            ignore[ignore.index("re:.*linear_attn.*")] = DELTANET_FLOAT
         quant["ignore"] = ignore
     if OPTIONS["head"] and OPTIONS["tied"]:
         if "text_config" in config:

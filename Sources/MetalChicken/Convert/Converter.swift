@@ -15,7 +15,7 @@ import Foundation
 // [E, H, 2I] with gate / up columns interleaved and biases); an MXFP4
 // checkpoint's experts are rewritten exactly. `linears` / `head` also
 // quantise the plain linears (attention q / k / v / o outside MLA, dense
-// MLP and shared expert) and lm_head (a tied head becomes its own, the
+// MLP and shared expert, Gated DeltaNet's qkv / z / out projections) and lm_head (a tied head becomes its own, the
 // embedding kept). N-gram tables become int8 rows in `ngram-*` files; MTP
 // weights go to `mtp-*`, the token embedding to `embed-*`. F16 tensors
 // kept float are written BF16 (the engine reads BF16 / F32). Vision
@@ -108,6 +108,9 @@ public final class Converter {
     static let embed = rx(#"(^|\.)embed_tokens\.weight$"#)
     static let attention = rx(#"(^|\.)self_attn\.(q|k|v|o)_proj\.weight$"#)
     static let mlp = rx(#"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$"#)
+    /// Gated DeltaNet's large projections (its b / a projections stay float).
+    static let deltaNet = rx(#"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$"#)
+    static let deltaNetPacked = rx(#"(^|\.)linear_attn\.[a-z_]+\.weight_packed$"#)
 
     /// The capture groups of `re`'s match in `s` (nil: no match).
     static func groups(_ re: NSRegularExpression, _ s: String) -> [String?]? {
@@ -236,7 +239,8 @@ public final class Converter {
             }
             return out
         }
-        if options.linears, (quantizeAttention && Self.matches(Self.attention, name)) || Self.matches(Self.mlp, name) {
+        if options.linears, (quantizeAttention && Self.matches(Self.attention, name)) || Self.matches(Self.mlp, name)
+            || Self.matches(Self.deltaNet, name) {
             return int4(String(name.dropLast("weight".count)), try float2D(info, bytes), &stats)
         }
         if options.head, name == "lm_head.weight" {

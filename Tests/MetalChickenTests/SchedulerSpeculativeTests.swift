@@ -7,7 +7,7 @@ import Testing
 /// solo tokens whatever is speculated; the batched head drafts exactly what
 /// `Session.generateSpeculative` drafts alone.
 @Suite struct SchedulerSpeculativeTests {
-    static let models = ["synthetic-qwen4", "synthetic-qwen4-int4"]
+    static let models = ["synthetic-qwen4", "synthetic-qwen4-int4", "synthetic-qwen4-linears-int4"]
     static let chunk = SchedulerTests.chunk, context = SchedulerTests.context
 
     static func load(_ name: String) throws -> MetalChicken.Model {

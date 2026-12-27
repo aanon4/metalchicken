@@ -338,10 +338,12 @@ public struct DeltaNetWeights: Sendable {
     public let norm: GPUTensor          // [vDim per head]
     public let out: GPUTensor           // [hidden, valueDim]
 
-    init(weights w: ModelWeights, prefix p: String, spec d: GatedDeltaNetSpec, hidden: Int) throws {
+    /// qkv, z and out may be int4 (`quantize_int4.py --linears`); b and a stay float.
+    init(weights w: ModelWeights, prefix p: String, spec d: GatedDeltaNetSpec, hidden: Int,
+         quantization: WeightQuantization? = nil) throws {
         spec = d
-        qkv = try w.tensor("\(p).in_proj_qkv.weight", shape: [d.convDim, hidden])
-        z = try w.tensor("\(p).in_proj_z.weight", shape: [d.valueDim, hidden])
+        qkv = try w.linear("\(p).in_proj_qkv", out: d.convDim, in: hidden, quantization: quantization)
+        z = try w.linear("\(p).in_proj_z", out: d.valueDim, in: hidden, quantization: quantization)
         b = try w.tensor("\(p).in_proj_b.weight", shape: [d.numValueHeads, hidden])
         a = try w.tensor("\(p).in_proj_a.weight", shape: [d.numValueHeads, hidden])
         conv = try w.tensor("\(p).conv1d.weight", shape: [d.convDim, 1, d.convKernel])
@@ -355,7 +357,7 @@ public struct DeltaNetWeights: Sendable {
             self.dtBias = try w.floatCopy("\(p).dt_bias", shape: [d.numValueHeads])
         }
         norm = try w.tensor("\(p).norm.weight", shape: [d.valueHeadDim])
-        out = try w.tensor("\(p).out_proj.weight", shape: [hidden, d.valueDim])
+        out = try w.linear("\(p).out_proj", out: hidden, in: d.valueDim, quantization: quantization)
     }
 
     init(spec: GatedDeltaNetSpec, qkv: GPUTensor, z: GPUTensor, b: GPUTensor, a: GPUTensor, conv: GPUTensor,

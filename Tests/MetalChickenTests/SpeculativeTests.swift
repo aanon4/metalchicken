@@ -9,7 +9,7 @@ import Testing
 /// verify step (and the rollback of a rejected draft) are exercised. The tokens must be those of
 /// `generateGreedy`, and the session must end in the same state.
 @Suite struct SpeculativeTests {
-    static let models = ["synthetic-qwen4", "synthetic-qwen4-int4"]
+    static let models = ["synthetic-qwen4", "synthetic-qwen4-int4", "synthetic-qwen4-linears-int4"]
 
     static func load(_ name: String) throws -> MetalChicken.Model {
         try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"), context: MetalContext())

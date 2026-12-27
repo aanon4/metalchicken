@@ -22,13 +22,15 @@ import Testing
         Case(source: "models/synthetic-mla", converted: "models/synthetic-int4", options: .init(), tensorsOnly: true),
         Case(source: "models/synthetic-nemotron-h-moe", converted: "models/synthetic-nemotron-h-moe-int4", options: .init()),
         Case(source: "models/synthetic-qwen4", converted: "models/synthetic-qwen4-int4", options: .init(), chatTemplate: "qwen4"),
+        Case(source: "models/synthetic-qwen4", converted: "models/synthetic-qwen4-linears-int4",
+             options: .init(linears: true, head: true), chatTemplate: "qwen4"),
         Case(source: "models/synthetic-qwen2", converted: "models/synthetic-qwen2-int4", options: .init(linears: true, head: true),
              tensorsOnly: true),
         Case(source: "convert/gpt-oss-float", converted: "convert/gpt-oss-float-int4", options: .init()),
         Case(source: "convert/gpt-oss-mxfp4-src", converted: "convert/gpt-oss-mxfp4", options: .init()),
         Case(source: "convert/llama-f16", converted: "convert/llama-f16-bf16", options: .init(experts: false)),
         Case(source: "convert/llama-f16", converted: "convert/llama-f16-int4", options: .init(linears: true, head: true)),
-    ] + ["synthetic-llama", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe"].map {
+    ] + ["synthetic-llama", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe", "synthetic-qwen3_5"].map {
         Case(source: "models/\($0)", converted: "models/\($0)-int4", options: .init(linears: true, head: true))
     }
 
