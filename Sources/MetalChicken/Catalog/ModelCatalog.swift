@@ -76,9 +76,19 @@ public struct ModelCatalog: Sendable {
         /// Hub repo it was converted from ("org/name").
         public var source: String?
         public var revision: String?
-        public init(source: String? = nil, revision: String? = nil) {
+        /// "bf16", "f32", "int4", "mxfp4".
+        public var format: String?
+        /// What int4 covers: "experts", "experts+linears+head", "experts-mxfp4".
+        public var int4: String?
+        /// The instance it was made for.
+        public var instance: String?
+        public init(source: String? = nil, revision: String? = nil, format: String? = nil, int4: String? = nil,
+                    instance: String? = nil) {
             self.source = source
             self.revision = revision
+            self.format = format
+            self.int4 = int4
+            self.instance = instance
         }
     }
     public static let convertedInfoFile = "metalchicken.json"

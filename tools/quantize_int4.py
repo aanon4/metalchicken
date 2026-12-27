@@ -99,10 +99,10 @@ FP4_FORMAT = "mxfp4-bf16-pack-quantized"
 COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
               "special_tokens_map.json"]
 # Chat templates we keep for models whose chat format is code, not a template
-# (Qwen4: encoding_qwen4.py, translated in tools/chat_templates/qwen4.jinja).
+# (Qwen4: encoding_qwen4.py, translated in Sources/MetalChicken/ChatTemplates/qwen4.jinja).
 # Written as chat_template.jinja when the source has no template of its own.
 CHAT_TEMPLATES = {"qwen4_moe": "qwen4.jinja", "qwen4_moe_text": "qwen4.jinja"}
-TEMPLATE_DIR = Path(__file__).resolve().parent / "chat_templates"
+TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "Sources" / "MetalChicken" / "ChatTemplates"
 INT8_ROWS_GROUP = {
     "format": "int-quantized",
     "input_activations": None,

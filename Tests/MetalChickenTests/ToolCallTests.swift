@@ -51,7 +51,7 @@ struct ToolCallTests {
     func roundTripsTheTemplatesCalls() throws {
         let tok = TiktokenFixtures.tokenizers["qwen4-35b-a3b"]!
         let template = try ChatTemplate(source: String(contentsOf: TestPaths.root
-            .appendingPathComponent("tools/chat_templates/qwen4.jinja"), encoding: .utf8))
+            .appendingPathComponent("Sources/MetalChicken/ChatTemplates/qwen4.jinja"), encoding: .utf8))
         let format = try #require(ToolCallFormat(tokenizer: tok, template: template))
         let tools: [Any] = [["type": "function", "function": ["name": "get_weather"]]]
         let calls: [Any] = [

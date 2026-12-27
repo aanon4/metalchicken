@@ -122,6 +122,29 @@ read it before making structural decisions.
   registered again with the new build (install.sh retries). Headless
   flags for checks: `--snapshot --catalog --select ID --unload --free
   --register --unregister`.
+- `Sources/MetalChicken/Convert/` (2026-12-27; decision: the menu app is
+  driven by instances only, downloading and converting in Swift, no
+  Hugging Face cache): `Converter` is tools/quantize_int4.py in Swift
+  (`ConversionOptions` experts / linears / head; F16 kept float is
+  always written BF16): the same rules, int4 / int8-row / MXFP4
+  arithmetic (`Quantize.swift`: float32, round half to even, BF16 by
+  round to nearest even), file groups (`embed-` / `mtp-` / `ngram-`),
+  quantization_config, config edits (written by `JSONText.pretty`,
+  Python's json.dumps indent 2, key order kept), side files, a bundled
+  chat template (`ChatTemplates/qwen4.jinja`, moved from tools/) and
+  metalchicken.json (now also format, int4 scope, instance).
+  `SafeTensorsWriter` streams tensors (header first, each tensor
+  produced as written) in the safetensors library's layout (dtype rank
+  descending, then name), so outputs are byte-identical to the Python
+  tool's: `ConverterTests` compare every file on 10 fixture conversions
+  (and tensors on 2 fixtures older than the tool's last change; sources
+  the model fixtures lack are in `Fixtures/convert`, made by
+  `tools/reference/converter_fixtures.py`: gpt-oss float and MXFP4, an
+  F16 llama); 8 of 9 mutations caught (the survivor: an int8 clamp that
+  cannot trigger). Real: Qwen3-1.7B --linears --head (4 s) and Granite
+  4.0-H Tiny (13.9 GB, 23 s) weights byte-identical to the Python
+  conversions. `chicken convert SRC DST [--linears] [--head] [--floats]
+  [--source ORG/NAME@REV] [--chat-template NAME]`.
 - `Sources/MetalChicken/Common/` — order-keeping JSON (`JSONObject`,
   parser, `JSONText.quoted`) shared by chat, server and grammars
   (`JinjaObject` is an alias)
@@ -1706,7 +1729,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   off (Tokenizer `encode(_:addBOS:allowSpecial:)`); other text merges
   into scaffolding segments (special tokens on). A template without
   `data` is one segment, as transformers tokenizes it (no BOS added).
-  `tools/chat_templates/qwen4.jinja` is encoding_qwen4.py's text path
+  `Sources/MetalChicken/ChatTemplates/qwen4.jinja` (bundled) is encoding_qwen4.py's text path
   (read, never run): effort system turn, developer -> system, reasoning
   stripped / dropped before the last user turn unless preserved,
   assistant content trimmed, `<think>` / `<think></think>` generation

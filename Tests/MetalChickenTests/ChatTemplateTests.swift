@@ -30,7 +30,7 @@ struct ChatTemplateTests {
         let c = ChatFixtures.qwen4[i]
         guard let expected = c["ids"] as? [Any] else { return }
         let template = try ChatTemplate(source: String(contentsOf: TestPaths.root
-            .appendingPathComponent("tools/chat_templates/qwen4.jinja"), encoding: .utf8))
+            .appendingPathComponent("Sources/MetalChicken/ChatTemplates/qwen4.jinja"), encoding: .utf8))
         var ctx = (c["context"] as! JinjaObject).context
         let messages = ctx.removeValue(forKey: "messages") as! [Any]
         let gen = ctx.removeValue(forKey: "add_generation_prompt") as? Bool ?? false

@@ -18,6 +18,13 @@ func usage() -> Never {
       instances                  the models this engine has instance files for
                                  (repo, revision, licence, what was verified),
                                  where each is on this Mac or how to get it
+      convert <src> <dst> [--linears] [--head] [--floats] [--source ORG/NAME@REV]
+              [--chat-template NAME]
+                                 convert a Hugging Face checkpoint for this
+                                 engine: routed experts int4 (MXFP4 kept),
+                                 with --linears / --head the plain linears /
+                                 lm_head too; --floats: no quantisation (F16
+                                 becomes BF16); writes metalchicken.json
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir> [--json]  parse config.json and summarise the weights
                                  (--json: the architecture description as JSON)
@@ -218,6 +225,27 @@ do {
         for c in d.checks { print("check          \(c)") }
         for g in d.gaps { print("gap            \(g) (in the instance only)") }
         print("use            METALCHICKEN_RECIPES=\(out.path)/Recipes METALCHICKEN_INSTANCES=\(idir.path) chicken ...")
+    case "convert":
+        guard args.count > 2 else { usage() }
+        let src = URL(fileURLWithPath: args[1]), dst = URL(fileURLWithPath: args[2])
+        let rest = Array(args.dropFirst(3))
+        let options = ConversionOptions(experts: !rest.contains("--floats"), linears: rest.contains("--linears"),
+                                        head: rest.contains("--head"))
+        var info = ModelCatalog.ConvertedInfo()
+        if let i = rest.firstIndex(of: "--source"), i + 1 < rest.count {
+            let parts = rest[i + 1].split(separator: "@", maxSplits: 1).map(String.init)
+            info.source = parts[0]
+            info.revision = parts.count > 1 ? parts[1] : nil
+        }
+        var template: String? = nil
+        if let i = rest.firstIndex(of: "--chat-template"), i + 1 < rest.count { template = rest[i + 1] }
+        let conv = try Converter(config: Data(contentsOf: src.appendingPathComponent("config.json")), options: options)
+        let t0 = Date()
+        let st = try conv.convertAll(source: src, into: dst, info: info, chatTemplate: template) { i, n, f in
+            print("[\(i)/\(n)] \(f)  (\(Int(Date().timeIntervalSince(t0)))s)")
+        }
+        print("quantised \(st.quantized) matrices, rewrote \(st.fp4) MXFP4, \(st.tableRows) table rows; "
+              + "copied \(st.copied) tensors, dropped \(st.dropped)")
     case "inspect":
         let dir = modelDir(1)
         let arch = try ModelArchitecture.load(directory: dir)

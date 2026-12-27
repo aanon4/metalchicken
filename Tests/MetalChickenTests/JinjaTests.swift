@@ -51,7 +51,7 @@ struct JinjaTests {
     }
 
     static let qwen4Template = try! JinjaTemplate(String(contentsOf: TestPaths.root
-        .appendingPathComponent("tools/chat_templates/qwen4.jinja"), encoding: .utf8))
+        .appendingPathComponent("Sources/MetalChicken/ChatTemplates/qwen4.jinja"), encoding: .utf8))
 
     @Test("Qwen4 template gives the encoder's segments", arguments: ChatFixtures.qwen4.indices)
     func qwen4Segments(_ i: Int) throws {

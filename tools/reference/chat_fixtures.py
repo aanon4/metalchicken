@@ -10,7 +10,7 @@ Writes Tests/MetalChickenTests/Fixtures/reference/chat/:
                     tokenizer_config.json, with token ids as transformers
                     makes them: the rendered text encoded with special tokens,
                     no BOS added) and feature templates written here.
-  qwen4_cases.json  tools/chat_templates/qwen4.jinja (our translation of
+  qwen4_cases.json  Sources/MetalChicken/ChatTemplates/qwen4.jinja (our translation of
                     Qwen4's encoding_qwen4.py, which is read but never run)
                     against segment lists written here from that source.
                     The script checks that jinja2's rendering of the template
@@ -326,7 +326,7 @@ def split_rendered(text):
 
 
 def qwen4_cases():
-    template = (ROOT / "tools" / "chat_templates" / "qwen4.jinja").read_text()
+    template = (ROOT / "Sources" / "MetalChicken" / "ChatTemplates" / "qwen4.jinja").read_text()
     enc = make_fixtures.qwen4_encoding(ROOT / "Models" / "qwen4-35b-a3b-tokenizer")[0]
     cases = []
     for ctx, expected in QWEN4:
