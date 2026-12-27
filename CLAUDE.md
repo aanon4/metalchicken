@@ -1089,7 +1089,20 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   27.8 ms, Qwen3-1.7B 23.5 -> 21.2, Qwen4 40.6 -> 38.9, gpt-oss-20b 32.0
   -> 31.0, TinyLlama 13.8 -> 13.4. Long context is still slow (Qwen3-30B
   at 4000: 0.76 ms per layer, ~11 GB/s of fp32 cache): a full simdgroup
-  per score. Prefill chunks (>= `Ops.matmulMinRows`) compute the
+  per score.
+  Fused general-path decode (2026-12-26, `Ops.fusedDecode`; one
+  sequence): `linear_fast_multi` (core/linear.metal, `Ops.linears`): up
+  to three linears over one x in one dispatch (attention q, k, v), each
+  output as linear_fast computes it, used when every part would run
+  linear_fast with one weight format; `head_norm_rope`
+  (attention/rope.metal, `Ops.headNormRope`): per (row, head) of q and k,
+  the per-head RMS norm (if any) as norm_rows, then rope as `rope` (partial,
+  interleaved, YaRN factor, longrope set): 4 dispatches -> 1 (not with
+  whole-projection norms or without rope). Both bit-identical (tested:
+  `FusedKernelTests` multi / head cases, 11 mutations; all 122 snapshots
+  unchanged). With the split change, decode step: Qwen3-1.7B 23.5 -> 20.5
+  ms, Qwen3-30B-A3B 31.5 -> 26.9, gpt-oss-20b 32.0 -> 30.8, Qwen4 40.6 ->
+  38.7, TinyLlama 13.8 -> 13.4. Prefill chunks (>= `Ops.matmulMinRows`) compute the
   same block partials on simdgroup matrices (`qsa_attention_mm`, same
   merge): one simdgroup per token whose 8 rows are query heads of the KV
   head (zero-padded when fewer, octets in turn when more), S = Q K^T

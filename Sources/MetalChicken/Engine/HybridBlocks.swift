@@ -150,6 +150,52 @@ extension Ops {
                             threadsPerThreadgroup: MTLSize(width: tw, height: 1, depth: 1))
     }
 
+    struct HeadNormRopeParams {
+        var rows, qHeads, kHeads, headDim, qInStride, kInStride, qNorm, kNorm: UInt32
+        var eps, offset: Float
+        var rope: RopeParams
+    }
+
+    /// Whether `attention` can prepare q and k heads with `head_norm_rope`
+    /// (one sequence, fused decode kernels on): rope, per-head norms on
+    /// both or neither (same weight type, one head wide), head dim <= 512.
+    func canFuseHeadNormRope(_ w: AttentionWeights) -> Bool {
+        let a = w.spec
+        guard fusedDecode, a.rope != nil, !a.qkNormWhole, a.headDim <= 512 else { return false }
+        switch (w.qNorm, w.kNorm) {
+        case (nil, nil): return true
+        case let (q?, k?): return q.dtype == k.dtype && q.elementCount == a.headDim && k.elementCount == a.headDim
+        default: return false
+        }
+    }
+
+    /// q and k heads of `rows` rows in one dispatch: per head, the RMS norm
+    /// (if weights are given) then rope, bit-identical to `normRows` +
+    /// `ropeHalf` on each. Sources are head units `qInStride` / headDim apart.
+    func headNormRope(_ enc: MTLComputeCommandEncoder, q: BufferSlice, qOut: BufferSlice, qInStride: Int, qHeads: Int,
+                      k: BufferSlice, kOut: BufferSlice, kHeads: Int, qNorm: GPUTensor?, kNorm: GPUTensor?, rows: Int,
+                      headDim: Int, eps: Float, offset: Float, positions: BufferSlice, invFreq: MTLBuffer, ropeDim: Int,
+                      attnFactor: Float, interleaved: Bool, longFrom: Int?) throws {
+        let p = try qNorm.map { try weightPipeline("head_norm_rope", $0) } ?? pipeline("head_norm_rope_f32")
+        enc.setComputePipelineState(p)
+        bind(enc, q, 0); bind(enc, qOut, 1); bind(enc, k, 2); bind(enc, kOut, 3)
+        if let qn = qNorm, let kn = kNorm {
+            enc.setBuffer(qn.buffer, offset: qn.offset, index: 4); enc.setBuffer(kn.buffer, offset: kn.offset, index: 5)
+        } else {
+            bind(enc, q, 4); bind(enc, q, 5)   // unread
+        }
+        bind(enc, positions, 6); enc.setBuffer(invFreq, offset: 0, index: 7)
+        let rope = RopeParams(rows: UInt32(rows), heads: 0, dim: UInt32(ropeDim), inStride: 0, inHeadStride: 0, outStride: 0,
+                              outHeadStride: 0, interleaved: interleaved ? 1 : 0, attnFactor: attnFactor,
+                              longFrom: longFrom.map { UInt32($0) } ?? .max)
+        set(enc, HeadNormRopeParams(rows: UInt32(rows), qHeads: UInt32(qHeads), kHeads: UInt32(kHeads),
+                                    headDim: UInt32(headDim), qInStride: UInt32(qInStride), kInStride: UInt32(headDim),
+                                    qNorm: qNorm == nil ? 0 : 1, kNorm: kNorm == nil ? 0 : 1, eps: eps, offset: offset,
+                                    rope: rope), index: 8)
+        enc.dispatchThreadgroups(MTLSize(width: qHeads + kHeads, height: rows, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+    }
+
     /// Causal depthwise conv + SiLU over `tokens` rows with `state` holding
     /// the previous (kernel - 1) * dilation inputs; writes the next state.
     public func causalConv(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
@@ -765,16 +811,26 @@ extension Ops {
         // q = q_proj(x) (+ bias), then the per-head norm (from the gated
         // projection's q halves, or in place), then rope.
         let qOut = a.qkNorm ? s.qg : s.q
-        try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n)
+        // One sequence: q, k and v projections in one dispatch where they
+        // allow it (k straight into the cache unless it is normed first).
+        if sequences.count == 1, let q = sequences.first {
+            let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
+            try linears(enc, x: x, [(w.q, BufferSlice(qOut)), (w.k, w.kNorm != nil ? BufferSlice(s.out) : kSlot),
+                                    (w.v, BufferSlice(q.cache.values, offset: q.start * row * 4))], rows: n)
+        } else {
+            try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n)
+        }
         if let b = w.qBias { try addBias(enc, x: BufferSlice(qOut), bias: b, rows: n) }
+        // One sequence: q and k norms and rope in one dispatch below, where allowed.
+        let fusedPrep = sequences.count == 1 && canFuseHeadNormRope(w)
         // Norm units: one head, or (qkNormWhole) a token's whole projection.
         let qUnit = a.qkNormWhole ? heads : 1, kUnit = a.qkNormWhole ? kvh : 1
-        if let qn = w.qNorm {
+        if let qn = w.qNorm, !fusedPrep {
             try normRows(enc, x: BufferSlice(s.qg), weight: qn, out: BufferSlice(s.q), rows: n * heads / qUnit,
                          dim: hd * qUnit, eps: norm.eps, offset: norm.weightOffset,
                          inStride: a.outputGate ? 2 * hd : hd * qUnit, outStride: hd * qUnit)
         }
-        try ropeAll(enc, x: BufferSlice(s.q), heads: heads, rowStride: heads * hd)
+        if !fusedPrep { try ropeAll(enc, x: BufferSlice(s.q), heads: heads, rowStride: heads * hd) }
         // Keys and values: k_proj (+ bias), [norm], rope; v_proj (+ bias).
         // One sequence: straight into its cache. Several: computed for all
         // rows in s.out (the same per-row operations), then scattered to
@@ -784,22 +840,30 @@ extension Ops {
                 ($0.row, $0.tokens, BufferSlice(cache($0.cache), offset: $0.start * width * 4))
             })
         }
-        if sequences.count == 1, let q = sequences.first {
+        if fusedPrep, let q = sequences.first, let r = a.rope {
+            let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
+            let kIn = w.kNorm != nil ? BufferSlice(s.out) : kSlot
+            if let b = w.kBias { try addBias(enc, x: kIn, bias: b, rows: n) }
+            try headNormRope(enc, q: BufferSlice(qOut), qOut: BufferSlice(s.q), qInStride: a.outputGate ? 2 * hd : hd,
+                             qHeads: heads, k: kIn, kOut: kSlot, kHeads: kvh, qNorm: w.qNorm, kNorm: w.kNorm, rows: n,
+                             headDim: hd, eps: norm.eps, offset: norm.weightOffset, positions: positions,
+                             invFreq: invFreq, ropeDim: ropeDim, attnFactor: af, interleaved: r.interleaved,
+                             longFrom: longFrom(q))
+            let vSlot = BufferSlice(q.cache.values, offset: q.start * row * 4)
+            if let b = w.vBias { try addBias(enc, x: vSlot, bias: b, rows: n) }
+        } else if sequences.count == 1, let q = sequences.first {
             let kSlot = BufferSlice(q.cache.keys, offset: q.start * row * 4)
             if let kn = w.kNorm {
-                try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
                 if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
                 try normRows(enc, x: BufferSlice(s.out, offset: q.row * row * 4), weight: kn, out: kSlot,
                              rows: q.tokens * kvh / kUnit, dim: hd * kUnit, eps: norm.eps, offset: norm.weightOffset)
-            } else {
-                try linear(enc, x: x, weight: w.k, out: kSlot, rows: n)
-                if let b = w.kBias { try addBias(enc, x: kSlot, bias: b, rows: n) }
+            } else if let b = w.kBias {
+                try addBias(enc, x: kSlot, bias: b, rows: n)
             }
             try rope(enc, x: kSlot, positions: positions.advanced(byBytes: q.row * 4), invFreq: invFreq,
                          rows: q.tokens, heads: kvh, headStride: hd, dim: ropeDim, rowStride: row, attnFactor: af,
                          longFrom: longFrom(q))
             let vSlot = BufferSlice(q.cache.values, offset: q.start * row * 4)
-            try linear(enc, x: x, weight: w.v, out: vSlot, rows: n)
             if let b = w.vBias { try addBias(enc, x: vSlot, bias: b, rows: n) }
         } else {
             try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)

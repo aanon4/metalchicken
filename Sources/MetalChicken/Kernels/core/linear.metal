@@ -69,6 +69,51 @@ kernel void linear_fast(device const float *x                   [[buffer(0)]],
     }
 }
 
+// Up to three linears over the same x in one dispatch (decode: attention q,
+// k and v): threadgroups [0, starts[1]) compute part 0, [starts[1],
+// starts[2]) part 1, the rest part 2, each output exactly as linear_fast
+// does (bit-identical). Parts share rows, inDim, inStride and the weight
+// format; each has its own weights, scales, output and LinearParams.
+// Threadgroups: (sum of each part's linear_fast width, ceil(rows / R)).
+struct LinearMultiStarts { uint starts[3]; };
+
+template <typename L, uint R>
+kernel void linear_fast_multi(device const float *x                    [[buffer(0)]],
+                              device const typename L::storage *w0     [[buffer(1)]],
+                              device const typename L::storage *w1     [[buffer(2)]],
+                              device const typename L::storage *w2     [[buffer(3)]],
+                              device float *y0                         [[buffer(4)]],
+                              device float *y1                         [[buffer(5)]],
+                              device float *y2                         [[buffer(6)]],
+                              device const ushort *s0                  [[buffer(7)]],
+                              device const ushort *s1                  [[buffer(8)]],
+                              device const ushort *s2                  [[buffer(9)]],
+                              constant LinearParams *ps                [[buffer(10)]],
+                              constant LinearMultiStarts &st           [[buffer(11)]],
+                              uint2 tg   [[threadgroup_position_in_grid]],
+                              uint sg    [[simdgroup_index_in_threadgroup]],
+                              uint lane  [[thread_index_in_simdgroup]])
+{
+    uint part = tg.x >= st.starts[2] ? 2 : tg.x >= st.starts[1] ? 1 : 0;
+    constant LinearParams &p = ps[part];
+    device const typename L::storage *w = part == 0 ? w0 : part == 1 ? w1 : w2;
+    device const ushort *s = part == 0 ? s0 : part == 1 ? s1 : s2;
+    device float *y = part == 0 ? y0 : part == 1 ? y1 : y2;
+    uint o0 = ((tg.x - st.starts[part]) * kLinOutsPerGroup + sg) * kLinFastOuts;
+    if (o0 >= p.outDim) return;
+    uint outs = min(kLinFastOuts, p.outDim - o0);
+    uint r0 = tg.y * R;
+    uint nr = min(R, p.rows - r0);
+    float acc[kLinFastOuts][R];
+    lin_partials_outs<L, kLinFastOuts, R>(x, w, s, p.groupShift, o0, outs, p.wStride, p.inDim / 8, p.inStride, r0, nr, lane, acc);
+    for (uint c = 0; c < kLinFastOuts; ++c) {
+        for (uint r = 0; r < R; ++r) {
+            float v = simd_sum(acc[c][r]);
+            if (lane == 0 && c < outs && r < nr) y[(r0 + r) * p.outStride + o0 + c] = v;
+        }
+    }
+}
+
 // SwiGLU input half in one dispatch: y[r, o] = act(gate[o] . x[r]) * (up[o] . x[r]) (act: glu_act, SiLU or GELU-tanh),
 // each dot product computed exactly as linear_fast does, and silu as `swiglu`,
 // so the result is bit-identical to linear_fast (gate), linear_fast (up),
@@ -118,6 +163,23 @@ INSTANTIATE_LINEAR_FAST("int4", "4", Load8Int4, uint, 4)
 INSTANTIATE_LINEAR_FAST("f32", "8", Load8F32, float, 8)
 INSTANTIATE_LINEAR_FAST("bf16", "8", Load8BF16, ushort, 8)
 INSTANTIATE_LINEAR_FAST("int4", "8", Load8Int4, uint, 8)
+#define INSTANTIATE_LINEAR_MULTI(SUFFIX, RS, L, T, R)                                                      \
+template [[host_name("linear_fast_multi_r" RS "_" SUFFIX)]] kernel void linear_fast_multi<L, R>(           \
+    device const float *, device const T *, device const T *, device const T *, device float *,             \
+    device float *, device float *, device const ushort *, device const ushort *, device const ushort *,    \
+    constant LinearParams *, constant LinearMultiStarts &, uint2, uint, uint);
+INSTANTIATE_LINEAR_MULTI("f32", "1", Load8F32, float, 1)
+INSTANTIATE_LINEAR_MULTI("bf16", "1", Load8BF16, ushort, 1)
+INSTANTIATE_LINEAR_MULTI("int4", "1", Load8Int4, uint, 1)
+INSTANTIATE_LINEAR_MULTI("f32", "2", Load8F32, float, 2)
+INSTANTIATE_LINEAR_MULTI("bf16", "2", Load8BF16, ushort, 2)
+INSTANTIATE_LINEAR_MULTI("int4", "2", Load8Int4, uint, 2)
+INSTANTIATE_LINEAR_MULTI("f32", "4", Load8F32, float, 4)
+INSTANTIATE_LINEAR_MULTI("bf16", "4", Load8BF16, ushort, 4)
+INSTANTIATE_LINEAR_MULTI("int4", "4", Load8Int4, uint, 4)
+INSTANTIATE_LINEAR_MULTI("f32", "8", Load8F32, float, 8)
+INSTANTIATE_LINEAR_MULTI("bf16", "8", Load8BF16, ushort, 8)
+INSTANTIATE_LINEAR_MULTI("int4", "8", Load8Int4, uint, 8)
 #define INSTANTIATE_SWIGLU(SUFFIX, RS, L, T, R)                                                           \
 template [[host_name("linear_swiglu_fast_r" RS "_" SUFFIX)]] kernel void linear_swiglu_fast<L, R>(          \
     device const float *, device const T *, device const T *, device float *, constant LinearParams &,      \

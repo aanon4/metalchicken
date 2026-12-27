@@ -394,6 +394,54 @@ public final class Ops: @unchecked Sendable {
         linearWideRatio > 0 && w.shape[0] * linearWideRatio <= w.shape[1]
     }
 
+    /// Whether `linear` on this weight for `rows` rows runs `linear_fast`.
+    func usesFastLinear(_ w: GPUTensor, rows: Int) -> Bool {
+        let supported = fastLinear && fastLinearSupported(w)
+        let narrow = w.shape[0] <= matmulWideMaxOutputs && usesWideLinear(w)
+        let mm = supported && matrixRows(rows) && !narrow
+        return supported && !mm && !usesWideLinear(w)
+    }
+
+    /// Several `linear`s over the same x (up to three, e.g. attention q, k
+    /// and v): one `linear_fast_multi` dispatch when each would run
+    /// `linear_fast` with the same weight format and fused decode kernels
+    /// are on (bit-identical), else one `linear` each.
+    public func linears(_ enc: MTLComputeCommandEncoder, x: BufferSlice, _ parts: [(weight: GPUTensor, out: BufferSlice)],
+                        rows: Int) throws {
+        let w0 = parts[0].weight
+        guard fusedDecode, parts.count >= 2, parts.count <= 3, parts.allSatisfy({
+            usesFastLinear($0.weight, rows: rows) && $0.weight.dtype == w0.dtype && $0.weight.shape[1] == w0.shape[1]
+                && $0.weight.int4?.groupSize == w0.int4?.groupSize && ($0.weight.int4 == nil) == (w0.int4 == nil)
+        }) else {
+            for part in parts { try linear(enc, x: x, weight: part.weight, out: part.out, rows: rows) }
+            return
+        }
+        let r = Ops.linearFastBlockRows(rows)
+        let p = try weightPipeline("linear_fast_multi_r\(r)", w0)
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0)
+        let outsPerGroup = 16   // kLinOutsPerGroup x kLinFastOuts in include/linear.h
+        var params: [LinearParams] = []
+        var starts: [UInt32] = [], width = 0
+        for i in 0..<3 {
+            let part = parts[min(i, parts.count - 1)]
+            let w = part.weight
+            enc.setBuffer(w.buffer, offset: w.offset, index: 1 + i)
+            bind(enc, part.out, 4 + i)
+            let shift = bindScales(enc, w, index: 7 + i)
+            params.append(LinearParams(rows: UInt32(rows), inDim: UInt32(w.shape[1]), outDim: UInt32(w.shape[0]),
+                                       inStride: UInt32(w.shape[1]), outStride: UInt32(w.shape[0]),
+                                       wStride: UInt32(w.rowStride), groupShift: shift))
+            starts.append(UInt32(width))
+            if i < parts.count { width += (w.shape[0] + outsPerGroup - 1) / outsPerGroup }
+        }
+        enc.setBytes(&params, length: params.count * MemoryLayout<LinearParams>.stride, index: 10)
+        if parts.count == 2 { starts[2] = UInt32(width) }
+        enc.setBytes(&starts, length: 12, index: 11)
+        enc.dispatchThreadgroups(MTLSize(width: width, height: (rows + r - 1) / r, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+    }
+
     /// out = silu(x @ gate^T) * (x @ up^T) in one dispatch (decode rows):
     /// bit-identical to two `linear` calls on `linear_fast` plus `swiglu`.
     /// Both weights must pass `fastLinearSupported`, with equal dtype and row stride.
