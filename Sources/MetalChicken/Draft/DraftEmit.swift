@@ -157,19 +157,26 @@ extension Drafter {
             guard let (absent, given) = pair(r), absent.canonical != given.canonical else { continue }
             let ev = RecipeEvaluator(recipe: r, root: probe.rawText.filter { $0.key != k }.mapValues(\.json), outer: nil,
                                      wrapperModelType: nil)
+            // An object default (rope_parameters) is read field by field,
+            // so its scalar fields are candidates too.
+            let candidates = d.isScalar ? [d] : (d.members ?? [:]).keys.sorted().compactMap { d.members![$0] }.filter(\.isScalar)
             var fixed = false
-            for name in r.lets.keys.sorted() {
-                guard let v = try? ev.value(named: name), v.isScalar, v.sameKind(d), v != d else { continue }
+            // Lets named ...Default first: they leave the config's reading alone.
+            let names = r.lets.keys.sorted().sorted { $0.hasSuffix("Default") && !$1.hasSuffix("Default") }
+            search: for name in names {
+                guard let v = try? ev.value(named: name), v.isScalar else { continue }
+                for c in candidates where v.sameKind(c) && v != c {
                 var trial = lets
-                trial[name] = d
+                trial[name] = c
                 // Only a default: the real and tiny configs read as before.
                 if let t = recipe(trial), let (a, g) = pair(t), a.canonical == g.canonical,
                    (try? evaluateRaw(t, changing: { _ in }))?.canonical == real.canonical,
                    (try? evaluate(t, config: probe.tinyConfig))?.0.canonical == tiny.canonical {
                     lets = trial
                     fixed = true
-                    notes.append("recipe default of \(k) set to the class's (\(d.canonical), let \(name))")
-                    break
+                    notes.append("recipe default of \(k) set to the class's (\(d.canonical), let \(name) = \(c.canonical))")
+                    break search
+                }
                 }
             }
             if !fixed {
@@ -311,6 +318,13 @@ extension Drafter {
                 checks.append("recipe on the tiny model: layers 1...\(k) disagree with transformers")
             } else {
                 checks.append("recipe on the tiny model: all \(probe.layers) layer prefixes agree with transformers")
+            }
+        } else {
+            // The base recipe is used as it is: its defaults are only
+            // reported (a fix belongs in its own file).
+            let (_, notes) = matchDefaults(base: base.recipe, lets: lets, architecture: [:])
+            for n in notes {
+                checks.append("base recipe " + base.recipe + ": " + n.replacingOccurrences(of: " set to the class's", with: " DIFFERS from the class's; matches with"))
             }
         }
 

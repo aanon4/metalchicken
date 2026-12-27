@@ -608,9 +608,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the real config, and every probe's bundled recipe needs no change;
   defaults: for each key the recipe reads that config.json sets, the
   recipe must read the config without it as with the class's default,
-  else a `...Default` let is overridden by trial (SmolLM3's tie and
-  context) or it is reported; 8 of 9 mutations caught (the survivor equivalent:
-  base order only). A draft is not a check: the real weights still go
+  else a `...Default` let is overridden by trial (those lets first; an
+  object default such as rope_parameters offers its scalar fields:
+  Qwen3.5's partialDefault; SmolLM3's tie, context and KV heads) or it is
+  reported; a bundled base used unchanged is checked too (reported, not
+  fixed: `bundledRecipesMatchTheProbes` fails on any difference); 12 of
+  13 mutations caught (the survivor equivalent: base order only). A draft is not a check: the real weights still go
   against transformers (dense_reference.py) before an instance's
   verified entry.
   Llama-shaped dense family (2026-12-25, `Recipes/llama.json` and its siblings:
@@ -1184,8 +1187,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - SmolLM3 and Granite dense (2026-12-27, `Recipes/smollm3.json`,
   `granite.json`; family Llama; tidied from `chicken draft`'s output, no
   engine change): smollm3 is llama with rope off where no_rope_layers is
-  0 (absent: every no_rope_layer_interval-th layer, default 4), tied and
-  32768 positions by default, use_sliding_window refused (not checked);
+  0 (absent: every no_rope_layer_interval-th layer, default 4), tied,
+  32768 positions and 4 KV heads by default (`kvHeadsDefault`, a decoder
+  let), use_sliding_window refused (not checked);
   granite is llama with embedding_multiplier, residual_multiplier,
   attention_multiplier as the softmax scale and logits / logits_scaling
   (all default 1), 2048 positions by default. Real models (hub cache,

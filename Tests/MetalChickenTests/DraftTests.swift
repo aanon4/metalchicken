@@ -38,8 +38,8 @@ import Testing
     static func allChecksPass(_ draft: Drafter.Draft) {
         #expect(draft.gaps.isEmpty)
         #expect(draft.recipeGeneral)
-        // ("recipe default of" lines report keys config.json may leave out.)
-        for c in draft.checks where !c.hasPrefix("recipe default of") {
+        // (Defaults matched by a let are fine; a default that differs is not.)
+        for c in draft.checks {
             #expect(!c.contains("DIFFER") && !c.contains("disagree") && !c.contains("differs"), "\(c)")
         }
     }
@@ -57,8 +57,15 @@ import Testing
     @Test(arguments: ["qwen3_5", "smollm3", "granite"])
     func bundledRecipesMatchTheProbes(_ name: String) throws {
         let p = try Self.probe(name)
-        let r = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), context: MetalContext()).run()
+        let d = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), context: MetalContext())
+        let r = try d.run()
         #expect(r.base.claimsType && r.changes.isEmpty && r.failingLayers == nil, "\(name): \(r.changeDescriptions)")
+        // Its defaults are the config class's: a config.json leaving out
+        // any key it reads reads as transformers fills it in.
+        let draft = try d.emit(r)
+        #expect(draft.recipeName == nil)
+        #expect(draft.gaps.isEmpty)
+        for c in draft.checks { #expect(!c.contains("DIFFER") && !c.contains("disagree"), "\(name): \(c)") }
     }
 
     /// Qwen3.5's recipes hidden: from the qwen-hybrid piece (its FFN let
@@ -72,6 +79,23 @@ import Testing
         #expect(d.recipeName == "qwen3_5_text")
         try Self.sameAsBundled(p, d)
         #expect(try Self.instance(d).recipe == "qwen3_5_text")
+        // Defaults as Qwen3_5TextConfig's: rope on a quarter of each head
+        // (an object default, matched by one of its fields) and 256-wide
+        // heads; drafted and bundled read a config without them alike.
+        #expect(d.checks.contains { $0.hasPrefix("recipe default of rope_parameters set") && $0.hasSuffix("let partialDefault = 0.25)") })
+        #expect(d.checks.contains("recipe default of head_dim set to the class's (256, let headDimDefault = 256)"))
+        var bare = p.rawConfig, text = p.rawConfig["text_config"]?.members ?? [:]
+        text["rope_parameters"] = nil
+        text["head_dim"] = nil
+        bare["text_config"] = .obj(text)
+        let json = try JSONSerialization.data(withJSONObject: RValue.obj(bare).json)
+        let drafted = try ModelArchitecture.parse(json: json, recipes: Self.book(with: d))
+        let bundled = try ModelArchitecture.parse(json: json, recipes: RecipeBook.bundled.get())
+        let dj = try drafted.jsonValue.setting(["family"], .null), bj = try bundled.jsonValue.setting(["family"], .null)
+        #expect(dj == bj)
+        if case .attention(let s) = drafted.layers.first(where: { if case .attention = $0.mixer { true } else { false } })?.mixer {
+            #expect(s.headDim == 256 && s.rope?.dim == 64 && s.rope?.theta == 10000)
+        } else { Issue.record("no attention layer") }
     }
 
     /// With its recipe present nothing changes: no recipe is written and
@@ -98,7 +122,8 @@ import Testing
         let book = try Self.book(with: d)
         // Defaults as SmolLM3Config's, not Llama's: a config without
         // tie_word_embeddings is tied.
-        #expect(d.checks.contains("recipe default of tie_word_embeddings set to the class's (true, let tieDefault)"))
+        #expect(d.checks.contains("recipe default of tie_word_embeddings set to the class's (true, let tieDefault = true)"))
+        #expect(d.checks.contains("recipe default of num_key_value_heads set to the class's (4, let kvHeadsDefault = 4)"))
         var untied = p.rawConfig
         untied["tie_word_embeddings"] = nil
         #expect(try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: RValue.obj(untied).json),
