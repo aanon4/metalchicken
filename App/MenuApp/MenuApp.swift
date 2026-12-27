@@ -312,20 +312,26 @@ struct ModelList: View {
         let download = snapshot?.downloads.first { $0.id == id }
         // Selected: serving, or loading / starting to.
         let serving = snapshot?.modelID == id
+        // Not here, offered, not already downloading: the cloud downloads it.
+        let canDownload = copy == nil && download == nil && e.formats.contains(f)
         HStack(alignment: .top, spacing: 8) {
             Button {
                 if serving {
                     run(false) { $0.unload() ? nil : "The helper did not answer" }
                 } else if let c = copy, c.support.isSupported {
                     run(false) { $0.select(c.id) }
+                } else if canDownload {
+                    run(false) { $0.download(id) }
                 }
             } label: {
-                Image(systemName: serving ? "checkmark.circle.fill" : copy == nil ? "icloud.and.arrow.down" : "circle")
-                    .foregroundStyle(copy?.support.isSupported == true ? Color.accentColor : .secondary)
+                Image(systemName: serving ? "checkmark.circle.fill"
+                      : copy != nil ? "circle" : download != nil ? "arrow.down.circle" : "icloud.and.arrow.down")
+                    .foregroundStyle(copy?.support.isSupported == true || canDownload ? Color.accentColor : .secondary)
             }
             .buttonStyle(.borderless)
-            .disabled(!serving && copy?.support.isSupported != true)
-            .help(serving ? "Stop serving (unload)" : copy == nil ? "Not on this Mac" : "Serve this model")
+            .disabled(!serving && copy?.support.isSupported != true && !canDownload)
+            .help(serving ? "Stop serving (unload)" : copy != nil ? "Serve this model"
+                  : canDownload ? "Download \(f)" : download != nil ? "Downloading" : "Not offered for download")
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text(e.id).fontWeight(copy?.support.isSupported == true ? .medium : .regular)
@@ -353,8 +359,6 @@ struct ModelList: View {
                     if let why = c.support.reason { Text(why).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
                 } else if let d = download {
                     downloadView(d)
-                } else if e.formats.contains(f) {
-                    Button("Download \(f)") { run(false) { $0.download(id) } }.controlSize(.small)
                 }
             }
         }
