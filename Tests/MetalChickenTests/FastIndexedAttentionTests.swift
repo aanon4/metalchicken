@@ -3,7 +3,7 @@ import Metal
 import Testing
 @testable import MetalChicken
 
-/// hybrid/qsa_split (split-key indexed attention) against hybrid/qsa.metal's
+/// attention/split (split-key indexed attention) against attention/attention_ref.metal's
 /// qsa_attention on random caches, queries and group selections.
 @Suite struct FastIndexedAttentionTests {
     struct Shape {

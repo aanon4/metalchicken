@@ -8,7 +8,7 @@
 // fetch(p, s, e, groupShift) reads the same 8 weights undecoded (a Raw:
 // int4 one word and its scale, bf16 four words) and decode(raw, o) finishes
 // the scaled load8, so a kernel can hold raw words in registers while
-// they are in flight (moe/experts_mm.metal); load8 is fetch then decode.
+// they are in flight (moe/experts_thin.metal); load8 is fetch then decode.
 
 // Value j (0..7) of a packed int4 word (stored q + 8) as the float q - 8,
 // built from bits: 0x4B000000 | n is 2^23 + n exactly, so subtracting

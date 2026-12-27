@@ -3,7 +3,7 @@ import Metal
 import Testing
 @testable import MetalChicken
 
-/// The Mamba2 block (Engine/Mamba2.swift, hybrid/mamba2.metal) on the
+/// The Mamba2 block (Engine/Mamba2.swift, recurrent/mamba2.metal) on the
 /// synthetic Granite 4.0-H and Bamba fixtures: against transformers' mixer
 /// outputs, across chunkings, and the speculative mid-step state.
 @Suite struct Mamba2Tests {

@@ -1,8 +1,8 @@
-#include "../include/hybrid.h"
+#include "../include/recurrent.h"
 
 // ---- Gated DeltaNet recurrence, state in registers ------------------------------------
 //
-// Fast path of deltanet_recurrent (hybrid/deltanet.metal stays the
+// Fast path of deltanet_recurrent (recurrent/deltanet.metal stays the
 // reference): same buffers, parameters and results layout. One simdgroup
 // per state column (j, value head h); lane l keeps rows l, l + 32, ... of
 // the column in registers for the whole chunk, so the state is read and

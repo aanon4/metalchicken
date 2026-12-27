@@ -1,4 +1,4 @@
-#include "../include/hybrid.h"
+#include "../include/recurrent.h"
 
 // ---- Mamba2 (SSD) reference kernels ----------------------------------------------------
 //

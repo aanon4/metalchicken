@@ -44,7 +44,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var deltaNetKernels: KernelFamily = .fast
         /// Chunks of at least this many tokens run the fast DeltaNet
         /// recurrence in groups of 32 tokens on matrix units
-        /// (hybrid/deltanet_chunked) where shapes allow; 0: never.
+        /// (recurrent/deltanet_chunked) where shapes allow; 0: never.
         public var deltaNetChunkFrom = 16
         /// Mamba2 scan: `Ops.mamba2` (fast: state rows in registers).
         public var mamba2Kernels: KernelFamily = .fast

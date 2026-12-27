@@ -1,4 +1,4 @@
-#include "../include/hybrid.h"
+#include "../include/hyper.h"
 #include "../include/linear.h"
 
 // ---- hyper-connections -------------------------------------------------------------

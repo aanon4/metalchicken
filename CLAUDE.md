@@ -21,16 +21,24 @@ read it before making structural decisions.
 
 - `Package.swift` — Swift package `MetalChicken`
 - `Sources/MetalChicken/` — library (Swift) + `Kernels/` (Metal sources,
-  compiled at runtime) as resources: `core/` (embedding, norms, linear
-  decode / prefill tiles, element-wise, sampling), `mla/`, `moe/` (router
-  and experts, `_ref` / `_fast` / `_mm`), `hybrid/` (Qwen4-style reference
-  blocks), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
+  compiled at runtime) as resources: `core/` (embedding, norms, per-row
+  (1 + w) norms and gates `rows`, linear decode / prefill tiles,
+  element-wise, `sample` (samplers), `logprobs`), `attention/` (the
+  general path's attention: `rope` (every model, MLA too), `indexer`
+  (Qwen4's group scores and selection), `attention_ref`, `split`
+  (split-key decode + merges), `matrix` (prefill)), `mla/`, `moe/`
+  (router and experts, `_ref` / `_fast`, `worklist`, `experts_mm`
+  default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
+  reference / fast / fused / chunked, Mamba2), `hyper/` (hyper-
+  connections, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
   softplus; `load.h` element loaders `LoadF32/BF16/Int4` (int4: plain
   decode, the reference); `load8.h` 8-wide loaders `Load8F32/BF16/Int4`
   (int4: bit-built values); `select.h` the tie rule `better` and the
   sampler's `better_skip_nan`; `moe.h` / `mla.h` params shared by
-  reference and fast kernels; per-group `core.h`, `hybrid.h`, `moe_ref.h`,
-  `moe_fast.h`), `drafts/` (TensorOps
+  reference and fast kernels; `rows.h` (row_sum, also LayerNorm's),
+  `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
+  params), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
+  `drafts/` (TensorOps
   drafts, not compiled), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
@@ -40,7 +48,15 @@ read it before making structural decisions.
   2026-12-23 from six large files, then duplicated helpers merged into
   the shared headers (each helper name is defined once; MoE decode's
   `Dot8*` are dot products, distinct from `Load8*`), both with logits
-  byte-identical on every model and kernel setting.
+  byte-identical on every model and kernel setting. Regrouped
+  2026-12-26 (`hybrid/` was the general path's attention and recurrent
+  kernels by then): folders by what the kernels are
+  (`MetalContext.engineKernelDirectories`), files kept to one kind of
+  kernel (worklist / default / thin tiles, samplers / logprobs, split /
+  matrix attention), shared pieces in headers (KernelIndexTests: no
+  file or header over 400 lines); 117 snapshots
+  bit-identical. Keep it so: a new kernel family gets its own file, its
+  shared parameters a header.
 - `Sources/MetalChicken/Serving/` — request scheduler (`Scheduler`) and
   the HTTP completions front end (`CompletionServer`, `HTTP.swift`).
   Front ends and generation meet in `Generation.swift` (2026-12-25):
@@ -635,7 +651,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Not yet: harmony channels in the server (reasoning / final split, tool
   calls in its format; content now comes back as raw harmony text).
 - Mamba2 and Granite 4.0-H (2026-12-26, `Engine/Mamba2.swift`,
-  `Kernels/hybrid/mamba2.metal`, `Config/Families/Granite.swift`, model
+  `Kernels/recurrent/mamba2.metal`, `Config/Families/Granite.swift`, model
   type granitemoehybrid): `MixerSpec.mamba2(Mamba2Spec)` (heads x
   headDim, state, groups, conv kernel + bias, dt clamp) on the general
   path. in_proj read as three row views (z, x B C, dt); the existing
@@ -982,7 +998,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   int4 in the MLA / DeltaNet / hyper kernels. DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
   `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference
-  kernels in `Kernels/hybrid/` (linear layers and routed experts use the
+  kernels in `Kernels/` attention/, recurrent/, hyper/ (linear layers and routed experts use the
   usual fast kernels; router is the reference softmax path; MLA-only fast
   attention does not apply). Matches transformers (logits ~4e-6, greedy
   text, windows 1-3). Single node only; Tuner refuses hybrids.
@@ -997,7 +1013,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   ~5.1 GB of weights read per token (floor ~30-35 ms). Prefill 109 tok/s: reference DeltaNet and
   attention kernels are sequential over tokens (62 / 43 ms per layer for
   512 tokens). Indexed attention has a split-key fast path
-  (`hybrid/qsa_split`, `numerics.attentionKernels`; `Ops.qsaAttention`):
+  (`attention/split`, `numerics.attentionKernels`; `Ops.qsaAttention`):
   64-key blocks at absolute positions, one threadgroup per (KV head,
   block, token) computing all its query heads, fixed-order merge,
   partials capped at 64 MB; bit-identical for any chunking, pass size or
@@ -1017,7 +1033,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   ms at context 512, 233 -> 43 ms at 4096; attention block 27 -> 16.7 ms
   per layer (the rest is its projections). 8 tokens per threadgroup: no
   faster. DeltaNet recurrence fast path
-  (`hybrid/deltanet_fast`, `numerics.deltaNetKernels`;
+  (`recurrent/deltanet_fast`, `numerics.deltaNetKernels`;
   `Ops.deltaNetRecurrence`): one simdgroup per state column, rows in
   registers, sums by simd_sum; bit-identical for any chunking (tested).
   Rows per lane are a template parameter: per-lane arrays indexed by a
@@ -1035,7 +1051,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   q/k norm) and `norm_rows_gate` (norm + output gate, every chunk size)
   take a layer from 12 dispatches to 7, bit-identical (tested), but gain
   only ~0.2 ms per token: the small dispatches were not the cost.
-  Chunked recurrence (2026-12-24, `hybrid/deltanet_chunked`,
+  Chunked recurrence (2026-12-24, `recurrent/deltanet_chunked`,
   `numerics.deltaNetChunkFrom` (16) tokens and up; kDim % 8, kDim <=
   128, vDim % 16): groups of 32 tokens per value head as matrix
   products (T = (I + A)^-1 by forward substitution, the WY form of the
@@ -1489,7 +1505,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   fewer fit.
 - Logprobs (2026-12-25, decision: the raw model's, log softmax of the
   logits before temperature / filters, as vLLM's default):
-  `token_logprobs` (core/sample.metal) after the samplers in the same
+  `token_logprobs` (core/logprobs.metal) after the samplers in the same
   encoder, one threadgroup per sampled row (all in one dispatch): log-sum-
   exp over 1024 fixed lanes, the chosen token's value, up to 20
   alternatives by repeated argmax passes (larger first, ties to the lower

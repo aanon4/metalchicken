@@ -12,6 +12,23 @@ import Testing
         #expect(!files.contains { $0.hasPrefix("drafts/") || $0.hasPrefix("include/") })
     }
 
+    /// Kernel files stay small: one kind of kernel per file, shared pieces in
+    /// include/ headers. A file past the limit is split (a new file for the
+    /// new kernel family, its shared parameters in a header), not grown.
+    @Test func kernelFilesStaySmall() throws {
+        let limit = 400
+        let root = MetalContext.kernelsRoot
+        var files = MetalContext.engineKernelFiles.map { $0 + ".metal" }
+        files += try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("include").path)
+            .filter { $0.hasSuffix(".h") }.map { "include/" + $0 }
+        #expect(files.count >= 30)
+        for f in files {
+            let lines = try String(contentsOf: root.appendingPathComponent(f), encoding: .utf8)
+                .split(separator: "\n", omittingEmptySubsequences: false).count
+            #expect(lines <= limit, "\(f): \(lines) lines (limit \(limit)): split it by kernel kind")
+        }
+    }
+
     @Test(arguments: MetalContext.engineKernelFiles)
     func indexMatchesCompiledLibrary(file: String) throws {
         let lib = try MetalContext().library(file)

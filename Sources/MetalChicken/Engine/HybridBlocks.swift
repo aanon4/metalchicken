@@ -3,7 +3,7 @@ import Metal
 
 // Blocks of the general step path (hyper-connections, Gated DeltaNet,
 // attention with its options, n-gram embedding), encoded with the kernels
-// in Kernels/hybrid/. Shapes and norms come from the architecture
+// in Kernels/ (attention/, recurrent/, hyper/, core/rows). Shapes and norms come from the architecture
 // description; weight names follow transformers.
 
 // MARK: - Kernel wrappers
@@ -43,7 +43,7 @@ extension Ops {
     /// Largest key head dim the fast recurrence takes (32 lanes x 8 rows).
     static let deltaNetMaxKeyDim = 256
     /// Chunked recurrence: tokens per group and state columns per
-    /// threadgroup (kDNChunk, kDNChunkCols in hybrid/deltanet_chunked.metal).
+    /// threadgroup (kDNChunk, kDNChunkCols in recurrent/deltanet_chunked.metal).
     static let deltaNetChunk = 32, deltaNetChunkCols = 16
 
     /// Whether `deltaNetRecurrence` runs the chunked kernels for these params.
@@ -236,7 +236,7 @@ extension Ops {
             set(enc, LinearParams(rows: UInt32(tokens), inDim: UInt32(rank), outDim: UInt32(width), inStride: UInt32(rank),
                                   outStride: UInt32(width), wStride: UInt32(w.up.rowStride)), index: 4)
             set(enc, hyperParams(tokens, hidden, n), index: 5)
-            let simdgroups = 4, outs = simdgroups * 1   // kLinOutsPerGroup, x kHcUpOuts in hybrid/hyper.metal
+            let simdgroups = 4, outs = simdgroups * 1   // kLinOutsPerGroup, x kHcUpOuts in hyper/hyper.metal
             enc.dispatchThreadgroups(MTLSize(width: (hidden + outs - 1) / outs, height: (tokens + upRows - 1) / upRows, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
             return
@@ -633,9 +633,9 @@ final class AttentionScratch: @unchecked Sendable {
     let splitTokens: Int
     /// Simdgroups per split threadgroup, at most (tests; default: one per query head of a KV head).
     var splitSimdgroups: Int?
-    /// Keys per split block (= kQSASplitKeys in hybrid/qsa_split.metal).
+    /// Keys per split block (= kQSASplitKeys in include/attention.h).
     static let splitKeys = 64
-    /// Tokens per prefill matrix threadgroup (= kQSAMMTokens in hybrid/qsa_split.metal).
+    /// Tokens per prefill matrix threadgroup (= kQSAMMTokens in attention/matrix.metal).
     static let mmTokens = 4
     /// Budget for the split-key partials.
     static let splitBudgetBytes = 64 << 20
@@ -958,7 +958,7 @@ extension Ops {
 }
 
 extension Ops {
-    /// One sequence of `qsaAttentionMulti` (QSASequence in hybrid/qsa_split.metal).
+    /// One sequence of `qsaAttentionMulti` (QSASequence in attention/split.metal).
     struct QSASequence {
         var keys, values, selected: UInt64
         var row0, tokens, startPos, groups, hasIndexer, pad: UInt32

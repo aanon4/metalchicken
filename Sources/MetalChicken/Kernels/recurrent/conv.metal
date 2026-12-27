@@ -1,4 +1,4 @@
-#include "../include/hybrid.h"
+#include "../include/recurrent.h"
 
 // ---- causal depthwise convolution with state -----------------------------------------
 

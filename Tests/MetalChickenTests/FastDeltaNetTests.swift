@@ -3,7 +3,7 @@ import Metal
 import Testing
 @testable import MetalChicken
 
-/// hybrid/deltanet_fast (register-state recurrence) against hybrid/deltanet's
+/// recurrent/deltanet_fast (register-state recurrence) against recurrent/deltanet's
 /// deltanet_recurrent on random inputs.
 @Suite struct FastDeltaNetTests {
     struct Shape { var kHeads, vHeads, kDim, vDim: Int }

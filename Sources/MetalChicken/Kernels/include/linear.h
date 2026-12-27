@@ -2,7 +2,7 @@
 #include "load8.h"
 
 // Dot-product loops of the decode linears (core/linear.metal), shared with
-// kernels fused around them (hybrid/hyper.metal) so a fused output is
+// kernels fused around them (hyper/hyper.metal) so a fused output is
 // computed with exactly the same operations, hence the same bits.
 
 constant uint kLinRows = 8;                 // rows per block

@@ -1,4 +1,4 @@
-#include "../include/hybrid.h"
+#include "../include/recurrent.h"
 #include "../include/linear.h"
 
 // ---- fused DeltaNet decode kernels (Ops.fusedDecode) --------------------------------

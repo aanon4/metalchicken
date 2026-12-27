@@ -1,4 +1,4 @@
-#include "../include/hybrid.h"
+#include "../include/rows.h"
 
 // ---- RMSNorm over rows with a weight offset ------------------------------------
 

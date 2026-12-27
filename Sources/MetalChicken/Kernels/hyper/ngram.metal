@@ -1,4 +1,4 @@
-#include "../include/hybrid.h"
+#include "../include/hyper.h"
 
 // ---- n-gram embedding gate ------------------------------------------------------------
 
