@@ -1,0 +1,323 @@
+import Foundation
+
+// Writing a draft (`chicken draft`): the changes the search found as
+//   - a recipe extending the base: each change as a let override (which
+//     let, found by trial: the one whose override gives exactly the
+//     change), else an architecture value for model-wide fields; per-layer
+//     patterns as a map over the config list that gives them (with the
+//     probe's derivation as its default when config.json may leave it out);
+//   - an instance for the probed checkpoint naming that recipe, with
+//     `config` (values transformers' class resolves that the recipe reads)
+//     and literal overrides only where no rule was found.
+// Both are checked: the recipe on the tiny config gives the description
+// the search found; on the real config (raw, as the file says) it should
+// give what the changes make of the base there; the instance, read as a
+// user instance would be, must.
+
+extension Drafter {
+    public struct Draft {
+        /// The recipe's name and file (nil: the base already reads it).
+        public let recipeName: String?
+        public let recipe: Data?
+        public let instanceName: String
+        public let instance: Data
+        /// What the checks found (each line a result).
+        public let checks: [String]
+        /// Changes the recipe could not express (the instance carries them).
+        public let gaps: [String]
+        /// Whether the recipe gives the real config's description by itself.
+        public let recipeGeneral: Bool
+    }
+
+    // MARK: configs
+
+    /// The real config for the recipe: raw (as config.json says) or as
+    /// transformers' class resolves it.
+    func realParts(resolved: Bool) -> (root: [String: Any], outer: [String: Any]?, wrapper: String?) {
+        let text = resolved ? probe.resolvedConfig : probe.rawText
+        let wrapped = probe.rawConfig["text_config"] != nil
+        return (text.mapValues(\.json), wrapped ? probe.rawConfig.mapValues(\.json) : nil,
+                wrapped ? probe.wrapperModelType : nil)
+    }
+
+    func evaluateReal(_ r: Recipe, resolved: Bool, extra: [String: RValue] = [:]) throws -> (RValue, Set<String>) {
+        var (root, outer, wrapper) = realParts(resolved: resolved)
+        for (k, v) in extra { root[k] = v.json }
+        let (a, reads) = try r.evaluateReading(root: root, outer: outer, wrapperModelType: wrapper)
+        return (try a.jsonValue, reads)
+    }
+
+    func applyAll(_ changes: [DraftChange], to arch: RValue, config: [String: RValue]) throws -> RValue {
+        var a = arch
+        for c in changes {
+            guard let next = Self.apply(c, to: a, config: config, defaults: probe.defaults) else {
+                throw DraftError("\(c): the config lacks what it needs")
+            }
+            a = next
+        }
+        return a
+    }
+
+    // MARK: expressing changes
+
+    /// The let whose override by `expression` turns `recipe`'s description
+    /// of the tiny config into `target`.
+    func letFor(_ expression: RValue, target: RValue, lets: [String: RValue], extendsName: String,
+                arch: [String: RValue], filter: (RValue) -> Bool) -> String? {
+        guard let current = try? Self.extending(extendsName, lets: lets, architecture: arch, book: book) else { return nil }
+        let ev = RecipeEvaluator(recipe: current, root: probe.tinyConfig.mapValues(\.json), outer: nil, wrapperModelType: nil)
+        for name in current.lets.keys.sorted() {
+            guard let v = try? ev.value(named: name), filter(v) else { continue }
+            var trial = lets
+            trial[name] = expression
+            if let r = try? Self.extending(extendsName, lets: trial, architecture: arch, book: book),
+               let (a, _) = try? evaluate(r, config: probe.tinyConfig), a.canonical == target.canonical {
+                return name
+            }
+        }
+        return nil
+    }
+
+    func configExpression(_ key: String, type: String) -> RValue {
+        var o: [String: RValue] = ["$config": .str(key), "type": .str(type)]
+        if let d = probe.derived[key] { o["default"] = d }
+        else if let d = probe.defaults[key], !d.isNull { o["default"] = d }
+        else { o["required"] = .bool(true) }
+        return .obj(o)
+    }
+
+    /// A field's value with an absent key read as the switch's default.
+    static func effective(_ v: RValue, path: [String], layer: Bool) -> RValue {
+        guard v.isNull, let s = (layer ? DraftSwitch.layer : DraftSwitch.global).first(where: { $0.path == path }),
+              let d = s.absent else { return v }
+        return d
+    }
+
+    /// Checks refusing other values of the keys the recipe does not read:
+    /// scalar keys that change the logits (the probed value; absent means
+    /// the class's default), and per-layer lists (entries among the probed
+    /// ones).
+    func pins(unreadBy reads: Set<String>) -> [String: RValue] {
+        func literal(_ v: RValue) -> RValue {
+            if case .str(let s) = v, s.hasPrefix("$") || s.hasPrefix("@") { return .str(String(s.first!) + s) }
+            return v
+        }
+        var out: [String: RValue] = [:]
+        for k in probe.sensitive where !reads.contains(k) {
+            let v = probe.resolvedConfig[k] ?? .null
+            var c: [String: RValue] = ["$config": .str(k)]
+            if let d = probe.defaults[k], !d.isNull { c["default"] = d }
+            out["draftPin_\(k)"] = .obj(["$if": .obj(["$ne": .list([.obj(c), literal(v)])]),
+                                         "then": .obj(["$unsupported": .str("\(k) other than \(v.canonical) (not checked by chicken draft)")])])
+        }
+        let n = probe.resolvedConfig["num_hidden_layers"]?.int ?? -1
+        for (k, v) in probe.resolvedConfig.sorted(by: { $0.key < $1.key }) where !reads.contains(k) {
+            guard let items = v.items, items.count == n, n > 1 else { continue }
+            var seen: [RValue] = []
+            for i in items where !seen.contains(i) { seen.append(i) }
+            out["draftPin_\(k)"] = .obj([
+                "$map": .obj(["$config": .str(k), "type": .str("list"), "default": .list([])]), "as": .str("draftV"),
+                "to": .obj(["$if": .obj(["$not": .obj(["$contains": .list([.list(seen.map(literal)), .str("$draftV")])])]),
+                            "then": .obj(["$unsupported": .str("\(k) entries other than \(RValue.list(seen).canonical) (not checked by chicken draft)")])])])
+        }
+        return out
+    }
+
+    // MARK: emitting
+
+    public func emit(_ result: Result) throws -> Draft {
+        let base = result.base
+        var checks: [String] = [], gaps: [String] = []
+        let claimed = book.recipe(modelType: probe.modelType) != nil
+        var name: String? = nil
+        var lets = base.supplied
+        var archOverrides: [String: RValue] = [:]
+        var target = base.architecture
+        let needsRecipe = !result.changes.isEmpty || !base.claimsType
+        if needsRecipe {
+            name = claimed ? "\(probe.modelType)_draft" : probe.modelType
+            while book.files[name!] != nil { name! += "_2" }
+            for change in result.changes {
+                guard let next = Self.apply(change, to: target, config: probe.tinyConfig, defaults: probe.defaults) else {
+                    gaps.append("\(change): not on the tiny config"); continue
+                }
+                let old = target
+                target = next
+                var found = false
+                switch change {
+                case .global(let path, let v):
+                    let was = Self.effective(old.at(path), path: path, layer: false)
+                    if let l = letFor(v, target: target, lets: lets, extendsName: base.recipe, arch: archOverrides,
+                                      filter: { $0 == was }) {
+                        lets[l] = v; found = true
+                    } else {
+                        archOverrides = RValue.obj(archOverrides).setting(path, v).members ?? archOverrides
+                        found = true
+                    }
+                case .ropeInterleaved(let b):
+                    if let l = letFor(.bool(b), target: target, lets: lets, extendsName: base.recipe, arch: archOverrides,
+                                      filter: { $0 == .bool(!b) }) {
+                        lets[l] = .bool(b); found = true
+                    }
+                case .uniform(let path, let v):
+                    let olds = Set(old.layerList.filter { DraftSwitch.applies(path, to: $0) }
+                        .map { Self.effective($0.at(path), path: path, layer: true).canonical })
+                    if let l = letFor(v, target: target, lets: lets, extendsName: base.recipe, arch: archOverrides,
+                                      filter: { olds.contains($0.canonical) }) {
+                        lets[l] = v; found = true
+                    }
+                case .scalar(let path, let layer, let key, let t):
+                    let e = t.expression(configExpression(key, type: "number"))
+                    let oldValue = layer ? old.layerList.first { DraftSwitch.applies(path, to: $0) }?.at(path) ?? .null
+                                         : old.at(path)
+                    if let l = letFor(e, target: target, lets: lets, extendsName: base.recipe, arch: archOverrides,
+                                      filter: { $0 == oldValue }) {
+                        lets[l] = e; found = true
+                    } else if !layer {
+                        archOverrides = RValue.obj(archOverrides).setting(path, e).members ?? archOverrides
+                        found = true
+                    }
+                case .pattern(let path, let v, let key, let match):
+                    // A per-layer list let: entry i stays unless config[key][i] == match.
+                    let layers = old.layerList
+                    guard let current = try? Self.extending(base.recipe, lets: lets, architecture: archOverrides, book: book)
+                    else { break }
+                    let ev = RecipeEvaluator(recipe: current, root: probe.tinyConfig.mapValues(\.json), outer: nil,
+                                             wrapperModelType: nil)
+                    for l in current.lets.keys.sorted() {
+                        guard let lv = try? ev.value(named: l), let items = lv.items, items.count == layers.count,
+                              layers.indices.allSatisfy({ !DraftSwitch.applies(path, to: layers[$0])
+                                  || items[$0].canonical == layers[$0].at(path).canonical }) else { continue }
+                        let baseName = "draftBase_\(l)"
+                        let e: RValue = .obj([
+                            "$map": .obj(["$range": .obj(["$len": .str("$\(baseName)")])]), "as": .str("draftI"),
+                            "to": .obj(["$if": .obj(["$eq": .list([.obj(["$at": .list([configExpression(key, type: "list"),
+                                                                                        .str("$draftI")])]), match])]),
+                                        "then": v, "else": .obj(["$at": .list([.str("$\(baseName)"), .str("$draftI")])])])])
+                        var trial = lets
+                        trial[baseName] = lets[l] ?? current.lets[l]!
+                        trial[l] = e
+                        if let r = try? Self.extending(base.recipe, lets: trial, architecture: archOverrides, book: book),
+                           let (a, _) = try? evaluate(r, config: probe.tinyConfig), a.canonical == target.canonical {
+                            lets = trial; found = true
+                            break
+                        }
+                    }
+                case .literal:
+                    break
+                }
+                if !found { gaps.append("\(change)") }
+            }
+        }
+
+        // The recipe, checked on the tiny config.
+        var recipeData: Data? = nil
+        var generated: Recipe? = nil
+        var bookWith = book
+        if let name {
+            let family = probe.className.hasSuffix("ForCausalLM") ? String(probe.className.dropLast("ForCausalLM".count))
+                                                                    : probe.className
+            var o: [String: RValue] = [
+                "recipe": .num(1), "extends": .str(base.recipe), "family": .str(family),
+                "modelTypes": .list(claimed ? [] : [.str(probe.modelType)]),
+                "description": .str("Drafted by `chicken draft` from transformers \(probe.transformersVersion)'s "
+                    + "\(probe.className) (base \(base.recipe))"
+                    + (result.changes.isEmpty ? "." : ": " + result.changes.map(\.description).joined(separator: "; ") + ".")),
+            ]
+            if !lets.isEmpty { o["let"] = .obj(lets) }
+            if !archOverrides.isEmpty { o["architecture"] = .obj(archOverrides) }
+            // Pins: what the recipe does not read but the computation
+            // depends on may take only the probed values.
+            var pinFiles = book.files
+            pinFiles[name] = try Recipe.File(name: name, json: JSONSerialization.data(withJSONObject: RValue.obj(o).json))
+            if let r = try RecipeBook(files: pinFiles).recipe(named: name),
+               let (_, reads) = try? evaluateReal(r, resolved: false) {
+                let pins = self.pins(unreadBy: reads)
+                if !pins.isEmpty {
+                    o["checks"] = .obj(pins)
+                    checks.append("recipe refuses other values of: " + pins.keys.sorted().map { String($0.dropFirst("draftPin_".count)) }.joined(separator: ", "))
+                }
+            }
+            let data = try JSONSerialization.data(withJSONObject: RValue.obj(o).json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            var files = book.files
+            files[name] = try Recipe.File(name: name, json: data)
+            bookWith = try RecipeBook(files: files)
+            generated = bookWith.recipe(named: name)
+            recipeData = data
+            let (tinyArch, _) = try evaluate(generated!, config: probe.tinyConfig)
+            let tinyTarget = (gaps.isEmpty ? result.architecture : target).setting(["family"], .str(family))
+            checks.append(tinyArch.canonical == tinyTarget.canonical
+                ? "recipe on the tiny config: the description found" : "recipe on the tiny config: DIFFERS from the description found")
+            if let k = firstFailing(tinyArch) {
+                checks.append("recipe on the tiny model: layers 1...\(k) disagree with transformers")
+            } else {
+                checks.append("recipe on the tiny model: all \(probe.layers) layer prefixes agree with transformers")
+            }
+        }
+
+        // The real config: what the changes make of the base there.
+        let baseRecipe = try base.supplied.isEmpty ? book.recipe(named: base.recipe)!
+            : Self.extending(base.recipe, lets: base.supplied, book: book)
+        let (baseReal, readsReal) = try evaluateReal(baseRecipe, resolved: true)
+        var expected = try applyAll(result.changes, to: baseReal, config: probe.resolvedConfig)
+        if let generated { expected = expected.setting(["family"], .str(generated.family)) }
+        var general = false
+        if let generated {
+            do {
+                let (a, _) = try evaluateReal(generated, resolved: false)
+                if let d = a.firstDifference(expected) {
+                    checks.append("recipe on the real config (raw): differs at \(d) (the instance gives transformers' resolved values)")
+                } else {
+                    general = true
+                    checks.append("recipe on the real config (raw): the expected description")
+                }
+            } catch {
+                checks.append("recipe on the real config (raw): \(error) (the instance gives transformers' resolved values)")
+            }
+        }
+
+        // The instance: the recipe alone if it is general, else with the
+        // resolved values it reads, else with literal layers.
+        let instanceName = (probe.repo?.split(separator: "/").last.map(String.init) ?? probe.modelType).lowercased()
+        let usedKeys = readsReal.union(result.changes.compactMap { if case .pattern(_, _, let k, _) = $0 { k } else { nil } })
+        var config: [String: RValue] = [:]
+        for k in usedKeys.sorted() where probe.resolvedConfig[k] != nil && probe.rawText[k] != probe.resolvedConfig[k] {
+            config[k] = probe.resolvedConfig[k]!
+        }
+        let recipeForInstance = name ?? base.recipe
+        var attempts: [([String: RValue], [String: RValue])] = [([:], [:]), (config, [:])]
+        attempts.append((config, ["layers": .list(expected.layerList)]))
+        var instanceData: Data? = nil
+        var why: [String] = []
+        for (cfg, arch) in attempts {
+            var o: [String: RValue] = [
+                "instance": .num(1), "repo": .str(probe.repo ?? "unknown/unknown"),
+                "revision": .str(probe.revision ?? String(repeating: "0", count: 40)),
+                "recipe": .str(recipeForInstance),
+                "description": .str("Drafted by `chicken draft` (\(probe.className)); not yet checked against transformers on the real weights"),
+            ]
+            if !cfg.isEmpty { o["config"] = .obj(cfg) }
+            if !arch.isEmpty { o["overrides"] = .obj(["architecture": .obj(arch)]) }
+            let data = try JSONSerialization.data(withJSONObject: RValue.obj(o).json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            let raw = try JSONSerialization.data(withJSONObject: RValue.obj(probe.rawConfig).json)
+            let got: RValue
+            do {
+                let inst = try ModelInstance(name: instanceName, json: data)
+                got = try ModelArchitecture.parse(json: raw, recipes: bookWith, instance: inst).jsonValue
+            } catch { why.append("\(error)"); continue }
+            if let d = got.firstDifference(expected) { why.append(d) } else {
+                instanceData = data
+                checks.append("instance on the real config: the expected description"
+                    + (cfg.isEmpty ? "" : " (with \(cfg.count) resolved config value(s))")
+                    + (arch.isEmpty ? "" : " (with literal layers)"))
+                break
+            }
+        }
+        guard let instanceData else {
+            throw DraftError("no instance reproduces the expected description of the real config: " + why.joined(separator: "; "))
+        }
+        if probe.revision == nil { checks.append("instance: repo and revision unknown (fill them in)") }
+        return Draft(recipeName: name, recipe: recipeData, instanceName: instanceName, instance: instanceData,
+                     checks: checks, gaps: gaps, recipeGeneral: general)
+    }
+}

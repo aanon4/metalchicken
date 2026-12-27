@@ -147,7 +147,7 @@ public enum WeightQuantization: Sendable, Equatable {
 }
 
 /// FFN activation, named as config.json's `hidden_act`.
-public enum Activation: String, Sendable, Equatable {
+public enum Activation: String, Sendable, Equatable, CaseIterable {
     case silu
     /// GELU, tanh approximation (Gemma).
     case geluTanh = "gelu_pytorch_tanh"
@@ -170,13 +170,13 @@ public enum Activation: String, Sendable, Equatable {
 
 /// The model's normalisation.
 public struct NormSpec: Sendable, Equatable {
-    public enum Kind: String, Sendable, Equatable {
+    public enum Kind: String, Sendable, Equatable, CaseIterable {
         case rms
         /// Mean and variance, weight and bias.
         case layer
     }
     /// Where a layer's norms sit around each block.
-    public enum Placement: String, Sendable, Equatable {
+    public enum Placement: String, Sendable, Equatable, CaseIterable {
         /// x += block(norm(x)).
         case pre
         /// x += norm2(block(norm1(x))) (Gemma 2 / 3).
@@ -706,7 +706,7 @@ public enum ExpertActivation: Sendable, Equatable {
 }
 
 public struct RouterSpec: Sendable, Equatable {
-    public enum Scoring: String, Sendable, Equatable { case sigmoid, softmax }
+    public enum Scoring: String, Sendable, Equatable, CaseIterable { case sigmoid, softmax }
     public var scoring: Scoring
     /// Selection-only bias added to scores before top-k (DeepSeek-V3 "noaux_tc").
     public var usesCorrectionBias: Bool

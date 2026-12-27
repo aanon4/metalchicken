@@ -117,6 +117,8 @@ extension ModelArchitecture {
         let (root, outer, wrapper) = try configParts(data)
         guard let modelType = root["model_type"] as? String else { throw ConfigError.missingField("model_type") }
         if let instance {
+            var root = root
+            for (k, v) in instance.config { root[k] = v.json }
             return try instance.recipe(in: recipes)
                 .evaluate(root: root, outer: outer, wrapperModelType: wrapper)
         }

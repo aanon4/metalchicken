@@ -545,8 +545,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   InstanceTests check each bundled instance names the recipe that claims
   its model_type), description, license, gated, fetch (how to get it when
   not a plain `hf download REPO --revision REV --exclude "*.py"`),
-  overrides ({let, checks, architecture}, applied as a recipe extending
-  the instance's), verified ([{format, against, date, test, logits
+  config (values merged over config.json's (text) config before the
+  recipe reads it: what transformers' config class resolves that the
+  file leaves out), overrides ({let, checks, architecture}, applied as
+  a recipe extending the instance's), verified ([{format, against, date, test, logits
   {short / long / cross: max abs error}, greedyTokens, tokenizer,
   notes}]); unknown keys are InstanceErrors. A folder is matched by its
   source (`ModelSource.of`: the hub cache's models--ORG--NAME/snapshots/
@@ -565,6 +567,47 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `InstanceTests` (overrides, named recipes, sources, refusals, user
   recipes, local models read the same through their instances; 6
   mutations caught).
+  Drafting (2026-12-27, `chicken draft`, `Draft/`; decision: a recipe
+  and an instance drafted from transformers' own classes, checked
+  numerically, rather than read from its modelling code):
+  `tools/reference/draft_probe.py MODEL_DIR OUT` (no remote code) builds
+  a tiny random model of the checkpoint's class (sizes shrunk, 4-8
+  layers covering every per-layer list's values, a seed whose logits
+  are stable under 1e-7 weight noise) and writes OUT/tiny, the logits
+  of each layer prefix (probe.safetensors) and probe.json: raw and
+  resolved config, the class's defaults, recipe expressions for the
+  per-layer lists the class derives (periodic rules over int keys,
+  checked at several layer counts), the scalar keys that change the
+  tiny logits when changed alone, repo and revision (no paths).
+  `chicken draft OUT [--hide RECIPES] [--output DIR]` (`Drafter`): every
+  recipe (and piece, with lets its leaves give) runs the tiny model;
+  from each, a search over the engine's switches (`DraftSwitch`: global
+  and per-layer switches, every rope's interleaving, scalars from unread
+  numeric keys by identity / reciprocal / sqrt / 1/sqrt) layer prefix by
+  prefix: a passing change (uniform before model-wide before one layer),
+  then a scalar coordinate descent (fields one at a time, then pairs:
+  global norms make ratios, not values, matter), then pairs of the best
+  changes, then the change most lowering the RMS error; differences not
+  needed are pruned; the base with every prefix agreeing in the fewest
+  changes wins. Changes are consolidated (uniform, pattern by a config
+  list, scalar from a key) and emitted (`DraftEmit.swift`): a recipe
+  extending the base (each change as the let whose override gives it,
+  found by trial, else an architecture value; patterns as a `$map` over
+  the config list with the derivation as default; checks pinning keys it
+  does not read that change the logits, and per-layer lists to the
+  probed entries) and an instance naming it (`config` with resolved
+  values, or literal layers, only when the recipe alone does not give
+  the expected description). Checked: the recipe on the tiny model,
+  and on the real raw config against the base plus the changes; the
+  instance must give it. Probes `Fixtures/probes/{qwen3_5, smollm3,
+  granite}` (from Qwen3.5-0.8B, SmolLM3-3B, granite-4.1-3b):
+  `DraftTests` rediscover Qwen3.5's SiLU DeltaNet gate with its recipes
+  hidden (drafted recipe = bundled on the real config), SmolLM3 (llama,
+  rope off where no_rope_layers is 0) and Granite dense (llama with
+  four multipliers); 7 of 8 mutations caught (the survivor equivalent:
+  base order only). A draft is not a check: the real weights still go
+  against transformers (dense_reference.py) before an instance's
+  verified entry.
   Llama-shaped dense family (2026-12-25, `Recipes/llama.json` and its siblings:
   llama, mistral, qwen2, qwen3; covers Llama 2 / 3.x, SmolLM, Mistral,
   Qwen2 / 2.5, Qwen3) runs on the general path: one residual stream

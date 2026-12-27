@@ -103,6 +103,25 @@ import Testing
         #expect(r.modelType == "my_llama" && r.family == plain.family && r.layers == plain.layers)
     }
 
+    /// `config` values are merged over config.json before the recipe reads
+    /// it (what transformers' class resolves and the file leaves out).
+    @Test func configValues() throws {
+        let root = try Self.temp()
+        let snap = try Self.hubSnapshot(in: root)
+        let plain = try ModelArchitecture.load(directory: snap, instances: InstanceBook(directories: []))
+        let book = try Self.book(["model": #"""
+            {"instance": 1, "repo": "Org/Model", "revision": "\#(Self.revision)", "recipe": "llama",
+             "config": {"rms_norm_eps": 0.002, "tie_word_embeddings": true}}
+            """#])
+        let a = try ModelArchitecture.load(directory: snap, instances: book)
+        #expect(a.norm.eps == 0.002 && plain.norm.eps != 0.002)
+        #expect(a.tieWordEmbeddings && !plain.tieWordEmbeddings)
+        #expect(a.layers.count == plain.layers.count)
+        #expect(throws: InstanceError.self) {
+            try ModelInstance(name: "x", json: Data(#"{"instance": 1, "repo": "a/b", "revision": "\#(Self.revision)", "recipe": "llama", "config": 3}"#.utf8))
+        }
+    }
+
     @Test func malformedInstancesAreRefused() throws {
         let rev = Self.revision
         let bad = [

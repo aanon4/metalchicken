@@ -1,0 +1,135 @@
+import Foundation
+import Testing
+@testable import MetalChicken
+
+/// `chicken draft` (Draft/): the search over the engine's switches and the
+/// recipe and instance it writes, on committed probes of three real
+/// checkpoints (Fixtures/probes, made by tools/reference/draft_probe.py:
+/// transformers' own class on a tiny random model of the checkpoint's
+/// config, with the logits of each layer prefix).
+@Suite(.serialized) struct DraftTests {
+    static func probe(_ name: String) throws -> DraftProbe {
+        try DraftProbe(directory: TestPaths.fixtures.appendingPathComponent("probes/\(name)"))
+    }
+
+    static func draft(_ name: String, hide: Set<String> = []) throws -> (DraftProbe, Drafter, Drafter.Result, Drafter.Draft) {
+        let p = try probe(name)
+        let d = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), hide: hide, context: MetalContext())
+        let r = try d.run()
+        #expect(r.failingLayers == nil, "\(name): \(r.notes)")
+        return (p, d, r, try d.emit(r))
+    }
+
+    /// The bundled recipes plus the drafted one.
+    static func book(with draft: Drafter.Draft) throws -> RecipeBook {
+        var files = try RecipeBook.bundled.get().files
+        if let name = draft.recipeName, let data = draft.recipe { files[name] = try Recipe.File(name: name, json: data) }
+        return try RecipeBook(files: files)
+    }
+
+    static func rawConfig(_ p: DraftProbe) throws -> Data {
+        try JSONSerialization.data(withJSONObject: RValue.obj(p.rawConfig).json)
+    }
+
+    static func instance(_ draft: Drafter.Draft) throws -> ModelInstance {
+        try ModelInstance(name: draft.instanceName, json: draft.instance)
+    }
+
+    static func allChecksPass(_ draft: Drafter.Draft) {
+        #expect(draft.gaps.isEmpty)
+        #expect(draft.recipeGeneral)
+        for c in draft.checks { #expect(!c.contains("DIFFER") && !c.contains("disagree") && !c.contains("differs"), "\(c)") }
+    }
+
+    /// Qwen3.5's recipes hidden: from the qwen-hybrid piece (its FFN let
+    /// supplied) the search finds the SiLU-gated DeltaNet output, and the
+    /// drafted recipe reads the real config exactly as the bundled one.
+    @Test func rediscoversQwen35() throws {
+        let (p, _, r, d) = try Self.draft("qwen3_5", hide: ["qwen3_5_text", "qwen3_5_moe_text"])
+        #expect(r.base.recipe == "qwen-hybrid")
+        #expect(r.changeDescriptions == ["layers[*].mixer.gatedDeltaNet.outputGate = \"silu\""])
+        Self.allChecksPass(d)
+        #expect(d.recipeName == "qwen3_5_text")
+        let raw = try Self.rawConfig(p)
+        let drafted = try ModelArchitecture.parse(json: raw, recipes: Self.book(with: d)).jsonValue
+        let bundled = try ModelArchitecture.parse(json: raw, recipes: RecipeBook.bundled.get()).jsonValue
+        #expect(drafted.setting(["family"], .null) == bundled.setting(["family"], .null))
+        #expect(try Self.instance(d).recipe == "qwen3_5_text")
+    }
+
+    /// With its recipe present nothing changes: no recipe is written and
+    /// the instance names the claiming recipe.
+    @Test func claimedTypeNeedsNoRecipe() throws {
+        let (_, _, r, d) = try Self.draft("qwen3_5")
+        #expect(r.base.recipe == "qwen3_5_text" && r.base.claimsType)
+        #expect(r.changes.isEmpty)
+        #expect(d.recipeName == nil && d.recipe == nil)
+        let i = try Self.instance(d)
+        #expect(i.recipe == "qwen3_5_text" && i.repo == "Qwen/Qwen3.5-0.8B")
+        #expect(i.revision == "2fc06364715b967f1860aea9cf38778875588b17")
+    }
+
+    /// SmolLM3: Llama with rope off on every fourth layer (no_rope_layers,
+    /// derived from no_rope_layer_interval when absent); layer_types,
+    /// unread, is pinned to the probed values.
+    @Test func draftsSmolLM3() throws {
+        let (p, _, r, d) = try Self.draft("smollm3")
+        #expect(r.base.recipe == "llama")
+        #expect(r.changeDescriptions == ["layers[i].mixer.attention.rope = null where no_rope_layers[i] == 0"])
+        Self.allChecksPass(d)
+        let book = try Self.book(with: d)
+        let a = try ModelArchitecture.parse(json: Self.rawConfig(p), recipes: book)
+        let noRope = a.layers.indices.filter { i in
+            if case .attention(let s) = a.layers[i].mixer { return s.rope == nil }
+            return false
+        }
+        #expect(noRope == Array(stride(from: 3, to: a.layers.count, by: 4)))
+        // Without no_rope_layers the derivation gives the same layers.
+        var cfg = p.rawConfig
+        cfg["no_rope_layers"] = nil
+        let derived = try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: RValue.obj(cfg).json), recipes: book)
+        #expect(try derived.jsonValue == a.jsonValue)
+        // ... and follows no_rope_layer_interval (not the class default's list).
+        cfg["no_rope_layer_interval"] = .num(3)
+        let every3 = try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: RValue.obj(cfg).json), recipes: book)
+        let noRope3 = every3.layers.indices.filter { i in
+            if case .attention(let s) = every3.layers[i].mixer { return s.rope == nil }
+            return false
+        }
+        #expect(noRope3 == Array(stride(from: 2, to: a.layers.count, by: 3)))
+        // A sliding layer was never probed: refused.
+        cfg = p.rawConfig
+        var types = cfg["layer_types"]!.items!
+        types[1] = .str("sliding_attention")
+        cfg["layer_types"] = .list(types)
+        #expect(throws: (any Error).self) {
+            try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: RValue.obj(cfg).json), recipes: book)
+        }
+    }
+
+    /// Granite 4.1 (dense): four scalars wrong at once (embedding, residual
+    /// and logit multipliers, attention scale), found by the scalar descent.
+    @Test func draftsGranite() throws {
+        let (p, _, r, d) = try Self.draft("granite")
+        #expect(r.base.recipe == "llama")
+        #expect(Set(r.changeDescriptions) == [
+            "embeddingScale = identity(embedding_multiplier)", "residualScale = identity(residual_multiplier)",
+            "logitScale = reciprocal(logits_scaling)",
+            "layers[*].mixer.attention.softmaxScale = identity(attention_multiplier)",
+        ])
+        Self.allChecksPass(d)
+        let a = try ModelArchitecture.parse(json: Self.rawConfig(p), recipes: Self.book(with: d))
+        #expect(a.embeddingScale == 12 && a.residualScale == 0.22 && a.logitScale == 0.1)
+        if case .attention(let s) = a.layers[0].mixer { #expect(s.softmaxScale == 0.015625) } else { Issue.record("no attention") }
+    }
+
+    /// The search notices a wrong reference: perturbed layer-1 logits leave
+    /// layer 1 failing with nothing to explain it.
+    @Test func reportsWhatItCannotExplain() throws {
+        let p = try Self.probe("granite")
+        let bad = p.withReference(p.reference.map { $0.enumerated().map { i, v in i % 7 == 0 ? v + 0.5 : v } })
+        let r = try Drafter(probe: bad, recipes: RecipeBook.bundled.get(), context: MetalContext()).run()
+        #expect(r.failingLayers == 1)
+        #expect(!r.notes.isEmpty)
+    }
+}

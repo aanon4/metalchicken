@@ -124,6 +124,12 @@ public struct Recipe: Sendable {
     /// The description of the model whose config is `root` (`outer`: the
     /// wrapping config when the text model is nested).
     func evaluate(root: [String: Any], outer: [String: Any]?, wrapperModelType: String?) throws -> ModelArchitecture {
+        try evaluateReading(root: root, outer: outer, wrapperModelType: wrapperModelType).architecture
+    }
+
+    /// The description and the top-level config keys the recipe looked at.
+    func evaluateReading(root: [String: Any], outer: [String: Any]?,
+                         wrapperModelType: String?) throws -> (architecture: ModelArchitecture, reads: Set<String>) {
         let ev = RecipeEvaluator(recipe: self, root: root, outer: outer, wrapperModelType: wrapperModelType)
         for name in checks.keys.sorted() { _ = try ev.eval(checks[name]!) }
         guard case .obj(var a) = try ev.eval(architecture) else { throw ev.fail("architecture is not an object") }
@@ -133,7 +139,7 @@ public struct Recipe: Sendable {
         a["wrapperModelType"] = RValue(wrapperModelType)
         let data = try JSONSerialization.data(withJSONObject: RValue.obj(a).json)
         do {
-            return try ModelArchitecture.fromJSON(data)
+            return (try ModelArchitecture.fromJSON(data), ev.reads)
         } catch let e as DecodingError {
             throw ev.fail("its description does not read: \(Self.explain(e))")
         }
@@ -156,6 +162,23 @@ public struct RecipeBook: Sendable {
     /// The files, by name (instances extend them).
     let files: [String: Recipe.File]
 
+    /// These files (by name).
+    init(files: [String: Recipe.File]) throws {
+        self.files = files
+        recipes = try files.keys.sorted().map { try Recipe(files[$0]!, files: files) }
+        try Self.checkOwners(recipes)
+    }
+
+    static func checkOwners(_ recipes: [Recipe]) throws {
+        var owner: [String: String] = [:]
+        for r in recipes {
+            for t in r.modelTypes {
+                if let o = owner[t] { throw RecipeError(recipe: r.name, message: "model_type '\(t)' is also \(o)'s") }
+                owner[t] = r.name
+            }
+        }
+    }
+
     /// Every recipe in `directories` (later directories may add, not replace).
     public init(directories: [URL]) throws {
         var files: [String: Recipe.File] = [:]
@@ -167,15 +190,7 @@ public struct RecipeBook: Sendable {
                 files[name] = try Recipe.File(name: name, json: Data(contentsOf: url))
             }
         }
-        self.files = files
-        recipes = try files.keys.sorted().map { try Recipe(files[$0]!, files: files) }
-        var owner: [String: String] = [:]
-        for r in recipes {
-            for t in r.modelTypes {
-                if let o = owner[t] { throw RecipeError(recipe: r.name, message: "model_type '\(t)' is also \(o)'s") }
-                owner[t] = r.name
-            }
-        }
+        try self.init(files: files)
     }
 
     /// Where the library's recipes are.

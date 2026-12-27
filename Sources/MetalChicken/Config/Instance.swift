@@ -18,6 +18,10 @@ import Foundation
 //   description, license (strings), gated (bool: the repo needs an
 //                accepted licence to download)
 //   fetch        how to get it, when not a plain hub download (a command)
+//   config       values merged over config.json (its text config when
+//                nested) before the recipe reads it: what transformers'
+//                config class derives that the file leaves out (written
+//                by `chicken draft`)
 //   overrides    {"let", "checks", "architecture"} as in a recipe
 //   verified     [{format, against, date, test, logits {prompt: max abs
 //                error}, greedyTokens, tokenizer, notes}]
@@ -58,6 +62,8 @@ public struct ModelInstance: Sendable {
     public let verified: [InstanceVerification]
     /// Changes for this model only, as an extending recipe (nil: none).
     let overrides: Recipe.File?
+    /// Values merged over config.json's (text) config before reading it.
+    let config: [String: RValue]
 
     public var hasOverrides: Bool { overrides != nil }
 
@@ -84,7 +90,7 @@ public struct ModelInstance: Sendable {
             if let extra = o.keys.sorted().first(where: { !keys.contains($0) }) { throw bad("unknown key '\(at)\(extra)'") }
         }
         try only(top, ["instance", "repo", "revision", "recipe", "description", "license", "gated", "fetch",
-                       "overrides", "verified"], "")
+                       "config", "overrides", "verified"], "")
         guard top["instance"] as? Int == Self.format else { throw bad("\"instance\" must be \(Self.format)") }
         func string(_ o: [String: Any], _ k: String, required: Bool = false) throws -> String? {
             guard let v = o[k] else {
@@ -105,6 +111,12 @@ public struct ModelInstance: Sendable {
         fetch = try string(top, "fetch")
         guard top["gated"] == nil || top["gated"] is Bool else { throw bad("gated: true or false") }
         gated = top["gated"] as? Bool ?? false
+        if let c = top["config"] {
+            guard let o = RValue(c).members else { throw bad("config: an object") }
+            config = o
+        } else {
+            config = [:]
+        }
         if let o = top["overrides"] {
             guard let o = o as? [String: Any] else { throw bad("overrides: an object") }
             try only(o, ["let", "checks", "architecture"], "overrides.")
