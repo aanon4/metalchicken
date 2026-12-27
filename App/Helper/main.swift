@@ -31,6 +31,16 @@ final class Service: NSObject, ChickenControl {
 
     func unload(reply: @escaping @Sendable () -> Void) { host.unload(); reply() }
 
+    func download(_ id: String, reply: @escaping @Sendable (String?) -> Void) {
+        do { try host.download(id); reply(nil) } catch { reply("\(error)") }
+    }
+
+    func cancelDownload(_ id: String, reply: @escaping @Sendable () -> Void) { host.cancelDownload(id); reply() }
+
+    func delete(_ id: String, reply: @escaping @Sendable (String?) -> Void) {
+        do { try host.delete(id); reply(nil) } catch { reply("\(error)") }
+    }
+
     func freeMemory(reply: @escaping @Sendable (Bool) -> Void) { reply(host.freeMemory()) }
 
     func update(settings: Data, reply: @escaping @Sendable (String?) -> Void) {

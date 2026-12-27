@@ -1,18 +1,16 @@
 import Foundation
 
-/// The models on this Mac that a front end can offer: Hugging Face hub
-/// downloads (the cache its tools write, shared with them, never written
-/// to) and models converted by our tools (a folder of our own), each with
-/// whether this engine can run it here and, if not, why.
+/// The models a front end offers: one entry per instance (the library's
+/// and the user's instance files), each with its copies on this Mac (in
+/// the models folder, as `ModelFetcher` writes them or as older
+/// conversions with metalchicken.json naming the source) and whether
+/// each can run here, and if not, why. Folders that match no instance are
+/// not listed; the Hugging Face cache is not read (the fetcher clones
+/// from it).
 ///
 /// Checks read only small files (config.json, generation_config.json,
 /// safetensors indexes, file sizes): nothing is mapped or loaded.
 public struct ModelCatalog: Sendable {
-    public enum Source: String, Sendable, Codable {
-        case huggingFace
-        case converted
-    }
-
     public enum Support: Sendable, Equatable, Codable {
         case supported
         case unsupported(String)
@@ -24,31 +22,39 @@ public struct ModelCatalog: Sendable {
         }
     }
 
-    public struct Entry: Sendable, Equatable, Identifiable, Codable {
-        /// Unique: "org/name@revision" (hub) or the folder's path (converted).
+    /// One copy of an instance on this Mac.
+    public struct Copy: Sendable, Equatable, Identifiable, Codable {
+        /// "instance:format".
         public let id: String
-        /// "org/name" (hub, or the repo a converted model came from if
-        /// known), else the folder's path under the models folder.
-        public let name: String
-        /// Hub commit (or the converted model's source revision, if known).
-        public let revision: String?
-        /// Hub: whether this snapshot is what `main` points at.
-        public let isMain: Bool
-        public let source: Source
-        public let directory: URL
-        /// "BF16", "F32", "int4", or the unsupported scheme's name.
+        public let instance: String
+        /// "bf16", "f32", "int4", "mxfp4".
         public let format: String
-        /// config.json's model_type (nil if it could not be read).
-        public let modelType: String?
+        public let directory: URL
         /// Weight files on disk.
         public let diskBytes: Int
         /// Weights that become GPU buffers (all but CPU-side tables).
         public let gpuBytes: Int
         public let support: Support
-        /// The instance file it matches (by repo and revision), if any.
-        public var instance: String? = nil
-        /// Whether that instance records a check of this weight format.
-        public var verified: Bool = false
+        /// The instance records a check of this format.
+        public let verified: Bool
+    }
+
+    /// One instance.
+    public struct Entry: Sendable, Equatable, Identifiable, Codable {
+        /// The instance's name.
+        public let id: String
+        public let repo: String
+        public let revision: String
+        public let recipe: String
+        public let description: String?
+        public let license: String?
+        public let gated: Bool
+        /// Formats offered for download (verified ones), in order.
+        public let formats: [String]
+        /// Copies here, in format order.
+        public let copies: [Copy]
+
+        public func copy(format: String) -> Copy? { copies.first { $0.format == format } }
     }
 
     /// Hugging Face's hub cache: $HF_HUB_CACHE, else $HF_HOME/hub, else
@@ -98,74 +104,67 @@ public struct ModelCatalog: Sendable {
 
     public let entries: [Entry]
 
-    /// Scans the hub cache and our models folders. `gpuBudget`: bytes the
-    /// GPU may use (default: the Metal device's recommended working set).
-    public init(huggingFaceCache: URL? = ModelCatalog.defaultHuggingFaceCache,
-                modelsDirectories: [URL] = [ModelCatalog.defaultModelsDirectory],
+    /// The instances (default: the library's and the user's) with their
+    /// copies in `modelsDirectories`. `gpuBudget`: bytes the GPU may use.
+    public init(instances: InstanceBook? = nil, modelsDirectories: [URL] = [ModelCatalog.defaultModelsDirectory],
                 gpuBudget: Int) {
-        var found: [Entry] = []
-        if let hub = huggingFaceCache { found += Self.scanHub(hub, gpuBudget: gpuBudget) }
-        for d in modelsDirectories { found += Self.scanConverted(d, gpuBudget: gpuBudget) }
-        entries = found.sorted { ($0.name.lowercased(), $0.source.rawValue, $0.id) < ($1.name.lowercased(), $1.source.rawValue, $1.id) }
+        let book = instances ?? (try? InstanceBook.standard()) ?? (try! InstanceBook(directories: []))
+        var found: [String: [Copy]] = [:]
+        for d in modelsDirectories {
+            for (dir, info) in Self.scan(d) {
+                guard let repo = info?.source, let inst = book.instance(repo: repo, revision: info?.revision) else { continue }
+                let facts = Self.examine(dir, gpuBudget: gpuBudget)
+                let format = (info?.format ?? facts.format).lowercased()
+                let copy = Copy(id: "\(inst.name):\(format)", instance: inst.name, format: format, directory: dir,
+                                diskBytes: facts.diskBytes, gpuBytes: facts.gpuBytes, support: facts.support,
+                                verified: inst.isVerified(format: format))
+                // One copy per format: the fetcher's place (<instance>/<format>) first.
+                let canonical = dir.standardizedFileURL.path.hasSuffix("/\(inst.name)/\(format)")
+                if let i = found[inst.name]?.firstIndex(where: { $0.format == format }) {
+                    if canonical { found[inst.name]![i] = copy }
+                } else {
+                    found[inst.name, default: []].append(copy)
+                }
+            }
+        }
+        entries = book.instances.map { i in
+            let order = i.formats.keys.sorted()
+            return Entry(id: i.name, repo: i.repo, revision: i.revision, recipe: i.recipe, description: i.description,
+                         license: i.license, gated: i.gated, formats: i.offeredFormats,
+                         copies: (found[i.name] ?? []).sorted { (order.firstIndex(of: $0.format) ?? 99) < (order.firstIndex(of: $1.format) ?? 99) })
+        }.sorted { $0.id < $1.id }
     }
 
-    /// The entry a name refers to: an entry id, "org/name" (its supported
-    /// entry: converted before hub, `main` before other revisions), a
-    /// converted folder's name, or nil.
-    public func resolve(_ name: String) -> Entry? {
-        if let e = entries.first(where: { $0.id == name }) { return e }
-        let matching = entries.filter { $0.name == name || $0.directory.lastPathComponent == name
-            || $0.directory.deletingLastPathComponent().lastPathComponent + "/" + $0.directory.lastPathComponent == name }
-        return matching.sorted { a, b in
-            (a.support.isSupported ? 0 : 1, a.source == .converted ? 0 : 1, a.isMain ? 0 : 1)
-                < (b.support.isSupported ? 0 : 1, b.source == .converted ? 0 : 1, b.isMain ? 0 : 1)
-        }.first
+    /// A copy by id: "instance:format", an instance's name (its first
+    /// copy that can run here, in format order), or a copy's folder.
+    public func resolve(_ name: String) -> Copy? {
+        let all = entries.flatMap(\.copies)
+        if let c = all.first(where: { $0.id == name }) { return c }
+        if let e = entries.first(where: { $0.id == name }) {
+            return e.copies.first { $0.support.isSupported } ?? e.copies.first
+        }
+        let path = URL(fileURLWithPath: name).standardizedFileURL.path
+        return all.first { $0.directory.standardizedFileURL.path == path }
     }
 
     // MARK: scanning
 
-    static func scanHub(_ hub: URL, gpuBudget: Int) -> [Entry] {
+    /// Model folders under `root` (up to two levels; not partial fetches),
+    /// with what their metalchicken.json says.
+    static func scan(_ root: URL) -> [(URL, ConvertedInfo?)] {
         let fm = FileManager.default
-        guard let repos = try? fm.contentsOfDirectory(at: hub, includingPropertiesForKeys: nil) else { return [] }
-        var out: [Entry] = []
-        for repo in repos where repo.lastPathComponent.hasPrefix("models--") {
-            // models--org--name (names may contain "--" only as separators).
-            let parts = repo.lastPathComponent.dropFirst("models--".count).components(separatedBy: "--")
-            let name = parts.joined(separator: "/")
-            let main = (try? String(contentsOf: repo.appendingPathComponent("refs/main"), encoding: .utf8))?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let snaps = (try? fm.contentsOfDirectory(at: repo.appendingPathComponent("snapshots"),
-                                                     includingPropertiesForKeys: nil)) ?? []
-            for snap in snaps {
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: snap.path, isDirectory: &isDir), isDir.boolValue else { continue }
-                // Not a model (datasets live elsewhere; spaces and tokenizer-only repos lack config.json).
-                guard fm.fileExists(atPath: snap.appendingPathComponent("config.json").path) else { continue }
-                let rev = snap.lastPathComponent
-                out.append(examine(snap, id: "\(name)@\(rev)", name: name, revision: rev, isMain: rev == main,
-                                   source: .huggingFace, gpuBudget: gpuBudget))
-            }
-        }
-        return out
-    }
-
-    static func scanConverted(_ root: URL, gpuBudget: Int) -> [Entry] {
-        let fm = FileManager.default
-        var out: [Entry] = []
+        var out: [(URL, ConvertedInfo?)] = []
         func visit(_ dir: URL, depth: Int) {
             if fm.fileExists(atPath: dir.appendingPathComponent("config.json").path) {
                 let info = (try? Data(contentsOf: dir.appendingPathComponent(convertedInfoFile)))
                     .flatMap { try? JSONDecoder().decode(ConvertedInfo.self, from: $0) }
-                let base = root.standardizedFileURL.path, path = dir.standardizedFileURL.path
-                let relative = path.hasPrefix(base + "/") ? String(path.dropFirst(base.count + 1)) : dir.lastPathComponent
-                out.append(examine(dir, id: path,
-                                   name: info?.source ?? relative, revision: info?.revision, isMain: false,
-                                   source: .converted, gpuBudget: gpuBudget))
+                out.append((dir, info))
                 return
             }
             guard depth < 2, let subs = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey],
                                                                      options: [.skipsHiddenFiles]) else { return }
-            for s in subs.sorted(by: { $0.path < $1.path }) where (try? s.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+            for s in subs.sorted(by: { $0.path < $1.path }) where !s.lastPathComponent.hasSuffix(".partial")
+                && (try? s.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
                 visit(s, depth: depth + 1)
             }
         }
@@ -173,9 +172,16 @@ public struct ModelCatalog: Sendable {
         return out
     }
 
+    struct Facts {
+        var format: String
+        var modelType: String?
+        var diskBytes: Int
+        var gpuBytes: Int
+        var support: Support
+    }
+
     /// One model folder: format, sizes and support.
-    static func examine(_ dir: URL, id: String, name: String, revision: String?, isMain: Bool, source: Source,
-                        gpuBudget: Int) -> Entry {
+    static func examine(_ dir: URL, gpuBudget: Int) -> Facts {
         let fm = FileManager.default
         var modelType: String? = nil
         var format = "?"
@@ -241,11 +247,8 @@ public struct ModelCatalog: Sendable {
         if reasons.isEmpty, gpu + sessionReserve > gpuBudget {
             reasons.append("needs about \(gigabytes(gpu + sessionReserve)) of GPU memory; this Mac allows about \(gigabytes(gpuBudget))")
         }
-        let instance = (try? InstanceBook.standard())?.instance(for: dir)
-        return Entry(id: id, name: name, revision: revision, isMain: isMain, source: source, directory: dir,
-                     format: format, modelType: modelType, diskBytes: disk, gpuBytes: gpu,
-                     support: reasons.isEmpty ? .supported : .unsupported(reasons.joined(separator: "; ")),
-                     instance: instance?.name, verified: instance?.isVerified(format: format) ?? false)
+        return Facts(format: format, modelType: modelType, diskBytes: disk, gpuBytes: gpu,
+                     support: reasons.isEmpty ? .supported : .unsupported(reasons.joined(separator: "; ")))
     }
 
     /// "22.7 GB", "11 MB".

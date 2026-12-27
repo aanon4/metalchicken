@@ -17,11 +17,17 @@ enum Control {
     func snapshot(reply: @escaping @Sendable (Data) -> Void)
     /// JSON `[ModelCatalog.Entry]`.
     func catalog(reply: @escaping @Sendable (Data) -> Void)
-    /// Starts loading a catalog entry; nil, or why not.
+    /// Starts loading a copy ("instance:format"); nil, or why not.
     func select(_ id: String, reply: @escaping @Sendable (String?) -> Void)
     func unload(reply: @escaping @Sendable () -> Void)
     /// Whether the weights' lock was released.
     func freeMemory(reply: @escaping @Sendable (Bool) -> Void)
+    /// Queues a download of "instance:format"; nil, or why not.
+    func download(_ id: String, reply: @escaping @Sendable (String?) -> Void)
+    /// Stops a download (or forgets a failed one).
+    func cancelDownload(_ id: String, reply: @escaping @Sendable () -> Void)
+    /// Deletes a copy's folder; nil, or why not.
+    func delete(_ id: String, reply: @escaping @Sendable (String?) -> Void)
     /// JSON `ModelHost.Settings`; nil, or why not.
     func update(settings: Data, reply: @escaping @Sendable (String?) -> Void)
 }

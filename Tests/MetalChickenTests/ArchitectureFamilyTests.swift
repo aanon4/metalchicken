@@ -415,8 +415,12 @@ import Testing
         var config = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
         config["hidden_act"] = "gelu"
         try JSONSerialization.data(withJSONObject: config).write(to: url)
-        let c = ModelCatalog(huggingFaceCache: nil, modelsDirectories: [root], gpuBudget: 64 << 30)
-        #expect(c.entries.first?.support.reason == "not supported yet: activation gelu")
+        let rev = String(repeating: "ab12", count: 10)
+        try JSONEncoder().encode(ModelCatalog.ConvertedInfo(source: "test/biased", revision: rev, format: "bf16"))
+            .write(to: dir.appendingPathComponent(ModelCatalog.convertedInfoFile))
+        let book = try ModelCatalogTests.book(["biased": #"{"instance": 1, "repo": "test/biased", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}}"#])
+        let c = ModelCatalog(instances: book, modelsDirectories: [root], gpuBudget: 64 << 30)
+        #expect(c.entries.first?.copies.first?.support.reason == "not supported yet: activation gelu")
     }
 
     /// The norm offset comes from the description (it was hard-coded): the

@@ -25,7 +25,7 @@ import Testing
 
     static let id = "Qwen/Qwen3-1.7B@70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
     static var referenceURL: URL { TestPaths.models.appendingPathComponent("qwen3-1.7b/reference/reference.json") }
-    static var directory: URL? { ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(id)?.directory }
+    static var directory: URL? { TestPaths.checkpoint(id) }
     /// The same model converted with `quantize_int4.py --linears --head`
     /// into ~/Library/Application Support/MetalChicken/Models/Qwen3-1.7B-int4,
     /// its reference from `dense_reference.py ... --int4 CONVERTED_DIR`.
@@ -79,7 +79,7 @@ import Testing
     /// Models/tinyllama-1.1b-chat/reference.
     static let tinyLlamaID = "TinyLlama/TinyLlama-1.1B-Chat-v1.0@fe8a4ea1ffedaf415f4da2f062534de366a451e6"
     static var tinyLlamaDirectory: URL? {
-        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(tinyLlamaID)?.directory
+        TestPaths.checkpoint(tinyLlamaID)
     }
     static var tinyLlamaReferenceURL: URL {
         TestPaths.models.appendingPathComponent("tinyllama-1.1b-chat/reference/reference.json")
@@ -107,7 +107,7 @@ import Testing
     /// prompt past its 512-token sliding window.
     static let gemmaID = "unsloth/gemma-3-1b-it@5b11413a10db4e486ef16a20101fd028f8f2499c"
     static var gemmaDirectory: URL? {
-        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(gemmaID)?.directory
+        TestPaths.checkpoint(gemmaID)
     }
     static var gemmaReferenceURL: URL { TestPaths.models.appendingPathComponent("gemma-3-1b-it/reference/reference.json") }
     static var gemmaEnabled: Bool {
@@ -170,7 +170,7 @@ import Testing
     /// attention layers, fused shared MLP, Granite multipliers, tied head.
     static let graniteID = "ibm-granite/granite-4.0-h-1b@d18cca4c121edb87d022116d281ce212c9136f57"
     static var graniteDirectory: URL? {
-        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(graniteID)?.directory
+        TestPaths.checkpoint(graniteID)
     }
     static var graniteReferenceURL: URL { TestPaths.models.appendingPathComponent("granite-4.0-h-1b/reference/reference.json") }
     static var graniteEnabled: Bool {
@@ -201,7 +201,7 @@ import Testing
     /// 52 single-block layers (24 Mamba2, 4 NoPE attention, 24 relu2 MLPs).
     static let nemotronHID = "nvidia/Nemotron-H-4B-Instruct-128K@f3c0b6c3b7fcb39e132b6007386e33a586d6e6cb"
     static var nemotronHDirectory: URL? {
-        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(nemotronHID)?.directory
+        TestPaths.checkpoint(nemotronHID)
     }
     static var nemotronHReferenceURL: URL { TestPaths.models.appendingPathComponent("nemotron-h-4b/reference/reference.json") }
     static var nemotronHEnabled: Bool {
@@ -233,7 +233,7 @@ import Testing
     /// without the Mamba norm, Punctuation + digit pre-tokenizer steps.
     static let falconH1ID = "tiiuae/Falcon-H1-0.5B-Instruct@8f2587ca06bff78d8fa1adfccbe8c24d5f86b368"
     static var falconH1Directory: URL? {
-        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(falconH1ID)?.directory
+        TestPaths.checkpoint(falconH1ID)
     }
     static var falconH1ReferenceURL: URL { TestPaths.models.appendingPathComponent("falcon-h1-0.5b/reference/reference.json") }
     static var falconH1Enabled: Bool {
@@ -266,7 +266,7 @@ import Testing
     /// experts split and quantised) likewise into reference-int4.
     static let graniteTinyID = "ibm-granite/granite-4.0-h-tiny@791e0d3d28c86e106c9b6e0b4cecdee0375b6124"
     static var graniteTinyDirectory: URL? {
-        ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(graniteTinyID)?.directory
+        TestPaths.checkpoint(graniteTinyID)
     }
     static var graniteTinyInt4: URL { TestPaths.models.appendingPathComponent("granite-4.0-h-tiny/int4") }
     static func graniteTinyReference(_ kind: String) -> URL {
@@ -443,7 +443,7 @@ import Testing
             let u = TestPaths.models.appendingPathComponent(l)
             return FileManager.default.fileExists(atPath: u.appendingPathComponent("config.json").path) ? u : nil
         }
-        return ModelCatalog(modelsDirectories: [], gpuBudget: Int.max / 2).resolve(c.id)?.directory
+        return TestPaths.checkpoint(c.id)
     }
     static func referenceURL(_ c: Case) -> URL {
         TestPaths.models.appendingPathComponent("\(c.referenceDir)/reference/reference.json")

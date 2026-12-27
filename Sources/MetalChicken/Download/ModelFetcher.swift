@@ -11,7 +11,7 @@ import Foundation
 /// destination and resumes from it; the destination appears complete or
 /// not at all.
 public final class ModelFetcher: @unchecked Sendable {
-    public struct Progress: Sendable, Equatable {
+    public struct Progress: Sendable, Equatable, Codable {
         public enum Phase: String, Sendable, Codable { case listing, downloading, cloning, checking, converting, finishing, done }
         public var phase: Phase
         public var file: String

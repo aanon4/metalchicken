@@ -19,8 +19,8 @@ import Testing
         }
         var dirs = configs(under: TestPaths.fixtures.appendingPathComponent("models"), depth: 0)
         dirs += configs(under: TestPaths.models, depth: 1)
-        let catalog = ModelCatalog(gpuBudget: 1 << 40)
-        dirs += catalog.entries.map(\.directory)
+        dirs += TestPaths.hubSnapshots
+        dirs += ModelCatalog(gpuBudget: 1 << 40).entries.flatMap(\.copies).map(\.directory)
         var seen = Set<String>()
         return dirs.filter { seen.insert($0.resolvingSymlinksInPath().path).inserted }
     }

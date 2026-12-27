@@ -12,16 +12,33 @@ import Testing
         let root = PrefixCacheTests.tempDir()
         var models: URL { root.appendingPathComponent("Models") }
         var settingsFile: URL { root.appendingPathComponent("settings.json") }
+        let book: InstanceBook
+        /// Serves synthetic-llama (plus a tokenizer.json) as the repo test/llama (downloads).
+        let hub: FakeHub
         deinit { try? FileManager.default.removeItem(at: root) }
 
         init() throws {
             let fm = FileManager.default
+            let rev = ModelCatalogTests.revA
+            func inst(_ repo: String, _ recipe: String) -> String {
+                ModelCatalogTests.instance(repo, rev, recipe: recipe, formats: #"{"bf16": {}}"#, verified: ["bf16"])
+            }
+            book = try ModelCatalogTests.book(["mla": inst("test/mla", "deepseek_v3"), "qwen4": inst("test/qwen4", "qwen4_moe_text"),
+                                               "notok": inst("test/notok", "deepseek_v3"), "llama": inst("test/llama", "llama")])
+            let served = root.appendingPathComponent("hub-llama")
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            try fm.copyItem(at: TestPaths.fixtures.appendingPathComponent("models/synthetic-llama"), to: served)
+            try Data("{}".utf8).write(to: served.appendingPathComponent("tokenizer.json"))
+            hub = FakeHub(root: served)
             try fm.createDirectory(at: models, withIntermediateDirectories: true)
             for (name, fixture, tokenizer) in [("mla", "synthetic-mla", true), ("qwen4", "synthetic-qwen4", true),
                                                ("notok", "synthetic-mla", false)] {
-                let d = models.appendingPathComponent(name)
+                let d = models.appendingPathComponent("\(name)/bf16")
+                try fm.createDirectory(at: d.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try fm.copyItem(at: TestPaths.fixtures.appendingPathComponent("models/\(fixture)"), to: d)
                 if tokenizer { try Data("{}".utf8).write(to: d.appendingPathComponent("tokenizer.json")) }
+                try JSONEncoder().encode(ModelCatalog.ConvertedInfo(source: "test/\(name)", revision: rev, format: "bf16"))
+                    .write(to: d.appendingPathComponent(ModelCatalog.convertedInfoFile))
             }
             // Fast tests: no prefix cache or pause store on disk.
             var s = ModelHost.Settings()
@@ -35,13 +52,15 @@ import Testing
         }
 
         func host() -> ModelHost {
-            let models = self.models
+            let (models, book, hub) = (self.models, self.book, self.hub)
             return ModelHost(settingsFile: settingsFile,
-                             catalog: { ModelCatalog(huggingFaceCache: nil, modelsDirectories: [models], gpuBudget: 64 << 30) },
-                             tokenizer: { _ in S.ByteTokenizer() })
+                             catalog: { ModelCatalog(instances: book, modelsDirectories: [models], gpuBudget: 64 << 30) },
+                             tokenizer: { _ in S.ByteTokenizer() },
+                             instances: { book },
+                             fetcher: { try ModelFetcher(instance: $0, format: $1, modelsDirectory: models, hub: hub, hubCache: nil) })
         }
 
-        func id(_ name: String) -> String { models.appendingPathComponent(name).standardizedFileURL.path }
+        func id(_ name: String) -> String { "\(name):bf16" }
     }
 
     static func complete(_ host: ModelHost) async throws -> String {
@@ -55,7 +74,7 @@ import Testing
         let t = try Setup()
         let host = t.host()
         #expect(host.snapshot().status.phase == .stopped && host.snapshot().modelID == nil)
-        try host.select("mla")
+        try host.select(t.id("mla"))
         host.waitForLoads()
         let snap = host.snapshot()
         #expect(snap.status.phase == .ready && snap.modelID == t.id("mla") && !snap.pending)
@@ -86,7 +105,7 @@ import Testing
         let host = t.host()
         #expect(throws: ModelHost.HostError.unknownModel("nothing")) { try host.select("nothing") }
         #expect {
-            try host.select("notok")
+            try host.select(t.id("notok"))
         } throws: { e in
             guard case ModelHost.HostError.unsupported(_, let why) = e else { return false }
             return why.contains("no tokenizer")
@@ -102,7 +121,7 @@ import Testing
     @Test func settingsChanges() async throws {
         let t = try Setup()
         let host = t.host()
-        try host.select("mla")
+        try host.select(t.id("mla"))
         host.waitForLoads()
         _ = try await Self.complete(host)
         #expect(host.snapshot().status.tokensGenerated == 6)
@@ -129,11 +148,56 @@ import Testing
         #expect(saved.context == 128 && saved.idleUnlockMinutes == 0 && !saved.loadAtStart && saved.model == t.id("mla"))
 
         // Switching models.
-        try host.select("qwen4")
+        try host.select(t.id("qwen4"))
         host.waitForLoads()
         #expect(host.snapshot().status.model == "qwen4" && host.snapshot().modelID == t.id("qwen4"))
         _ = try await Self.complete(host)
         host.unloadForTest()
+    }
+
+    /// Downloads: queued, made by the fetcher into the models folder, then
+    /// in the catalog and servable; refused when not offered; a failed one
+    /// kept with its error and retried; a served copy is not deleted.
+    @Test func downloadsAndDeletes() async throws {
+        let t = try Setup()
+        let host = t.host()
+        #expect(throws: ModelHost.HostError.notOffered("llama:int4")) { try host.download("llama:int4") }
+        #expect(throws: ModelHost.HostError.notOffered("nothing:bf16")) { try host.download("nothing:bf16") }
+
+        t.hub.corrupt = ["model.safetensors"]
+        try host.download(t.id("llama"))
+        host.waitForDownloads()
+        let failed = try #require(host.snapshot().downloads.first)
+        #expect(failed.id == "llama:bf16" && failed.state == .failed && failed.error?.contains("model.safetensors") == true)
+        #expect(host.catalog().resolve("llama:bf16") == nil)
+
+        t.hub.corrupt = []
+        try host.download(t.id("llama"))
+        host.waitForDownloads()
+        #expect(host.snapshot().downloads.isEmpty)
+        let copy = try #require(host.catalog().resolve("llama:bf16"))
+        #expect(copy.directory.standardizedFileURL == t.models.appendingPathComponent("llama/bf16").standardizedFileURL)
+        #expect(copy.support == .supported && copy.verified)
+        #expect(throws: ModelHost.HostError.alreadyHere("llama:bf16")) { try host.download(t.id("llama")) }
+
+        try host.select(t.id("llama"))
+        host.waitForLoads()
+        #expect(host.snapshot().status.phase == .ready && host.snapshot().status.model == "llama")
+        _ = try await Self.complete(host)
+        #expect(throws: ModelHost.HostError.inUse("llama:bf16")) { try host.delete("llama:bf16") }
+        host.unload()
+        host.waitForLoads()
+        try host.delete("llama:bf16")
+        #expect(host.catalog().resolve("llama:bf16") == nil)
+        #expect(!FileManager.default.fileExists(atPath: t.models.appendingPathComponent("llama").path))
+        #expect(throws: ModelHost.HostError.unknownModel("llama:bf16")) { try host.delete("llama:bf16") }
+
+        // Cancelled while queued: never run.
+        let slow = t.host()
+        try slow.download(t.id("llama"))
+        slow.cancelDownload(t.id("llama"))
+        slow.waitForDownloads()
+        #expect(slow.snapshot().downloads.isEmpty)
     }
 
     /// Old settings files (missing keys) and unknown keys still load.

@@ -7,7 +7,8 @@ import SwiftUI
 // Menu bar front end. The model runs in the helper (chickend), registered
 // as a login item on first launch; this app only shows and controls it.
 // Headless use (scripts, checks): MetalChicken --register | --unregister |
-// --snapshot | --catalog | --select ID | --unload | --free
+// --snapshot | --catalog | --select ID | --download ID | --cancel ID |
+// --delete ID | --unload | --free (IDs: instance:format)
 
 final class ReplyBox<T>: @unchecked Sendable { var value: T? }
 
@@ -58,6 +59,18 @@ final class HelperLink: @unchecked Sendable {
 
     func unload() -> Bool { (call { p, r in p.unload { r(true) } } as Bool?) ?? false }
 
+    func download(_ id: String) -> String? {
+        let r: String?? = call { p, r in p.download(id, reply: r) }
+        return r ?? "the helper did not answer"
+    }
+
+    func cancelDownload(_ id: String) -> Bool { (call { p, r in p.cancelDownload(id) { r(true) } } as Bool?) ?? false }
+
+    func delete(_ id: String) -> String? {
+        let r: String?? = call(timeout: 60) { p, r in p.delete(id, reply: r) }
+        return r ?? "the helper did not answer"
+    }
+
     func freeMemory() -> Bool { call { p, r in p.freeMemory(reply: r) } ?? false }
 
     func update(_ s: ModelHost.Settings) -> String? {
@@ -74,6 +87,8 @@ final class Model: ObservableObject {
     @Published var message: String?
     @Published var draft = ModelHost.Settings()
     @Published var editing = false
+    /// The format picked per instance (default: a copy here, else the first offered).
+    @Published var picked: [String: String] = [:]
     let link = HelperLink()
     let agent = SMAppService.agent(plistName: Control.agentPlist)
     private var timer: Timer?
@@ -104,6 +119,8 @@ final class Model: ObservableObject {
         Task.detached {
             let s = link.snapshot()
             await MainActor.run {
+                // A download finished or stopped: the copies changed.
+                if Set(self.snapshot?.downloads.map(\.id) ?? []) != Set(s?.downloads.map(\.id) ?? []) { self.refreshCatalog() }
                 self.snapshot = s
                 if let s, !self.editing { self.draft = s.settings }
             }
@@ -118,13 +135,14 @@ final class Model: ObservableObject {
         }
     }
 
-    func run(_ work: @escaping @Sendable (HelperLink) -> String?) {
+    func run(refresh: Bool = false, _ work: @escaping @Sendable (HelperLink) -> String?) {
         let link = self.link
         Task.detached {
             let m = work(link)
             await MainActor.run {
                 self.message = m
                 self.poll()
+                if refresh { self.refreshCatalog() }
             }
         }
     }
@@ -190,40 +208,110 @@ struct StatusView: View {
     }
 }
 
+/// One row per instance: its formats (a picker when there are several),
+/// the chosen format's copy here (use / delete) or its download (start /
+/// progress / cancel).
 struct ModelList: View {
     let entries: [ModelCatalog.Entry]
-    let current: String?
-    let select: (ModelCatalog.Entry) -> Void
+    let snapshot: ModelHost.Snapshot?
+    @Binding var picked: [String: String]
+    let run: (Bool, @escaping @Sendable (HelperLink) -> String?) -> Void
+    @State private var confirmDelete: ModelCatalog.Copy?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             if entries.isEmpty {
-                Text("No models found in Hugging Face's cache or ~/Library/Application Support/MetalChicken/Models.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("No instances (the helper did not answer?).").font(.caption).foregroundStyle(.secondary)
             }
-            ForEach(entries) { e in
-                Button { select(e) } label: {
-                    HStack(alignment: .top) {
-                        Image(systemName: e.id == current ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(e.support.isSupported ? Color.accentColor : .secondary)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(e.name + (e.revision.map { " @" + $0.prefix(8) } ?? ""))
-                                .fontWeight(e.support.isSupported ? .medium : .regular)
-                            Text("\(e.source == .huggingFace ? "Hugging Face" : "converted") · \(e.format) · \(size(e.gpuBytes))")
-                                .font(.caption).foregroundStyle(.secondary)
-                            if let why = e.support.reason {
-                                Text(why).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                            }
+            ForEach(entries) { e in row(e) }
+        }
+        .confirmationDialog("Delete \(confirmDelete?.id ?? "")?", isPresented: .init(get: { confirmDelete != nil },
+                                                                                   set: { if !$0 { confirmDelete = nil } })) {
+            Button("Delete \(size(confirmDelete?.diskBytes ?? 0))", role: .destructive) {
+                if let id = confirmDelete?.id { run(true) { $0.delete(id) } }
+                confirmDelete = nil
+            }
+        } message: {
+            Text(confirmDelete?.directory.path ?? "")
+        }
+    }
+
+    func format(_ e: ModelCatalog.Entry) -> String {
+        picked[e.id] ?? e.copies.first(where: { e.formats.contains($0.format) })?.format ?? e.copies.first?.format ?? e.formats.first ?? "?"
+    }
+
+    @ViewBuilder func row(_ e: ModelCatalog.Entry) -> some View {
+        let f = format(e)
+        let id = "\(e.id):\(f)"
+        let copy = e.copy(format: f)
+        let download = snapshot?.downloads.first { $0.id == id }
+        let serving = snapshot?.modelID == id
+        HStack(alignment: .top, spacing: 8) {
+            Button { if let c = copy, c.support.isSupported { run(false) { $0.select(c.id) } } } label: {
+                Image(systemName: serving ? "checkmark.circle.fill" : copy == nil ? "icloud.and.arrow.down" : "circle")
+                    .foregroundStyle(copy?.support.isSupported == true ? Color.accentColor : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .disabled(copy?.support.isSupported != true)
+            .help(copy == nil ? "Not on this Mac" : "Serve this model")
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(e.id).fontWeight(copy?.support.isSupported == true ? .medium : .regular)
+                    Spacer(minLength: 4)
+                    let formats = Array(Set(e.formats + e.copies.map(\.format))).sorted()
+                    if formats.count > 1 {
+                        Picker("", selection: Binding(get: { f }, set: { picked[e.id] = $0 })) {
+                            ForEach(formats, id: \.self) { Text($0 + (e.copy(format: $0) != nil ? " ✓" : "")).tag($0) }
                         }
-                        Spacer(minLength: 0)
+                        .labelsHidden().fixedSize()
+                    } else {
+                        Text(f).font(.caption).foregroundStyle(.secondary)
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(!e.support.isSupported)
-                .opacity(e.support.isSupported ? 1 : 0.5)
+                Text("\(e.repo)" + (e.license.map { " · \($0)" } ?? "") + (e.gated ? " · gated" : ""))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                if let c = copy {
+                    HStack {
+                        Text("\(size(c.gpuBytes))" + (c.verified ? "" : " · not verified")).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button { confirmDelete = c } label: { Image(systemName: "trash") }
+                            .buttonStyle(.borderless).disabled(serving).help("Delete this copy")
+                    }
+                    if let why = c.support.reason { Text(why).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
+                } else if let d = download {
+                    downloadView(d)
+                } else if e.formats.contains(f) {
+                    Button("Download \(f)") { run(false) { $0.download(id) } }.controlSize(.small)
+                }
             }
         }
+    }
+
+    @ViewBuilder func downloadView(_ d: ModelHost.Download) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                if d.state == .failed {
+                    Text(d.error ?? "failed").font(.caption).foregroundStyle(.red).lineLimit(3)
+                    Button("Retry") { run(false) { $0.download(d.id) } }.controlSize(.small)
+                } else if let p = d.progress, p.total > 0 {
+                    ProgressView(value: Double(p.done), total: Double(p.total)).controlSize(.small)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Button { run(false) { $0.cancelDownload(d.id) ? nil : "The helper did not answer" } } label: {
+                    Image(systemName: "xmark.circle")
+                }
+                .buttonStyle(.borderless).help(d.state == .failed ? "Forget" : "Cancel (removes its partial files)")
+            }
+            if d.state != .failed {
+                Text(d.state == .queued ? "Queued" : progressText(d.progress)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+
+    func progressText(_ p: ModelFetcher.Progress?) -> String {
+        guard let p else { return "Starting…" }
+        return "\(p.phase.rawValue.capitalized) \(p.file) · \(size(Int(p.done))) of \(size(Int(p.total)))"
     }
 }
 
@@ -281,11 +369,11 @@ struct Panel: View {
                     .buttonStyle(.borderless).help("Scan for models again")
             }
             ScrollView {
-                ModelList(entries: model.entries, current: model.snapshot?.modelID) { e in
-                    model.run { $0.select(e.id) }
+                ModelList(entries: model.entries, snapshot: model.snapshot, picked: $model.picked) { refresh, work in
+                    model.run(refresh: refresh, work)
                 }
             }
-            .frame(maxHeight: 260)
+            .frame(maxHeight: 360)
             Divider()
             DisclosureGroup("Settings") {
                 SettingsForm(draft: $model.draft, editing: $model.editing) {
@@ -339,6 +427,9 @@ struct MetalChickenApp: App {
         case "--snapshot": return json(link.snapshot())
         case "--catalog": return json(link.catalog())
         case "--select": return arg.map { link.select($0) ?? "selected" } ?? "--select needs a catalog id"
+        case "--download": return arg.map { link.download($0) ?? "queued" } ?? "--download needs instance:format"
+        case "--cancel": return arg.map { link.cancelDownload($0) ? "cancelled" : "no answer from the helper" } ?? "--cancel needs instance:format"
+        case "--delete": return arg.map { link.delete($0) ?? "deleted" } ?? "--delete needs instance:format"
         case "--unload": return link.unload() ? "unloaded" : "no answer from the helper"
         case "--free": return link.freeMemory() ? "released" : "nothing released"
         default: return "unknown option \(cmd)"

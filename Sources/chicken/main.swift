@@ -10,14 +10,12 @@ func usage() -> Never {
 
     commands:
       info                       print the Metal device and its kernel tuning
-      models [--all] [--dir D]   models on this Mac (Hugging Face's cache and
+      models [--all] [--dir D]   the instances with a copy on this Mac (in
                                  ~/Library/Application Support/MetalChicken/
-                                 Models): those this engine can run here, and
-                                 with --all the others with the reason;
-                                 --dir adds a folder of converted models
-      instances                  the models this engine has instance files for
-                                 (repo, revision, licence, what was verified),
-                                 where each is on this Mac or how to get it
+                                 Models), each copy (instance:format) and
+                                 whether it runs here; --all lists every
+                                 instance; --dir adds a models folder
+                                 (also: instances)
       get <instance> [--format F]  download an instance's files at its revision
                                  (checked by hash; cloned from the Hugging
                                  Face cache where it has them) and convert
@@ -111,8 +109,8 @@ func lockInMemory(_ model: Model) {
 /// The catalog name of the last model argument resolved by name.
 nonisolated(unsafe) var catalogName: String?
 
-/// A model argument: a folder, else a name from the catalog (`chicken
-/// models`: "org/name", "org/name@revision" or a converted folder's name).
+/// A model argument: a folder, else a copy from the catalog (`chicken
+/// models`: "instance:format", or an instance's name).
 func modelDir(_ i: Int) -> URL {
     guard args.count > i else { usage() }
     var isDir: ObjCBool = false
@@ -128,7 +126,7 @@ func modelDir(_ i: Int) -> URL {
         FileHandle.standardError.write(Data("\(e.id) cannot run here: \(why)\n".utf8))
         exit(1)
     }
-    catalogName = e.name
+    catalogName = e.instance
     return e.directory
 }
 
@@ -138,7 +136,7 @@ func gpuBudget() -> Int {
 
 do {
     switch args.first {
-    case "models":
+    case "models", "instances":
         var rest = Array(args.dropFirst())
         let all = rest.contains("--all")
         rest.removeAll { $0 == "--all" }
@@ -148,32 +146,22 @@ do {
             rest.removeSubrange(i...(i + 1))
         }
         guard rest.isEmpty else { usage() }
-        let catalog = ModelCatalog(modelsDirectories: dirs, gpuBudget: gpuBudget())
-        print("Hugging Face cache: \(ModelCatalog.defaultHuggingFaceCache.path)")
-        print("converted models:   \(ModelCatalog.defaultModelsDirectory.path)")
-        let shown = catalog.entries.filter { all || $0.support.isSupported }
-        if shown.isEmpty { print(all ? "(none)" : "(none this engine can run here; --all lists the others)") }
-        for e in shown {
-            let rev = e.revision.map { "@" + String($0.prefix(8)) } ?? ""
-            let size = ModelCatalog.size(e.gpuBytes)
-            let mark = e.support.isSupported ? "+" : "-"
-            print("\(mark) \(e.name)\(rev)  [\(e.source == .huggingFace ? "hub" : "converted"), \(e.format), \(size) GPU]"
-                  + (e.isMain ? " main" : ""))
-            print("    \(e.directory.path)")
-            if let i = e.instance { print("    instance \(i)" + (e.verified ? ", verified against transformers" : ", this format not verified")) }
-            if let why = e.support.reason { print("    not runnable: \(why)") }
-        }
-    case "instances":
-        guard args.count == 1 else { usage() }
         let book = try InstanceBook.standard()
-        let local = ModelCatalog(modelsDirectories: [ModelCatalog.defaultModelsDirectory], gpuBudget: gpuBudget()).entries
-        for i in book.instances {
-            let checked = i.verified.map(\.format).joined(separator: ", ")
-            print("\(i.name)  \(i.repo)@\(i.revision.prefix(8))  recipe \(i.recipe)  [\(i.license ?? "licence ?")\(i.gated ? ", gated" : "")]"
-                  + (checked.isEmpty ? "" : "  verified: \(checked)") + (i.hasOverrides ? "  (overrides)" : ""))
-            let here = local.filter { $0.instance == i.name }
-            for e in here { print("    here: \(e.format) \(e.directory.path)") }
-            if here.isEmpty { print("    get:  \(i.howToGet)") }
+        let catalog = ModelCatalog(instances: book, modelsDirectories: dirs, gpuBudget: gpuBudget())
+        print("models folder: \(ModelCatalog.defaultModelsDirectory.path)")
+        let shown = catalog.entries.filter { all || !$0.copies.isEmpty }
+        if shown.isEmpty { print("(no instance has a copy here; --all lists every instance)") }
+        for e in shown {
+            print("\(e.id)  \(e.repo)@\(e.revision.prefix(8))  [\(e.license ?? "licence ?")\(e.gated ? ", gated" : "")]"
+                  + "  formats: \(e.formats.joined(separator: ", "))")
+            for c in e.copies {
+                let mark = c.support.isSupported ? "+" : "-"
+                print("  \(mark) \(c.id)  \(ModelCatalog.size(c.gpuBytes)) GPU" + (c.verified ? ", verified" : ", not verified")
+                      + "  \(c.directory.path)")
+                if let why = c.support.reason { print("      not runnable: \(why)") }
+            }
+            let missing = e.formats.filter { e.copy(format: $0) == nil }
+            if !missing.isEmpty { print("    get: " + missing.map { "chicken get \(e.id) --format \($0)" }.joined(separator: "; ")) }
         }
     case "info":
         let ctx = try MetalContext()

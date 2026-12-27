@@ -30,6 +30,34 @@ enum TestPaths {
         return root.appendingPathComponent("Models")
     }
     static var tinyModel: URL { models.appendingPathComponent("tinydeepseekv3-3m/hf") }
+
+    /// A real checkpoint "org/name@revision" on this Mac: the Hugging Face
+    /// cache's snapshot (tests only: the engine's front ends do not read
+    /// the cache), else a published-float copy fetched into the models
+    /// folder (`chicken get`), else nil.
+    static func checkpoint(_ id: String) -> URL? {
+        let parts = id.split(separator: "@", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return nil }
+        let snap = ModelCatalog.defaultHuggingFaceCache
+            .appendingPathComponent("models--" + parts[0].replacingOccurrences(of: "/", with: "--"))
+            .appendingPathComponent("snapshots/\(parts[1])")
+        if FileManager.default.fileExists(atPath: snap.appendingPathComponent("config.json").path) { return snap }
+        let book = (try? InstanceBook.standard()) ?? (try! InstanceBook(directories: []))
+        guard let inst = book.instance(repo: parts[0], revision: parts[1]) else { return nil }
+        let entry = ModelCatalog(instances: book, gpuBudget: Int.max / 2).entries.first { $0.id == inst.name }
+        return (entry?.copy(format: "bf16") ?? entry?.copy(format: "f32"))?.directory
+    }
+
+    /// Every snapshot in the Hugging Face cache with a config.json (tests).
+    static var hubSnapshots: [URL] {
+        let fm = FileManager.default
+        let hub = ModelCatalog.defaultHuggingFaceCache
+        return ((try? fm.contentsOfDirectory(atPath: hub.path)) ?? []).filter { $0.hasPrefix("models--") }.sorted().flatMap { repo in
+            let snaps = hub.appendingPathComponent(repo).appendingPathComponent("snapshots")
+            return ((try? fm.contentsOfDirectory(atPath: snaps.path)) ?? []).sorted().map { snaps.appendingPathComponent($0) }
+                .filter { fm.fileExists(atPath: $0.appendingPathComponent("config.json").path) }
+        }
+    }
     static var hasTinyModel: Bool {
         FileManager.default.fileExists(atPath: tinyModel.appendingPathComponent("model.safetensors").path)
     }

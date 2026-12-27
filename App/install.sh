@@ -22,12 +22,13 @@ ditto build/Build/Products/Release/MetalChicken.app "$app"
 # An ad hoc build is known by its code hash: the first registration after a
 # replace can still meet the old one (launch constraint violation), so
 # clear and register with the new build until the helper answers.
-for attempt in 1 2 3; do
+# (3 s between unregistering and registering was not always enough; 8 was.)
+for attempt in 1 2 3 4; do
     "$app/Contents/MacOS/MetalChicken" --unregister >/dev/null 2>&1 || true
-    sleep 3
+    sleep $((attempt * 4))
     "$app/Contents/MacOS/MetalChicken" --register
-    sleep 3
+    sleep 4
     if "$app/Contents/MacOS/MetalChicken" --snapshot | grep -q '"pid"'; then break; fi
-    if [ "$attempt" = 3 ]; then echo "the helper did not start: see Console for chickend" >&2; exit 1; fi
+    if [ "$attempt" = 4 ]; then echo "the helper did not start: see Console for chickend" >&2; exit 1; fi
 done
 echo "installed $app (open it for the menu; the helper logs to ~/Library/Logs/MetalChicken/helper.log)"

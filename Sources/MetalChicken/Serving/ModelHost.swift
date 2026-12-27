@@ -1,10 +1,11 @@
 import Foundation
 import Metal
 
-/// What the background helper runs: saved settings, the model catalog and
-/// one `ModelService`, driven by a front end (the menu app over XPC) with
-/// catalog ids. Loads run on a queue of their own: `select` returns at
-/// once and `snapshot` shows the progress.
+/// What the background helper runs: saved settings, the model catalog
+/// (instances and their copies here), downloads, and one `ModelService`,
+/// driven by a front end (the menu app over XPC) with copy ids
+/// ("instance:format"). Loads and downloads run on queues of their own:
+/// `select` and `download` return at once and `snapshot` shows progress.
 public final class ModelHost: @unchecked Sendable {
     /// Saved as JSON (unknown keys ignored, missing ones defaulted).
     public struct Settings: Codable, Equatable, Sendable {
@@ -20,7 +21,7 @@ public final class ModelHost: @unchecked Sendable {
         public var speculative = true
         public var prefixCache = true
         public var preemption = true
-        /// Catalog id of the model to serve (kept across restarts).
+        /// The copy to serve, "instance:format" (kept across restarts).
         public var model: String?
         /// Load `model` when the helper starts.
         public var loadAtStart = true
@@ -71,11 +72,24 @@ public final class ModelHost: @unchecked Sendable {
         }
     }
 
+    /// A download: queued, running, or stopped by an error (kept so the
+    /// front end can show it; `download` again retries, resuming).
+    public struct Download: Codable, Equatable, Sendable {
+        public enum State: String, Codable, Sendable { case queued, running, failed }
+        /// The copy it makes, "instance:format".
+        public var id: String
+        public var state: State
+        public var progress: ModelFetcher.Progress?
+        public var error: String?
+    }
+
     public struct Snapshot: Codable, Equatable, Sendable {
         public var status: ModelService.Status
         public var settings: Settings
-        /// Catalog id being served or loaded.
+        /// Copy id being served or loaded.
         public var modelID: String?
+        /// Downloads in their order.
+        public var downloads: [Download]
         /// The OpenAI-style base URL while serving.
         public var endpoint: String?
         /// A load or unload is queued or running (before the service's own
@@ -88,9 +102,15 @@ public final class ModelHost: @unchecked Sendable {
         case unknownModel(String)
         case unsupported(String, String)
         case badSettings([String])
+        case notOffered(String)
+        case inUse(String)
+        case alreadyHere(String)
 
         public var description: String {
             switch self {
+            case .notOffered(let id): "\(id) is not offered for download (an instance and one of its verified formats)"
+            case .inUse(let id): "\(id) is being served: unload it first"
+            case .alreadyHere(let id): "\(id) is already on this Mac (delete it first to fetch it again)"
             case .unknownModel(let id): "no model '\(id)' in the catalog"
             case .unsupported(let id, let why): "\(id) cannot run here: \(why)"
             case .badSettings(let p): p.joined(separator: "; ")
@@ -103,8 +123,11 @@ public final class ModelHost: @unchecked Sendable {
     }
 
     public let settingsFile: URL
-    /// Builds the catalog (default: hub cache and models folder, this GPU's budget).
+    /// Builds the catalog (default: the instances and the models folder, this GPU's budget).
     let makeCatalog: @Sendable () -> ModelCatalog
+    /// Makes a fetcher for an instance's format (default: the hub, into the models folder).
+    let makeFetcher: @Sendable (ModelInstance, String) throws -> ModelFetcher
+    let instances: @Sendable () throws -> InstanceBook
     /// Instead of each model folder's tokenizer (tests).
     let tokenizerFor: (@Sendable (URL) -> (any Tokenizer)?)?
     public var log: (@Sendable (String) -> Void)?
@@ -115,13 +138,20 @@ public final class ModelHost: @unchecked Sendable {
     private var modelID: String?
     private var pendingWork = 0
     private let loads = DispatchQueue(label: "chicken.host.loads")
+    private let fetches = DispatchQueue(label: "chicken.host.downloads")
+    private var downloads: [Download] = []
+    private var cancelled: Set<String> = []
 
     public init(settingsFile: URL = ModelHost.defaultSettingsFile,
                 catalog: (@Sendable () -> ModelCatalog)? = nil,
-                tokenizer: (@Sendable (URL) -> (any Tokenizer)?)? = nil) {
+                tokenizer: (@Sendable (URL) -> (any Tokenizer)?)? = nil,
+                instances: (@Sendable () throws -> InstanceBook)? = nil,
+                fetcher: (@Sendable (ModelInstance, String) throws -> ModelFetcher)? = nil) {
         self.settingsFile = settingsFile
         let budget = Int(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0)
         makeCatalog = catalog ?? { ModelCatalog(gpuBudget: budget) }
+        self.instances = instances ?? { try InstanceBook.standard() }
+        makeFetcher = fetcher ?? { try ModelFetcher(instance: $0, format: $1) }
         tokenizerFor = tokenizer
         var s = Settings()
         if let data = try? Data(contentsOf: settingsFile), let saved = try? JSONDecoder().decode(Settings.self, from: data),
@@ -142,7 +172,7 @@ public final class ModelHost: @unchecked Sendable {
     public func snapshot() -> Snapshot {
         lock.withLock {
             let st = service.status
-            return Snapshot(status: st, settings: settings, modelID: modelID,
+            return Snapshot(status: st, settings: settings, modelID: modelID, downloads: downloads,
                             endpoint: st.port.map { "http://127.0.0.1:\($0)/v1" }, pending: pendingWork > 0,
                             pid: getpid())
         }
@@ -150,7 +180,8 @@ public final class ModelHost: @unchecked Sendable {
 
     public func catalog() -> ModelCatalog { makeCatalog() }
 
-    /// Starts serving the catalog entry `id` (replacing any model); returns
+    /// Starts serving the copy `id` ("instance:format", or an instance's
+    /// name: its first copy that runs here), replacing any model; returns
     /// once the load is queued. Throws if it is unknown or cannot run here.
     public func select(_ id: String) throws {
         guard let entry = makeCatalog().resolve(id) else { throw HostError.unknownModel(id) }
@@ -204,6 +235,79 @@ public final class ModelHost: @unchecked Sendable {
         }
     }
 
+    // MARK: downloads
+
+    /// Queues a download of `id` ("instance:format", a verified format of
+    /// the instance); refused if the copy is here, nothing if it is queued
+    /// or running; a failed one is retried (resuming its partial files).
+    public func download(_ id: String) throws {
+        let parts = id.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2, let inst = try instances().instance(named: parts[0]),
+              inst.offeredFormats.contains(parts[1]) else { throw HostError.notOffered(id) }
+        let format = parts[1]
+        if makeCatalog().resolve(id)?.id == id { throw HostError.alreadyHere(id) }
+        let queued: Bool = lock.withLock {
+            if let i = downloads.firstIndex(where: { $0.id == id }) {
+                guard downloads[i].state == .failed else { return false }
+                downloads[i] = Download(id: id, state: .queued)
+            } else {
+                downloads.append(Download(id: id, state: .queued))
+            }
+            cancelled.remove(id)
+            return true
+        }
+        guard queued else { return }
+        log?("download \(id) queued")
+        fetches.async { [weak self] in self?.runDownload(id, inst, format) }
+    }
+
+    private func runDownload(_ id: String, _ inst: ModelInstance, _ format: String) {
+        @Sendable func set(_ f: (inout Download) -> Void) {
+            lock.withLock { if let i = downloads.firstIndex(where: { $0.id == id }) { f(&downloads[i]) } }
+        }
+        if lock.withLock({ cancelled.contains(id) }) { return }
+        set { $0.state = .running }
+        do {
+            let fetcher = try makeFetcher(inst, format)
+            do {
+                let dst = try fetcher.run(progress: { p in set { $0.progress = p } },
+                                          cancelled: { [weak self] in self?.lock.withLock { self?.cancelled.contains(id) } ?? true })
+                log?("downloaded \(id) to \(dst.path)")
+                lock.withLock { downloads.removeAll { $0.id == id } }
+            } catch HubError.cancelled {
+                try? fetcher.discardPartial()
+                log?("download \(id) cancelled")
+                lock.withLock { downloads.removeAll { $0.id == id } }
+            }
+        } catch {
+            log?("download \(id) failed: \(error)")
+            set { $0.state = .failed; $0.error = "\(error)" }
+        }
+    }
+
+    /// Stops a download (its partial files are removed) or forgets a failed one.
+    public func cancelDownload(_ id: String) {
+        lock.withLock {
+            cancelled.insert(id)
+            downloads.removeAll { $0.id == id && $0.state != .running }
+        }
+    }
+
+    /// Deletes a copy's folder (not while it is served or loading).
+    public func delete(_ id: String) throws {
+        guard let copy = makeCatalog().resolve(id), copy.id == id else { throw HostError.unknownModel(id) }
+        if lock.withLock({ modelID == id }) { throw HostError.inUse(id) }
+        try FileManager.default.removeItem(at: copy.directory)
+        let parent = copy.directory.deletingLastPathComponent()
+        if (try? FileManager.default.contentsOfDirectory(atPath: parent.path))?.isEmpty == true {
+            try? FileManager.default.removeItem(at: parent)
+        }
+        log?("deleted \(id) (\(copy.directory.path))")
+    }
+
+    /// Blocks until queued downloads are done (tests).
+    public func waitForDownloads() { fetches.sync {} }
+
     /// Blocks until queued loads and unloads are done (tests).
     public func waitForLoads() {
         loads.sync {}
@@ -220,7 +324,7 @@ public final class ModelHost: @unchecked Sendable {
         }
     }
 
-    private func queueLoad(_ entry: ModelCatalog.Entry) {
+    private func queueLoad(_ entry: ModelCatalog.Copy) {
         queue { [weak self] in
             guard let self else { return }
             let (service, current) = self.lock.withLock { (self.service, self.modelID) }
@@ -229,9 +333,9 @@ public final class ModelHost: @unchecked Sendable {
             self.log?("loading \(entry.id)")
             service.log = self.log
             do {
-                try service.load(directory: entry.directory, name: entry.name,
+                try service.load(directory: entry.directory, name: entry.instance,
                                  tokenizer: self.tokenizerFor?(entry.directory))
-                self.log?("serving \(entry.name) on port \(service.status.port ?? 0)")
+                self.log?("serving \(entry.instance) on port \(service.status.port ?? 0)")
             } catch {
                 self.log?("loading \(entry.id) failed: \(error)")
             }
