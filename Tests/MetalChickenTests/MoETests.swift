@@ -311,6 +311,46 @@ import Testing
         }
     }
 
+    /// Ungated (relu2) experts: the up-only kernels give the bits of the gated
+    /// kernels run with gate = up, for every kernel path (reference, per-token
+    /// fast, default tiles, thin tiles, thin tiles with half staging).
+    @Test(arguments: GPUOpsTests.moeModels)
+    func ungatedKernelsMatchGateEqualsUp(_ model: ReferenceHarnessTests.Model) throws {
+        try #require(model.available, "model weights not downloaded")
+        let s = try GPUOpsTests.Setup(model)
+        let t = 70
+        var checked = 0
+        for layer in s.arch.layers {
+            guard case .moe(let spec) = layer.ffn, !spec.gatedExperts else { continue }
+            let moe = try MoEFFN(spec: spec, hidden: s.hidden)
+            let w = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
+                                   quantization: s.arch.quantization, prefix: s.moePrefix(layer.index), names: s.arch.names)
+            if case .int4 = w.expertFormat { _ = w.checkHalfExactScales() }
+            let x = Self.input(t, s.hidden, seed: UInt64(layer.index))
+            // (kernels, batchMin, thinBelow, halfStaging)
+            let paths: [(String, KernelFamily, Int, Int, Bool)] = [
+                ("reference", .reference, 16, 0, false), ("per-token fast", .fast, .max, 0, false),
+                ("default tiles", .fast, 16, 0, false), ("thin tiles", .fast, 16, .max / 1024, false),
+                ("thin half", .fast, 16, .max / 1024, true)]
+            for (name, kernels, batchMin, thin, half) in paths {
+                moe.thinBelow = thin
+                moe.halfStaging = half
+                var out: [[UInt32]] = []
+                for ungated in [false, true] {
+                    moe.ungatedKernels = ungated
+                    out.append(try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: kernels,
+                                            batchMin: batchMin).map(\.bitPattern))
+                }
+                #expect(out[0].contains { $0 != 0 })
+                #expect(out[1] == out[0], "\(model.name) layer \(layer.index) \(name): up-only kernels differ")
+            }
+            checked += 1
+        }
+        if s.arch.layers.contains(where: { if case .moe(let m) = $0.ffn { !m.gatedExperts } else { false } }) {
+            #expect(checked > 0)
+        }
+    }
+
     /// A token's result does not depend on which other tokens share its tiles.
     @Test(arguments: GPUOpsTests.moeModels)
     func rowsAreIndependent(_ model: ReferenceHarnessTests.Model) throws {

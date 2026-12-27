@@ -1,8 +1,9 @@
 #include "../include/moe_fast.h"
 
 // h[t, k, i] = silu(x[t] . gate_e[i]) * (x[t] . up_e[i]).
+// Gated false (moe_up_fast_*): the up product only, as moe_up_* (ref).
 // Threadgroups: (ceil(inter / kRowsPerGroup), topK, tokens) x (32 * kRowsPerGroup).
-template <typename L>
+template <typename L, bool Gated>
 kernel void moe_gate_up_fast(device const float *x                                  [[buffer(0)]],
                              device const ExpertPtrs<typename L::storage> *experts  [[buffer(1)]],
                              device const int *indices                              [[buffer(2)]],
@@ -23,12 +24,12 @@ kernel void moe_gate_up_fast(device const float *x                              
     float xv[8];
     for (uint w = lane; w < words; w += 32) {
         load8(xt + 8 * w, xv);
-        g += L::dot8(e.gate, e.gateScale, row + 8 * w, xv, ctz(p.group));
+        if (Gated) g += L::dot8(e.gate, e.gateScale, row + 8 * w, xv, ctz(p.group));
         u += L::dot8(e.up, e.upScale, row + 8 * w, xv, ctz(p.group));
     }
-    g = simd_sum(g);
+    if (Gated) g = simd_sum(g);
     u = simd_sum(u);
-    if (lane == 0) h[slot * p.inter + i] = expert_glu(e, i, g, u, p);
+    if (lane == 0) h[slot * p.inter + i] = expert_glu(e, i, Gated ? g : u, u, p);
 }
 
 // y[t, k, o] = h[t, k, :] . down_e[o, :].
@@ -61,7 +62,10 @@ kernel void moe_down_fast(device const float *h                                 
 }
 
 #define INSTANTIATE_FAST(SUFFIX, L, T)                                                           \
-template [[host_name("moe_gate_up_fast_" SUFFIX)]] kernel void moe_gate_up_fast<L>(              \
+template [[host_name("moe_gate_up_fast_" SUFFIX)]] kernel void moe_gate_up_fast<L, true>(        \
+    device const float *, device const ExpertPtrs<T> *, device const int *, device float *,      \
+    constant ExpertParams &, uint3, uint, uint);                                                 \
+template [[host_name("moe_up_fast_" SUFFIX)]] kernel void moe_gate_up_fast<L, false>(            \
     device const float *, device const ExpertPtrs<T> *, device const int *, device float *,      \
     constant ExpertParams &, uint3, uint, uint);                                                 \
 template [[host_name("moe_down_fast_" SUFFIX)]] kernel void moe_down_fast<L>(                    \

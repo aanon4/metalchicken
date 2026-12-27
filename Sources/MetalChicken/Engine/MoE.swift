@@ -484,6 +484,10 @@ public final class MoEFFN: @unchecked Sendable {
     /// Thin tiles stage weights as half when `MoEWeights.halfExactScales`
     /// (bit-identical; tests turn it off to compare).
     public var halfStaging = true
+    /// Ungated experts (relu2) run the up-only kernels (moe_up_*); off, the
+    /// gated kernels with gate = up (the expert table's gate slot points at
+    /// the up rows). Bit-identical; tests turn it off to compare.
+    public var ungatedKernels = true
     static let worklistMaxExperts = 1024     // kWorklistMaxExperts
 
     /// Whether the fast kernels can run these shapes: row lengths in whole
@@ -542,6 +546,8 @@ public final class MoEFFN: @unchecked Sendable {
         }
         if spec.expertActivation == .relu2Ungated { groupParams.act = 2 }
         let suffix = w.expertFormat.kernelSuffix
+        let ungated = ungatedKernels && !spec.gatedExperts
+        let gateUp = ungated ? "moe_up_" : "moe_gate_up_"
         enc.useResources(w.expertBuffers, usage: .read)
         let fast: Bool
         switch expertKernels {
@@ -554,7 +560,7 @@ public final class MoEFFN: @unchecked Sendable {
             struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX, tileRows: UInt32 }
             let thin = tokens * spec.topK < thinBelow * spec.numRoutedExperts
             let rows = thin ? Self.thinRows : Self.batchRows(ops.context)
-            let gateUpOuts = thin ? Self.thinGateUpOuts : Self.batchOuts
+            let gateUpOuts = thin ? (ungated ? Self.thinDownOuts : Self.thinGateUpOuts) : Self.batchOuts
             let downOuts = thin ? Self.thinDownOuts : Self.batchOuts
             let pw = try ops.pipeline("moe_worklist")
             enc.setComputePipelineState(pw)
@@ -571,7 +577,7 @@ public final class MoEFFN: @unchecked Sendable {
                                                                     height: 1, depth: 1))
             let tg = MTLSize(width: thin ? Self.thinThreads : 4 * rows, height: 1, depth: 1)   // kETThreads / kEMMThreads
             let kind = !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
-            for (name, input, output, argOffset) in [("moe_gate_up_" + kind, x, BufferSlice(s.h), 0),
+            for (name, input, output, argOffset) in [(gateUp + kind, x, BufferSlice(s.h), 0),
                                                       ("moe_down_" + kind, BufferSlice(s.h), BufferSlice(s.y), 12)] {
                 let pm = try ops.pipeline(name + suffix)
                 enc.setComputePipelineState(pm)
@@ -587,7 +593,7 @@ public final class MoEFFN: @unchecked Sendable {
         } else if fast {
             let rows = 4   // kRowsPerGroup in include/moe_fast.h
             let tg = MTLSize(width: 32 * rows, height: 1, depth: 1)
-            let pg = try ops.pipeline("moe_gate_up_fast_" + suffix)
+            let pg = try ops.pipeline(gateUp + "fast_" + suffix)
             enc.setComputePipelineState(pg)
             ops.bind(enc, x, 0)
             enc.setBuffer(w.expertTable, offset: 0, index: 1)
@@ -606,7 +612,7 @@ public final class MoEFFN: @unchecked Sendable {
             enc.dispatchThreadgroups(MTLSize(width: (ed + rows - 1) / rows, height: spec.topK, depth: tokens),
                                      threadsPerThreadgroup: tg)
         } else {
-            let pg = try ops.pipeline("moe_gate_up_" + suffix)
+            let pg = try ops.pipeline(gateUp + suffix)
             enc.setComputePipelineState(pg)
             ops.bind(enc, x, 0)
             enc.setBuffer(w.expertTable, offset: 0, index: 1)

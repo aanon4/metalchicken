@@ -1189,17 +1189,19 @@ def falcon_h1_fixture(name="synthetic-falcon-h1", seed=4403, rms_norm=True):
     write_greedy(name, model, ids[0, :6].tolist(), 32)
 
 
-def nemotron_h_fixture(name="synthetic-nemotron-h", seed=4504, moe=False, latent=None):
+def nemotron_h_fixture(name="synthetic-nemotron-h", seed=4504, moe=False, latent=None, expert_inter=32):
     """A random dense Nemotron-H (transformers' NemotronHForCausalLM): one
     block per layer (Mamba2, NoPE attention or an ungated relu2 MLP, each
     after its own norm), 2 Mamba groups, chunk 8, head_dim != hidden / heads.
     `moe`: MoE blocks too (Nemotron 3): 8 ungated relu2 experts top 2 in 2
     groups (1 kept), a random correction bias, scaling 2.5, the shared
-    expert; `latent`: moe_latent_size (fc1 / fc2 around the experts)."""
+    expert; `latent`: moe_latent_size (fc1 / fc2 around the experts);
+    `expert_inter`: expert width (160: whole and partial thin tiles of the
+    up-only kernels, 128 outputs each)."""
     from transformers import NemotronHConfig, NemotronHForCausalLM
     types = (["linear_attention", "moe", "full_attention", "moe", "mlp", "moe"] if moe else
              ["linear_attention", "mlp", "full_attention", "mlp", "linear_attention", "mlp"])
-    extra = dict(n_routed_experts=8, num_experts_per_tok=2, n_group=2, topk_group=1, moe_intermediate_size=32,
+    extra = dict(n_routed_experts=8, num_experts_per_tok=2, n_group=2, topk_group=1, moe_intermediate_size=expert_inter,
                  moe_shared_expert_intermediate_size=48, routed_scaling_factor=2.5, norm_topk_prob=True,
                  moe_latent_size=latent) if moe else {}
     cfg = NemotronHConfig(
@@ -1561,7 +1563,7 @@ if __name__ == "__main__":
     if "synthetic-nemotron-h" in parts:
         nemotron_h_fixture()
     if "synthetic-nemotron-h-moe" in parts:
-        nemotron_h_fixture("synthetic-nemotron-h-moe", seed=4922, moe=True)
+        nemotron_h_fixture("synthetic-nemotron-h-moe", seed=4922, moe=True, expert_inter=160)
     if "synthetic-nemotron-h-latent" in parts:
         nemotron_h_fixture("synthetic-nemotron-h-latent", seed=4912, moe=True, latent=24)
     if "synthetic-falcon-h1" in parts:

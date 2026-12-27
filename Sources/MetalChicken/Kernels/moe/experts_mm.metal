@@ -234,8 +234,10 @@ struct EtStager {
 };
 
 // h[slot, i] = silu(x[t] . gate_e[i]) * (x[t] . up_e[i]) for the tile's slots.
+// Gated false (moe_up_mm_*, ungated experts): one matrix, staged from the
+// gate slot (the expert table points it at the up rows), expert_glu(u, u).
 // Threadgroups (indirect): (ceil(inter / kEMMOuts), tiles) x kEMMThreads.
-template <typename W>
+template <typename W, bool Gated>
 kernel void moe_gate_up_mm(device const float *x                                  [[buffer(0)]],
                            device const ExpertPtrs<typename W::storage> *experts  [[buffer(1)]],
                            device const int *slotList                             [[buffer(2)]],
@@ -252,7 +254,8 @@ kernel void moe_gate_up_mm(device const float *x                                
     uint n = tile.z, o0 = tg.x * kEMMOuts;
     // Staging (A, G, U) and results (Gc, Uc) share memory: staging is dead
     // once the k loop ends.
-    constexpr uint staging = kEMMRows * kEMMK + 2 * kEMMOuts * kEMMK, results = 2 * kEMMRows * kEMMOuts;
+    constexpr uint M = Gated ? 2 : 1;
+    constexpr uint staging = kEMMRows * kEMMK + M * kEMMOuts * kEMMK, results = M * kEMMRows * kEMMOuts;
     threadgroup float shared[staging > results ? staging : results];
     threadgroup float *As = shared, *Bs = As + kEMMRows * kEMMK;
     threadgroup float *Gs = Bs, *Us = Bs + kEMMOuts * kEMMK;
@@ -260,23 +263,23 @@ kernel void moe_gate_up_mm(device const float *x                                
     simdgroup_float8x8 g[2][2], u[2][2];
     for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) { g[i][j] = simdgroup_float8x8(0.0f); u[i][j] = g[i][j]; }
 
-    EmmStager<W, 2> st;
+    EmmStager<W, M> st;
     st.init(tid, n, o0, p.inter, p.hidden, p.topK, true, slotList + tile.y);
     for (uint k0 = 0; k0 < p.hidden; k0 += kEMMK) {
         st.fetch(k0, p.hidden, x, e, ctz(p.group), false);
         st.store(shared);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         emm_step(As, Gs, sg, g);
-        emm_step(As, Us, sg, u);
+        if (Gated) emm_step(As, Us, sg, u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     emm_store(Gc, sg, g);
-    emm_store(Uc, sg, u);
+    if (Gated) emm_store(Uc, sg, u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c = tid; c < kEMMRows * kEMMOuts; c += kEMMThreads) {
         uint rr = c / kEMMOuts, oo = c % kEMMOuts;
         if (rr < n && o0 + oo < p.inter) {
-            float gv = Gc[c], uv = Uc[c];
+            float gv = Gc[c], uv = Gated ? Uc[c] : gv;
             h[uint(slotList[tile.y + rr]) * p.inter + o0 + oo] = expert_glu(e, o0 + oo, gv, uv, p);
         }
     }
@@ -370,7 +373,9 @@ static inline void et_store(threadgroup float *Cs, uint stride, uint o, thread s
 }
 
 // As moe_gate_up_mm. Threadgroups (indirect): (ceil(inter / 64), tiles) x kETThreads.
-template <typename W, typename BT>
+// Gated false (moe_up_thin*): one matrix (the gate slot, pointing at the up
+// rows), 4 simdgroups x 32 = 128 outputs as moe_down_thin, expert_glu(u, u).
+template <typename W, typename BT, bool Gated>
 kernel void moe_gate_up_thin(device const float *x                                  [[buffer(0)]],
                              device const ExpertPtrs<typename W::storage> *experts  [[buffer(1)]],
                              device const int *slotList                             [[buffer(2)]],
@@ -381,23 +386,24 @@ kernel void moe_gate_up_thin(device const float *x                              
                              uint tid   [[thread_index_in_threadgroup]],
                              uint sg    [[simdgroup_index_in_threadgroup]])
 {
-    constexpr uint outs = 2 * kETSubOuts;
+    constexpr uint M = Gated ? 2 : 1;
+    constexpr uint outs = (4 / M) * kETSubOuts;
     uint4 tile = tiles[tg.y];
     ExpertPtrs<typename W::storage> e = experts[tile.x];
     if (e.gate == nullptr) return;
     uint n = tile.z, o0 = tg.x * outs;
     constexpr uint K = EtSlice<BT>::k;
-    constexpr uint staging = kETRows * K + 2 * outs * K * sizeof(BT) / 4, results = 2 * kETRows * outs;   // floats
+    constexpr uint staging = kETRows * K + M * outs * K * sizeof(BT) / 4, results = M * kETRows * outs;   // floats
     threadgroup float shared[staging > results ? staging : results];
     threadgroup float *As = shared;
     threadgroup BT *Bs = (threadgroup BT *)(As + kETRows * K);
-    threadgroup BT *Ms = Bs + (sg / 2) * outs * K;      // this simdgroup's matrix: gate or up
+    threadgroup BT *Ms = Gated ? Bs + (sg / 2) * outs * K : Bs;   // this simdgroup's matrix: gate or up
     threadgroup float *Gc = shared, *Uc = shared + kETRows * outs;
-    uint so = (sg % 2) * kETSubOuts;
+    uint so = Gated ? (sg % 2) * kETSubOuts : sg * kETSubOuts;
     simdgroup_float8x8 acc[2][4];
     for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
 
-    EtStager<W, 2, kETRows, outs, kETThreads, K, BT> st;
+    EtStager<W, M, kETRows, outs, kETThreads, K, BT> st;
     st.init(tid, n, o0, p.inter, p.hidden, p.topK, true, slotList + tile.y);
     for (uint k0 = 0; k0 < p.hidden; k0 += K) {
         st.fetch(k0, p.hidden, x, e, ctz(p.group), false);
@@ -406,12 +412,12 @@ kernel void moe_gate_up_thin(device const float *x                              
         et_step(As, Ms, so, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    et_store(sg < 2 ? Gc : Uc, outs, so, acc);
+    et_store(Gated && sg >= 2 ? Uc : Gc, outs, so, acc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c = tid; c < kETRows * outs; c += kETThreads) {
         uint rr = c / outs, oo = c % outs;
         if (rr < n && o0 + oo < p.inter) {
-            float gv = Gc[c], uv = Uc[c];
+            float gv = Gc[c], uv = Gated ? Uc[c] : gv;
             h[uint(slotList[tile.y + rr]) * p.inter + o0 + oo] = expert_glu(e, o0 + oo, gv, uv, p);
         }
     }
@@ -467,7 +473,10 @@ kernel void moe_down_thin(device const float *h                                 
 }
 
 #define INSTANTIATE_MM(SUFFIX, W, T)                                                             \
-template [[host_name("moe_gate_up_mm_" SUFFIX)]] kernel void moe_gate_up_mm<W>(                  \
+template [[host_name("moe_gate_up_mm_" SUFFIX)]] kernel void moe_gate_up_mm<W, true>(            \
+    device const float *, device const ExpertPtrs<T> *, device const int *, device const uint4 *, \
+    device float *, constant ExpertParams &, uint2, uint, uint);                                 \
+template [[host_name("moe_up_mm_" SUFFIX)]] kernel void moe_gate_up_mm<W, false>(                \
     device const float *, device const ExpertPtrs<T> *, device const int *, device const uint4 *, \
     device float *, constant ExpertParams &, uint2, uint, uint);                                 \
 template [[host_name("moe_down_mm_" SUFFIX)]] kernel void moe_down_mm<W>(                        \
@@ -475,7 +484,10 @@ template [[host_name("moe_down_mm_" SUFFIX)]] kernel void moe_down_mm<W>(       
     device float *, constant ExpertParams &, uint2, uint, uint);
 
 #define INSTANTIATE_THIN(SUFFIX, W, T, BT)                                                        \
-template [[host_name("moe_gate_up_" SUFFIX)]] kernel void moe_gate_up_thin<W, BT>(                \
+template [[host_name("moe_gate_up_" SUFFIX)]] kernel void moe_gate_up_thin<W, BT, true>(          \
+    device const float *, device const ExpertPtrs<T> *, device const int *, device const uint4 *, \
+    device float *, constant ExpertParams &, uint2, uint, uint);                                 \
+template [[host_name("moe_up_" SUFFIX)]] kernel void moe_gate_up_thin<W, BT, false>(              \
     device const float *, device const ExpertPtrs<T> *, device const int *, device const uint4 *, \
     device float *, constant ExpertParams &, uint2, uint, uint);                                 \
 template [[host_name("moe_down_" SUFFIX)]] kernel void moe_down_thin<W, BT>(                      \

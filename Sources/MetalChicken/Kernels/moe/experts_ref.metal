@@ -4,8 +4,10 @@
 
 // h[t, k, i] = silu(x[t] . gate_e[i]) * (x[t] . up_e[i]), e = indices[t, k]
 // (or the activation and biases ExpertParams / ExpertPtrs name: expert_glu).
+// Gated false (moe_up_*, ungated relu2 experts): only the up product, then
+// expert_glu(u, u): the bits of the gated kernel run with gate = up.
 // Grid: (inter, topK, tokens).
-template <typename L>
+template <typename L, bool Gated>
 kernel void moe_gate_up(device const float *x                                  [[buffer(0)]],
                         device const ExpertPtrs<typename L::storage> *experts  [[buffer(1)]],
                         device const int *indices                              [[buffer(2)]],
@@ -20,10 +22,10 @@ kernel void moe_gate_up(device const float *x                                  [
     device const float *xt = x + t * p.hidden;
     float g = 0.0f, u = 0.0f;
     for (uint j = 0; j < p.hidden; ++j) {
-        g = fma(xt[j], L::load(e.gate, e.gateScale, i * p.hidden + j, p.group), g);
+        if (Gated) g = fma(xt[j], L::load(e.gate, e.gateScale, i * p.hidden + j, p.group), g);
         u = fma(xt[j], L::load(e.up, e.upScale, i * p.hidden + j, p.group), u);
     }
-    h[(t * p.topK + k) * p.inter + i] = expert_glu(e, i, g, u, p);
+    h[(t * p.topK + k) * p.inter + i] = expert_glu(e, i, Gated ? g : u, u, p);
 }
 
 // y[t, k, o] = h[t, k, :] . down_e[o, :]. Grid: (hidden, topK, tokens).
@@ -46,7 +48,10 @@ kernel void moe_down(device const float *h                                    [[
 }
 
 #define INSTANTIATE_EXPERTS(SUFFIX, L, T)                                                        \
-template [[host_name("moe_gate_up_" SUFFIX)]] kernel void moe_gate_up<L>(                        \
+template [[host_name("moe_gate_up_" SUFFIX)]] kernel void moe_gate_up<L, true>(                  \
+    device const float *, device const ExpertPtrs<T> *, device const int *, device float *,      \
+    constant ExpertParams &, uint3);                                                             \
+template [[host_name("moe_up_" SUFFIX)]] kernel void moe_gate_up<L, false>(                      \
     device const float *, device const ExpertPtrs<T> *, device const int *, device float *,      \
     constant ExpertParams &, uint3);                                                             \
 template [[host_name("moe_down_" SUFFIX)]] kernel void moe_down<L>(                              \

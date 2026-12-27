@@ -33,7 +33,7 @@
   "mlp_bias": false,
   "mlp_hidden_act": "relu2",
   "model_type": "nemotron_h",
-  "moe_intermediate_size": 32,
+  "moe_intermediate_size": 160,
   "moe_latent_size": null,
   "moe_shared_expert_intermediate_size": 48,
   "moe_shared_expert_overlap": true,

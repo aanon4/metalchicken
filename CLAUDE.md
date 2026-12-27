@@ -798,8 +798,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the up rows and the kernels compute relu(g) * u (`ExpertParams.act` 2
   in `expert_glu`), i.e. relu(u) * u = relu(u)^2 exactly, so every expert
   kernel (reference, fast, default and thin tiles, int4) runs it
-  unchanged; the up product is computed twice (true ungated kernels:
-  later). LatentMoE (`MoESpec.latentSize`, moe_latent_size; Nemotron 3
+  unchanged. Up-only kernels (2026-12-26, `moe_up_*`: the gate / up
+  kernels' `Gated` template parameter false; `MoEFFN.ungatedKernels`,
+  default on) compute only the up product (staged from the gate slot)
+  and apply expert_glu(u, u): bit-identical to the gated kernels with
+  gate = up on every path (reference, per-token fast, default tiles, thin
+  tiles 128 wide like the down tiles, thin half; `BatchedExpertTests.
+  ungatedKernelsMatchGateEqualsUp`; the gated kernels are unchanged, all
+  other snapshots identical). The fixture's experts are 160 wide so whole
+  and partial thin tiles are covered. LatentMoE (`MoESpec.latentSize`, moe_latent_size; Nemotron 3
   Super): the router and shared expert read x, the experts fc1(x)
   (`fc1_latent_proj`) at the latent width (`expertDim`), their weighted
   sum goes through `fc2_latent_proj`, then the shared output is added
@@ -810,7 +817,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `backbone.` names and stacks the per-expert tensors (equal to the
   whole-model path on the three fixtures). Fixtures
   `synthetic-nemotron-h-moe` (M E * E - E, 8 experts top 2, 2 groups /
-  1, random correction bias, seed 4922), `-latent` (latent 24, seed
+  1, random correction bias, experts 160 wide, seed 4922), `-latent` (latent 24, seed
   4912), `-moe-int4` (experts only) in the end-to-end and MoE kernel
   lists (router captures in the fixture: MoETests per layer). Real model
   nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 (revision bf77c317, NVIDIA
@@ -824,9 +831,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   layer: 5.2e-4, fp32 vs float64 5.3e-4, otherwise ~5e-5), from near-tie
   top-6 choices (10 with float64 margins < 1e-5); transformers' fp32 and
   float64 runs choose the same experts, our choices not captured). M1 Pro,
-  20.9 GB locked: decode step 33.1 ms GPU (MoE 14.1, Mamba2 11.7, head
-  4.0), generate 27 tok/s; 512-token prefill 235 tok/s (MoE 73 ms per
-  layer, 77%: the up product computed twice). Super (247 GB) does not fit
+  20.9 GB locked: decode step 32.4 ms GPU (MoE 13.2, Mamba2 11.9, head
+  4.0), generate 27 tok/s; 512-token prefill 295 tok/s (MoE 54 ms per
+  layer, 71%; with gate = up kernels 235 tok/s, 73 ms: decode barely
+  changed, the repeated rows were cache hits). Super (247 GB) does not fit
   here: latent checked on the fixture only.
 - Small Llama-shaped members (2026-12-26, branch families; all in
   `Families/Llama.swift`): olmo2, phi3, starcoder2, glm, glm4. Engine

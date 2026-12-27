@@ -1,6 +1,6 @@
 {
   "metadata": {
-    "total_size": 304776
+    "total_size": 526192
   },
   "weight_map": {
     "backbone.embeddings.weight": "model.safetensors",
