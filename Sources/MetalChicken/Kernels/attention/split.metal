@@ -16,84 +16,86 @@ constant uint kQSASplitMaxHeadsPerKV = 32; // simdgroups per threadgroup, at mos
 constant uint kQSAMergeThreads = 256;      // threads per merge threadgroup (Ops.qsaMergeThreads)
 
 // Partial of block b for one token at position `pos` and head h = kv *
-// (heads / kvHeads) + sg: m = max score, l = sum_j e_j, o = sum_j e_j v_j
+// (heads / kvHeads) + hl: m = max score, l = sum_j e_j, o = sum_j e_j v_j
 // with e_j = exp(s_j - m), keys in position order (masked keys skipped; an
-// empty block has m = -inf, l = 0). Scores first (into threadgroup memory),
-// then the weighted values, so no running rescale. Blocks past the token's
-// position are not written (the merge does not read them). Simdgroup sg
-// takes the query heads sg, sg + simdgroups, ... of the KV head (each head
-// computed alone, so the threadgroup size does not change a bit).
-// qt: the token's query row [heads, headDim]; sel: its row of `selected`;
-// partials at slots (tokenRow * heads + h) * maxBlocks + b.
-// R = dims per lane, a compile-time constant (instantiated for 1, 2, 4, 8
-// and 16; the host picks the smallest with 32 R >= headDim) so the per-lane
-// arrays stay in registers.
+// empty block has m = -inf, l = 0). Two phases shared by the threadgroup's
+// simdgroups: the scores of every (head, key) pair into threadgroup
+// memory (each a lane-strided dot product and a simd_sum), then per
+// (head, 32-dim slice of the head) the weighted values summed in key order
+// (each lane one dim; m and l recomputed alike per slice). Threadgroup
+// (kv, hg) of p.headGroups per KV head takes its query heads hg * hpg ..
+// (hpg = ceil(heads per KV head / headGroups)). Every value is computed
+// the same way whichever simdgroup or threadgroup takes it, so neither
+// the threadgroup size nor headGroups changes a bit. Blocks past the token's position are not
+// written (the merge does not read them). qt: the token's query row
+// [heads, headDim]; sel: its row of `selected`; partials at slots
+// (tokenRow * heads + h) * maxBlocks + b. R = dims per lane, a
+// compile-time constant (instantiated for 1, 2, 4, 8 and 16; the host
+// picks the smallest with 32 R >= headDim) so the per-lane arrays stay in
+// registers.
 template <uint R>
 static inline void qsa_split_block(device const float *qt, device const float *kCache, device const float *vCache,
                                    device const uchar *sel, device float *partO, device float *partML,
-                                   uint tokenRow, uint pos, uint kv, uint b, constant QSASplitParams &p,
+                                   uint tokenRow, uint pos, uint kvg, uint b, constant QSASplitParams &p,
                                    bool hasIndexer, threadgroup float (*scores)[kQSASplitKeys],
                                    uint lane, uint sg, uint nsg)
 {
     uint perKV = p.heads / p.kvHeads;
+    uint kv = kvg / p.headGroups, hpg = (perKV + p.headGroups - 1) / p.headGroups;
+    uint h0 = (kvg % p.headGroups) * hpg, nh = min(perKV, h0 + hpg) - min(perKV, h0);
     uint j0 = b * kQSASplitKeys;
-    if (j0 > pos) return;
+    if (j0 > pos || nh == 0) return;
     uint j1 = min(j0 + kQSASplitKeys, pos + 1);
     uint lo = qsa_window_start(pos, p);
     if (j1 <= lo) return;   // before the window: not written, not merged
     uint complete = (pos + 1) / p.ratio;
     uint row = p.kvHeads * p.headDim;
+    uint nk = j1 - j0;
 
-    for (uint hl = sg; hl < perKV; hl += nsg) {
-        uint h = kv * perKV + hl;
-        float qv[R];
-        device const float *qh = qt + h * p.headDim;
-        for (uint m = 0; m < R; ++m) {
-            uint d = lane + 32 * m;
-            qv[m] = d < p.headDim ? qh[d] : 0.0f;
+    for (uint i = sg; i < nh * nk; i += nsg) {
+        uint hl = i / nk, j = j0 + i % nk;
+        bool skip = j < lo;
+        if (!skip && hasIndexer) {
+            uint g = j / p.ratio;
+            skip = g < complete && sel[g] == 0;
         }
+        float s = -INFINITY;
+        if (!skip) {
+            device const float *qh = qt + (kv * perKV + h0 + hl) * p.headDim;
+            device const float *k = kCache + j * row + kv * p.headDim;
+            float d = 0.0f;
+            for (uint m = 0; m < R; ++m) { uint e = lane + 32 * m; if (e < p.headDim) d += qh[e] * k[e]; }
+            s = simd_sum(d) * p.scale;
+        }
+        if (lane == 0) scores[hl][j - j0] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    for (uint i = sg; i < nh * R; i += nsg) {
+        uint hl = i / R, m = i % R, d = lane + 32 * m;
+        if (32 * m >= p.headDim) continue;
         float mx = -INFINITY;
-        for (uint j = j0; j < j1; ++j) {
-            bool skip = j < lo;
-            if (!skip && hasIndexer) {
-                uint g = j / p.ratio;
-                skip = g < complete && sel[g] == 0;
-            }
-            float s = -INFINITY;
-            if (!skip) {
-                device const float *k = kCache + j * row + kv * p.headDim;
-                float d = 0.0f;
-                for (uint m = 0; m < R; ++m) { uint e = lane + 32 * m; if (e < p.headDim) d += qv[m] * k[e]; }
-                s = simd_sum(d) * p.scale;
-            }
-            if (lane == 0) scores[hl][j - j0] = s;
-            mx = max(mx, s);
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        float acc[R];
-        for (uint m = 0; m < R; ++m) acc[m] = 0.0f;
-        float l = 0.0f;
+        for (uint jj = 0; jj < nk; ++jj) mx = max(mx, scores[hl][jj]);
+        float acc = 0.0f, l = 0.0f;
         if (mx > -INFINITY) {
-            for (uint j = j0; j < j1; ++j) {
-                float s = scores[hl][j - j0];
+            // Values loaded whatever the score (rows below j1 exist), so loads need not wait on it.
+            device const float *vp = vCache + j0 * row + kv * p.headDim + min(d, p.headDim - 1);
+            for (uint jj = 0; jj < nk; ++jj) {
+                float s = scores[hl][jj], v = vp[jj * row];
                 if (s == -INFINITY) continue;
                 float e = exp(s - mx);
                 l += e;
-                device const float *v = vCache + j * row + kv * p.headDim;
-                for (uint m = 0; m < R; ++m) { uint d = lane + 32 * m; if (d < p.headDim) acc[m] = fma(e, v[d], acc[m]); }
+                acc = fma(e, v, acc);
             }
         }
-        uint slot = (tokenRow * p.heads + h) * p.maxBlocks + b;
-        device float *o = partO + slot * p.headDim;
-        for (uint m = 0; m < R; ++m) { uint d = lane + 32 * m; if (d < p.headDim) o[d] = acc[m]; }
-        if (lane == 0) { partML[2 * slot] = mx; partML[2 * slot + 1] = l; }
+        uint slot = (tokenRow * p.heads + kv * perKV + h0 + hl) * p.maxBlocks + b;
+        if (d < p.headDim) partO[slot * p.headDim + d] = acc;
+        if (m == 0 && lane == 0) { partML[2 * slot] = mx; partML[2 * slot + 1] = l; }
     }
 }
 
-// One sequence: tokens from p.startPos. Grid: (kvHeads, blocks, tokens) x
-// (32 * simdgroups), simdgroups <= heads / kvHeads.
+// One sequence: tokens from p.startPos. Grid: (kvHeads * headGroups, blocks, tokens) x
+// (32 * simdgroups), any number of simdgroups.
 template <uint R>
 kernel void qsa_attention_split(device const float *q          [[buffer(0)]],
                                 device const float *kCache     [[buffer(1)]],
@@ -131,8 +133,8 @@ static inline uint qsa_find_sequence(constant QSASequence *seqs, uint count, uin
     return count;
 }
 
-// p.tokens = rows of the step, p.startPos unused. Grid: (kvHeads, max
-// blocks, rows) x (32 * simdgroups).
+// p.tokens = rows of the step, p.startPos unused. Grid: (kvHeads *
+// headGroups, max blocks, rows) x (32 * simdgroups).
 template <uint R>
 kernel void qsa_attention_split_multi(device const float *q          [[buffer(0)]],
                                       constant QSASequence *seqs     [[buffer(1)]],

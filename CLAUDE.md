@@ -1073,7 +1073,23 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   ms (13.5 at 4000); 600-token generate 13.9 -> 16.8 tok/s, same text.
   With dims per lane as a template parameter (as DeltaNet below): 7.9 ms
   at 1024, 10.6 at 4000; prefill attention 27.5 ms per layer (no reuse
-  across tokens). Prefill chunks (>= `Ops.matmulMinRows`) compute the
+  across tokens).
+  Decode split shared across the threadgroup (2026-12-26): a block's
+  scores ((head, key) pairs) and then its value sums ((head, 32-dim
+  slice) pairs, keys in order) are shared by
+  `performance.attentionSplitSimdgroups` (16) simdgroups, and a KV head's
+  query heads go to several threadgroups until a dispatch has
+  `attentionSplitMinThreadgroups` (32) (`QSASplitParams.headGroups`);
+  each value computed as before, so every snapshot is unchanged (122,
+  Qwen4 included; tested for 1, 3, 5, 32 simdgroups and 1 to all head
+  groups). It was latency-bound: one simdgroup per head walked a block's
+  keys one by one (~2.6 us per key). Kernel alone, Qwen3-1.7B shape:
+  context 33 87 -> 26 us, 1000 307 -> 111, 4000 908 -> 440; Qwen3-30B
+  (4 KV heads) context 33 ~85 -> 28. Decode step: Qwen3-30B-A3B 31.5 ->
+  27.8 ms, Qwen3-1.7B 23.5 -> 21.2, Qwen4 40.6 -> 38.9, gpt-oss-20b 32.0
+  -> 31.0, TinyLlama 13.8 -> 13.4. Long context is still slow (Qwen3-30B
+  at 4000: 0.76 ms per layer, ~11 GB/s of fp32 cache): a full simdgroup
+  per score. Prefill chunks (>= `Ops.matmulMinRows`) compute the
   same block partials on simdgroup matrices (`qsa_attention_mm`, same
   merge): one simdgroup per token whose 8 rows are query heads of the KV
   head (zero-padded when fewer, octets in turn when more), S = Q K^T

@@ -20,6 +20,7 @@ struct QSASplitParams {
     float scale;
     uint window;         // sliding window (positions a query sees, its own included); 0: none
     uint sinks;          // 1: a logit per head joins each softmax (merged as a block with o = 0)
+    uint headGroups;     // split kernels: threadgroups per KV head, each a range of its query heads
 };
 
 // The first position a query at `pos` sees (0 without a window).

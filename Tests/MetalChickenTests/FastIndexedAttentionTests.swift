@@ -31,7 +31,7 @@ import Testing
     /// `matrixRows`: the smallest chunk computed on the matrix kernel
     /// (default `Ops.matmulMinRows`; .max: split kernel only).
     static func run(_ sh: Shape, positions: Int, chunks: [Int], fast: Bool, splitTokens: Int? = nil,
-                    simdgroups: Int? = nil, matrixRows: Int? = nil) throws -> [Float] {
+                    simdgroups: Int? = nil, minThreadgroups: Int? = nil, matrixRows: Int? = nil) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         if let m = matrixRows { ops.matmulMinRows = m }
         let spec = AttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
@@ -42,7 +42,8 @@ import Testing
         let scratch = try AttentionScratch(context: ctx, spec: spec, maxTokens: maxChunk,
                                                   maxPositions: positions, splitTokens: splitTokens)
         scratch.kernels = fast ? .fast : .reference
-        scratch.splitSimdgroups = simdgroups
+        if let simdgroups { scratch.splitSimdgroups = simdgroups }
+        if let minThreadgroups { scratch.splitMinThreadgroups = minThreadgroups }
         let (kv, vv, qAll) = inputs(sh, positions: positions)
         let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim
         let keys = try ctx.floatBuffer(kv), values = try ctx.floatBuffer(vv)
@@ -214,9 +215,15 @@ import Testing
         #expect(try Self.run(sh, positions: n, chunks: [65, 1, 63, 71], fast: true, splitTokens: 3,
                              matrixRows: .max) == split)
         #expect(try Self.run(sh, positions: n, chunks: Array(repeating: 1, count: n), fast: true) == split)
-        // Fewer simdgroups than query heads per KV head (each loops over heads).
+        // Any number of simdgroups, and of threadgroups per KV head (head groups:
+        // none, every query head its own, a range of heads each).
+        #expect(try Self.run(sh, positions: n, chunks: [n], fast: true, minThreadgroups: 1, matrixRows: .max) == split)
+        #expect(try Self.run(sh, positions: n, chunks: [n], fast: true, minThreadgroups: 1 << 20, matrixRows: .max) == split)
+        #expect(try Self.run(sh, positions: n, chunks: [1, 1, 198], fast: true, simdgroups: 5, minThreadgroups: 3 * sh.kvHeads,
+                             matrixRows: .max) == split)
         #expect(try Self.run(sh, positions: n, chunks: [n], fast: true, simdgroups: 1, matrixRows: .max) == split)
         #expect(try Self.run(sh, positions: n, chunks: [n], fast: true, simdgroups: 3, matrixRows: .max) == split)
+        #expect(try Self.run(sh, positions: n, chunks: [n], fast: true, simdgroups: 32, matrixRows: .max) == split)
 
         let matrix = try Self.run(sh, positions: n, chunks: [n], fast: true)
         #expect(matrix != split)   // the matrix kernel really ran

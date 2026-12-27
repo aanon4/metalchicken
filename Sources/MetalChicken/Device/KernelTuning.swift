@@ -73,6 +73,12 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// Head-batched attention threads per threadgroup below / from `attentionNarrowFrom`.
         public var attentionWideThreads = 512
         public var attentionNarrowThreads = 256
+        /// Indexed split-key attention (attention/split): simdgroups per
+        /// threadgroup sharing a block's scores and value sums.
+        public var attentionSplitSimdgroups = 16
+        /// Indexed split-key attention: threadgroups wanted at least,
+        /// reached by giving a KV head's query heads to several.
+        public var attentionSplitMinThreadgroups = 32
         /// Batched expert tile: rows (slots) per threadgroup (EMM_ROWS).
         public var expertTileRows = 32
         /// Batched expert tile: k slice staged per step (EMM_K).
@@ -117,6 +123,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         let maxThreads = device.maxThreadsPerThreadgroup / 32 * 32
         t.performance.attentionWideThreads = min(t.performance.attentionWideThreads, maxThreads)
         t.performance.attentionNarrowThreads = min(t.performance.attentionNarrowThreads, maxThreads)
+        t.performance.attentionSplitSimdgroups = min(t.performance.attentionSplitSimdgroups, maxThreads / 32)
         return t
     }
 
@@ -148,6 +155,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.deltaNetChunkFrom >= 0, "deltaNetChunkFrom must be >= 0")
         try require(n.mamba2ChunkFrom >= 0, "mamba2ChunkFrom must be >= 0")
         try require(p.attentionTokensPerGroup >= 1, "attentionTokensPerGroup must be >= 1")
+        try require(p.attentionSplitMinThreadgroups >= 1, "attentionSplitMinThreadgroups must be >= 1")
+        try require(p.attentionSplitSimdgroups >= 1 && p.attentionSplitSimdgroups * 32 <= device.maxThreadsPerThreadgroup,
+                    "attentionSplitSimdgroups \(p.attentionSplitSimdgroups): 1 to \(device.maxThreadsPerThreadgroup / 32)")
         try require(p.attentionPairedFrom >= 1 && p.attentionNarrowFrom >= 1, "attention thresholds must be >= 1")
         for (name, threads) in [("attentionWideThreads", p.attentionWideThreads),
                                 ("attentionNarrowThreads", p.attentionNarrowThreads)] {

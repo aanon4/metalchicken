@@ -29,6 +29,7 @@ extension Ops {
         var scale: Float
         var window: UInt32 = 0
         var sinks: UInt32 = 0
+        var headGroups: UInt32 = 1
     }
     struct RopeParams {
         var rows, heads, dim, inStride, inHeadStride, outStride, outHeadStride, interleaved: UInt32
@@ -631,8 +632,24 @@ final class AttentionScratch: @unchecked Sendable {
     let partO, partML: MTLBuffer?
     let maxBlocks: Int
     let splitTokens: Int
-    /// Simdgroups per split threadgroup, at most (tests; default: one per query head of a KV head).
+    /// Simdgroups per split threadgroup (`performance.attentionSplitSimdgroups`;
+    /// tests change it): any count gives the same bits.
     var splitSimdgroups: Int?
+    /// Split threadgroups wanted at least, by splitting a KV head's query
+    /// heads (`performance.attentionSplitMinThreadgroups`; tests change it).
+    var splitMinThreadgroups = 1
+    /// Head groups per KV head for a split dispatch of `threadgroups`
+    /// (KV heads x blocks x tokens): enough to reach `splitMinThreadgroups`,
+    /// at most one per query head; any value gives the same bits.
+    func headGroups(_ perKV: Int, threadgroups: Int) -> Int {
+        let want = min(perKV, max(1, (splitMinThreadgroups + threadgroups - 1) / max(threadgroups, 1)))
+        let perGroup = (perKV + want - 1) / want
+        return (perKV + perGroup - 1) / perGroup
+    }
+    /// Threads per split threadgroup for `pipeline`.
+    func splitThreads(_ pipeline: MTLComputePipelineState) -> Int {
+        min(32 * (splitSimdgroups ?? 1), pipeline.maxTotalThreadsPerThreadgroup / 32 * 32)
+    }
     /// Keys per split block (= kQSASplitKeys in include/attention.h).
     static let splitKeys = 64
     /// Tokens per prefill matrix threadgroup (= kQSAMMTokens in attention/matrix.metal).
@@ -648,6 +665,8 @@ final class AttentionScratch: @unchecked Sendable {
     init(context c: MetalContext, spec a: AttentionSpec, maxTokens t: Int, maxPositions: Int,
          splitTokens group: Int? = nil) throws {
         kernels = c.tuning.numerics.attentionKernels
+        splitSimdgroups = c.tuning.performance.attentionSplitSimdgroups
+        splitMinThreadgroups = c.tuning.performance.attentionSplitMinThreadgroups
         if Self.splitSupported(a) {
             maxBlocks = (maxPositions + Self.splitKeys - 1) / Self.splitKeys
             let perToken = a.numHeads * maxBlocks * (a.headDim + 2) * 4
@@ -911,7 +930,7 @@ extension Ops {
             while t0 < n {
                 let g = min(s.splitTokens, n - t0)
                 let blocks = (start + t0 + g - 1) / AttentionScratch.splitKeys + 1
-                let params = QSASplitParams(tokens: UInt32(g), heads: UInt32(heads), kvHeads: UInt32(kvh),
+                var params = QSASplitParams(tokens: UInt32(g), heads: UInt32(heads), kvHeads: UInt32(kvh),
                                             headDim: UInt32(hd), startPos: UInt32(start + t0), ratio: UInt32(ratio),
                                             hasIndexer: useIndexer, groups: UInt32(max(groups, 1)),
                                             maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale,
@@ -927,10 +946,11 @@ extension Ops {
                     enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: (g + tt - 1) / tt),
                                              threadsPerThreadgroup: MTLSize(width: 32 * tt, height: 1, depth: 1))
                 } else {
-                    let threads = min(32 * min(heads / kvh, s.splitSimdgroups ?? .max),
-                                      ps.maxTotalThreadsPerThreadgroup / 32 * 32)
-                    enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: g),
-                                             threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+                    let hg = s.headGroups(heads / kvh, threadgroups: kvh * blocks * g)
+                    params.headGroups = UInt32(hg)
+                    set(enc, params, index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: kvh * hg, height: blocks, depth: g),
+                                             threadsPerThreadgroup: MTLSize(width: s.splitThreads(ps), height: 1, depth: 1))
                 }
                 enc.setComputePipelineState(pm)
                 bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1)
@@ -1005,7 +1025,7 @@ extension Ops {
         }
         if let sel { enc.useResource(sel, usage: .read) }
         var count = UInt32(table.count)
-        let params = QSASplitParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
+        var params = QSASplitParams(tokens: UInt32(n), heads: UInt32(heads), kvHeads: UInt32(kvh), headDim: UInt32(hd),
                                     startPos: 0, ratio: UInt32(selections.first?.ratio ?? 1), hasIndexer: 0, groups: 1,
                                     maxBlocks: UInt32(s.maxBlocks), scale: a.softmaxScale,
                                     window: UInt32(a.slidingWindow ?? 0), sinks: sinks != nil ? 1 : 0)
@@ -1016,10 +1036,11 @@ extension Ops {
         enc.setBytes(&table, length: table.count * MemoryLayout<QSASequence>.stride, index: 1)
         enc.setBytes(&count, length: 4, index: 2)
         bind(enc, BufferSlice(partO), 4); bind(enc, BufferSlice(partML), 5)
+        let hg = s.headGroups(heads / kvh, threadgroups: kvh * blocks * n)
+        params.headGroups = UInt32(hg)
         set(enc, params, index: 6)
-        let threads = min(32 * min(heads / kvh, s.splitSimdgroups ?? .max), ps.maxTotalThreadsPerThreadgroup / 32 * 32)
-        enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: n),
-                                 threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+        enc.dispatchThreadgroups(MTLSize(width: kvh * hg, height: blocks, depth: n),
+                                 threadsPerThreadgroup: MTLSize(width: s.splitThreads(ps), height: 1, depth: 1))
         let pm = try hybridPipeline("qsa_attention_merge_multi")
         enc.setComputePipelineState(pm)
         bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1); bind(enc, BufferSlice(s.out), 2)

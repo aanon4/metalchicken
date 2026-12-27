@@ -16,6 +16,8 @@
     "attentionNarrowFrom" : 64,
     "attentionNarrowThreads" : 256,
     "attentionPairedFrom" : 32,
+    "attentionSplitMinThreadgroups" : 32,
+    "attentionSplitSimdgroups" : 16,
     "attentionTokensPerGroup" : 8,
     "attentionWideThreads" : 512,
     "commandBufferTokenLayers" : 4096,
