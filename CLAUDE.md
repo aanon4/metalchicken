@@ -160,7 +160,10 @@ read it before making structural decisions.
   clicking the selected model's circle again unloads it; rows divided by
   light lines, the picker small and clear of the scroll bar; settings
   in a window of their own (a `Window` scene, opened by Settings… in the
-  panel's bottom row; Apply / Cancel, Cancel restores the helper's); the
+  panel's bottom row, which closes the panel first: it floats above
+  normal windows; Apply / Cancel, Cancel restores the helper's; Open
+  Log, Models Folder, Quit); the panel's bottom row is Settings… and
+  Free Memory; the
   list has a fixed height (a ScrollView in a menu bar window shrinks to
   one row otherwise).
   The helper pushes changes, nothing polls (2026-12-27): the app's

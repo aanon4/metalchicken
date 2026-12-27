@@ -453,6 +453,19 @@ struct SettingsWindow: View {
             if let m = model.message {
                 Text(m).font(.caption).foregroundStyle(.orange).lineLimit(4).padding([.horizontal, .bottom], 16)
             }
+            Divider()
+            HStack {
+                Button("Open Log") { NSWorkspace.shared.open(Control.logFile) }
+                Button("Models Folder") {
+                    let d = ModelCatalog.defaultModelsDirectory
+                    try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(d)
+                }
+                Spacer()
+                Button("Quit MetalChicken") { NSApplication.shared.terminate(nil) }
+                    .help("Quits the menu; the helper keeps serving")
+            }
+            .padding(16)
         }
         .frame(width: 460)
     }
@@ -513,25 +526,19 @@ struct Panel: View {
             Divider()
             HStack {
                 Button("Settings…") {
+                    // Close the menu panel first: it floats above normal
+                    // windows, so the settings would open behind it.
+                    NSApplication.shared.keyWindow?.close()
                     openWindow(id: SettingsWindow.id)
                     NSApplication.shared.activate()     // no Dock icon: bring the window forward
                 }
-                Button("Open Log") { NSWorkspace.shared.open(Control.logFile) }
-                Button("Models Folder") {
-                    let d = ModelCatalog.defaultModelsDirectory
-                    try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(d)
-                }
+                Spacer()
                 Button("Free Memory") {
                     model.run { $0.freeMemory() ? nil : "Nothing to release (or a request is running)" }
                 }
                 .disabled(!(model.snapshot?.status.phase == .ready && (model.snapshot?.status.lockedBytes ?? 0) > 0))
                 .help("Release the served model's locked memory now (it is locked again for the next request)")
-                Spacer()
-                Button("Quit") { NSApplication.shared.terminate(nil) }
-                    .help("Quits the menu; the helper keeps serving")
             }
-            .controlSize(.small)
         }
         .padding(12)
         .frame(width: 380)
