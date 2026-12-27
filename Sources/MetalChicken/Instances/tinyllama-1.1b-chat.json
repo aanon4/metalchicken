@@ -4,6 +4,9 @@
   "revision": "fe8a4ea1ffedaf415f4da2f062534de366a451e6",
   "recipe": "llama",
   "license": "Apache-2.0",
+  "formats": {
+    "bf16": {}
+  },
   "verified": [
     {
       "format": "bf16",

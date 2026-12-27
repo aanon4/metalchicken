@@ -17,7 +17,15 @@ import Foundation
 //                Recipes/ without .json)
 //   description, license (strings), gated (bool: the repo needs an
 //                accepted licence to download)
-//   fetch        how to get it, when not a plain hub download (a command)
+//   formats      what can be made of it here, by format: {"bf16" | "f32":
+//                {} (the published floats; F16 is written BF16), "int4":
+//                {"linears", "head": bool} (routed experts int4, and with
+//                those the plain linears / lm_head), "mxfp4": {} (its
+//                MXFP4 experts rewritten)}: `chicken get` and the menu
+//                app download and convert it so; every verified format
+//                must be one
+//   chatTemplate a bundled chat template (ChatTemplates/NAME.jinja)
+//                written into a converted folder whose source has none
 //   config       values merged over config.json (its text config when
 //                nested) before the recipe reads it: what transformers'
 //                config class derives that the file leaves out (written
@@ -58,7 +66,10 @@ public struct ModelInstance: Sendable {
     public let description: String?
     public let license: String?
     public let gated: Bool
-    public let fetch: String?
+    /// How each format is made (`ConversionOptions` per format name).
+    public let formats: [String: ConversionOptions]
+    /// A bundled chat template for a source without one.
+    public let chatTemplate: String?
     public let verified: [InstanceVerification]
     /// Changes for this model only, as an extending recipe (nil: none).
     let overrides: Recipe.File?
@@ -67,11 +78,14 @@ public struct ModelInstance: Sendable {
 
     public var hasOverrides: Bool { overrides != nil }
 
-    /// The command that downloads it from the hub (as this project does:
-    /// no Python files), or `fetch`.
-    public var howToGet: String {
-        fetch ?? "hf download \(repo) --revision \(revision) --exclude \"*.py\""
-    }
+    /// The format names a conversion can take.
+    public static let formatNames: Set<String> = ["bf16", "f32", "int4", "mxfp4"]
+
+    /// The command that downloads and converts it.
+    public var howToGet: String { "chicken get \(name)" + (formats.count > 1 ? " --format \(formats.keys.sorted().joined(separator: "|"))" : "") }
+
+    /// The formats offered for download: those with a verified entry.
+    public var offeredFormats: [String] { formats.keys.filter { isVerified(format: $0) }.sorted() }
 
     /// Whether a model in `format` ("BF16", "int4", ... as the catalog
     /// names it) was verified.
@@ -89,8 +103,8 @@ public struct ModelInstance: Sendable {
         func only(_ o: [String: Any], _ keys: Set<String>, _ at: String) throws {
             if let extra = o.keys.sorted().first(where: { !keys.contains($0) }) { throw bad("unknown key '\(at)\(extra)'") }
         }
-        try only(top, ["instance", "repo", "revision", "recipe", "description", "license", "gated", "fetch",
-                       "config", "overrides", "verified"], "")
+        try only(top, ["instance", "repo", "revision", "recipe", "description", "license", "gated", "formats",
+                       "chatTemplate", "config", "overrides", "verified"], "")
         guard top["instance"] as? Int == Self.format else { throw bad("\"instance\" must be \(Self.format)") }
         func string(_ o: [String: Any], _ k: String, required: Bool = false) throws -> String? {
             guard let v = o[k] else {
@@ -108,7 +122,20 @@ public struct ModelInstance: Sendable {
         recipe = try string(top, "recipe", required: true)!
         description = try string(top, "description")
         license = try string(top, "license")
-        fetch = try string(top, "fetch")
+        chatTemplate = try string(top, "chatTemplate")
+        guard let fs = top["formats"] as? [String: Any], !fs.isEmpty else { throw bad("formats: an object naming at least one format") }
+        var formats: [String: ConversionOptions] = [:]
+        for (f, v) in fs {
+            guard Self.formatNames.contains(f) else { throw bad("formats: unknown format '\(f)' (\(Self.formatNames.sorted().joined(separator: ", ")))") }
+            guard let o = v as? [String: Any] else { throw bad("formats.\(f): an object") }
+            try only(o, f == "int4" ? ["linears", "head"] : [], "formats.\(f).")
+            for (k, v) in o where !((v as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false) {
+                throw bad("formats.\(f).\(k): true or false")
+            }
+            formats[f] = ConversionOptions(experts: f == "int4" || f == "mxfp4", linears: o["linears"] as? Bool ?? false,
+                                           head: o["head"] as? Bool ?? false)
+        }
+        self.formats = formats
         guard top["gated"] == nil || top["gated"] is Bool else { throw bad("gated: true or false") }
         gated = top["gated"] as? Bool ?? false
         if let c = top["config"] {
@@ -137,6 +164,9 @@ public struct ModelInstance: Sendable {
                 date: try string(v, "date"), test: try string(v, "test"), logits: v["logits"] as? [String: Double] ?? [:],
                 greedyTokens: v["greedyTokens"] as? Int, tokenizer: v["tokenizer"] as? Bool ?? false,
                 notes: try string(v, "notes"))
+        }
+        for v in verified where formats[v.format.lowercased()] == nil {
+            throw bad("verified format '\(v.format)' is not one of its formats")
         }
     }
 

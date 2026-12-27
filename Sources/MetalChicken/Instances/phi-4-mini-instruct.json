@@ -4,6 +4,9 @@
   "revision": "cfbefacb99257ffa30c83adab238a50856ac3083",
   "recipe": "phi3",
   "license": "MIT",
+  "formats": {
+    "bf16": {}
+  },
   "verified": [
     {
       "format": "bf16",

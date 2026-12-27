@@ -4,6 +4,9 @@
   "revision": "48d788eca847d4d7548f375ad03d3c9312f6139e",
   "recipe": "olmo2",
   "license": "Apache-2.0",
+  "formats": {
+    "bf16": {}
+  },
   "verified": [
     {
       "format": "bf16",

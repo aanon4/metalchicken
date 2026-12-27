@@ -5,6 +5,9 @@
   "recipe": "granite",
   "description": "Granite 4.1 3B (dense): 40 GQA layers (40 / 8 heads x 64), embedding / residual / attention / logit multipliers, tied head; recipe drafted by `chicken draft`",
   "license": "Apache-2.0",
+  "formats": {
+    "bf16": {}
+  },
   "verified": [
     {
       "format": "bf16",

@@ -145,6 +145,29 @@ read it before making structural decisions.
   4.0-H Tiny (13.9 GB, 23 s) weights byte-identical to the Python
   conversions. `chicken convert SRC DST [--linears] [--head] [--floats]
   [--source ORG/NAME@REV] [--chat-template NAME]`.
+- `Sources/MetalChicken/Download/` (2026-12-27): `HubClient` (the
+  Hugging Face API's file list at a revision, paged; resumable ranged
+  downloads; User-Agent metalchicken/1; the hf client's token ($HF_TOKEN,
+  $HF_TOKEN_PATH, $HF_HOME/token, ~/.cache/huggingface/token) sent to the
+  hub's host only and dropped on redirects elsewhere; 401 / 403 say how
+  to get access to a gated repo) behind `HubSource`; `ModelFetcher`
+  makes one format of an instance in <Models>/<instance>/<format>:
+  config, index and side files, then the weights shard by shard (never
+  .py or other files), every file checked (LFS SHA-256, else git's blob
+  id); a file the Hugging Face cache holds (blobs named by hash, links
+  followed) is cloned (APFS clonefile: no extra space; the cache is only
+  read) and checked instead of downloaded; published floats are copied,
+  other formats converted per shard with the source shard deleted at
+  once; work in <format>.partial (done.json, .part files) resumes; the
+  destination appears whole. `chicken get NAME [--format F]`.
+  `ModelFetcherTests` on a fake hub (converted and plain formats byte
+  for byte against the Python outputs, F16, bundled template, cache
+  clone with a linked blob and a damaged one, resume, cancel, hash
+  mismatch, shard deletion, token handling; 7 of 7 mutations caught).
+  Real: Qwen3.5-0.8B over the network (1.6 GB, 20 s) and cloned from the
+  cache (1.4 s, ~0 disk), Qwen3-1.7B int4 from the cache (4 s, weights
+  identical to the Python conversion); fetched folders generate the
+  same text as the originals.
 - `Sources/MetalChicken/Common/` — order-keeping JSON (`JSONObject`,
   parser, `JSONText.quoted`) shared by chat, server and grammars
   (`JinjaObject` is an alias)
@@ -566,9 +589,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   revision (40-hex commit), recipe (by name, required: the explicit
   binding; a model_type no recipe claims can run through a named one;
   InstanceTests check each bundled instance names the recipe that claims
-  its model_type), description, license, gated, fetch (how to get it when
-  not a plain `hf download REPO --revision REV --exclude "*.py"`),
-  config (values merged over config.json's (text) config before the
+  its model_type), description, license, gated, formats (2026-12-27,
+  replacing the free-text fetch: what `chicken get` and the app make,
+  {"bf16" | "f32": {}, "int4": {linears, head}, "mxfp4": {}} as
+  `ConversionOptions`; each verified format must be one, and only
+  verified ones are offered, `offeredFormats`), chatTemplate (a bundled
+  one for sources without: Qwen4), config (values merged over config.json's (text) config before the
   recipe reads it: what transformers' config class resolves that the
   file leaves out), overrides ({let, checks, architecture}, applied as
   a recipe extending the instance's), verified ([{format, against, date, test, logits
@@ -1914,8 +1940,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (T 0.6, top-p 0.95, top-k 20): parallel calls with and without
   thinking, required and named, answers from results, schema JSON after
   thinking. Greedy thinking loops on Qwen3 (as its card warns).
-- Not yet: downloading from instance files (`chicken instances` prints how),
-  steps queued ahead in batched generation, int4 in the MLA /
+- Not yet: steps queued ahead in batched generation, int4 in the MLA /
   DeltaNet / hyper kernels and the embedding, `language_model.` name prefix (K2.6).
 
 ## Cluster-readiness rules (apply from day one)

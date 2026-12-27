@@ -188,6 +188,16 @@ extension Drafter {
 
     // MARK: emitting
 
+    /// "f32" for a checkpoint stored in float32 (its config's torch_dtype /
+    /// dtype, the text config's first), else "bf16".
+    static func publishedFormat(_ raw: [String: RValue]) -> String {
+        let text = raw["text_config"]?.members ?? [:]
+        for c in [text, raw] {
+            for k in ["torch_dtype", "dtype"] { if let d = c[k]?.string { return d == "float32" ? "f32" : "bf16" } }
+        }
+        return "bf16"
+    }
+
     public func emit(_ result: Result) throws -> Draft {
         let base = result.base
         var checks: [String] = [], gaps: [String] = []
@@ -367,6 +377,8 @@ extension Drafter {
                 "instance": .num(1), "repo": .str(probe.repo ?? "unknown/unknown"),
                 "revision": .str(probe.revision ?? String(repeating: "0", count: 40)),
                 "recipe": .str(recipeForInstance),
+                // The published floats (F32 checkpoints as stored, others BF16).
+                "formats": .obj([Self.publishedFormat(probe.rawConfig): .obj([:])]),
                 "description": .str("Drafted by `chicken draft` (\(probe.className)); not yet checked against transformers on the real weights"),
             ]
             if !cfg.isEmpty { o["config"] = .obj(cfg) }

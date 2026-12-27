@@ -5,7 +5,9 @@
   "recipe": "deepseek_v3",
   "description": "Moonlight 16B-A3B (base): DeepSeek-V3 layout, MLA without q LoRA, 64 routed + 2 shared experts. Base model: its chat template renders, but it does not chat.",
   "license": "MIT",
-  "fetch": "tools/fetch_models.sh moonlight (BF16, then int4 routed experts in Kimi K2.6's format)",
+  "formats": {
+    "int4": {}
+  },
   "verified": [
     {
       "format": "int4",

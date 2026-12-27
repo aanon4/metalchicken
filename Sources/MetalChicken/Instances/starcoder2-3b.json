@@ -4,6 +4,9 @@
   "revision": "733247c55e3f73af49ce8e9c7949bf14af205928",
   "recipe": "starcoder2",
   "license": "BigCode OpenRAIL-M",
+  "formats": {
+    "f32": {}
+  },
   "verified": [
     {
       "format": "f32",

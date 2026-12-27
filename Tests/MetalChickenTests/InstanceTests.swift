@@ -81,7 +81,7 @@ import Testing
         let snap = try Self.hubSnapshot(in: root)
         let plain = try ModelArchitecture.load(directory: snap, instances: InstanceBook(directories: []))
         let book = try Self.book(["model": #"""
-            {"instance": 1, "repo": "org/model", "revision": "\#(Self.revision)", "recipe": "llama", "license": "MIT",
+            {"instance": 1, "repo": "org/model", "revision": "\#(Self.revision)", "recipe": "llama", "formats": {"bf16": {}}, "license": "MIT",
              "overrides": {"let": {"eps": 0.001}, "architecture": {"names": {"mlp": "ffn"}}}}
             """#])
         let a = try ModelArchitecture.load(directory: snap, instances: book)
@@ -97,7 +97,7 @@ import Testing
         let renamed = try Self.hubSnapshot(in: other, modelType: "my_llama")
         #expect(throws: ConfigError.self) { try ModelArchitecture.load(directory: renamed, instances: InstanceBook(directories: [])) }
         let named = try Self.book(["model": #"""
-            {"instance": 1, "repo": "Org/Model", "revision": "\#(Self.revision)", "recipe": "llama"}
+            {"instance": 1, "repo": "Org/Model", "revision": "\#(Self.revision)", "recipe": "llama", "formats": {"bf16": {}}}
             """#])
         let r = try ModelArchitecture.load(directory: renamed, instances: named)
         #expect(r.modelType == "my_llama" && r.family == plain.family && r.layers == plain.layers)
@@ -110,7 +110,7 @@ import Testing
         let snap = try Self.hubSnapshot(in: root)
         let plain = try ModelArchitecture.load(directory: snap, instances: InstanceBook(directories: []))
         let book = try Self.book(["model": #"""
-            {"instance": 1, "repo": "Org/Model", "revision": "\#(Self.revision)", "recipe": "llama",
+            {"instance": 1, "repo": "Org/Model", "revision": "\#(Self.revision)", "recipe": "llama", "formats": {"bf16": {}},
              "config": {"rms_norm_eps": 0.002, "tie_word_embeddings": true}}
             """#])
         let a = try ModelArchitecture.load(directory: snap, instances: book)
@@ -118,31 +118,39 @@ import Testing
         #expect(a.tieWordEmbeddings && !plain.tieWordEmbeddings)
         #expect(a.layers.count == plain.layers.count)
         #expect(throws: InstanceError.self) {
-            try ModelInstance(name: "x", json: Data(#"{"instance": 1, "repo": "a/b", "revision": "\#(Self.revision)", "recipe": "llama", "config": 3}"#.utf8))
+            try ModelInstance(name: "x", json: Data(#"{"instance": 1, "repo": "a/b", "revision": "\#(Self.revision)", "recipe": "llama", "formats": {"bf16": {}}, "config": 3}"#.utf8))
         }
     }
 
     @Test func malformedInstancesAreRefused() throws {
         let rev = Self.revision
         let bad = [
-            #"{"instance": 2, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama"}"#,
-            #"{"instance": 1, "repo": "ab", "revision": "\#(rev)", "recipe": "llama"}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "main", "recipe": "llama"}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "verifed": []}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "overrides": {"lets": {}}}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "verified": [{"format": "bf16"}]}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "gated": "yes"}"#,
+            #"{"instance": 2, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}}"#,
+            #"{"instance": 1, "repo": "ab", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "main", "recipe": "llama", "formats": {"bf16": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}, "verifed": []}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}, "overrides": {"lets": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}, "verified": [{"format": "bf16"}]}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}, "gated": "yes"}"#,
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)"}"#,
             #"{"instance": 1, "repo": "a/b""#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama"}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"fp8": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {"head": true}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {"heads": true}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {"head": 1}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}, "verified": [{"format": "int4", "against": "x"}]}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}, "fetch": "x"}"#,
         ]
         for text in bad { #expect(throws: InstanceError.self, "\(text)") { try Self.book(["x": text]) } }
         // One instance per repo and revision.
-        let one = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama"}"#
+        let one = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}}"#
         #expect(throws: InstanceError.self) { try Self.book(["x": one, "y": one.replacingOccurrences(of: "a/b", with: "A/B")]) }
         // A recipe that does not exist is the instance's mistake.
         let root = try Self.temp()
         let snap = try Self.hubSnapshot(in: root)
-        let missing = try Self.book(["m": #"{"instance": 1, "repo": "Org/Model", "revision": "\#(rev)", "recipe": "nope"}"#])
+        let missing = try Self.book(["m": #"{"instance": 1, "repo": "Org/Model", "revision": "\#(rev)", "recipe": "nope", "formats": {"bf16": {}}}"#])
         #expect(throws: InstanceError.self) { try ModelArchitecture.load(directory: snap, instances: missing) }
     }
 

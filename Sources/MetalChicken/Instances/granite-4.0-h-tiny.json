@@ -4,6 +4,10 @@
   "revision": "791e0d3d28c86e106c9b6e0b4cecdee0375b6124",
   "recipe": "granitemoehybrid",
   "license": "Apache-2.0",
+  "formats": {
+    "bf16": {},
+    "int4": {}
+  },
   "verified": [
     {
       "format": "bf16",

@@ -4,7 +4,9 @@
   "revision": "6cee5e81ee83917806bbde320786a8fb61efebee",
   "recipe": "gpt_oss",
   "license": "Apache-2.0",
-  "fetch": "hf download openai/gpt-oss-20b --revision 6cee5e81ee83917806bbde320786a8fb61efebee --include \"*.safetensors\" \"*.json\", then tools/quantize_int4.py SRC Models/gpt-oss-20b/mxfp4 --source openai/gpt-oss-20b@6cee5e81ee83917806bbde320786a8fb61efebee (MXFP4 experts rewritten, not requantised)",
+  "formats": {
+    "mxfp4": {}
+  },
   "verified": [
     {
       "format": "mxfp4",

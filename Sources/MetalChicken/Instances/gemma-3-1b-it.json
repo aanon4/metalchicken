@@ -5,6 +5,9 @@
   "recipe": "gemma3_text",
   "description": "Gemma 3 1B instruct (an ungated copy of google/gemma-3-1b-it).",
   "license": "Gemma Terms of Use",
+  "formats": {
+    "bf16": {}
+  },
   "verified": [
     {
       "format": "bf16",

@@ -5,7 +5,10 @@
   "recipe": "qwen4_moe_text",
   "description": "Qwen4-35B-A3B text: Gated DeltaNet + sparse attention, hyper-connections, n-gram embedding, MTP head (vision encoder dropped).",
   "license": "Apache-2.0",
-  "fetch": "tools/fetch_models.sh qwen4 (shard by shard: int4 experts, int8 n-gram table)",
+  "formats": {
+    "int4": {}
+  },
+  "chatTemplate": "qwen4",
   "verified": [
     {
       "format": "int4",

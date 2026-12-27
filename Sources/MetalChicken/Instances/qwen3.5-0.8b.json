@@ -5,6 +5,9 @@
   "recipe": "qwen3_5_text",
   "description": "Qwen3.5 0.8B: 18 Gated DeltaNet + 6 gated attention layers, dense SwiGLU, tied head (text only; the MTP head and vision encoder are not read)",
   "license": "Apache-2.0",
+  "formats": {
+    "bf16": {}
+  },
   "verified": [
     {
       "format": "bf16",
@@ -12,7 +15,7 @@
       "date": "2026-12-27",
       "test": "HubFamilyTests",
       "logits": {
-        "short": 4.0e-05,
+        "short": 4e-05,
         "long": 6.8e-05
       },
       "greedyTokens": 16,

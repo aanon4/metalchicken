@@ -4,6 +4,9 @@
   "revision": "645b8482494e31b6b752272bf7f7f273ef0f3caf",
   "recipe": "glm4",
   "license": "MIT",
+  "formats": {
+    "bf16": {}
+  },
   "verified": [
     {
       "format": "bf16",

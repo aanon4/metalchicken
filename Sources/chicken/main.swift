@@ -18,6 +18,12 @@ func usage() -> Never {
       instances                  the models this engine has instance files for
                                  (repo, revision, licence, what was verified),
                                  where each is on this Mac or how to get it
+      get <instance> [--format F]  download an instance's files at its revision
+                                 (checked by hash; cloned from the Hugging
+                                 Face cache where it has them) and convert
+                                 them to format F (default: its first
+                                 verified one) in ~/Library/Application
+                                 Support/MetalChicken/Models/<instance>/<F>
       convert <src> <dst> [--linears] [--head] [--floats] [--source ORG/NAME@REV]
               [--chat-template NAME]
                                  convert a Hugging Face checkpoint for this
@@ -225,6 +231,28 @@ do {
         for c in d.checks { print("check          \(c)") }
         for g in d.gaps { print("gap            \(g) (in the instance only)") }
         print("use            METALCHICKEN_RECIPES=\(out.path)/Recipes METALCHICKEN_INSTANCES=\(idir.path) chicken ...")
+    case "get":
+        guard args.count > 1 else { usage() }
+        let rest = Array(args.dropFirst(2))
+        guard let inst = try InstanceBook.standard().instance(named: args[1]) else {
+            print("no instance '\(args[1])' (chicken instances lists them)"); exit(1)
+        }
+        var format = inst.offeredFormats.first ?? inst.formats.keys.sorted().first!
+        if let i = rest.firstIndex(of: "--format"), i + 1 < rest.count { format = rest[i + 1] }
+        else if inst.offeredFormats.count > 1 { print("formats: \(inst.offeredFormats.joined(separator: ", ")); getting \(format)") }
+        let fetcher = try ModelFetcher(instance: inst, format: format)
+        final class Last: @unchecked Sendable { var line = ""; var at = Date.distantPast }
+        let last = Last()
+        let t0 = Date()
+        let dst = try fetcher.run(progress: { p in
+            let pct = p.total > 0 ? Int(100 * Double(p.done) / Double(p.total)) : 0
+            let line = "\(p.phase.rawValue) \(p.file)"
+            guard line != last.line || Date().timeIntervalSince(last.at) > 2 else { return }
+            last.line = line
+            last.at = Date()
+            print("[\(pct)%] \(line)  \(ModelCatalog.size(Int(p.done))) of \(ModelCatalog.size(Int(p.total)))  (\(Int(Date().timeIntervalSince(t0)))s)")
+        })
+        print("ready: \(dst.path)")
     case "convert":
         guard args.count > 2 else { usage() }
         let src = URL(fileURLWithPath: args[1]), dst = URL(fileURLWithPath: args[2])

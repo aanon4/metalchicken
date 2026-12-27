@@ -4,7 +4,9 @@
   "revision": "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
   "recipe": "qwen3_moe",
   "license": "Apache-2.0",
-  "fetch": "tools/fetch_models.sh qwen3-30b (int4 routed experts)",
+  "formats": {
+    "int4": {}
+  },
   "verified": [
     {
       "format": "int4",

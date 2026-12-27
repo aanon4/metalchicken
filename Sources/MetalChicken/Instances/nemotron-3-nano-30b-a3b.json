@@ -4,7 +4,9 @@
   "revision": "bf77c3174f68ad409e1c2aa60daeb46e32d1c606",
   "recipe": "nemotron_h",
   "license": "NVIDIA Open Model License",
-  "fetch": "tools/fetch_models.sh nemotron3-nano (int4 experts)",
+  "formats": {
+    "int4": {}
+  },
   "verified": [
     {
       "format": "int4",
