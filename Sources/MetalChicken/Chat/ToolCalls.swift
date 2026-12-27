@@ -1,26 +1,42 @@
 import Foundation
 
-/// Tool calls as Qwen4 writes them (encoding_qwen4.py's
-/// parse_assistant_response_ids, read, not run): `<tool_call>` and
-/// `</tool_call>` control tokens around
-/// `\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n`;
-/// values that parse as JSON are JSON, others strings. Content is the text
-/// before the first call; text between or after calls is dropped.
+/// Tool calls between `<tool_call>` and `</tool_call>` tokens (added or
+/// special tokens), in one of two bodies. Content is the text before the
+/// first call; text between or after calls is dropped.
+/// - `.xml`, as Qwen4 writes them (encoding_qwen4.py's
+///   parse_assistant_response_ids, read, not run):
+///   `\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n`;
+///   values that parse as JSON are JSON, others strings.
+/// - `.hermes` (Hermes 2 Pro, Qwen2.5, Qwen3, ...): one JSON object
+///   `{"name": NAME, "arguments": {...}}` (either key order), whitespace
+///   around it; arguments must be an object (vLLM's hermes parser reads
+///   the same two keys).
 public struct ToolCallFormat: Sendable, Equatable {
+    public enum Style: Sendable, Equatable { case xml, hermes }
+
     public let open: Int
     public let close: Int
+    public let style: Style
 
-    public init(open: Int, close: Int) {
+    public init(open: Int, close: Int, style: Style = .xml) {
         self.open = open
         self.close = close
+        self.style = style
     }
 
-    /// The format, if the tokenizer has both control tokens and the chat
-    /// template writes calls in it.
+    /// The format, if the tokenizer has both tokens as single (added or
+    /// special) tokens and the chat template writes calls in one of the
+    /// two bodies.
     public init?(tokenizer: any Tokenizer, template: ChatTemplate) {
-        guard template.source.contains("<function="),
-              let open = tokenizer.specialID("<tool_call>"), let close = tokenizer.specialID("</tool_call>") else { return nil }
-        self.init(open: open, close: close)
+        let src = template.source
+        guard let open = tokenizer.specialID("<tool_call>"), let close = tokenizer.specialID("</tool_call>") else { return nil }
+        if src.contains("<function=") {
+            self.init(open: open, close: close, style: .xml)
+        } else if src.contains("<tool_call>"), src.contains("\"arguments\"") || src.contains("\\\"arguments\\\"") {
+            self.init(open: open, close: close, style: .hermes)
+        } else {
+            return nil
+        }
     }
 
     public struct Call: Sendable, Equatable {
@@ -37,7 +53,7 @@ public struct ToolCallFormat: Sendable, Equatable {
         while pos < tokens.count {
             guard let end = tokens[(pos + 1)...].firstIndex(of: close) else { return nil }
             let body = tokenizer.decode(Array(tokens[(pos + 1)..<end]), skipSpecialTokens: false)
-            guard let call = Self.parseCall(body) else { return nil }
+            guard let call = style == .xml ? Self.parseCall(body) : Self.parseHermes(body) else { return nil }
             calls.append(call)
             pos = tokens[(end + 1)...].firstIndex(of: open) ?? tokens.count
         }
@@ -58,6 +74,17 @@ public struct ToolCallFormat: Sendable, Equatable {
         pattern: #"\A\r?\n<function=(.*?)>\r?\n(.*?)</function>\r?\n\z"#, options: [.dotMatchesLineSeparators])
     private static let parameterPattern = try! NSRegularExpression(
         pattern: #"(?:\A|\r?\n)<parameter=(.*?)>\r?\n(.*?)\r?\n</parameter>"#, options: [.dotMatchesLineSeparators])
+
+    /// One Hermes call's text between the tokens: a JSON object of exactly
+    /// "name" (a string) and "arguments" (an object), whitespace around it.
+    static func parseHermes(_ body: String) -> Call? {
+        let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let o = try? JinjaObject.parse(Data(text.utf8)) as? JinjaObject, o.pairs.count == 2,
+              let name = o["name"] as? String, let args = o["arguments"] as? JinjaObject,
+              let json = try? JRenderer.json(JValue(any: args), indent: nil, level: 0, item: ", ", key: ": ",
+                                             sortKeys: false, ascii: false) else { return nil }
+        return Call(name: name, arguments: json)
+    }
 
     /// One call's text between the control tokens.
     static func parseCall(_ body: String) -> Call? {

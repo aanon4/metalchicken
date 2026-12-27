@@ -29,6 +29,8 @@ import Testing
             } else if t == m.open && !ended && content.isEmpty {
                 inside = true
                 reasoning = reasoning ?? []
+            } else if ended && content.isEmpty && t < 0x80 && Character(Unicode.Scalar(UInt8(t))).isWhitespace {
+                continue   // whitespace between reasoning and answer is not content
             } else {
                 content.append(t)
             }

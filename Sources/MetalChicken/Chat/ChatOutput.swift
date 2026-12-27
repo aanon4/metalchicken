@@ -35,6 +35,14 @@ public enum ChatOutputFormat: Sendable, Equatable {
         }
     }
 
+    /// The tokens the format's grammars name as whole tokens.
+    public var controlTokens: Set<Int> {
+        switch self {
+        case .tagged(let r, let t): Set([r?.open, r?.close, t?.open, t?.close].compactMap { $0 })
+        case .harmony(let h): Set([h.start, h.end, h.message, h.channel, h.call, h.ret, h.constrain].compactMap { $0 })
+        }
+    }
+
     public var reasoningMarkers: ReasoningMarkers? {
         if case .tagged(let r, _) = self { return r }
         return nil
@@ -143,6 +151,12 @@ public final class ChatOutputParser {
             if tools, let tf = toolFormat, inTools || t == tf.open {
                 inTools = true
                 return (.tool, false)
+            }
+            // Whitespace between the reasoning and the answer (Qwen3 writes
+            // "</think>\n\n") is not content: the templates strip it too.
+            if reasoningEnded && !sawContent
+                && tokenizer.decode([t], skipSpecialTokens: false).allSatisfy(\.isWhitespace) {
+                return (.hidden, false)
             }
             sawContent = true
             return (.content, false)

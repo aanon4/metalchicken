@@ -150,14 +150,17 @@ public final class TokenVocabulary: @unchecked Sendable {
     /// Each token's bytes (empty for specials and unused ids).
     let bytes: [[UInt8]]
 
-    public init(tokenizer: any Tokenizer, size: Int) {
+    /// `controls`: ids that are whole tokens to a grammar as special tokens
+    /// are, whether or not the tokenizer marks them special (Qwen3's
+    /// `<tool_call>` and `<think>` are plain added tokens): never bytes.
+    public init(tokenizer: any Tokenizer, size: Int, controls: Set<Int> = []) {
         self.size = size
         var children: [[UInt8: Int32]] = [[:]]
         var ends: [[Int32]] = [[]]
         var specials: [Int] = []
         var bytes = [[UInt8]](repeating: [], count: size)
         for id in 0..<min(size, tokenizer.vocabSize) {
-            if tokenizer.isSpecial(id) { specials.append(id); continue }
+            if tokenizer.isSpecial(id) || controls.contains(id) { specials.append(id); continue }
             let b = tokenizer.tokenBytes(id)
             guard !b.isEmpty else { continue }
             bytes[id] = b

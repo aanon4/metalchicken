@@ -1645,9 +1645,32 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   forced calls valid, thinking then JSON; warm 26.2 vs 29.5 tok/s
   unconstrained (masks are computed on the stepping thread before
   encoding).
+- Hermes tool calls (2026-12-26, `ToolCallFormat.Style.hermes`; Qwen2.5,
+  Qwen3, Hermes 2 Pro): `<tool_call>` + one JSON object of exactly
+  "name" and "arguments" (an object; either order) + `</tool_call>`,
+  found when the template writes `<tool_call>` and "arguments" without
+  Qwen4's `<function=`. Forced calls: open, `\n{"name": "NAME",
+  "arguments": ` JSON of the parameters schema `}\n`, close; parallel
+  calls separated by "\n" (as the template). Qwen3's `<tool_call>` /
+  `<think>` are plain (not special) added tokens, so grammar
+  vocabularies take the output format's control tokens as whole tokens
+  (`TokenVocabulary(controls:)`, `ChatOutputFormat.controlTokens`):
+  before, a grammar could never match them on Qwen3. Reasoning: a
+  prompt ending in `<think>` plus whitespace starts inside it (QwQ / R1
+  write "<think>\n"); where the template has an `enable_thinking` switch
+  and the prompt did not just close reasoning, grammars allow an
+  optional leading `<think>…</think>` block (Qwen3 thinks before a forced
+  call); whitespace between `</think>` and the answer is not content.
+  Tests (`HermesToolCallTests`): parser cases, grammar shapes, a scripted
+  server (auto, streamed, required, thinking off refuses the block,
+  history), and Qwen3's own template and tokenizer (calls it writes parse
+  back; the forced-call grammar takes them token by token, and refuses
+  them without the control ids); 8 mutations caught. Qwen3-1.7B served
+  (T 0.6, top-p 0.95, top-k 20): parallel calls with and without
+  thinking, required and named, answers from results, schema JSON after
+  thinking. Greedy thinking loops on Qwen3 (as its card warns).
 - Not yet: steps queued ahead in batched generation, int4 in the MLA /
-  DeltaNet / hyper kernels and the embedding, `language_model.` name prefix (K2.6), tool calls in Hermes /
-  Qwen3 format (`ToolCallFormat` knows Qwen4's only).
+  DeltaNet / hyper kernels and the embedding, `language_model.` name prefix (K2.6).
 
 ## Cluster-readiness rules (apply from day one)
 

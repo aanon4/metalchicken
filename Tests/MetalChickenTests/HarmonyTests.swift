@@ -187,13 +187,15 @@ import Testing
         let server: CompletionServer
         var backend: ScriptedBackend!
         let finished = DispatchSemaphore(value: 0)
-        init(_ script: String) throws {
+        init(_ script: String, tokenizer: Server.ByteTokenizer = HarmonyTests.tok,
+             template: ChatTemplate = HarmonyTests.template) throws {
             var made: ScriptedBackend?
+            let ids = try tokenizer.encode(script, addBOS: false, allowSpecial: true)
             server = try CompletionServer(backend: { e in
-                let b = ScriptedBackend(script: HarmonyTests.ids(script), onEvent: e)
+                let b = ScriptedBackend(script: ids, onEvent: e)
                 made = b
                 return b
-            }, tokenizer: HarmonyTests.tok, chatTemplate: HarmonyTests.template, config: .init(port: 0, modelName: "harmony"))
+            }, tokenizer: tokenizer, chatTemplate: template, config: .init(port: 0, modelName: "scripted"))
             backend = made
             try server.start()
             Thread { [self] in

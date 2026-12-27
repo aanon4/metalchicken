@@ -73,9 +73,12 @@ public enum ChatGrammar {
     /// `choice` forces them, else the response format's JSON (or, with
     /// tools and `.auto`, that JSON or calls). `reasoning`: the response
     /// starts inside reasoning, ended by this special token (free text,
-    /// then whitespace).
+    /// then whitespace). `reasoningOpen`: the response may start with a
+    /// reasoning block (open token, free text, close token, whitespace),
+    /// as Qwen3 writes when thinking is on (`reasoningClose` nil then).
     public static func grammar(format: ResponseFormat?, tools: [Any]?, choice: Choice, parallel: Bool,
-                               output: ChatOutputFormat, reasoningClose: Int?) throws -> Grammar? {
+                               output: ChatOutputFormat, reasoningClose: Int?,
+                               reasoningOpen: ReasoningMarkers? = nil) throws -> Grammar? {
         if case .harmony(let h) = output {
             return try harmony(h, format: format, tools: tools, choice: choice)
         }
@@ -96,7 +99,10 @@ public enum ChatGrammar {
                 guard let one = alts.first else { throw GrammarError.invalid("tool_choice names \(only), which is not in tools") }
                 return one
             }
-            return parallel && choice == .required ? .plus(.alt(alts)) : .alt(alts)
+            guard parallel && choice == .required else { return .alt(alts) }
+            // Hermes templates write "\n" between calls.
+            if toolFormat.style == .hermes { return .seq([.alt(alts), .star(.seq([.text("\n"), .alt(alts)]))]) }
+            return .plus(.alt(alts))
         }
         func json() throws -> GrammarExpr? {
             switch format {
@@ -111,13 +117,17 @@ public enum ChatGrammar {
             guard let j = try json() else { return nil }
             body = j
             if let tools, !tools.isEmpty, toolFormat != nil {
-                body = .alt([j, parallel ? .plus(try calls()) : try calls()])
+                let one = try calls()
+                let many: GrammarExpr = toolFormat?.style == .hermes ? .seq([one, .star(.seq([.text("\n"), one]))]) : .plus(one)
+                body = .alt([j, parallel ? many : one])
             }
         }
+        let any = GrammarExpr.alt([.bytes(ByteSet(0x01...0x7F)), GrammarBuilder.utf8Multibyte])
+        let ws = GrammarExpr.rep(.bytes(ByteSet(bytes: Array(" \t\n\r".utf8))), min: 0, max: JSONGrammar.maxWhitespace)
         if let close = reasoningClose {
-            let any = GrammarExpr.alt([.bytes(ByteSet(0x01...0x7F)), GrammarBuilder.utf8Multibyte])
-            let ws = GrammarExpr.rep(.bytes(ByteSet(bytes: Array(" \t\n\r".utf8))), min: 0, max: JSONGrammar.maxWhitespace)
             body = .seq([.star(any), .special(close), ws, body])
+        } else if let m = reasoningOpen {
+            body = .seq([.opt(.seq([.special(m.open), .star(any), .special(m.close), ws])), body])
         }
         return try b.build(root: b.rule(body))
     }
@@ -179,6 +189,7 @@ public enum ChatGrammar {
     /// template writes them; they cannot contain "\n</parameter>"); other
     /// values, and strings with limits, are JSON.
     static func call(_ b: GrammarBuilder, name: String, parameters: Any?, format: ToolCallFormat) throws -> GrammarExpr {
+        if format.style == .hermes { return try hermesCall(b, name: name, parameters: parameters, format: format) }
         var members: [GrammarExpr] = []
         if let p = parameters, !(p is NSNull) {
             guard let schema = p as? JSONObject else { throw GrammarError.invalid("parameters of \(name) must be a schema object") }
@@ -204,6 +215,24 @@ public enum ChatGrammar {
         }
         return .seq([.special(format.open), .text("\n<function=\(name)>\n")] + members
                     + [.text("</function>\n"), .special(format.close)])
+    }
+
+    /// One Hermes call: open, "\n{"name": "NAME", "arguments": ", the
+    /// arguments as JSON (the parameters schema, an object; any object
+    /// without one), "}\n", close: as Qwen2.5 / Qwen3 templates write it.
+    static func hermesCall(_ b: GrammarBuilder, name: String, parameters: Any?, format: ToolCallFormat) throws -> GrammarExpr {
+        let args: GrammarExpr
+        if let p = parameters, !(p is NSNull) {
+            guard let schema = p as? JSONObject else { throw GrammarError.invalid("parameters of \(name) must be a schema object") }
+            if let t = schema["type"], (t as? String) != "object" {
+                throw GrammarError.unsupported("parameters of \(name) that are not an object")
+            }
+            args = try JSONGrammar.Compiler(root: schema, builder: b).compile(schema)
+        } else {
+            args = .ref(JSONGrammar.Compiler(root: true, builder: b).anyObject())
+        }
+        return .seq([.special(format.open), .text("\n{\"name\": \(JSONText.quoted(name, ascii: false)), \"arguments\": "), args,
+                     .text("}\n"), .special(format.close)])
     }
 
     /// A string schema with nothing to enforce but the type.

@@ -485,11 +485,24 @@ public final class CompletionServer: @unchecked Sendable {
         // fills it is refused by the backend's submit).
         let room = max(1, backend.maxContext - prompt.count + 1)
         let markers = output.reasoningMarkers
-        let startsInReasoning = markers.map { prompt.last == $0.open } ?? false
+        // Whether the prompt ends with `token` and then only whitespace.
+        func endsWith(_ token: Int) -> Bool {
+            guard let i = prompt.lastIndex(of: token) else { return false }
+            return tokenizer.decode(Array(prompt[(i + 1)...]), skipSpecialTokens: false).allSatisfy(\.isWhitespace)
+        }
+        // Inside reasoning: the prompt ends with the open marker (QwQ and
+        // R1 write "<think>\n"). The model may open reasoning itself where
+        // the template can switch thinking (Qwen3's enable_thinking) and
+        // the prompt did not just close it ("<think>\n\n</think>\n\n").
+        let startsInReasoning = markers.map { endsWith($0.open) } ?? false
+        let mayOpenReasoning = markers.map { m in
+            !startsInReasoning && template.source.contains("enable_thinking") && !endsWith(m.close)
+        } ?? false
         let grammar: Grammar?
         do {
             grammar = try ChatGrammar.grammar(format: format, tools: tools, choice: choice, parallel: parallel,
-                                              output: output, reasoningClose: startsInReasoning ? markers?.close : nil)
+                                              output: output, reasoningClose: startsInReasoning ? markers?.close : nil,
+                                              reasoningOpen: mayOpenReasoning ? markers : nil)
         } catch {
             return .failure(.badRequest(format != nil && choice == .auto ? "response_format: \(error)" : "tools: \(error)"))
         }
@@ -514,7 +527,9 @@ public final class CompletionServer: @unchecked Sendable {
         nextCompletion += 1
         var constraint: GrammarMatcher? = nil
         if let g = r.grammar {
-            if vocabulary == nil { vocabulary = TokenVocabulary(tokenizer: tokenizer, size: backend.vocabularySize) }
+            if vocabulary == nil {
+                vocabulary = TokenVocabulary(tokenizer: tokenizer, size: backend.vocabularySize, controls: output.controlTokens)
+            }
             // Stop tokens as the request's: end-of-sequence unless ignored.
             constraint = GrammarMatcher(grammar: g, vocabulary: vocabulary!,
                                         stopTokens: r.ignoreEOS ? [] : Set(backend.eosTokenIDs))
