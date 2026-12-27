@@ -244,7 +244,7 @@ struct StatusView: View {
         VStack(alignment: .leading, spacing: 4) {
             if let s = snapshot {
                 let st = s.status
-                Text(st.model ?? "No model").font(.headline)
+                Text(st.model ?? "No model loaded").font(.headline)
                 Text(phaseText(s)).foregroundStyle(st.phase == .failed ? .red : .secondary)
                 if let e = st.error { Text(e).font(.caption).foregroundStyle(.red).lineLimit(3) }
                 if let endpoint = s.endpoint {
