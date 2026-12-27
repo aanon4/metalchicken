@@ -1,6 +1,6 @@
 #!/bin/bash
 # Downloads test models into Models/ (git-ignored) and verifies checksums.
-# Usage: tools/fetch_models.sh [tiny] [tokenizers] [moonlight] [qwen4] [qwen3-30b] [deepseek-v2-lite]
+# Usage: tools/fetch_models.sh [tiny] [tokenizers] [moonlight] [qwen4] [qwen3-30b] [deepseek-v2-lite] [nemotron3-nano]
 #   (default: tiny)
 #   tokenizers: Kimi K2.6, Moonlight, Qwen4-35B-A3B, TinyLlama and Mistral v0.3 tokenizer files.
 #   qwen4: Qwen4-35B-A3B converted shard by shard (~114 GB download, ~46 GB
@@ -9,6 +9,8 @@
 #   Models/qwen3-30b-a3b/int4.
 #   deepseek-v2-lite: DeepSeek-V2-Lite-Chat likewise (~31 GB download) into
 #   Models/deepseek-v2-lite-chat/int4.
+#   nemotron3-nano: NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 likewise (~63 GB
+#   download) into Models/nemotron-3-nano-30b-a3b/int4.
 #   moonlight: Moonlight-16B-A3B BF16 (~32 GB download) into
 #   Models/moonlight-16b-a3b/bf16, then INT4 experts (~11 GB, Kimi K2's
 #   compressed-tensors format) into Models/moonlight-16b-a3b/int4.
@@ -175,6 +177,19 @@ fetch_deepseek_v2_lite() {
         "config.json generation_config.json model.safetensors.index.json tokenizer.json tokenizer_config.json"
 }
 
+# NVIDIA-Nemotron-3-Nano-30B-A3B (NVIDIA Open Model License): routed
+# experts int4, the rest BF16. NVIDIA's .py files are never downloaded.
+NEMOTRON3_NANO_REVISION=bf77c3174f68ad409e1c2aa60daeb46e32d1c606
+fetch_nemotron3_nano() {
+    local dest="$ROOT/Models/nemotron-3-nano-30b-a3b"
+    if [ -f "$dest/int4/model.safetensors.index.json" ]; then
+        echo "Nemotron 3 Nano int4 model already at $dest/int4"
+        return
+    fi
+    convert_by_shard nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 "$NEMOTRON3_NANO_REVISION" "$dest" \
+        "config.json generation_config.json model.safetensors.index.json tokenizer.json tokenizer_config.json chat_template.jinja special_tokens_map.json"
+}
+
 # Moonlight-16B-A3B at a pinned revision. Shards are checked against the
 # repo's LFS SHA-256s for that revision; downloads resume. Moonshot's .py
 # files are never downloaded.
@@ -227,6 +242,7 @@ for what in "$@"; do
         qwen4) fetch_qwen4 ;;
         qwen3-30b) fetch_qwen3_30b ;;
         deepseek-v2-lite) fetch_deepseek_v2_lite ;;
+        nemotron3-nano) fetch_nemotron3_nano ;;
         *) echo "unknown model '$what'" >&2; exit 2 ;;
     esac
 done

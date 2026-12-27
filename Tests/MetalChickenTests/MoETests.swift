@@ -343,6 +343,15 @@ import Testing
         let t = 40
         let x = Self.input(t, s.hidden, seed: 5)
         for rank in 0..<2 {
+            // Latent experts are refused on several nodes (single node only for now).
+            if spec.latentSize != nil {
+                #expect(throws: ConfigError.self) {
+                    _ = try MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden,
+                                       plan: PartitionPlan(rank: rank, worldSize: 2), quantization: s.arch.quantization,
+                                       prefix: s.moePrefix(layer.index), names: s.arch.names)
+                }
+                continue
+            }
             // An int4 shared expert splits only at whole scale groups
             // (synthetic-qwen2-moe-int4: 96 units, groups of 32): refused at load.
             if let q = s.arch.quantization, case .int4Grouped(let g, _, _, _) = q, spec.numSharedExperts > 0,

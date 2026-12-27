@@ -380,6 +380,8 @@ import Testing
         let referenceDir: String
         /// A converted copy under Models/ (fetch_models.sh) instead of the hub cache.
         var local: String? = nil
+        /// Long-prompt logit tolerance (most models: 1e-3).
+        var longAtol: Float = 1e-3
         var description: String { id.components(separatedBy: "@")[0] }
     }
 
@@ -410,6 +412,15 @@ import Testing
         // (head tied: the BF16 embedding); reference layer-wise on that copy.
         Case(id: "CohereLabs/aya-expanse-8b@5062468bf9bc0c6035fd64e06274333ec127d980",
              referenceDir: "aya-expanse-8b", local: "aya-expanse-8b/int4"),
+        // NVIDIA Open Model License; Nemotron 3 Nano: Mamba2 / attention / MoE
+        // blocks, 128 ungated relu2 experts top 6 (int4, fetch_models.sh
+        // nemotron3-nano), V3 router, relu2 shared expert; reference layer-wise.
+        // Long prompt 2e-3: its last logits move in steps of ~5e-4 under any
+        // perturbation (transformers fp32 with 1e-7 relative noise per layer:
+        // 5.2e-4; fp32 vs float64: 5.3e-4; otherwise ~5e-5): near-tie top-6
+        // choices (10 with margins < 1e-5). Measured 1.3e-3.
+        Case(id: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c3174f68ad409e1c2aa60daeb46e32d1c606",
+             referenceDir: "nemotron-3-nano-30b-a3b", local: "nemotron-3-nano-30b-a3b/int4", longAtol: 2e-3),
     ]
 
     static func directory(_ c: Case) -> URL? {
@@ -436,7 +447,7 @@ import Testing
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
         let model = try MetalChicken.Model(directory: dir, context: MetalContext())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
-        let cmp = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        let cmp = Comparison(logits, expected, atol: c.longAtol, rtol: 0)
         #expect(cmp.passed, "\(c) long-prompt logits: \(cmp)")
         #expect(argmax(logits) == argmax(expected))
         // dense_reference.py --cross: decoding one token at a time across

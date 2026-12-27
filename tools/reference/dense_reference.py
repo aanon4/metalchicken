@@ -117,11 +117,22 @@ class LazyWeights:
         q = json.loads((self.dir / "config.json").read_text()).get("quantization_config") or {}
         self.fp4 = any(g.get("format") == "mxfp4-bf16-pack-quantized" for g in (q.get("config_groups") or {}).values())
 
+    def _stored(self, name):
+        """The checkpoint's name: Nemotron-H stores `model.` as `backbone.`
+        (transformers renames it on load)."""
+        if name.startswith("model.") and name not in self.map and name + "_packed" not in self.map:
+            alt = "backbone." + name[len("model."):]
+            if alt in self.map or alt + "_packed" in self.map:
+                return alt
+        return name
+
     def has(self, name):
+        name = self._stored(name)
         return name in self.map or name + "_packed" in self.map
 
     def float(self, name):
         """name's weight in float32: stored float, or int4 decoded."""
+        name = self._stored(name)
         if name in self.map:
             return self._get(name).to(torch.float32)
         packed = self._get(name + "_packed")
@@ -178,6 +189,13 @@ def module_state(w, prefix, module):
             sd[key] = w.float(name)
         elif w.has(name.replace(".mlp.", ".block_sparse_moe.")):
             sd[key] = w.float(name.replace(".mlp.", ".block_sparse_moe."))
+        elif (key.endswith("experts.up_proj") or key.endswith("experts.down_proj")) \
+                and w.has(prefix + key[: -len("up_proj" if key.endswith("up_proj") else "down_proj")] + "0.up_proj.weight"):
+            # Nemotron-H: ungated experts, per expert in the checkpoint
+            # (<p>.experts.J.{up,down}_proj), [E, out, in] in transformers.
+            part = "up_proj" if key.endswith("up_proj") else "down_proj"
+            base = prefix + key[: -len(part)]
+            sd[key] = torch.stack([w.float(f"{base}{j}.{part}.weight") for j in range(ref.shape[0])])
         elif any(key == a and w.has(prefix + b) for a, b in RENAMED):
             sd[key] = w.float(prefix + next(b for a, b in RENAMED if key == a))
         elif key.endswith("experts.gate_up_proj") or key.endswith("experts.down_proj"):

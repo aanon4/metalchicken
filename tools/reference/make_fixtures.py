@@ -210,6 +210,15 @@ def capture_forward(model, input_ids):
             ffn_block = layer.block_type in ("mlp", "moe")
             hooks.append(layer.norm.register_forward_hook(hook_out(p + (".ffn_norm" if ffn_block else ".attn_norm"))))
             hooks.append(layer.mixer.register_forward_hook(hook_out(p + (".ffn_out" if ffn_block else ".attn_out"))))
+            if layer.block_type == "moe":   # Nemotron 3: the router's choices and the shared expert
+                def nemotron_gate(_m, _inp, out, p=p):
+                    logits, weights, indices = out
+                    save(p + ".router.logits", logits)
+                    order = indices.argsort(dim=-1)
+                    save(p + ".router.indices", indices.gather(-1, order).to(torch.float32))
+                    save(p + ".router.weights", weights.gather(-1, order))
+                hooks.append(layer.mixer.gate.register_forward_hook(nemotron_gate))
+                hooks.append(layer.mixer.shared_experts.register_forward_hook(hook_out(p + ".shared_out")))
             continue
         # Post-norm layers (OLMo 2) have no norms before their blocks.
         post_norm = not hasattr(layer, "input_layernorm")
@@ -1180,14 +1189,22 @@ def falcon_h1_fixture(name="synthetic-falcon-h1", seed=4403, rms_norm=True):
     write_greedy(name, model, ids[0, :6].tolist(), 32)
 
 
-def nemotron_h_fixture(name="synthetic-nemotron-h", seed=4504):
+def nemotron_h_fixture(name="synthetic-nemotron-h", seed=4504, moe=False, latent=None):
     """A random dense Nemotron-H (transformers' NemotronHForCausalLM): one
     block per layer (Mamba2, NoPE attention or an ungated relu2 MLP, each
-    after its own norm), 2 Mamba groups, chunk 8, head_dim != hidden / heads."""
+    after its own norm), 2 Mamba groups, chunk 8, head_dim != hidden / heads.
+    `moe`: MoE blocks too (Nemotron 3): 8 ungated relu2 experts top 2 in 2
+    groups (1 kept), a random correction bias, scaling 2.5, the shared
+    expert; `latent`: moe_latent_size (fc1 / fc2 around the experts)."""
     from transformers import NemotronHConfig, NemotronHForCausalLM
+    types = (["linear_attention", "moe", "full_attention", "moe", "mlp", "moe"] if moe else
+             ["linear_attention", "mlp", "full_attention", "mlp", "linear_attention", "mlp"])
+    extra = dict(n_routed_experts=8, num_experts_per_tok=2, n_group=2, topk_group=1, moe_intermediate_size=32,
+                 moe_shared_expert_intermediate_size=48, routed_scaling_factor=2.5, norm_topk_prob=True,
+                 moe_latent_size=latent) if moe else {}
     cfg = NemotronHConfig(
-        vocab_size=256, hidden_size=64, intermediate_size=96,
-        layers_block_type=["linear_attention", "mlp", "full_attention", "mlp", "linear_attention", "mlp"],
+        vocab_size=256, hidden_size=64, intermediate_size=96, **extra,
+        layers_block_type=types,
         num_attention_heads=4, num_key_value_heads=2, head_dim=24,
         mamba_num_heads=8, mamba_head_dim=16, ssm_state_size=16, n_groups=2, conv_kernel=4, chunk_size=8,
         use_conv_bias=True, use_bias=False, mlp_hidden_act="relu2",
@@ -1200,6 +1217,9 @@ def nemotron_h_fixture(name="synthetic-nemotron-h", seed=4504):
         for n, prm in model.named_parameters():
             if n.endswith(".norm.weight") or n.endswith("norm_f.weight"):
                 prm.copy_(1.0 + 0.2 * torch.randn_like(prm))
+        for n, buf in model.named_buffers():   # selection-only: big enough to move choices
+            if n.endswith("e_score_correction_bias"):
+                buf.copy_(0.3 * torch.randn_like(buf))
     model.eval()
     dst = FIXTURES / "models" / name
     if dst.exists():
@@ -1512,7 +1532,8 @@ if __name__ == "__main__":
                  "synthetic-qwen3-moe", "synthetic-qwen2-moe", "synthetic-llama-int4",
                              "synthetic-qwen2-int4", "synthetic-gpt-oss", "synthetic-granite", "synthetic-granite-moe",
                              "synthetic-granite-moe-int4", "synthetic-bamba", "synthetic-falcon-h1",
-                             "synthetic-falcon-h1-gate", "synthetic-nemotron-h", "tokenizers"]
+                             "synthetic-falcon-h1-gate", "synthetic-nemotron-h", "synthetic-nemotron-h-moe",
+                             "synthetic-nemotron-h-latent", "synthetic-nemotron-h-moe-int4", "tokenizers"]
     if "tiny" in parts:
         tiny_model()
     if "synthetic" in parts:
@@ -1539,6 +1560,10 @@ if __name__ == "__main__":
         granite_hybrid_fixture("synthetic-granite-moe", experts=8, seed=4253)
     if "synthetic-nemotron-h" in parts:
         nemotron_h_fixture()
+    if "synthetic-nemotron-h-moe" in parts:
+        nemotron_h_fixture("synthetic-nemotron-h-moe", seed=4922, moe=True)
+    if "synthetic-nemotron-h-latent" in parts:
+        nemotron_h_fixture("synthetic-nemotron-h-latent", seed=4912, moe=True, latent=24)
     if "synthetic-falcon-h1" in parts:
         falcon_h1_fixture()
     if "synthetic-falcon-h1-gate" in parts:
@@ -1548,6 +1573,9 @@ if __name__ == "__main__":
     for name in ["synthetic-llama", "synthetic-qwen2", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe"]:
         if name + "-int4" in parts:
             int4_fixture(name, name + "-int4", ["--linears", "--head"], "every Linear and the head")
+    if "synthetic-nemotron-h-moe-int4" in parts:
+        # Experts only, as the real Nemotron 3 conversion (fetch_models.sh nemotron3-nano).
+        int4_fixture("synthetic-nemotron-h-moe", "synthetic-nemotron-h-moe-int4", [], "the routed experts")
     if "synthetic-gpt-oss" in parts:
         gpt_oss_fixtures()
     if "tokenizers" in parts:

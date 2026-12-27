@@ -28,8 +28,8 @@ extension ModelArchitecture {
         }
         if activation == .gelu { add("activation gelu") }
         // Ungated dense MLPs run on the general single-stream path (Nemotron-H).
-        if !gatedFFN && (isDeepseekShaped || residual != .single || layers.contains { $0.ffn?.isMoE == true }) {
-            add("ungated FFN with MLA, hyper-connections or experts")
+        if !gatedFFN && (isDeepseekShaped || residual != .single) {
+            add("ungated FFN with MLA or hyper-connections")
         }
         // Dense MLP biases on the general single-stream path (StarCoder2, Llama's mlp_bias).
         if parallelBlocks && (isDeepseekShaped || residual != .single || norm.placement != .pre
@@ -41,9 +41,16 @@ extension ModelArchitecture {
         }
         if finalLogitSoftcap != nil { add("final logit softcapping") }
         let hasMoE = layers.contains { if case .moe = $0.ffn { true } else { false } }
-        if activation != .silu && (hasMoE || mtp != nil) { add("activation \(activation.rawValue) in experts") }
         let moes = layers.compactMap { if case .moe(let m) = $0.ffn { m } else { nil } }
-        let gptOssMoE = moes.contains { $0.expertBias || $0.expertActivation != .silu || $0.router.logitBias }
+        // Experts run their own activation (`expertActivation`); SiLU ones would ignore the model's.
+        if activation != .silu && (mtp != nil || moes.contains { $0.expertActivation == .silu }) {
+            add("activation \(activation.rawValue) in experts")
+        }
+        if moes.contains(where: { $0.expertActivation == .relu2Ungated }) && activation != .relu2 {
+            add("ungated relu2 experts with dense activation \(activation.rawValue)")
+        }
+        let gptOssMoE = moes.contains { $0.expertBias || $0.expertActivation != .silu || $0.router.logitBias
+            || $0.latentSize != nil }
         if moes.contains(where: { $0.router.logitBias && $0.router.scoring != .softmax }) {
             add("router logit bias with sigmoid scoring")
         }
@@ -80,7 +87,7 @@ extension ModelArchitecture {
             if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement with MLA") }
             if activation != .silu { add("activation \(activation.rawValue) with MLA") }
             if embeddingScale != nil { add("scaled token embeddings with MLA") }
-            if gptOssMoE { add("expert biases, clamped experts or router logit bias with MLA") }
+            if gptOssMoE { add("expert biases, clamped, ungated or latent experts or router logit bias with MLA") }
             if residualScale != nil || logitScale != nil { add("residual or logit multipliers with MLA") }
             if names.gateUp != nil { add("fused gate / up projections with MLA") }
             if names.fusedQKV != nil { add("fused q / k / v projections with MLA") }
@@ -98,7 +105,7 @@ extension ModelArchitecture {
             if case .yarn = rope.kind, residual != .single { add("YaRN rope with hyper-connections") }
             if case .longrope = rope.kind, residual != .single { add("longrope with hyper-connections") }
             if residual != .single {
-                if gptOssMoE { add("expert biases, clamped experts or router logit bias with hyper-connections") }
+                if gptOssMoE { add("expert biases, clamped, ungated or latent experts or router logit bias with hyper-connections") }
                 if norm.placement != .pre { add("\(norm.placement.rawValue) norm placement with hyper-connections") }
                 if embeddingScale != nil { add("scaled token embeddings with hyper-connections") }
                 if activation != .silu { add("activation \(activation.rawValue) with hyper-connections") }

@@ -36,7 +36,7 @@ struct ExpertParams {
     uint hidden;
     uint inter;
     uint group;   // int4 scale group size (0 for float formats)
-    uint act;     // 0: silu(g) * u; 1: gpt-oss clamped GLU (alpha, limit)
+    uint act;     // 0: silu(g) * u; 1: gpt-oss clamped GLU (alpha, limit); 2: relu(g) * u
     float alpha;
     float limit;
 };
@@ -49,6 +49,8 @@ template <typename T>
 static inline float expert_glu(thread const ExpertPtrs<T> &e, uint i, float g, float u, constant ExpertParams &p) {
     if (e.gateBias != nullptr) { g += e.gateBias[i]; u += e.upBias[i]; }
     if (p.act == 0) return (g / (1.0f + exp(-g))) * u;
+    // Ungated relu2 experts (Nemotron-H) run with gate = up: relu(u) * u = relu(u)^2.
+    if (p.act == 2) return max(g, 0.0f) * u;
     g = min(g, p.limit);
     u = clamp(u, -p.limit, p.limit);
     return (g / (1.0f + exp(-p.alpha * g))) * (u + 1.0f);

@@ -16,7 +16,8 @@ import Testing
                                ("synthetic-qwen4", "Qwen4"), ("synthetic-qwen4-int4", "Qwen4"),
                                ("synthetic-llama", "Llama"), ("synthetic-qwen2", "Llama"), ("synthetic-qwen3", "Llama"),
                                ("synthetic-granite", "Granite hybrid"), ("synthetic-bamba", "Bamba"),
-                               ("synthetic-falcon-h1", "Falcon-H1"), ("synthetic-nemotron-h", "Nemotron-H"),
+                               ("synthetic-falcon-h1", "Falcon-H1"), ("synthetic-nemotron-h", "Nemotron-H"), ("synthetic-nemotron-h-moe", "Nemotron-H"),
+                               ("synthetic-nemotron-h-latent", "Nemotron-H"),
                                ("synthetic-olmo2", "Llama"), ("synthetic-phi3", "Llama"), ("synthetic-phi3-longrope", "Llama"), ("synthetic-starcoder2", "Llama"),
                                ("synthetic-glm", "Llama"), ("synthetic-glm4", "Llama"), ("synthetic-cohere", "Llama"),
                                ("synthetic-deepseek-v2", "DeepSeek-V2"), ("synthetic-deepseek-v2-lite", "DeepSeek-V2")] {
@@ -62,7 +63,7 @@ import Testing
         cases.append((q, "activation gelu_pytorch_tanh in experts; activation gelu_pytorch_tanh with hyper-connections"))
         q = qwen; q.activation = .gelu; cases.append((q, "activation gelu; activation gelu in experts; activation gelu with hyper-connections"))
         q = qwen; q.mlpBias = true; cases.append((q, "FFN biases with MLA, hyper-connections or experts"))
-        q = qwen; q.gatedFFN = false; cases.append((q, "ungated FFN with MLA, hyper-connections or experts"))
+        q = qwen; q.gatedFFN = false; cases.append((q, "ungated FFN with MLA or hyper-connections"))
         q = qwen; q.embeddingScale = 8; cases.append((q, "scaled token embeddings with hyper-connections"))
         q = qwen; q.finalLogitSoftcap = 30; cases.append((q, "final logit softcapping"))
         q = qwen; q.norm.placement = .sandwich; cases.append((q, "sandwich norm placement with hyper-connections"))
@@ -87,11 +88,11 @@ import Testing
             return a
         }
         cases.append((moe(qwen) { $0.expertBias = true },
-                      "expert biases, clamped experts or router logit bias with hyper-connections"))
+                      "expert biases, clamped, ungated or latent experts or router logit bias with hyper-connections"))
         cases.append((moe(mla) { $0.expertActivation = .clampedSwiGLU(alpha: 1.702, limit: 7) },
-                      "expert biases, clamped experts or router logit bias with MLA"))
+                      "expert biases, clamped, ungated or latent experts or router logit bias with MLA"))
         cases.append((moe(mla) { $0.router.logitBias = true },
-                      "router logit bias with sigmoid scoring; expert biases, clamped experts or router logit bias with MLA"))
+                      "router logit bias with sigmoid scoring; expert biases, clamped, ungated or latent experts or router logit bias with MLA"))
         var m = mla; m.norm.weightOffset = 1; cases.append((m, "(1 + w) norms with MLA"))
         m = mla; m.residual = .hyper(streams: 2, rank: 4)
         cases.append((m, "MLA layers alongside other mixers or with hyper-connections"))
@@ -102,6 +103,10 @@ import Testing
         m = mla; m.norm.placement = .sandwich; cases.append((m, "sandwich norm placement with MLA"))
         m = mla; m.residualScale = 0.5; cases.append((m, "residual or logit multipliers with MLA"))
         m = mla; m.logitScale = 0.5; cases.append((m, "residual or logit multipliers with MLA"))
+        // Nemotron-H MoE: relu2 experts need the relu2 dense activation they share.
+        var n = try ModelArchitecture.load(directory: Self.fixture("synthetic-nemotron-h-moe"))
+        n.activation = .silu
+        cases.append((n, "ungated relu2 experts with dense activation silu"))
         // Granite: a dt clamp (transformers clamps in prefill only), Mamba2 with
         // hyper-connections.
         let granite = try ModelArchitecture.load(directory: Self.fixture("synthetic-granite"))

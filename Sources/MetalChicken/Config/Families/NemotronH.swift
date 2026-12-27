@@ -11,8 +11,14 @@ extension ModelArchitecture {
     /// hybrid_override_pattern (M Mamba2, * attention, - MLP, E MoE).
     /// Checkpoints store the decoder under `backbone.` (transformers renames
     /// it to `model.` on load), embeddings `embeddings`, final norm `norm_f`.
-    /// MoE layers (Nemotron 3: ungated experts, latent projections) are not
-    /// read yet. Defaults are the config class's.
+    /// MoE layers (Nemotron 3, `mixer` of a "moe" block): DeepSeek-V3's
+    /// router (`gate`: sigmoid + e_score_correction_bias, n_group groups by
+    /// their top-2 sums, topk_group kept, renormalized, routed_scaling_factor),
+    /// ungated relu2 experts (`experts.E.up_proj` / `down_proj`), the shared
+    /// expert `shared_experts` (ungated relu2, moe_shared_expert_intermediate_size;
+    /// always present, whatever n_shared_experts says, as transformers builds
+    /// it) and optional latent projections (moe_latent_size: fc1 / fc2 around
+    /// the routed experts). Defaults are the config class's.
     static func parseNemotronH(_ c: Fields, wrapperModelType: String?) throws -> ModelArchitecture {
         let modelType = try c.string("model_type")
         let hidden = c.optInt("hidden_size") ?? 4096
@@ -68,12 +74,34 @@ extension ModelArchitecture {
             softmaxScale: Float(1 / Double(headDim).squareRoot()), outputGate: false, qkNorm: false,
             qkvBias: false, outputBias: false, rope: nil))
         let mlp = FFNSpec.dense(intermediateSize: c.optInt("intermediate_size") ?? 21504)
+        func moe() throws -> FFNSpec {
+            guard (c.optString("mlp_hidden_act") ?? "relu2") == "relu2" else {
+                throw ConfigError.unsupported("Nemotron-H experts with mlp_hidden_act \(c.optString("mlp_hidden_act")!)")
+            }
+            guard c.optBool("mlp_bias") != true else { throw ConfigError.unsupported("Nemotron-H expert biases") }
+            let experts = int("n_routed_experts", "num_local_experts", default: 8)
+            let groups = int("n_group", default: 1), topKGroups = int("topk_group", default: 1)
+            guard experts > 0, groups > 0, experts % groups == 0, topKGroups >= 1, topKGroups <= groups else {
+                throw ConfigError.badField("n_group")
+            }
+            let latent = c.optInt("moe_latent_size")
+            if let l = latent, l <= 0 { throw ConfigError.badField("moe_latent_size") }
+            return .moe(MoESpec(
+                numRoutedExperts: experts, numSharedExperts: 1, topK: int("num_experts_per_tok", default: 2),
+                expertIntermediateSize: int("moe_intermediate_size", default: 7688),
+                router: RouterSpec(scoring: .sigmoid, usesCorrectionBias: true,
+                                   normalizeTopK: c.optBool("norm_topk_prob") ?? true,
+                                   routedScalingFactor: Float(c.optDouble("routed_scaling_factor") ?? 1),
+                                   numGroups: groups, topKGroups: topKGroups),
+                sharedIntermediateSize: int("moe_shared_expert_intermediate_size", default: 7688),
+                expertActivation: .relu2Ungated, latentSize: latent))
+        }
         let layers: [LayerSpec] = try types.enumerated().map { i, t in
             switch t {
             case "linear_attention", "mamba": return LayerSpec(index: i, mixers: [MixerBranch(.mamba2(mamba))], ffn: nil)
             case "full_attention", "attention": return LayerSpec(index: i, mixers: [MixerBranch(attention)], ffn: nil)
             case "mlp": return LayerSpec(index: i, mixers: [], ffn: mlp)
-            case "moe": throw ConfigError.unsupported("Nemotron-H MoE layers")
+            case "moe": return LayerSpec(index: i, mixers: [], ffn: try moe())
             default: throw ConfigError.unsupported("layers_block_type entry '\(t)'")
             }
         }

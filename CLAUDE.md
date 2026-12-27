@@ -786,8 +786,48 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   nemotronHMatchesReference`). M1 Pro, 9.0 GB locked: decode step 51.7
   ms GPU (Mamba2 22.4, MLP 21.7, head 4.9; ~160 GB/s), 512-token prefill
   388 tok/s. Bit-identical on every other model (75 snapshots against
-  the previous commit). Not yet: Nemotron-H MoE, F16 weights, chunked
-  (matrix) prefill scan.
+  the previous commit). Not yet: F16 weights, chunked (matrix) prefill
+  scan.
+  Nemotron-H MoE (2026-12-26, Nemotron 3): "moe" blocks (pattern E) are
+  FFN-only layers whose `mixer` is DeepSeek-V3's router (`gate`, sigmoid
+  + e_score_correction_bias, n_group by top-2 sums, renormalized,
+  routed_scaling_factor), ungated relu2 experts `experts.E.up_proj /
+  down_proj` and an ungated relu2 shared expert `shared_experts`
+  (moe_shared_expert_intermediate_size; always built, as transformers).
+  `ExpertActivation.relu2Ungated`: the expert table's gate slot points at
+  the up rows and the kernels compute relu(g) * u (`ExpertParams.act` 2
+  in `expert_glu`), i.e. relu(u) * u = relu(u)^2 exactly, so every expert
+  kernel (reference, fast, default and thin tiles, int4) runs it
+  unchanged; the up product is computed twice (true ungated kernels:
+  later). LatentMoE (`MoESpec.latentSize`, moe_latent_size; Nemotron 3
+  Super): the router and shared expert read x, the experts fc1(x)
+  (`fc1_latent_proj`) at the latent width (`expertDim`), their weighted
+  sum goes through `fc2_latent_proj`, then the shared output is added
+  (transformers' order); single node only. Ungated / latent experts are
+  refused with MLA or hyper-connections; a non-relu2 dense activation
+  beside relu2 experts is refused. quantize_int4.py takes
+  `mixer.experts.N.{up,down}_proj`; dense_reference.py --layerwise reads
+  `backbone.` names and stacks the per-expert tensors (equal to the
+  whole-model path on the three fixtures). Fixtures
+  `synthetic-nemotron-h-moe` (M E * E - E, 8 experts top 2, 2 groups /
+  1, random correction bias, seed 4922), `-latent` (latent 24, seed
+  4912), `-moe-int4` (experts only) in the end-to-end and MoE kernel
+  lists (router captures in the fixture: MoETests per layer). Real model
+  nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 (revision bf77c317, NVIDIA
+  Open Model License; 52 layers, 128 experts top 6, hidden 2688;
+  `fetch_models.sh nemotron3-nano`: 63 GB downloaded shard by shard,
+  20.9 GB with int4 experts); reference `dense_reference.py --layerwise
+  ... --long` (~20 min): logits 4.2e-5 (short) / 1.3e-3 (823 tokens),
+  greedy tokens and tokenizer cases equal (`HubFamilyTests`, long
+  tolerance 2e-3 for this case: its last logits move in steps of ~5e-4
+  under any perturbation (transformers fp32 with 1e-7 relative noise per
+  layer: 5.2e-4, fp32 vs float64 5.3e-4, otherwise ~5e-5), from near-tie
+  top-6 choices (10 with float64 margins < 1e-5); transformers' fp32 and
+  float64 runs choose the same experts, our choices not captured). M1 Pro,
+  20.9 GB locked: decode step 33.1 ms GPU (MoE 14.1, Mamba2 11.7, head
+  4.0), generate 27 tok/s; 512-token prefill 235 tok/s (MoE 73 ms per
+  layer, 77%: the up product computed twice). Super (247 GB) does not fit
+  here: latent checked on the fixture only.
 - Small Llama-shaped members (2026-12-26, branch families; all in
   `Families/Llama.swift`): olmo2, phi3, starcoder2, glm, glm4. Engine
   switches, each on the general single-stream path only: post norm

@@ -76,9 +76,11 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 GROUP = 32
-# Per-expert names: <p>.mlp.experts.N.{gate,up,down}_proj, or Mixtral's
-# <p>.block_sparse_moe.experts.N.{w1,w3,w2}.
-ROUTED = re.compile(r"(^|\.)(mlp\.experts\.\d+\.(gate|up|down)_proj|block_sparse_moe\.experts\.\d+\.w[123])\.weight$")
+# Per-expert names: <p>.mlp.experts.N.{gate,up,down}_proj, Mixtral's
+# <p>.block_sparse_moe.experts.N.{w1,w3,w2}, or Nemotron-H's ungated
+# <p>.mixer.experts.N.{up,down}_proj.
+ROUTED = re.compile(r"(^|\.)(mlp\.experts\.\d+\.(gate|up|down)_proj|block_sparse_moe\.experts\.\d+\.w[123]"
+                    r"|mixer\.experts\.\d+\.(up|down)_proj)\.weight$")
 FUSED = re.compile(r"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)$")
 GRANITE_FUSED = re.compile(r"(^|\.)block_sparse_moe\.(input_linear|output_linear)\.weight$")
 TABLE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")

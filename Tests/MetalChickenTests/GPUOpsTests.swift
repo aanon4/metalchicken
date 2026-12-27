@@ -29,7 +29,9 @@ import Testing
 
         var mla: MLASpec { guard let m = arch.mla else { fatalError() }; return m }
         /// Weight prefix of layer i's MoE block (Mixtral: block_sparse_moe).
-        func moePrefix(_ i: Int) -> String { "model.layers.\(i).\(arch.names.moeBlock)" }
+        func moePrefix(_ i: Int) -> String {
+            "\(arch.names.layer(arch.names.root(weights.contains), i)).\(arch.names.moeBlock)"
+        }
 
         /// Runs gate/up/down SwiGLU MLP with the given weight prefix.
         func mlp(_ prefix: String, x: MTLBuffer) throws -> [Float] {
@@ -56,7 +58,9 @@ import Testing
     /// The MLA models plus the general path's MoE fixtures (MoE kernel tests).
     static let moeModels = models + ["synthetic-mixtral", "synthetic-qwen3-moe", "synthetic-qwen2-moe",
                                      "synthetic-qwen2-moe-int4", "synthetic-gpt-oss", "synthetic-gpt-oss-mxfp4",
-                                     "synthetic-granite-moe", "synthetic-granite-moe-int4"].map {
+                                     "synthetic-granite-moe", "synthetic-granite-moe-int4",
+                                     "synthetic-nemotron-h-moe", "synthetic-nemotron-h-latent",
+                                     "synthetic-nemotron-h-moe-int4"].map {
         ReferenceHarnessTests.Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"),
                                     available: true)
     }

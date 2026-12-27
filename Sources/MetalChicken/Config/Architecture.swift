@@ -658,10 +658,19 @@ public struct MoESpec: Sendable, Equatable {
     /// Routed experts' gate / up / down projections have biases (gpt-oss).
     public var expertBias: Bool
     public var expertActivation: ExpertActivation
+    /// Nemotron 3 (LatentMoE): routed experts work in this width, between
+    /// `fc1_latent_proj` (hidden -> latent) and `fc2_latent_proj` (latent ->
+    /// hidden) around their sum; the router and shared expert read the
+    /// hidden state. nil: experts take the hidden state.
+    public var latentSize: Int? = nil
+    /// The routed experts' input / output width.
+    public func expertDim(hidden: Int) -> Int { latentSize ?? hidden }
+    /// Experts and shared expert have gate projections (all but relu2Ungated).
+    public var gatedExperts: Bool { expertActivation != .relu2Ungated }
 
     public init(numRoutedExperts: Int, numSharedExperts: Int, topK: Int, expertIntermediateSize: Int,
                 router: RouterSpec, sharedIntermediateSize: Int? = nil, sharedExpertGate: Bool = false,
-                expertBias: Bool = false, expertActivation: ExpertActivation = .silu) {
+                expertBias: Bool = false, expertActivation: ExpertActivation = .silu, latentSize: Int? = nil) {
         self.numRoutedExperts = numRoutedExperts
         self.numSharedExperts = numSharedExperts
         self.topK = topK
@@ -671,6 +680,7 @@ public struct MoESpec: Sendable, Equatable {
         self.sharedExpertGate = sharedExpertGate
         self.expertBias = expertBias
         self.expertActivation = expertActivation
+        self.latentSize = latentSize
     }
 }
 
@@ -681,6 +691,10 @@ public enum ExpertActivation: Sendable, Equatable {
     /// gpt-oss: g = min(g, limit), u = clamp(u, -limit, limit),
     /// g * sigmoid(alpha g) * (u + 1).
     case clampedSwiGLU(alpha: Float, limit: Float)
+    /// Nemotron-H: ungated experts down(relu(up x)^2), and an ungated relu2
+    /// shared expert. The kernels run them as gate = up with relu(g) * u,
+    /// which is relu(u) * u = relu(u)^2 exactly.
+    case relu2Ungated
 }
 
 public struct RouterSpec: Sendable, Equatable {

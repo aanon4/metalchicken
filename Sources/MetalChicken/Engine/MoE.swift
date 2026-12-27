@@ -221,6 +221,9 @@ public final class MoEWeights: @unchecked Sendable {
     public let shared: SwiGLUWeights?
     /// [1, hidden]: the shared expert output is scaled by sigmoid(gate . x).
     public let sharedGate: GPUTensor?
+    /// LatentMoE (`spec.latentSize`): fc1 [latent, hidden] before the
+    /// experts, fc2 [hidden, latent] after their sum.
+    public let latentIn: GPUTensor?, latentOut: GPUTensor?
     /// experts x 9 UInt64 addresses: (values, scales) for gate, up, down,
     /// then the gate / up / down biases (`spec.expertBias`, F32 copies in
     /// `expertBiases`); 0 = not owned / no scales / no biases.
@@ -288,7 +291,16 @@ public final class MoEWeights: @unchecked Sendable {
         shared = spec.numSharedExperts > 0
             ? try SwiGLUWeights(weights: weights, prefix: sharedPrefix, hidden: hidden,
                                 intermediate: spec.sharedIntermediateSize, quantization: quantization,
-                                names: layerShared == nil ? .standard : names) : nil
+                                names: layerShared == nil ? .standard : names, gated: spec.gatedExperts) : nil
+        let ed = spec.expertDim(hidden: hidden)
+        if let l = spec.latentSize {
+            guard plan.worldSize == 1 else { throw ConfigError.unsupported("latent experts on several nodes") }
+            latentIn = try weights.linear("\(p).fc1_latent_proj", out: l, in: hidden, quantization: quantization)
+            latentOut = try weights.linear("\(p).fc2_latent_proj", out: hidden, in: l, quantization: quantization)
+        } else {
+            latentIn = nil
+            latentOut = nil
+        }
         sharedGate = spec.sharedExpertGate
             ? try weights.tensor("\(p).shared_expert_gate.weight", shape: [1, hidden]) : nil
 
@@ -296,14 +308,14 @@ public final class MoEWeights: @unchecked Sendable {
         addresses.reserveCapacity(e * Self.tableEntries)
         let owned = plan.experts(e)
         // Biases: read as floats into one buffer (they are small), owned experts in order.
-        let biasPer = 2 * inter + hidden
+        let biasPer = 2 * inter + ed
         var biasBuffer: MTLBuffer? = nil
         if spec.expertBias, !owned.isEmpty {
             var values: [Float] = []
             values.reserveCapacity(owned.count * biasPer)
             for i in owned {
                 let q = "\(p).experts.\(i)"
-                for (name, n) in [(names.expertGate, inter), (names.expertUp, inter), (names.expertDown, hidden)] {
+                for (name, n) in [(names.expertGate, inter), (names.expertUp, inter), (names.expertDown, ed)] {
                     let v = try weights.store.floats("\(q).\(name).bias")
                     guard v.count == n else { throw EngineError.shapeMismatch("\(q).\(name).bias", expected: [n], actual: [v.count]) }
                     values += v
@@ -324,6 +336,9 @@ public final class MoEWeights: @unchecked Sendable {
             let b = try weights.tensor("\(p).\(dn).weight", shape: [e, hidden, inter])
             for t in [a, b] where t.dtype != .bf16 && t.dtype != .f32 { throw EngineError.unsupportedDType(t.name, t.dtype) }
             guard !spec.expertBias else { throw ConfigError.unsupported("expert biases with fused 3-D experts") }
+            guard spec.gatedExperts, spec.latentSize == nil else {
+                throw ConfigError.unsupported("ungated or latent experts stored as fused 3-D tensors")
+            }
             fused = (a.reshaped([e * 2 * inter, hidden]), b.reshaped([e * hidden, inter]))
         }
         for i in 0..<e {
@@ -333,14 +348,17 @@ public final class MoEWeights: @unchecked Sendable {
                 return [ExpertMatrix(values: f.gateUp.rows((2 * i * inter)..<((2 * i + 1) * inter)), scales: nil, format: format),
                         ExpertMatrix(values: f.gateUp.rows(((2 * i + 1) * inter)..<((2 * i + 2) * inter)), scales: nil, format: format),
                         ExpertMatrix(values: f.down.rows((i * hidden)..<((i + 1) * hidden)), scales: nil, format: format)]
-            } ?? [
-                try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertGate)", out: inter, in: hidden,
-                                      quantization: quantization),
-                try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertUp)", out: inter, in: hidden,
-                                      quantization: quantization),
-                try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertDown)", out: hidden, in: inter,
-                                      quantization: quantization),
-            ]
+            } ?? {
+                let up = try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertUp)", out: inter, in: ed,
+                                               quantization: quantization)
+                // Ungated experts: the gate slot points at the up rows (see ExpertActivation.relu2Ungated).
+                let gate = spec.gatedExperts
+                    ? try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertGate)", out: inter, in: ed,
+                                            quantization: quantization) : up
+                return [gate, up,
+                        try ExpertMatrix.load(weights, prefix: "\(q).\(names.expertDown)", out: ed, in: inter,
+                                              quantization: quantization)]
+            }()
             if format == nil { format = mats[0].format }
             for m in mats where m.format != format {
                 throw ConfigError.unsupported("expert '\(m.values.name)' stored as \(m.format), others as \(format!)")
@@ -349,8 +367,8 @@ public final class MoEWeights: @unchecked Sendable {
                 addresses += [UInt64](repeating: 0, count: Self.tableEntries)
                 continue
             }
-            for m in mats {
-                if case .int4 = m.format { int4.append(m) }
+            for (j, m) in mats.enumerated() {
+                if case .int4 = m.format, j != 0 || spec.gatedExperts { int4.append(m) }
                 for t in [m.values, m.scales] {
                     guard let t else { addresses.append(0); continue }
                     addresses.append(t.buffer.gpuAddress + UInt64(t.offset))
@@ -384,6 +402,8 @@ public final class MoEWeights: @unchecked Sendable {
 public final class MoEScratch: @unchecked Sendable {
     public let maxTokens: Int
     let logits, indices, weights, h, y, sharedOut, sharedGate: MTLBuffer
+    /// LatentMoE: the experts' input fc1(x) and their weighted sum [tokens, latent].
+    let latentX, latentSum: MTLBuffer?
     /// Batched (prefill) path: slots by expert, tiles, indirect dispatch sizes.
     let slotList, tiles, dispatchArgs: MTLBuffer
     let shared: SwiGLUScratch?
@@ -395,7 +415,14 @@ public final class MoEScratch: @unchecked Sendable {
         indices = try context.floatBuffer(count: t * k)   // Int32 storage, same size
         weights = try context.floatBuffer(count: t * k)
         h = try context.floatBuffer(count: t * k * spec.expertIntermediateSize)
-        y = try context.floatBuffer(count: t * k * hidden)
+        y = try context.floatBuffer(count: t * k * spec.expertDim(hidden: hidden))
+        if let l = spec.latentSize {
+            latentX = try context.floatBuffer(count: t * l)
+            latentSum = try context.floatBuffer(count: t * l)
+        } else {
+            latentX = nil
+            latentSum = nil
+        }
         sharedOut = try context.floatBuffer(count: t * hidden)
         sharedGate = try context.floatBuffer(count: t)
         slotList = try context.floatBuffer(count: t * k)
@@ -497,19 +524,29 @@ public final class MoEFFN: @unchecked Sendable {
         try encodeSelect(enc, ops: ops, logits: BufferSlice(s.logits), bias: w.bias,
                          indices: BufferSlice(s.indices), weights: BufferSlice(s.weights), tokens: tokens)
 
+        // LatentMoE: the experts read fc1(x) and work in the latent width.
+        let ed = spec.expertDim(hidden: hidden)
+        let original = x
+        var x = x
+        if let fc1 = w.latentIn, let lx = s.latentX {
+            try ops.linear(enc, x: x, weight: fc1, out: BufferSlice(lx), rows: tokens)
+            x = BufferSlice(lx)
+        }
         let ep = ExpertParams(tokens: UInt32(tokens), topK: UInt32(spec.topK), hidden: UInt32(hidden),
                               inter: UInt32(w.localExpertIntermediate), group: 0)
         var groupParams = ep
+        groupParams.hidden = UInt32(ed)
         if let g = w.expertFormat.groupSize { groupParams.group = UInt32(g) }
         if case .clampedSwiGLU(let alpha, let limit) = spec.expertActivation {
             (groupParams.act, groupParams.alpha, groupParams.limit) = (1, alpha, limit)
         }
+        if spec.expertActivation == .relu2Ungated { groupParams.act = 2 }
         let suffix = w.expertFormat.kernelSuffix
         enc.useResources(w.expertBuffers, usage: .read)
         let fast: Bool
         switch expertKernels {
         case .reference: fast = false
-        case .fast: fast = fastSupported(w.expertFormat, inter: w.localExpertIntermediate)
+        case .fast: fast = fastSupported(w.expertFormat, inter: w.localExpertIntermediate) && ed % 8 == 0
         }
 
         let batched = fast && !ops.perTokenExperts && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
@@ -527,7 +564,7 @@ public final class MoEFFN: @unchecked Sendable {
             ops.bind(enc, BufferSlice(s.dispatchArgs), 3)
             ops.set(enc, WorklistParams(slots: UInt32(tokens * spec.topK), experts: UInt32(spec.numRoutedExperts),
                                         gateUpTilesX: UInt32((w.localExpertIntermediate + gateUpOuts - 1) / gateUpOuts),
-                                        downTilesX: UInt32((hidden + downOuts - 1) / downOuts),
+                                        downTilesX: UInt32((ed + downOuts - 1) / downOuts),
                                         tileRows: UInt32(rows)), index: 4)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
@@ -566,7 +603,7 @@ public final class MoEFFN: @unchecked Sendable {
             ops.bind(enc, BufferSlice(s.indices), 2)
             ops.bind(enc, BufferSlice(s.y), 3)
             ops.set(enc, groupParams, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: (hidden + rows - 1) / rows, height: spec.topK, depth: tokens),
+            enc.dispatchThreadgroups(MTLSize(width: (ed + rows - 1) / rows, height: spec.topK, depth: tokens),
                                      threadsPerThreadgroup: tg)
         } else {
             let pg = try ops.pipeline("moe_gate_up_" + suffix)
@@ -585,15 +622,38 @@ public final class MoEFFN: @unchecked Sendable {
             ops.bind(enc, BufferSlice(s.indices), 2)
             ops.bind(enc, BufferSlice(s.y), 3)
             ops.set(enc, groupParams, index: 4)
-            dispatch3D(enc, pd, hidden, spec.topK, tokens)
+            dispatch3D(enc, pd, ed, spec.topK, tokens)
         }
+        x = original
 
         if let shared = w.shared, let ss = s.shared {
             try ops.swiGLUMLP(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss,
-                              intermediate: w.sharedIntermediate)
+                              intermediate: w.sharedIntermediate,
+                              activation: spec.gatedExperts ? .silu : .relu2)
         }
         if let g = w.sharedGate {
             try ops.linear(enc, x: x, weight: g, out: BufferSlice(s.sharedGate), rows: tokens)
+        }
+        // LatentMoE: out = fc2(sum of the routed experts) + shared (transformers' order).
+        if let fc2 = w.latentOut, let sum = s.latentSum {
+            var lp = ep
+            lp.hidden = UInt32(ed)
+            let pc = try ops.pipeline("moe_combine")
+            enc.setComputePipelineState(pc)
+            ops.bind(enc, BufferSlice(s.y), 0)
+            ops.bind(enc, BufferSlice(s.weights), 1)
+            ops.bind(enc, BufferSlice(s.sharedOut), 2)
+            ops.bind(enc, BufferSlice(sum), 3)
+            ops.set(enc, lp, index: 4)
+            ops.set(enc, SIMD2<UInt32>(0, 0), index: 5)
+            ops.bind(enc, BufferSlice(s.sharedGate), 6)
+            dispatch3D(enc, pc, ed, tokens, 1)
+            try ops.linear(enc, x: BufferSlice(sum), weight: fc2, out: out, rows: tokens)
+            if w.shared != nil {
+                try ops.add(enc, out, BufferSlice(s.sharedOut), out: out, count: tokens * hidden)
+            }
+            precondition(w.sharedGate == nil, "latent experts with a gated shared expert")
+            return
         }
 
         let pc = try ops.pipeline("moe_combine")
