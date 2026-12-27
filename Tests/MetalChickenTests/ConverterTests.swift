@@ -108,6 +108,81 @@ import Testing
         }
     }
 
+    /// A converted copy converted further (experts-only int4, then
+    /// --linears --head) holds exactly the tensors and config of the direct
+    /// conversion; files whose tensors all pass through are the same bytes.
+    @Test(arguments: [("synthetic-qwen4", "qwen4"), ("synthetic-mixtral", nil), ("synthetic-qwen2-moe", nil),
+                      ("synthetic-granite-moe", nil)] as [(String, String?)])
+    func convertedCopiesConvertFurther(_ name: String, _ template: String?) throws {
+        let first = try Self.convert(Case(source: "models/\(name)", converted: "", options: .init(), chatTemplate: template))
+        let second = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+        let conv = try Converter(config: Data(contentsOf: first.appendingPathComponent("config.json")),
+                                 options: .init(linears: true, head: true))
+        let stats = try conv.convertAll(source: first, into: second, info: .init(source: "test/model", revision: nil))
+        let passing = try Self.files(first).filter { $0.hasPrefix("ngram-") || $0.hasPrefix("embed-") }.count
+        #expect(stats.clonedFiles == passing, "\(stats)")
+        let want = TestPaths.fixtures.appendingPathComponent(name == "synthetic-qwen4" ? "models/synthetic-qwen4-linears-int4"
+                                                             : "models/\(name)-int4")
+        try Self.sameTensors(second, want)
+        #expect(try Self.json(second.appendingPathComponent("config.json")) == Self.json(want.appendingPathComponent("config.json")))
+        for f in try Self.files(first) where f.hasPrefix("ngram-") || f.hasPrefix("embed-") {
+            #expect(try Data(contentsOf: first.appendingPathComponent(f)) == Data(contentsOf: second.appendingPathComponent(f)), "\(f)")
+        }
+        if name == "synthetic-qwen4" {
+            #expect(try Self.files(second).filter { $0.hasSuffix(".safetensors") } == Self.files(first).filter { $0.hasSuffix(".safetensors") })
+        }
+    }
+
+    /// A file whose header another writer laid out (here other metadata)
+    /// is rewritten, not cloned: the output is what the writer makes.
+    @Test func foreignHeadersAreRewritten() throws {
+        let first = try Self.convert(Case(source: "models/synthetic-qwen4", converted: "", options: .init(), chatTemplate: "qwen4"))
+        let second = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+        let url = first.appendingPathComponent("ngram-model.safetensors")
+        let want = try Data(contentsOf: url)
+        let st = try SafeTensorsFile(url: url)
+        let tensors = try st.tensors.values.map { t in
+            SafeTensorsWriter.Tensor(name: t.name, dtype: t.dtype, shape: t.shape, data: Data(try st.bytes(t.name)))
+        }
+        try SafeTensorsWriter.write(tensors, to: url, metadata: ["format": "np"])
+        #expect(try Data(contentsOf: url) != want)
+        let conv = try Converter(config: Data(contentsOf: first.appendingPathComponent("config.json")), options: .init())
+        let stats = try conv.convertAll(source: first, into: second, info: .init())
+        #expect(try Data(contentsOf: second.appendingPathComponent("ngram-model.safetensors")) == want)
+        // Every other file passes through whole (the experts are int4 already).
+        #expect(stats.clonedFiles == (try Self.files(first)).filter { $0.hasSuffix(".safetensors") }.count - 1, "\(stats)")
+    }
+
+    /// What a converted copy cannot become: int4 tensors the options would
+    /// not make, a tied head made from an embedding in another file, and
+    /// linears beside rewritten MXFP4 experts. An MXFP4 copy converted again
+    /// stays itself.
+    @Test func convertedCopyRefusals() throws {
+        func again(_ dir: URL, _ options: ConversionOptions) throws {
+            let out = try Self.tempDir()
+            defer { try? FileManager.default.removeItem(at: out) }
+            let conv = try Converter(config: Data(contentsOf: dir.appendingPathComponent("config.json")), options: options)
+            try conv.convertAll(source: dir, into: out, info: .init())
+        }
+        let linears = try Self.convert(Case(source: "models/synthetic-qwen3_5", converted: "", options: .init(linears: true, head: true)))
+        let tied = try Self.convert(Case(source: "models/synthetic-qwen2", converted: "", options: .init()))
+        let fp4 = try Self.convert(Case(source: "convert/gpt-oss-mxfp4-src", converted: "", options: .init()))
+        defer { for d in [linears, tied, fp4] { try? FileManager.default.removeItem(at: d) } }
+        #expect(throws: ConversionError.self) { try again(linears, .init()) }
+        try again(linears, .init(linears: true, head: true))
+        #expect(throws: ConversionError.self) { try again(tied, .init(head: true)) }
+        #expect(throws: ConversionError.self) { try again(fp4, .init(linears: true)) }
+        let out = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: out) }
+        let conv = try Converter(config: Data(contentsOf: fp4.appendingPathComponent("config.json")), options: .init())
+        #expect(conv.mxfp4)
+        try conv.convertAll(source: fp4, into: out, info: .init(source: "test/model", revision: nil))
+        try Self.sameTensors(out, TestPaths.fixtures.appendingPathComponent("convert/gpt-oss-mxfp4"))
+        #expect(try Self.json(out.appendingPathComponent("config.json")) == Self.json(fp4.appendingPathComponent("config.json")))
+    }
+
     /// Refusals: options an MXFP4 checkpoint cannot take.
     @Test func mxfp4Refusals() throws {
         let cfg = try Data(contentsOf: TestPaths.fixtures.appendingPathComponent("convert/gpt-oss-mxfp4-src/config.json"))

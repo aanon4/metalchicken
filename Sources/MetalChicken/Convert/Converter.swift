@@ -55,10 +55,13 @@ public struct ConversionOptions: Codable, Equatable, Sendable {
 public final class Converter {
     public struct Stats: Sendable, Equatable {
         public var quantized = 0, fp4 = 0, copied = 0, dropped = 0, tableRows = 0
+        /// Files of a converted source cloned whole (every tensor unchanged).
+        public var clonedFiles = 0
         public init() {}
         static func + (a: Stats, b: Stats) -> Stats {
             var s = a
             s.quantized += b.quantized; s.fp4 += b.fp4; s.copied += b.copied; s.dropped += b.dropped; s.tableRows += b.tableRows
+            s.clonedFiles += b.clonedFiles
             return s
         }
     }
@@ -81,7 +84,11 @@ public final class Converter {
         let top = try ModelArchitecture.configObject(config) ?? [:]
         let text = top["text_config"] as? [String: Any] ?? top
         let modelType = text["model_type"] as? String ?? top["model_type"] as? String
-        mxfp4 = (top["quantization_config"] as? [String: Any])?["quant_method"] as? String == "mxfp4"
+        let quant = top["quantization_config"] as? [String: Any]
+        let groups = (quant?["config_groups"] as? [String: Any])?.values.compactMap { $0 as? [String: Any] } ?? []
+        // OpenAI's MXFP4, or a copy whose MXFP4 experts this converter rewrote.
+        mxfp4 = quant?["quant_method"] as? String == "mxfp4"
+            || groups.contains { $0["format"] as? String == WeightQuantization.fp4Format }
         if mxfp4 && (options.linears || options.head) {
             throw ConversionError.refused("linears / head: not for MXFP4 checkpoints (their experts stay FP4)")
         }
@@ -131,20 +138,55 @@ public final class Converter {
 
     // MARK: one source file
 
+    static let fileGroups = ["ngram-", "mtp-", "embed-"]
+
     /// Converts `file` into `dst`/<name> and `dst`/{ngram,mtp,embed}-<name>.
+    ///
+    /// A file of a converted folder (one with metalchicken.json: converting
+    /// a copy further, e.g. experts-only int4 to --linears --head) is read
+    /// as its source: int4 and int8 tensors pass through, a file of a group
+    /// (`embed-...`) keeps its name, and one whose tensors all pass through
+    /// unchanged is cloned when its header is exactly what the writer would
+    /// write (the same bytes, no extra space). A tensor that would leave its
+    /// file's group (the head made from a tied embedding) is refused there:
+    /// convert from the original checkpoint.
     @discardableResult
     public func convert(file: URL, into dst: URL) throws -> Stats {
-        try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: dst, withIntermediateDirectories: true)
         let src = try SafeTensorsFile(url: file)
+        let convertedSource = fm.fileExists(atPath: file.deletingLastPathComponent()
+            .appendingPathComponent(ModelCatalog.convertedInfoFile).path)
+        let fileName = file.lastPathComponent
+        let sourceGroup = convertedSource ? Self.fileGroups.first { fileName.hasPrefix($0) } : nil
+        let base = sourceGroup.map { String(fileName.dropFirst($0.count)) } ?? fileName
         var stats = Stats()
         var byGroup: [String: [SafeTensorsWriter.Tensor]] = [:]
+        var unchanged = true
         for name in src.tensors.keys.sorted() {
-            for t in try transform(name, src, &stats) { byGroup[Self.fileGroup(t.name), default: []].append(t) }
+            let before = stats.copied
+            let outs = try transform(name, src, &stats)
+            let info = src.tensors[name]!
+            unchanged = unchanged && outs.count == 1 && outs[0].name == name && outs[0].dtype == info.dtype
+                && stats.copied == before + 1
+            for t in outs {
+                let group = Self.fileGroup(t.name)
+                if convertedSource, group != (sourceGroup ?? "") {
+                    throw ConversionError.refused("\(fileName): '\(t.name)' would move to another file group; "
+                                                  + "convert from the original checkpoint instead")
+                }
+                byGroup[group, default: []].append(t)
+            }
         }
         for (prefix, tensors) in byGroup.sorted(by: { $0.key < $1.key }) where !tensors.isEmpty {
-            try withExtendedLifetime(src) {
-                try SafeTensorsWriter.write(tensors, to: dst.appendingPathComponent(prefix + file.lastPathComponent))
+            let to = dst.appendingPathComponent(prefix + base)
+            if convertedSource, unchanged, byGroup.count == 1,
+               SafeTensorsWriter.layout(tensors, metadata: ["format": "pt"]) == src.headerData,
+               src.fileSize == 8 + src.headerData.count + tensors.reduce(0) { $0 + $1.byteCount } {
+                if fm.fileExists(atPath: to.path) { try fm.removeItem(at: to) }
+                if clonefile(file.resolvingSymlinksInPath().path, to.path, 0) == 0 { stats.clonedFiles += 1; continue }
             }
+            try withExtendedLifetime(src) { try SafeTensorsWriter.write(tensors, to: to) }
         }
         return stats
     }
@@ -202,9 +244,24 @@ public final class Converter {
         return Out(name: outName ?? name, dtype: info.dtype, shape: info.shape) { sink in try sink(b) }
     }
 
+    static let anyExpert = rx(#"(^|\.)experts\.\d+\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$"#)
+
+    /// Whether these options make float matrix `name` int4 (or rewrite it
+    /// as MXFP4): what an int4 tensor of a converted source must be.
+    func quantizes(_ name: String) -> Bool {
+        if options.experts, Self.matches(Self.anyExpert, name) { return true }
+        if options.linears, (quantizeAttention && Self.matches(Self.attention, name)) || Self.matches(Self.mlp, name)
+            || Self.matches(Self.deltaNet, name) { return true }
+        return options.head && name == "lm_head.weight"
+    }
+
     /// The tensors to write for source tensor `name`.
     func transform(_ name: String, _ src: SafeTensorsFile, _ stats: inout Stats) throws -> [Out] {
         if Self.matches(Self.vision, name) { stats.dropped += 1; return [] }
+        if name.hasSuffix(".weight_packed"), !quantizes(String(name.dropLast("_packed".count))) {
+            throw ConversionError.refused("'\(name)' is int4 already, which these options would not make it "
+                                          + "(scope \(options.scope)): convert with options covering it, or from the original")
+        }
         let (info, bytes) = try view(src, name)
         if gptOssLayout, let g = Self.groups(Self.gptOss, name) {
             return try gptOssExperts(name, kind: g[2]!, suffix: g[3] ?? "", info, bytes, src, &stats)
@@ -253,7 +310,7 @@ public final class Converter {
             stats.copied += 1
             return [copy(name, info, bytes)] + int4("lm_head.", try float2D(info, bytes), &stats)
         }
-        if Self.matches(Self.table, name) {
+        if Self.matches(Self.table, name), info.dtype != .i8 {   // I8: already int8 rows (a converted source)
             let w = try float2D(info, bytes)
             stats.tableRows += w.rows
             final class Once: @unchecked Sendable { var v: (values: Data, scales: Data)? }

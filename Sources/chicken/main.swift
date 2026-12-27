@@ -247,7 +247,11 @@ do {
         let rest = Array(args.dropFirst(3))
         let options = ConversionOptions(experts: !rest.contains("--floats"), linears: rest.contains("--linears"),
                                         head: rest.contains("--head"))
-        var info = ModelCatalog.ConvertedInfo()
+        // A converted folder converted further keeps its source and instance.
+        var info = (try? JSONDecoder().decode(ModelCatalog.ConvertedInfo.self, from: Data(contentsOf:
+            src.appendingPathComponent(ModelCatalog.convertedInfoFile)))).map {
+            ModelCatalog.ConvertedInfo(source: $0.source, revision: $0.revision, instance: $0.instance)
+        } ?? ModelCatalog.ConvertedInfo()
         if let i = rest.firstIndex(of: "--source"), i + 1 < rest.count {
             let parts = rest[i + 1].split(separator: "@", maxSplits: 1).map(String.init)
             info.source = parts[0]

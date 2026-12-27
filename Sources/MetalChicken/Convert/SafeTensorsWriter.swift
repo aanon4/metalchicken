@@ -86,13 +86,22 @@ public struct SafeTensorsWriter {
         return Data(json)
     }
 
-    /// Writes `tensors` to `url`. Returns the file's size.
-    @discardableResult
-    public static func write(_ tensors: [Tensor], to url: URL, metadata: [String: String] = ["format": "pt"]) throws -> Int {
-        let sorted = tensors.sorted {
+    /// The header `write` gives `tensors` (without its length prefix).
+    static func layout(_ tensors: [Tensor], metadata: [String: String]) -> Data {
+        header(sorted(tensors), metadata: metadata)
+    }
+
+    static func sorted(_ tensors: [Tensor]) -> [Tensor] {
+        tensors.sorted {
             let (a, b) = (rank($0.dtype), rank($1.dtype))
             return a != b ? a > b : $0.name.utf8.lexicographicallyPrecedes($1.name.utf8)
         }
+    }
+
+    /// Writes `tensors` to `url`. Returns the file's size.
+    @discardableResult
+    public static func write(_ tensors: [Tensor], to url: URL, metadata: [String: String] = ["format": "pt"]) throws -> Int {
+        let sorted = Self.sorted(tensors)
         for (a, b) in zip(sorted, sorted.dropFirst()) where a.name == b.name { throw WriteError.duplicate(a.name) }
         let tmp = url.appendingPathExtension("tmp")
         FileManager.default.createFile(atPath: tmp.path, contents: nil)
