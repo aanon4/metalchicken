@@ -1,0 +1,61 @@
+{
+  "recipe": 1,
+  "extends": "common",
+  "description": "A pre-norm decoder on one residual stream: grouped-query attention with half-split rope, a gated MLP. The Llama-shaped recipes extend it and change switches.",
+  "let": {
+    "heads": {"$config": "num_attention_heads", "type": "int", "required": true},
+    "kvHeads": {"$config": "num_key_value_heads", "type": "int", "default": "$heads"},
+    "headDimDefault": {"$floor": {"$div": ["$hidden", "$heads"]}},
+    "headDim": {"$config": "head_dim", "type": "int", "default": "$headDimDefault"},
+    "partialDefault": 1,
+    "partial": {"$first": [{"$config": "rope_parameters.partial_rotary_factor", "type": "number"},
+                           {"$config": "partial_rotary_factor", "type": "number"}, "$partialDefault"]},
+    "ropeDim": {"$floor": {"$mul": ["$headDim", "$partial"]}},
+    "interleaved": false,
+    "phi3": false,
+    "rope": {"$rope": {"dim": "$ropeDim", "interleaved": "$interleaved", "phi3": "$phi3"}},
+    "qkvBias": {"$config": "attention_bias", "type": "bool", "default": false},
+    "outputBias": "$qkvBias",
+    "mlpBias": false,
+    "qkNorm": false,
+    "qkNormWhole": false,
+    "sinks": false,
+    "window": null,
+    "sliding": {"$repeat": [false, "$numLayers"]},
+    "epsDefault": 1e-6,
+    "eps": {"$config": "rms_norm_eps", "type": "number", "default": "$epsDefault"},
+    "normKind": "rms",
+    "normBias": true,
+    "placement": "pre",
+    "intermediate": {"$config": "intermediate_size", "type": "int", "required": true},
+    "ffns": {"$repeat": [{"dense": {"intermediateSize": "$intermediate"}}, "$numLayers"]},
+    "softmaxScale": {"$div": [1, {"$sqrt": "$headDim"}]},
+    "softcap": null,
+    "ropes": {"$repeat": ["$rope", "$numLayers"]}
+  },
+  "checks": {
+    "a_heads": {"$require": {"$and": [{"$gt": ["$hidden", 0]}, {"$gt": ["$numLayers", 0]}, {"$gt": ["$heads", 0]}]},
+                "field": "num_attention_heads"},
+    "b_kvHeads": {"$require": {"$and": [{"$ge": ["$kvHeads", 1]}, {"$eq": [{"$mod": ["$heads", "$kvHeads"]}, 0]}]},
+                  "field": "num_key_value_heads"},
+    "c_headDim": {"$require": {"$and": [{"$gt": ["$headDim", 0]}, {"$eq": [{"$mod": ["$headDim", 2]}, 0]}]},
+                  "field": "head_dim"},
+    "d_ropeDim": {"$require": {"$and": [{"$gt": ["$ropeDim", 0]}, {"$eq": [{"$mod": ["$ropeDim", 2]}, 0]},
+                                        {"$le": ["$ropeDim", "$headDim"]}]},
+                  "field": "partial_rotary_factor"}
+  },
+  "architecture": {
+    "norm": {"kind": "$normKind", "eps": "$eps", "placement": "$placement", "bias": "$normBias"},
+    "gatedFFN": true,
+    "mlpBias": "$mlpBias",
+    "rope": "$rope",
+    "layers": {"$map": {"$range": "$numLayers"}, "as": "i", "to": {
+      "mixer": {"attention": {
+        "numHeads": "$heads", "numKVHeads": "$kvHeads", "headDim": "$headDim", "softmaxScale": "$softmaxScale",
+        "qkNorm": "$qkNorm", "qkNormWhole": "$qkNormWhole", "qkvBias": "$qkvBias", "outputBias": "$outputBias",
+        "slidingWindow": {"$if": {"$at": ["$sliding", "$i"]}, "then": "$window"},
+        "logitSoftcap": "$softcap", "sinks": "$sinks",
+        "rope": {"$at": ["$ropes", "$i"]}}},
+      "ffn": {"$at": ["$ffns", "$i"]}}}
+  }
+}

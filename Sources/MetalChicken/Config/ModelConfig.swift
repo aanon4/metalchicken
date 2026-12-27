@@ -30,8 +30,9 @@ extension ModelArchitecture {
     /// A model directory: config.json, plus the end-of-sequence IDs of
     /// generation_config.json (what generation stops on in transformers;
     /// Qwen4 lists <|im_end|> there but not in config.json), after config's.
-    public static func load(directory: URL) throws -> ModelArchitecture {
-        var a = try load(contentsOf: directory.appendingPathComponent("config.json"))
+    public static func load(directory: URL, recipes: RecipeBook? = nil) throws -> ModelArchitecture {
+        let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        var a = try recipes.map { try parse(json: config, recipes: $0) } ?? parse(json: config)
         let gen = directory.appendingPathComponent("generation_config.json")
         if FileManager.default.fileExists(atPath: gen.path) {
             guard let g = try JSONSerialization.jsonObject(with: Data(contentsOf: gen)) as? [String: Any] else {
@@ -96,17 +97,29 @@ extension ModelArchitecture {
         return changed ? Data(out) : nil
     }
 
+    /// A config's text model (`text_config` when nested), the wrapping
+    /// config and its model_type (nil when not nested).
+    static func configParts(_ data: Data) throws -> (root: [String: Any], outer: [String: Any]?, wrapper: String?) {
+        guard let top = try configObject(data) else { throw ConfigError.notAnObject }
+        if let text = top["text_config"] as? [String: Any] { return (text, top, top["model_type"] as? String) }
+        return (top, nil, nil)
+    }
+
+    /// The description by the recipe for the config's model_type.
+    public static func parse(json data: Data, recipes: RecipeBook) throws -> ModelArchitecture {
+        let (root, outer, wrapper) = try configParts(data)
+        guard let modelType = root["model_type"] as? String else { throw ConfigError.missingField("model_type") }
+        guard let recipe = recipes.recipe(modelType: modelType) else {
+            throw ConfigError.unsupported("model_type '\(modelType)' (no recipe; recipes read: "
+                + recipes.recipes.filter { !$0.modelTypes.isEmpty }.map { $0.modelTypes.joined(separator: ", ") }
+                    .joined(separator: ", ") + ")")
+        }
+        return try recipe.evaluate(root: root, outer: outer, wrapperModelType: wrapper)
+    }
+
     public static func parse(json data: Data) throws -> ModelArchitecture {
-        guard let top = try configObject(data) else {
-            throw ConfigError.notAnObject
-        }
-        var wrapper: String? = nil
-        var root = top
-        if let text = top["text_config"] as? [String: Any] {
-            wrapper = top["model_type"] as? String
-            root = text
-        }
-        let c = Fields(root, outer: wrapper == nil ? nil : top)
+        let (root, outer, wrapper) = try configParts(data)
+        let c = Fields(root, outer: outer)
         let modelType = try c.string("model_type")
         guard let family = ModelFamily.forModelType(modelType) else {
             throw ConfigError.unsupported("model_type '\(modelType)' (supported: "
@@ -119,17 +132,31 @@ extension ModelArchitecture {
     /// `rope_scaling` (older configs): default, YaRN or llama3.
     /// `phi3`: Phi3Config's reading: types "su" and "yarn" mean longrope, and
     /// its top-level original_max_position_embeddings (default 4096) wins.
-    static func parseRope(_ c: Fields, dim: Int, interleaved: Bool, phi3: Bool = false) throws -> RopeSpec {
+    /// `parameters`, when given (even nil), is the rope object to read in
+    /// place of rope_parameters / rope_scaling (Gemma's per-layer-type
+    /// objects): its rope_theta, else `thetaDefault`. Otherwise theta is
+    /// rope_parameters' rope_theta, else rope_theta, else `thetaDefault`.
+    static func parseRope(_ c: Fields, dim: Int, interleaved: Bool, phi3: Bool = false,
+                          parameters: Fields?? = .none, thetaDefault: Double = 10000) throws -> RopeSpec {
         let ropeParams = c.optObject("rope_parameters")
         let ropeScaling = c.optObject("rope_scaling")
-        let theta = ropeParams?.optDouble("rope_theta") ?? c.optDouble("rope_theta") ?? 10000
-        let ropeSource = ropeParams ?? ropeScaling
+        let theta: Double, ropeSource: Fields?
+        if case .some(let p) = parameters {
+            theta = p?.optDouble("rope_theta") ?? thetaDefault
+            ropeSource = p
+        } else {
+            theta = ropeParams?.optDouble("rope_theta") ?? c.optDouble("rope_theta") ?? thetaDefault
+            ropeSource = ropeParams ?? ropeScaling
+        }
         var ropeType = ropeSource?.optString("rope_type") ?? ropeSource?.optString("type") ?? "default"
         if phi3 && (ropeType == "su" || ropeType == "yarn") { ropeType = "longrope" }
         let kind: RopeSpec.Kind
         switch ropeType {
         case "default":
             kind = .standard
+        case "linear":
+            guard let f = ropeSource?.optDouble("factor"), f > 0 else { throw ConfigError.badField("rope factor") }
+            kind = .linear(factor: f)
         case "yarn":
             guard let s = ropeSource else { throw ConfigError.missingField("rope_scaling") }
             let origMax = try s.int("original_max_position_embeddings")

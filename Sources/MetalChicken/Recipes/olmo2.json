@@ -1,0 +1,16 @@
+{
+  "recipe": 1,
+  "extends": "decoder",
+  "family": "Llama",
+  "modelTypes": ["olmo2"],
+  "description": "OLMo 2 (Olmo2Config): norms after each block (none before), q / k RMS norms over the whole projections, attention_bias on q / k / v / o.",
+  "let": {
+    "qkNorm": true,
+    "qkNormWhole": true,
+    "epsDefault": 1e-5,
+    "placement": "post"
+  },
+  "architecture": {
+    "names": {"attnOutNorm": "post_attention_layernorm", "ffnOutNorm": "post_feedforward_layernorm"}
+  }
+}

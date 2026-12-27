@@ -1,0 +1,60 @@
+{
+  "recipe": 1,
+  "extends": ["decoder", "mamba2"],
+  "family": "Falcon-H1",
+  "modelTypes": ["falcon_h1"],
+  "description": "Falcon-H1 (FalconH1Config): every layer runs Mamba2 and attention side by side on the normed input (inputs and outputs times ssm_in / ssm_out / attention_in / attention_out multipliers, summed), then the MLP (mlp_multipliers: gate, output). Mamba2 width mamba_d_ssm (absent: 1024; null: expand * hidden), output norm by mamba_rms_norm / mamba_norm_before_gate, in_proj sections times ssm_multipliers; key_multiplier folded into the softmax scale; embedding / lm_head multipliers.",
+  "let": {
+    "kvHeads": {"$config": "num_key_value_heads", "type": "int", "default": 8},
+    "epsDefault": 1e-5,
+    "maxPositionsDefault": 8192,
+    "activation": "silu",
+    "mlpBias": {"$config": "mlp_bias", "type": "bool", "default": false},
+    "silu": {"$config": "hidden_act", "type": "string", "default": "silu"},
+    "scaleOf": null,
+    "mambaInner": {"$if": {"$has": "mamba_d_ssm"},
+      "then": {"$first": [{"$config": "mamba_d_ssm", "type": "int"},
+                          {"$mul": [{"$config": "mamba_expand", "type": "int", "default": 2}, "$hidden"]}]},
+      "else": 1024},
+    "mambaProjBias": {"$or": [{"$config": "projectors_bias", "type": "bool", "default": false},
+                              {"$config": "mamba_proj_bias", "type": "bool", "default": false}]},
+    "mambaOutputNorm": {"$if": {"$not": {"$config": "mamba_rms_norm", "type": "bool", "default": false}}, "then": "gateOnly",
+      "else": {"$if": {"$config": "mamba_norm_before_gate", "type": "bool", "default": true},
+               "then": "normThenGate", "else": "gateThenNorm"}},
+    "ssmMultipliers": {"$config": "ssm_multipliers", "type": "list"},
+    "mambaProjScales": {"$if": {"$eq": ["$ssmMultipliers", null]},
+      "else": {"$if": {"$eq": ["$ssmMultipliers", [1, 1, 1, 1, 1]]}, "else": "$ssmMultipliers"}},
+    "softmaxScale": {"$div": [{"$config": "key_multiplier", "type": "number", "default": 1}, {"$sqrt": "$headDim"}]},
+    "intermediate": {"$config": "intermediate_size", "type": "int", "default": 14336},
+    "mlpMultipliers": {"$config": "mlp_multipliers", "type": "list"},
+    "attentionMixer": {"attention": {
+      "numHeads": "$heads", "numKVHeads": "$kvHeads", "headDim": "$headDim", "softmaxScale": "$softmaxScale",
+      "qkvBias": "$qkvBias", "outputBias": "$outputBias", "rope": "$rope"}},
+    "branches": [
+      {"mixer": "$mamba",
+       "inputScale": {"$nullIf": [{"$float": {"$config": "ssm_in_multiplier", "type": "number", "default": 1}}, 1]},
+       "outputScale": {"$nullIf": [{"$float": {"$config": "ssm_out_multiplier", "type": "number", "default": 1}}, 1]}},
+      {"mixer": "$attentionMixer",
+       "inputScale": {"$nullIf": [{"$float": {"$config": "attention_in_multiplier", "type": "number", "default": 1}}, 1]},
+       "outputScale": {"$nullIf": [{"$float": {"$config": "attention_out_multiplier", "type": "number", "default": 1}}, 1]}}]
+  },
+  "checks": {
+    "o_act": {"$if": {"$ne": ["$silu", "silu"]}, "then": {"$unsupported": "hidden_act"}},
+    "p_ssm": {"$require": {"$or": [{"$eq": ["$ssmMultipliers", null]}, {"$eq": [{"$len": "$ssmMultipliers"}, 5]}]},
+              "field": "ssm_multipliers"},
+    "q_mlp": {"$require": {"$or": [{"$eq": ["$mlpMultipliers", null]}, {"$eq": [{"$len": "$mlpMultipliers"}, 2]}]},
+              "field": "mlp_multipliers"}
+  },
+  "architecture": {
+    "vocabSize": {"$config": "vocab_size", "type": "int", "default": 128000},
+    "bosTokenID": {"$config": "bos_token_id", "type": "int", "default": 1},
+    "eosTokenIDs": {"$if": {"$has": "eos_token_id"}, "then": {"$list": "@eos_token_id"}, "else": [2]},
+    "embeddingScale": {"$nullIf": [{"$float": {"$config": "embedding_multiplier", "type": "number", "default": 1}}, 1]},
+    "logitScale": {"$nullIf": [{"$float": {"$config": "lm_head_multiplier", "type": "number", "default": 1}}, 1]},
+    "mlpGateScale": {"$nullIf": [{"$at": ["$mlpMultipliers", 0]}, 1]},
+    "mlpOutputScale": {"$nullIf": [{"$at": ["$mlpMultipliers", 1]}, 1]},
+    "layers": {"$map": {"$range": "$numLayers"}, "as": "i",
+               "to": {"mixers": "$branches", "ffn": {"dense": {"intermediateSize": "$intermediate"}}}},
+    "names": {"mlp": "feed_forward", "ffnNorm": "pre_ff_layernorm", "finalNorm": "final_layernorm"}
+  }
+}

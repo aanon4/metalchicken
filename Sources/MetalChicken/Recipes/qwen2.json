@@ -1,0 +1,24 @@
+{
+  "recipe": 1,
+  "extends": "decoder",
+  "family": "Llama",
+  "modelTypes": ["qwen2"],
+  "description": "Qwen2 / 2.5 (Qwen2Config): q / k / v biases always, no output bias. sliding_window only with use_sliding_window (as the config class drops it), on the layers layer_types marks sliding, else from max_window_layers on.",
+  "let": {
+    "qkvBias": true,
+    "outputBias": false,
+    "window": {"$if": {"$eq": [{"$config": "use_sliding_window", "type": "bool"}, true]},
+               "then": {"$config": "sliding_window", "type": "int"}},
+    "layerTypes": {"$config": "layer_types", "type": "list"},
+    "sliding": {"$if": {"$eq": ["$window", null]}, "then": {"$repeat": [false, "$numLayers"]},
+      "else": {"$if": {"$ne": ["$layerTypes", null]},
+        "then": {"$map": "$layerTypes", "as": "t", "to": {"$switch": "$t",
+                 "cases": {"full_attention": false, "sliding_attention": true}, "unsupported": "layer_types entry"}},
+        "else": {"$map": {"$range": "$numLayers"}, "as": "i",
+                 "to": {"$ge": ["$i", {"$config": "max_window_layers", "type": "int", "default": "$numLayers"}]}}}}
+  },
+  "checks": {
+    "e_layerTypes": {"$require": {"$or": [{"$eq": ["$layerTypes", null]}, {"$eq": [{"$len": "$layerTypes"}, "$numLayers"]}]},
+                     "field": "layer_types"}
+  }
+}

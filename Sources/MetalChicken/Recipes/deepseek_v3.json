@@ -1,0 +1,70 @@
+{
+  "recipe": 1,
+  "extends": "common",
+  "family": "DeepSeek-V3",
+  "modelTypes": ["deepseek_v3", "kimi_k2"],
+  "description": "DeepSeek-V3, Kimi K2 / K2.6, Moonlight (DeepseekV3Config): MLA attention (optional q LoRA; rope interleaved unless rope_interleave is false; softmax scale qk_head_dim^-0.5 times YaRN's mscale(factor, mscale_all_dim)^2), MoE from first_k_dense_replace on every moe_layer_freq-th layer: sigmoid router with correction bias (noaux_tc), groups ranked by their top-2 sum, norm_topk_prob, routed_scaling_factor, shared experts. MTP layers (num_nextn_predict_layers) are not part of the forward pass.",
+  "let": {
+    "heads": {"$config": "num_attention_heads", "type": "int", "required": true},
+    "ropeDim": {"$config": "qk_rope_head_dim", "type": "int", "required": true},
+    "nope": {"$config": "qk_nope_head_dim", "type": "int", "required": true},
+    "rope": {"$rope": {"dim": "$ropeDim", "interleaved": {"$config": "rope_interleave", "type": "bool", "default": true}}},
+    "mscaleAllDim": {"$first": [{"$get": ["$rope", "scaling.yarn.mscaleAllDim"]}, 0]},
+    "mscale": {"$if": {"$eq": ["$mscaleAllDim", 0]}, "then": 1,
+               "else": {"$yarnMscale": [{"$get": ["$rope", "scaling.yarn.factor"]}, "$mscaleAllDim"]}},
+    "softmaxScale": {"$mul": [{"$div": [1, {"$sqrt": {"$add": ["$nope", "$ropeDim"]}}]}, "$mscale", "$mscale"]},
+    "routed": {"$config": "n_routed_experts", "type": "int", "default": 0},
+    "v2": false,
+    "scoring": {"$switch": {"$config": "scoring_func", "type": "string", "default": "sigmoid"},
+                "cases": {"sigmoid": "sigmoid", "softmax": "softmax"}, "unsupported": "scoring_func"},
+    "topkMethod": {"$config": "topk_method", "type": "string", "default": "noaux_tc"},
+    "correctionBias": {"$switch": "$topkMethod", "cases": {"noaux_tc": true, "greedy": false, "group_limited_greedy": false},
+                       "unsupported": "topk_method"},
+    "grouped": true,
+    "routerGroups": {"$if": "$grouped", "then": {"$config": "n_group", "type": "int", "default": 1}, "else": 1},
+    "topKGroups": {"$if": "$grouped", "then": {"$config": "topk_group", "type": "int", "default": 1}, "else": 1},
+    "normalizeTopK": {"$config": "norm_topk_prob", "type": "bool", "default": false},
+    "groupScore": "sumOfTopTwo",
+    "topK": {"$config": "num_experts_per_tok", "type": "int", "required": true},
+    "moe": {"moe": {
+      "numRoutedExperts": "$routed",
+      "numSharedExperts": {"$config": "n_shared_experts", "type": "int", "default": 0},
+      "topK": "$topK",
+      "expertIntermediateSize": {"$config": "moe_intermediate_size", "type": "int", "required": true},
+      "router": {"scoring": "$scoring", "usesCorrectionBias": "$correctionBias", "normalizeTopK": "$normalizeTopK",
+                 "routedScalingFactor": {"$config": "routed_scaling_factor", "type": "number", "default": 1},
+                 "numGroups": "$routerGroups", "topKGroups": "$topKGroups", "groupScore": "$groupScore"}}},
+    "firstDense": {"$config": "first_k_dense_replace", "type": "int", "default": 0},
+    "moeFreq": {"$max": [{"$config": "moe_layer_freq", "type": "int", "default": 1}, 1]},
+    "dense": {"dense": {"intermediateSize": {"$config": "intermediate_size", "type": "int", "required": true}}},
+    "mla": {"mla": {
+      "numHeads": "$heads", "qLoraRank": {"$config": "q_lora_rank", "type": "int"},
+      "kvLoraRank": {"$config": "kv_lora_rank", "type": "int", "required": true},
+      "qkNopeHeadDim": "$nope", "qkRopeHeadDim": "$ropeDim",
+      "vHeadDim": {"$config": "v_head_dim", "type": "int", "required": true}, "softmaxScale": "$softmaxScale"}},
+    "kvHeads": {"$config": "num_key_value_heads", "type": "int"}
+  },
+  "checks": {
+    "a_bias": {"$if": {"$eq": [{"$config": "attention_bias", "type": "bool"}, true]},
+               "then": {"$unsupported": "attention_bias = true"}},
+    "b_kvHeads": {"$if": {"$and": [{"$ne": ["$kvHeads", null]}, {"$ne": ["$kvHeads", "$heads"]}]},
+                  "then": {"$unsupported": {"$concat": ["MLA with num_key_value_heads (", "$kvHeads",
+                                                        ") != num_attention_heads (", "$heads", ")"]}}},
+    "c_router": {"$if": {"$gt": ["$routed", 0]}, "then": {"$and": [
+      {"$ne": ["$scoring", null]}, {"$ne": ["$correctionBias", null]},
+      {"$require": {"$and": [{"$ge": ["$topK", 1]}, {"$le": ["$topK", "$routed"]}]}, "field": "num_experts_per_tok", "value": true},
+      {"$require": {"$and": [{"$ge": ["$routerGroups", 1]}, {"$eq": [{"$mod": ["$routed", "$routerGroups"]}, 0]},
+                             {"$ge": ["$topKGroups", 1]}, {"$le": ["$topKGroups", "$routerGroups"]}]},
+       "field": "n_group/topk_group", "value": true}]}}
+  },
+  "architecture": {
+    "norm": {"eps": {"$config": "rms_norm_eps", "type": "number", "default": 1e-6}},
+    "mlpBias": {"$config": "mlp_bias", "type": "bool", "default": false},
+    "rope": "$rope",
+    "layers": {"$map": {"$range": {"$config": "num_hidden_layers", "type": "int", "required": true}}, "as": "i", "to": {
+      "mixer": "$mla",
+      "ffn": {"$if": {"$and": [{"$gt": ["$routed", 0]}, {"$ge": ["$i", "$firstDense"]},
+                               {"$eq": [{"$mod": ["$i", "$moeFreq"]}, 0]}]},
+              "then": "$moe", "else": "$dense"}}}
+  }
+}

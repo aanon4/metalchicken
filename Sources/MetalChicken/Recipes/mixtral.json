@@ -1,0 +1,17 @@
+{
+  "recipe": 1,
+  "extends": ["mistral", "moe-common"],
+  "family": "Llama",
+  "modelTypes": ["mixtral"],
+  "description": "Mixtral (MixtralConfig): Mistral attention, every layer MoE (block_sparse_moe, experts w1 / w3 / w2, intermediate_size wide), softmax top-k renormalized.",
+  "let": {
+    "ffns": {"$repeat": [{"moe": {"numRoutedExperts": "$numExperts", "topK": "$topK",
+                                  "expertIntermediateSize": "$intermediate", "router": "$router"}}, "$numLayers"]}
+  },
+  "checks": {
+    "i_inter": {"$require": {"$gt": ["$intermediate", 0]}, "field": "intermediate_size"}
+  },
+  "architecture": {
+    "names": {"moe": "block_sparse_moe", "expertGate": "w1", "expertUp": "w3", "expertDown": "w2"}
+  }
+}

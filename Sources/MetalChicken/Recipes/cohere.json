@@ -1,0 +1,23 @@
+{
+  "recipe": 1,
+  "extends": "decoder",
+  "family": "Llama",
+  "modelTypes": ["cohere"],
+  "description": "Cohere / Aya (CohereConfig): parallel blocks (attention and MLP from one input norm), LayerNorms without bias (layer_norm_eps), interleaved rope over the whole head, attention_bias on q / k / v / o, logits times logit_scale (default 0.0625; null: none), tied by default.",
+  "let": {
+    "interleaved": true,
+    "normKind": "layer",
+    "normBias": false,
+    "eps": {"$config": "layer_norm_eps", "type": "number", "default": 1e-5},
+    "tieDefault": true,
+    "logitScale": {"$if": {"$has": "logit_scale"}, "then": {"$config": "logit_scale", "type": "number"}, "else": 0.0625}
+  },
+  "checks": {
+    "f_qkNorm": {"$if": {"$eq": [{"$config": "use_qk_norm", "type": "bool"}, true]},
+                 "then": {"$unsupported": "Cohere use_qk_norm (per-head LayerNorm)"}}
+  },
+  "architecture": {
+    "parallelBlocks": true,
+    "logitScale": {"$nullIf": ["$logitScale", 1]}
+  }
+}

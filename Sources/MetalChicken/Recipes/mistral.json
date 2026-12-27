@@ -1,0 +1,13 @@
+{
+  "recipe": 1,
+  "extends": "decoder",
+  "family": "Llama",
+  "modelTypes": ["mistral"],
+  "description": "Mistral (MistralConfig): no biases; sliding_window, when set, on every layer.",
+  "let": {
+    "qkvBias": false,
+    "outputBias": false,
+    "window": {"$config": "sliding_window", "type": "int"},
+    "sliding": {"$repeat": [{"$ne": ["$window", null]}, "$numLayers"]}
+  }
+}

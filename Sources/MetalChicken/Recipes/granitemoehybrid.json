@@ -1,0 +1,42 @@
+{
+  "recipe": 1,
+  "extends": ["decoder", "mamba2", "mamba-layers"],
+  "family": "Granite hybrid",
+  "modelTypes": ["granitemoehybrid"],
+  "description": "Granite 4.0-H (GraniteMoeHybridConfig): Mamba2 and NoPE attention layers (rope only with position_embedding_type rope), softmax scale attention_multiplier, MoE (num_local_experts, fused input_linear / output_linear experts, router.layer) with a shared MLP beside it (shared_mlp, shared_intermediate_size), or a dense shared MLP alone without experts; embedding / residual multipliers and logits_scaling.",
+  "let": {
+    "headDim": {"$floor": {"$div": ["$hidden", "$heads"]}},
+    "softmaxScale": {"$config": "attention_multiplier", "type": "number", "default": 1},
+    "attentionRope": {"$if": {"$eq": [{"$config": "position_embedding_type", "type": "string"}, "rope"]}, "then": "$rope"},
+    "maxPositionsDefault": 2048,
+    "activation": "silu",
+    "sharedSize": {"$config": "shared_intermediate_size", "type": "int", "default": 1024},
+    "numExperts": {"$config": "num_local_experts", "type": "int", "default": 8},
+    "topK": {"$config": "num_experts_per_tok", "type": "int", "default": 2},
+    "ffn": {"$if": {"$gt": ["$numExperts", 0]},
+      "then": {"moe": {"numRoutedExperts": "$numExperts", "numSharedExperts": 1, "topK": "$topK",
+                       "expertIntermediateSize": {"$config": "intermediate_size", "type": "int", "default": 11008},
+                       "router": {"scoring": "softmax", "normalizeTopK": true}, "sharedIntermediateSize": "$sharedSize"}},
+      "else": {"dense": {"intermediateSize": "$sharedSize"}}},
+    "ffns": {"$repeat": ["$ffn", "$numLayers"]},
+    "logitsScaling": {"$config": "logits_scaling", "type": "number", "default": 1}
+  },
+  "checks": {
+    "a_heads": {"$require": {"$and": [{"$gt": ["$hidden", 0]}, {"$gt": ["$numLayers", 0]}, {"$gt": ["$heads", 0]},
+                                      {"$eq": [{"$mod": ["$hidden", "$heads"]}, 0]}]},
+                "field": "num_attention_heads"},
+    "d_ropeDim": null,
+    "p_topK": {"$if": {"$gt": ["$numExperts", 0]},
+               "then": {"$require": {"$and": [{"$gt": ["$topK", 0]}, {"$le": ["$topK", "$numExperts"]}]},
+                        "field": "num_experts_per_tok"}},
+    "q_logits": {"$require": {"$gt": ["$logitsScaling", 0]}, "field": "logits_scaling"}
+  },
+  "architecture": {
+    "embeddingScale": {"$nullIf": [{"$config": "embedding_multiplier", "type": "number", "default": 1}, 1]},
+    "residualScale": {"$nullIf": [{"$config": "residual_multiplier", "type": "number", "default": 1}, 1]},
+    "logitScale": {"$if": {"$eq": ["$logitsScaling", 1]}, "else": {"$div": [1, "$logitsScaling"]}},
+    "names": {"mlp": "shared_mlp", "gateUp": "input_linear", "down": "output_linear", "moe": "block_sparse_moe",
+              "router": "router.layer", "fusedExpertGateUp": "input_linear", "fusedExpertDown": "output_linear",
+              "layerSharedExpert": "shared_mlp"}
+  }
+}

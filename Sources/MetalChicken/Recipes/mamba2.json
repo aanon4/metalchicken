@@ -1,0 +1,35 @@
+{
+  "recipe": 1,
+  "description": "The Mamba2 mixer as transformers' Mamba2 / Bamba / Granite / Falcon-H1 configs give it (mamba_* keys; other recipes extend this one and may rename keys through the let values).",
+  "let": {
+    "mambaHeads": {"$config": "mamba_n_heads", "type": "int", "default": 128},
+    "mambaInner": {"$mul": [{"$config": "mamba_expand", "type": "int", "default": 2}, "$hidden"]},
+    "mambaHeadDim": {"$config": "mamba_d_head", "type": "int",
+                     "default": {"$floor": {"$div": ["$mambaInner", "$mambaHeads"]}}},
+    "mambaGroups": {"$config": "mamba_n_groups", "type": "int", "default": 1},
+    "mambaTimeStepLimit": {"$config": "time_step_limit", "type": "list"},
+    "mambaState": {"$config": "mamba_d_state", "type": "int", "default": 256},
+    "mambaConv": {"$config": "mamba_d_conv", "type": "int", "default": 4},
+    "mambaConvBias": {"$config": "mamba_conv_bias", "type": "bool", "default": true},
+    "mambaProjBias": {"$config": "mamba_proj_bias", "type": "bool", "default": false},
+    "mambaOutputNorm": "gateThenNorm",
+    "mambaProjScales": null,
+    "mamba": {"mamba2": {
+      "numHeads": "$mambaHeads", "headDim": "$mambaHeadDim", "stateSize": "$mambaState", "groups": "$mambaGroups",
+      "convKernel": "$mambaConv", "convBias": "$mambaConvBias", "projBias": "$mambaProjBias",
+      "timeStepMin": {"$first": [{"$at": ["$mambaTimeStepLimit", 0]}, 0]},
+      "timeStepMax": {"$first": [{"$at": ["$mambaTimeStepLimit", 1]}, "Infinity"]},
+      "normEps": "$eps", "outputNorm": "$mambaOutputNorm", "projScales": "$mambaProjScales"}}
+  },
+  "checks": {
+    "m_heads": {"$require": {"$and": [{"$gt": ["$mambaHeads", 0]}, {"$eq": [{"$mod": ["$mambaInner", "$mambaHeads"]}, 0]}]},
+                "field": "mamba_n_heads"},
+    "m_headDim": {"$require": {"$eq": [{"$mul": ["$mambaHeadDim", "$mambaHeads"]}, "$mambaInner"]}, "field": "mamba_d_head"},
+    "m_groups": {"$require": {"$and": [{"$gt": ["$mambaGroups", 0]}, {"$eq": [{"$mod": ["$mambaHeads", "$mambaGroups"]}, 0]},
+                                       {"$eq": [{"$mod": ["$mambaInner", "$mambaGroups"]}, 0]}]},
+                 "field": "mamba_n_groups"},
+    "m_limit": {"$require": {"$or": [{"$eq": ["$mambaTimeStepLimit", null]}, {"$eq": [{"$len": "$mambaTimeStepLimit"}, 2]}]},
+                "field": "time_step_limit"},
+    "m_state": {"$require": {"$and": [{"$gt": ["$mambaState", 0]}, {"$gt": ["$mambaConv", 0]}]}, "field": "mamba_d_state"}
+  }
+}

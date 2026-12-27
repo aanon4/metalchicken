@@ -1,0 +1,10 @@
+{
+  "recipe": 1,
+  "extends": ["qwen2", "qwen-moe"],
+  "family": "Llama",
+  "modelTypes": ["qwen2_moe"],
+  "description": "Qwen2-MoE / Qwen1.5-MoE (Qwen2MoeConfig): Qwen2 attention, Qwen MoE FFNs with a sigmoid-gated shared expert (shared_expert_intermediate_size).",
+  "let": {
+    "sharedSize": {"$config": "shared_expert_intermediate_size", "type": "int", "default": 0}
+  }
+}

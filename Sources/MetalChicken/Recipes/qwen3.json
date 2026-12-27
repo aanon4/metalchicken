@@ -1,0 +1,12 @@
+{
+  "recipe": 1,
+  "extends": "qwen2",
+  "family": "Llama",
+  "modelTypes": ["qwen3"],
+  "description": "Qwen3 (Qwen3Config): per-head q / k RMS norms, attention_bias on q / k / v / o; windows as Qwen2.",
+  "let": {
+    "qkvBias": {"$config": "attention_bias", "type": "bool", "default": false},
+    "outputBias": "$qkvBias",
+    "qkNorm": true
+  }
+}

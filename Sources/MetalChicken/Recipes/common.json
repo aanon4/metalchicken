@@ -1,0 +1,28 @@
+{
+  "recipe": 1,
+  "description": "Fields every Hugging Face causal LM config has (other recipes extend this one).",
+  "let": {
+    "hidden": {"$config": "hidden_size", "type": "int", "required": true},
+    "numLayers": {"$config": "num_hidden_layers", "type": "int", "required": true},
+    "maxPositionsDefault": 4096,
+    "tieDefault": false,
+    "activationKey": "hidden_act",
+    "activationDefault": "silu",
+    "activation": {"$switch": {"$config": "$activationKey", "type": "string", "default": "$activationDefault"},
+                   "cases": {"silu": "silu", "gelu_pytorch_tanh": "gelu_pytorch_tanh", "gelu": "gelu", "relu2": "relu2"},
+                   "unsupported": "$activationKey"}
+  },
+  "architecture": {
+    "vocabSize": {"$config": "vocab_size", "type": "int", "required": true},
+    "hiddenSize": "$hidden",
+    "maxPositionEmbeddings": {"$config": "max_position_embeddings", "type": "int", "default": "$maxPositionsDefault"},
+    "tieWordEmbeddings": {"$config": "tie_word_embeddings", "type": "bool", "default": "$tieDefault"},
+    "activation": "$activation",
+    "bosTokenID": {"$config": "bos_token_id", "type": "int"},
+    "eosTokenIDs": {"$list": "@eos_token_id"},
+    "padTokenID": {"$config": "pad_token_id", "type": "int"},
+    "quantMethod": {"$config": "quantization_config.quant_method", "type": "string"},
+    "quantization": {"$quantization": null},
+    "storedDType": {"$config": ["torch_dtype", "dtype"], "type": "string"}
+  }
+}

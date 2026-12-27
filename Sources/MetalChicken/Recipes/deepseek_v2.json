@@ -1,0 +1,18 @@
+{
+  "recipe": 1,
+  "extends": "deepseek_v3",
+  "family": "DeepSeek-V2",
+  "modelTypes": ["deepseek_v2"],
+  "description": "DeepSeek-V2 / V2-Lite (DeepseekV2Config): the V3 layout with its router: softmax over all experts, never renormalized (norm_topk_prob and scoring_func unread), times routed_scaling_factor; greedy (groups unread) or group_limited_greedy (groups ranked by their best probability); MoE on every layer from first_k_dense_replace (moe_layer_freq unread).",
+  "let": {
+    "v2": true,
+    "scoring": "softmax",
+    "topkMethod": {"$config": "topk_method", "type": "string", "default": "greedy"},
+    "correctionBias": {"$switch": "$topkMethod", "cases": {"greedy": false, "group_limited_greedy": false},
+                       "unsupported": "topk_method"},
+    "grouped": {"$eq": ["$topkMethod", "group_limited_greedy"]},
+    "normalizeTopK": false,
+    "groupScore": "max",
+    "moeFreq": 1
+  }
+}

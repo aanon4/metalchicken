@@ -1,0 +1,18 @@
+{
+  "recipe": 1,
+  "description": "Sliding-window layers from layer_types (full_attention / sliding_attention), else every slidingPattern-th layer full (other recipes extend this one).",
+  "let": {
+    "layerTypes": {"$config": "layer_types", "type": "list"},
+    "slidingPattern": 2,
+    "sliding": {"$if": {"$ne": ["$layerTypes", null]},
+      "then": {"$map": "$layerTypes", "as": "t", "to": {"$switch": "$t",
+               "cases": {"full_attention": false, "sliding_attention": true}, "unsupported": "layer_types entry"}},
+      "else": {"$map": {"$range": "$numLayers"}, "as": "i",
+               "to": {"$ne": [{"$mod": [{"$add": ["$i", 1]}, "$slidingPattern"]}, 0]}}}
+  },
+  "checks": {
+    "e_layerTypes": {"$require": {"$or": [{"$eq": ["$layerTypes", null]}, {"$eq": [{"$len": "$layerTypes"}, "$numLayers"]}]},
+                     "field": "layer_types"},
+    "e_pattern": {"$require": {"$gt": ["$slidingPattern", 0]}, "field": "sliding_window_pattern"}
+  }
+}

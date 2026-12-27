@@ -1,0 +1,23 @@
+{
+  "recipe": 1,
+  "extends": "moe-common",
+  "description": "The FFNs of Qwen2-MoE / Qwen3-MoE: MoE every decoder_sparse_step-th layer except mlp_only_layers (dense intermediate_size), experts moe_intermediate_size wide, softmax top-k renormalized if norm_topk_prob (default false), and a sigmoid-gated shared expert when sharedSize > 0.",
+  "let": {
+    "normalizeTopK": {"$config": "norm_topk_prob", "type": "bool", "default": false},
+    "sparseStep": {"$config": "decoder_sparse_step", "type": "int", "default": 1},
+    "denseOnly": {"$list": "@mlp_only_layers"},
+    "sharedSize": 0,
+    "expertSize": {"$config": "moe_intermediate_size", "type": "int", "required": true},
+    "moe": {"moe": {"numRoutedExperts": "$numExperts", "topK": "$topK", "expertIntermediateSize": "$expertSize",
+                    "router": "$router", "numSharedExperts": {"$if": {"$gt": ["$sharedSize", 0]}, "then": 1, "else": 0},
+                    "sharedIntermediateSize": "$sharedSize", "sharedExpertGate": {"$gt": ["$sharedSize", 0]}}},
+    "ffns": {"$map": {"$range": "$numLayers"}, "as": "i", "to": {
+      "$if": {"$and": [{"$not": {"$contains": ["$denseOnly", "$i"]}},
+                       {"$eq": [{"$mod": [{"$add": ["$i", 1]}, "$sparseStep"]}, 0]}]},
+      "then": "$moe", "else": {"dense": {"intermediateSize": "$intermediate"}}}}
+  },
+  "checks": {
+    "i_step": {"$require": {"$gt": ["$sparseStep", 0]}, "field": "decoder_sparse_step"},
+    "j_expertSize": {"$require": {"$gt": ["$expertSize", 0]}, "field": "moe_intermediate_size"}
+  }
+}

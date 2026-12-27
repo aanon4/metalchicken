@@ -1,0 +1,14 @@
+{
+  "recipe": 1,
+  "description": "Expert counts and the softmax router of the Llama-family MoE members (other recipes extend this one).",
+  "let": {
+    "numExperts": {"$config": ["num_local_experts", "num_experts"], "type": "int", "required": true},
+    "topK": {"$config": "num_experts_per_tok", "type": "int", "required": true},
+    "normalizeTopK": true,
+    "router": {"scoring": "softmax", "normalizeTopK": "$normalizeTopK"}
+  },
+  "checks": {
+    "g_experts": {"$require": {"$gt": ["$numExperts", 0]}, "field": "num_experts"},
+    "h_topK": {"$require": {"$and": [{"$gt": ["$topK", 0]}, {"$le": ["$topK", "$numExperts"]}]}, "field": "num_experts_per_tok"}
+  }
+}

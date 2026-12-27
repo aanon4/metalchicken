@@ -1,0 +1,26 @@
+{
+  "recipe": 1,
+  "description": "Hybrid layer lists: a mixer per layer from layer_types (or layers_block_type): mamba / linear_attention a Mamba2 mixer, attention / full_attention the attention (other recipes extend this one and give defaultTypes).",
+  "let": {
+    "defaultTypes": {"$repeat": ["linear_attention", "$numLayers"]},
+    "types": {"$first": [{"$config": "layer_types", "type": "list"}, {"$config": "layers_block_type", "type": "list"},
+                         "$defaultTypes"]},
+    "attentionMixer": {"attention": {
+      "numHeads": "$heads", "numKVHeads": "$kvHeads", "headDim": "$headDim", "softmaxScale": "$softmaxScale",
+      "qkvBias": "$qkvBias", "outputBias": "$outputBias", "rope": "$attentionRope"}},
+    "attentionRope": "$rope",
+    "mixers": {"$map": "$types", "as": "t", "to": {"$switch": "$t",
+               "cases": {"mamba": "$mamba", "linear_attention": "$mamba", "attention": "$attentionMixer",
+                         "full_attention": "$attentionMixer"},
+               "unsupported": "layer_types entry"}},
+    "silu": {"$config": "hidden_act", "type": "string", "default": "silu"}
+  },
+  "checks": {
+    "n_types": {"$require": {"$eq": [{"$len": "$types"}, "$numLayers"]}, "field": "layer_types"},
+    "o_act": {"$if": {"$ne": ["$silu", "silu"]}, "then": {"$unsupported": "hidden_act"}}
+  },
+  "architecture": {
+    "layers": {"$map": {"$range": "$numLayers"}, "as": "i",
+               "to": {"mixer": {"$at": ["$mixers", "$i"]}, "ffn": {"$at": ["$ffns", "$i"]}}}
+  }
+}

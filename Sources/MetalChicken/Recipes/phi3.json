@@ -1,0 +1,13 @@
+{
+  "recipe": 1,
+  "extends": "mistral",
+  "family": "Llama",
+  "modelTypes": ["phi3"],
+  "description": "Phi-3 / 3.5, Phi-4-mini (Phi3Config): fused qkv_proj and gate_up_proj, no biases, sliding_window on every layer, partial rope, longrope (its rope types su and yarn).",
+  "let": {
+    "phi3": true
+  },
+  "architecture": {
+    "names": {"fusedQKV": "qkv_proj", "gateUp": "gate_up_proj"}
+  }
+}

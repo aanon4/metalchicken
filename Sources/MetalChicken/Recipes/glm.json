@@ -1,0 +1,18 @@
+{
+  "recipe": 1,
+  "extends": "decoder",
+  "family": "Llama",
+  "modelTypes": ["glm"],
+  "description": "GLM (GlmConfig): fused gate_up_proj, interleaved rope on partial_rotary_factor (default 0.5) of each head, head_dim default 128, attention_bias (default true) on q / k / v only, eps default 1.5625e-7.",
+  "let": {
+    "headDimDefault": 128,
+    "partialDefault": 0.5,
+    "interleaved": true,
+    "qkvBias": {"$config": "attention_bias", "type": "bool", "default": true},
+    "outputBias": false,
+    "epsDefault": 1.5625e-7
+  },
+  "architecture": {
+    "names": {"gateUp": "gate_up_proj"}
+  }
+}

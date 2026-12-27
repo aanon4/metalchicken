@@ -1,0 +1,10 @@
+{
+  "recipe": 1,
+  "extends": "decoder",
+  "family": "Llama",
+  "modelTypes": ["llama"],
+  "description": "Llama 2 / 3.x, SmolLM, TinyLlama (transformers' LlamaConfig): attention_bias on q / k / v / o, mlp_bias, rope scaling (llama3, YaRN, linear).",
+  "let": {
+    "mlpBias": {"$config": "mlp_bias", "type": "bool", "default": false}
+  }
+}

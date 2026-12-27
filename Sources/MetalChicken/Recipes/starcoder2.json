@@ -1,0 +1,20 @@
+{
+  "recipe": 1,
+  "extends": "mistral",
+  "family": "Llama",
+  "modelTypes": ["starcoder2"],
+  "description": "StarCoder2 (Starcoder2Config): LayerNorms with biases (norm_epsilon), ungated GELU-tanh MLP (c_fc / c_proj), use_bias on q / k / v / o and the MLP, sliding_window on every layer, tied head by default.",
+  "let": {
+    "qkvBias": {"$config": "use_bias", "type": "bool", "default": true},
+    "outputBias": "$qkvBias",
+    "mlpBias": "$qkvBias",
+    "normKind": "layer",
+    "eps": {"$config": "norm_epsilon", "type": "number", "default": 1e-5},
+    "tieDefault": true,
+    "activationDefault": "gelu_pytorch_tanh"
+  },
+  "architecture": {
+    "gatedFFN": false,
+    "names": {"up": "c_fc", "down": "c_proj"}
+  }
+}

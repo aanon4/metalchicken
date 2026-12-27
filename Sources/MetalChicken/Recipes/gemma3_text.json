@@ -1,0 +1,47 @@
+{
+  "recipe": 1,
+  "extends": ["decoder", "layer-types"],
+  "family": "Gemma 3",
+  "modelTypes": ["gemma3_text"],
+  "description": "Gemma 3 text (Gemma3TextConfig; also the text_config of gemma3): sandwich (1 + w) RMSNorms, embeddings times sqrt(hidden), per-head (1 + w) q / k norms, softmax scale query_pre_attn_scalar^-0.5, gated GELU-tanh MLP (hidden_activation), tied head. Sliding layers (rope theta rope_local_base_freq) and full layers (rope_theta with the config's scaling), by layer_types or every sliding_window_pattern-th (default 6) layer full; rope per layer type from rope_parameters {full_attention, sliding_attention} (transformers 5) when given.",
+  "let": {
+    "headDimDefault": 256,
+    "slidingPattern": {"$config": "sliding_window_pattern", "type": "int", "default": 6},
+    "window": {"$config": "sliding_window", "type": "int", "default": 4096},
+    "scalar": {"$config": "query_pre_attn_scalar", "type": "number", "default": 256},
+    "softmaxScale": {"$div": [1, {"$sqrt": "$scalar"}]},
+    "softcap": {"$config": "attn_logit_softcapping", "type": "number"},
+    "qkNorm": true,
+    "perType": {"$or": [{"$ne": [{"$config": "rope_parameters.full_attention", "type": "object"}, null]},
+                        {"$ne": [{"$config": "rope_parameters.sliding_attention", "type": "object"}, null]}]},
+    "localTheta": {"$config": "rope_local_base_freq", "type": "number", "default": 10000},
+    "rope": {"$if": "$perType",
+      "then": {"$rope": {"dim": "$headDim", "parameters": {"$config": "rope_parameters.full_attention", "type": "object"},
+                         "theta": {"$config": "rope_theta", "type": "number", "default": 1000000}}},
+      "else": {"$rope": {"dim": "$headDim", "theta": 1000000}}},
+    "slidingRope": {"$if": "$perType",
+      "then": {"$rope": {"dim": "$headDim", "parameters": {"$config": "rope_parameters.sliding_attention", "type": "object"},
+                         "theta": "$localTheta"}},
+      "else": {"theta": "$localTheta", "dim": "$headDim"}},
+    "ropes": {"$map": "$sliding", "as": "s", "to": {"$if": "$s", "then": "$slidingRope", "else": "$rope"}},
+    "weightOffset": 1,
+    "placement": "sandwich",
+    "maxPositionsDefault": 131072,
+    "tieDefault": true,
+    "activationKey": "hidden_activation",
+    "activationDefault": "gelu_pytorch_tanh"
+  },
+  "checks": {
+    "f_bidirectional": {"$if": {"$eq": [{"$config": "use_bidirectional_attention", "type": "bool"}, true]},
+                        "then": {"$unsupported": "bidirectional attention"}},
+    "g_window": {"$require": {"$gt": ["$window", 0]}, "field": "sliding_window"},
+    "h_scalar": {"$require": {"$gt": ["$scalar", 0]}, "field": "query_pre_attn_scalar"}
+  },
+  "architecture": {
+    "norm": {"weightOffset": "$weightOffset"},
+    "embeddingScale": {"$sqrt": "$hidden"},
+    "finalLogitSoftcap": {"$config": "final_logit_softcapping", "type": "number"},
+    "names": {"ffnNorm": "pre_feedforward_layernorm", "attnOutNorm": "post_attention_layernorm",
+              "ffnOutNorm": "post_feedforward_layernorm"}
+  }
+}

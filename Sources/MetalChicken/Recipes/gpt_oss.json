@@ -1,0 +1,43 @@
+{
+  "recipe": 1,
+  "extends": ["decoder", "layer-types", "moe-common"],
+  "family": "gpt-oss",
+  "modelTypes": ["gpt_oss"],
+  "description": "gpt-oss (GptOssConfig): GQA attention with q / k / v / o biases and a learned softmax sink per head, layers alternating window-128 and full attention (layer_types, else even layers sliding), half-split YaRN rope (the config class's: theta 150k, factor 32), every layer MoE: router logits with a bias, softmax over the top-k, experts with biases and the clamped GLU (swiglu_alpha, swiglu_limit). Defaults are the config class's.",
+  "let": {
+    "window": {"$config": "sliding_window", "type": "int", "default": 128},
+    "qkvBias": {"$config": "attention_bias", "type": "bool", "default": true},
+    "sinks": true,
+    "epsDefault": 1e-5,
+    "maxPositionsDefault": 131072,
+    "activation": "silu",
+    "intermediate": {"$config": "intermediate_size", "type": "int", "default": 2880},
+    "numExperts": {"$config": ["num_local_experts", "num_experts"], "type": "int", "default": 128},
+    "topK": {"$config": ["num_experts_per_tok", "experts_per_token"], "type": "int", "default": 4},
+    "givenRope": {"$or": [{"$ne": [{"$config": "rope_parameters.rope_type", "type": "string"}, null]},
+                          {"$ne": [{"$config": "rope_scaling", "type": "object"}, null]}]},
+    "rope": {"$if": "$givenRope", "then": {"$rope": {"dim": "$headDim"}},
+      "else": {"theta": {"$first": [{"$config": "rope_parameters.rope_theta", "type": "number"},
+                                    {"$config": "rope_theta", "type": "number"}, 150000]},
+               "dim": "$headDim",
+               "scaling": {"yarn": {"factor": 32, "originalMaxPositionEmbeddings": 4096, "betaFast": 32, "betaSlow": 1,
+                                    "mscale": 0, "mscaleAllDim": 0, "attentionFactor": {"$yarnMscale": [32, 1]},
+                                    "truncate": false}}}},
+    "ffns": {"$repeat": [{"moe": {
+      "numRoutedExperts": "$numExperts", "topK": "$topK", "expertIntermediateSize": "$intermediate",
+      "router": {"scoring": "softmax", "normalizeTopK": true, "logitBias": true}, "expertBias": true,
+      "expertActivation": {"clampedSwiGLU": {"alpha": {"$config": "swiglu_alpha", "type": "number", "default": 1.702},
+                                             "limit": {"$config": "swiglu_limit", "type": "number", "default": 7}}}}},
+      "$numLayers"]}
+  },
+  "checks": {
+    "e_pattern": null,
+    "g_experts": null,
+    "g_window": {"$require": {"$gt": ["$window", 0]}, "field": "sliding_window"},
+    "h_topK": {"$require": {"$and": [{"$gt": ["$numExperts", 0]}, {"$gt": ["$topK", 0]}, {"$le": ["$topK", "$numExperts"]}]},
+               "field": "num_experts_per_tok"}
+  },
+  "architecture": {
+    "names": {"router": "router"}
+  }
+}

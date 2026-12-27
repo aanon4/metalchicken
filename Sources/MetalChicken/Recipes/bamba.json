@@ -1,0 +1,25 @@
+{
+  "recipe": 1,
+  "extends": ["decoder", "mamba2", "mamba-layers"],
+  "family": "Bamba",
+  "modelTypes": ["bamba"],
+  "description": "Bamba (BambaConfig): Mamba2 and GQA attention layers (layer_types, layers_block_type or attn_layer_indices), half-split rope on partial_rotary_factor of each head (forced to 0.5 unless rope_parameters gives one, as the config class), plain pre-norm SwiGLU feed_forward.",
+  "let": {
+    "partial": {"$config": "rope_parameters.partial_rotary_factor", "type": "number", "default": 0.5},
+    "epsDefault": 1e-5,
+    "maxPositionsDefault": 262144,
+    "activation": "silu",
+    "mlpBias": {"$config": "mlp_bias", "type": "bool", "default": false},
+    "defaultTypes": {"$map": {"$range": "$numLayers"}, "as": "i", "to": {
+      "$if": {"$contains": [{"$list": "@attn_layer_indices"}, "$i"]}, "then": "full_attention", "else": "linear_attention"}}
+  },
+  "checks": {
+    "c_headDim": {"$require": {"$gt": ["$headDim", 0]}, "field": "head_dim"},
+    "d_ropeDim": {"$require": {"$and": [{"$gt": ["$partial", 0]}, {"$le": ["$partial", 1]}, {"$gt": ["$ropeDim", 0]},
+                                        {"$eq": [{"$mod": ["$ropeDim", 2]}, 0]}]},
+                  "field": "partial_rotary_factor"}
+  },
+  "architecture": {
+    "names": {"mlp": "feed_forward", "ffnNorm": "pre_ff_layernorm", "finalNorm": "final_layernorm"}
+  }
+}

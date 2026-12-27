@@ -1,0 +1,13 @@
+{
+  "recipe": 1,
+  "extends": "glm",
+  "family": "Llama",
+  "modelTypes": ["glm4"],
+  "description": "GLM-4 (Glm4Config): GLM plus norms of the block outputs (sandwich: post_self_attn_layernorm, post_mlp_layernorm).",
+  "let": {
+    "placement": "sandwich"
+  },
+  "architecture": {
+    "names": {"attnOutNorm": "post_self_attn_layernorm", "ffnOutNorm": "post_mlp_layernorm"}
+  }
+}
