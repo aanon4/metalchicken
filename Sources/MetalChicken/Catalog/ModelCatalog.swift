@@ -45,6 +45,10 @@ public struct ModelCatalog: Sendable {
         /// Weights that become GPU buffers (all but CPU-side tables).
         public let gpuBytes: Int
         public let support: Support
+        /// The instance file it matches (by repo and revision), if any.
+        public var instance: String? = nil
+        /// Whether that instance records a check of this weight format.
+        public var verified: Bool = false
     }
 
     /// Hugging Face's hub cache: $HF_HUB_CACHE, else $HF_HOME/hub, else
@@ -227,9 +231,11 @@ public struct ModelCatalog: Sendable {
         if reasons.isEmpty, gpu + sessionReserve > gpuBudget {
             reasons.append("needs about \(gigabytes(gpu + sessionReserve)) of GPU memory; this Mac allows about \(gigabytes(gpuBudget))")
         }
+        let instance = (try? InstanceBook.standard())?.instance(for: dir)
         return Entry(id: id, name: name, revision: revision, isMain: isMain, source: source, directory: dir,
                      format: format, modelType: modelType, diskBytes: disk, gpuBytes: gpu,
-                     support: reasons.isEmpty ? .supported : .unsupported(reasons.joined(separator: "; ")))
+                     support: reasons.isEmpty ? .supported : .unsupported(reasons.joined(separator: "; ")),
+                     instance: instance?.name, verified: instance?.isVerified(format: format) ?? false)
     }
 
     /// "22.7 GB", "11 MB".

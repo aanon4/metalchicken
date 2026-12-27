@@ -1,0 +1,17 @@
+{
+  "instance": 1,
+  "repo": "unsloth/gemma-3-1b-it",
+  "revision": "5b11413a10db4e486ef16a20101fd028f8f2499c",
+  "description": "Gemma 3 1B instruct (an ungated copy of google/gemma-3-1b-it).",
+  "license": "Gemma Terms of Use",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32 (dense_reference.py --bos --long: a prompt past the 512-token window)",
+      "date": "2026-12-26",
+      "test": "DenseModelTests",
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

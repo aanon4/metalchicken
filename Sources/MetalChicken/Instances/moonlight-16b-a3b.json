@@ -1,0 +1,19 @@
+{
+  "instance": 1,
+  "repo": "moonshotai/Moonlight-16B-A3B",
+  "revision": "476b36a473d4467f94469414bef6cee75c9c8172",
+  "description": "Moonlight 16B-A3B (base): DeepSeek-V3 layout, MLA without q LoRA, 64 routed + 2 shared experts. Base model: its chat template renders, but it does not chat.",
+  "license": "MIT",
+  "fetch": "tools/fetch_models.sh moonlight (BF16, then int4 routed experts in Kimi K2.6's format)",
+  "verified": [
+    {
+      "format": "int4",
+      "against": "transformers 5.x float32, int4 experts dequantised exactly (tools/reference/moonlight_reference.py)",
+      "test": "MoonlightTests",
+      "logits": {
+        "short": 0.00025
+      },
+      "greedyTokens": 16
+    }
+  ]
+}

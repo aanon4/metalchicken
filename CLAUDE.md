@@ -534,6 +534,32 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   unset, which the adapters did not test either). A model architecturally
   like one here needs a recipe file (often a few lets over `decoder`),
   not Swift.
+  Instances (2026-12-27, `Config/Instance.swift`, `Instances/*.json`,
+  bundled): one file per published model: instance (format 1), repo,
+  revision (40-hex commit, required), recipe (by name; default the
+  model_type's, so a model_type no recipe claims can run through a
+  named one), description, license, gated, fetch (how to get it when
+  not a plain `hf download REPO --revision REV --exclude "*.py"`),
+  overrides ({let, checks, architecture}, applied as a recipe extending
+  the instance's), verified ([{format, against, date, test, logits
+  {short / long / cross: max abs error}, greedyTokens, tokenizer,
+  notes}]); unknown keys are InstanceErrors. A folder is matched by its
+  source (`ModelSource.of`: the hub cache's models--ORG--NAME/snapshots/
+  REV, or metalchicken.json for converted models), repo ignoring case,
+  revision exactly (another revision: no instance, read by model_type).
+  `load(directory:recipes:instances:)` reads through the instance;
+  `parse(json:recipes:instance:)`. 21 bundled instances, one per model
+  checked against transformers here (none needs overrides). User folders:
+  ~/Library/Application Support/MetalChicken/Recipes and /Instances
+  ($METALCHICKEN_RECIPES / $METALCHICKEN_INSTANCES), added to the
+  library's (`RecipeBook.standard()`, `InstanceBook.standard()`, the
+  defaults, read at each load; a name or model_type defined twice is an
+  error). Catalog entries carry `instance` and `verified` (that format
+  checked); `chicken instances` lists them with where each is here or how
+  to get it; `chicken models` and `inspect` name the instance.
+  `InstanceTests` (overrides, named recipes, sources, refusals, user
+  recipes, local models read the same through their instances; 6
+  mutations caught).
   Llama-shaped dense family (2026-12-25, `Recipes/llama.json` and its siblings:
   llama, mistral, qwen2, qwen3; covers Llama 2 / 3.x, SmolLM, Mistral,
   Qwen2 / 2.5, Qwen3) runs on the general path: one residual stream
@@ -1759,7 +1785,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (T 0.6, top-p 0.95, top-k 20): parallel calls with and without
   thinking, required and named, answers from results, schema JSON after
   thinking. Greedy thinking loops on Qwen3 (as its card warns).
-- Not yet: steps queued ahead in batched generation, int4 in the MLA /
+- Not yet: downloading from instance files (`chicken instances` prints how),
+  steps queued ahead in batched generation, int4 in the MLA /
   DeltaNet / hyper kernels and the embedding, `language_model.` name prefix (K2.6).
 
 ## Cluster-readiness rules (apply from day one)

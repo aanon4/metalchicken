@@ -1,0 +1,32 @@
+{
+  "instance": 1,
+  "repo": "ibm-granite/granite-4.0-h-tiny",
+  "revision": "791e0d3d28c86e106c9b6e0b4cecdee0375b6124",
+  "license": "Apache-2.0",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32 (dense_reference.py --layerwise --long)",
+      "date": "2026-12-26",
+      "test": "DenseModelTests.graniteTinyMatchesReference",
+      "logits": {
+        "short": 3.6e-05,
+        "long": 0.00051
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    },
+    {
+      "format": "int4",
+      "against": "transformers 5.x float32, int4 decoded exactly (quantize_int4.py experts)",
+      "date": "2026-12-26",
+      "test": "DenseModelTests.graniteTinyMatchesReference",
+      "logits": {
+        "short": 2.9e-05,
+        "long": 7.3e-05
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

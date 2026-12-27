@@ -1,0 +1,28 @@
+{
+  "instance": 1,
+  "repo": "Qwen/Qwen3-1.7B",
+  "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "license": "Apache-2.0",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32 (dense_reference.py)",
+      "date": "2026-12-25",
+      "test": "DenseModelTests",
+      "logits": {
+        "short": 7.8e-05
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    },
+    {
+      "format": "int4",
+      "against": "transformers 5.x float32 on the dequantised weights (dense_reference.py --int4; converted with --linears --head)",
+      "date": "2026-12-25",
+      "logits": {
+        "short": 5.5e-05
+      },
+      "greedyTokens": 16
+    }
+  ]
+}

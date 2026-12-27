@@ -1,0 +1,19 @@
+{
+  "instance": 1,
+  "repo": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+  "revision": "fe8a4ea1ffedaf415f4da2f062534de366a451e6",
+  "license": "Apache-2.0",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32",
+      "date": "2026-12-26",
+      "test": "DenseModelTests",
+      "logits": {
+        "short": 3.5e-05
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

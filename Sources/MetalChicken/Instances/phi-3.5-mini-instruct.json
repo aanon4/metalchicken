@@ -1,0 +1,21 @@
+{
+  "instance": 1,
+  "repo": "microsoft/Phi-3.5-mini-instruct",
+  "revision": "2fe192450127e6a83f7441aef6e3ca586c338b77",
+  "license": "MIT",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32 (dense_reference.py --long --cross 4096: long rope factors forced)",
+      "date": "2026-12-26",
+      "test": "HubFamilyTests",
+      "logits": {
+        "short": 0.00018,
+        "long": 0.00019,
+        "cross": 0.00026
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

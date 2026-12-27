@@ -31,9 +31,14 @@ extension ModelArchitecture {
     /// A model directory: config.json, plus the end-of-sequence IDs of
     /// generation_config.json (what generation stops on in transformers;
     /// Qwen4 lists <|im_end|> there but not in config.json), after config's.
-    public static func load(directory: URL, recipes: RecipeBook? = nil) throws -> ModelArchitecture {
+    /// Read by the instance the folder came from (`InstanceBook.instance(for:)`)
+    /// if there is one, else by the recipe for its model_type. Defaults: the
+    /// library's and the user's recipes and instances.
+    public static func load(directory: URL, recipes: RecipeBook? = nil,
+                            instances: InstanceBook? = nil) throws -> ModelArchitecture {
         let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
-        var a = try parse(json: config, recipes: recipes ?? RecipeBook.bundled.get())
+        let instance = try (instances ?? InstanceBook.standard()).instance(for: directory)
+        var a = try parse(json: config, recipes: recipes ?? RecipeBook.standard(), instance: instance)
         let gen = directory.appendingPathComponent("generation_config.json")
         if FileManager.default.fileExists(atPath: gen.path) {
             guard let g = try JSONSerialization.jsonObject(with: Data(contentsOf: gen)) as? [String: Any] else {
@@ -106,10 +111,15 @@ extension ModelArchitecture {
         return (top, nil, nil)
     }
 
-    /// The description by the recipe for the config's model_type.
-    public static func parse(json data: Data, recipes: RecipeBook) throws -> ModelArchitecture {
+    /// The description by `instance`'s recipe and overrides, or without one
+    /// by the recipe for the config's model_type.
+    public static func parse(json data: Data, recipes: RecipeBook, instance: ModelInstance? = nil) throws -> ModelArchitecture {
         let (root, outer, wrapper) = try configParts(data)
         guard let modelType = root["model_type"] as? String else { throw ConfigError.missingField("model_type") }
+        if let instance {
+            return try instance.recipe(in: recipes, modelType: modelType)
+                .evaluate(root: root, outer: outer, wrapperModelType: wrapper)
+        }
         guard let recipe = recipes.recipe(modelType: modelType) else {
             throw ConfigError.unsupported("model_type '\(modelType)' (no recipe; supported: "
                 + recipes.families.map { "\($0.name): \($0.modelTypes.joined(separator: ", "))" }
@@ -119,7 +129,7 @@ extension ModelArchitecture {
     }
 
     public static func parse(json data: Data) throws -> ModelArchitecture {
-        try parse(json: data, recipes: RecipeBook.bundled.get())
+        try parse(json: data, recipes: RecipeBook.standard())
     }
 
     /// Rope from `rope_parameters` (transformers 5.x) or `rope_theta` +

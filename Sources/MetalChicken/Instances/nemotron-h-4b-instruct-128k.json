@@ -1,0 +1,20 @@
+{
+  "instance": 1,
+  "repo": "nvidia/Nemotron-H-4B-Instruct-128K",
+  "revision": "f3c0b6c3b7fcb39e132b6007386e33a586d6e6cb",
+  "license": "NVIDIA Open Model License",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32 (dense_reference.py --long)",
+      "date": "2026-12-26",
+      "test": "DenseModelTests.nemotronHMatchesReference",
+      "logits": {
+        "short": 4.4e-05,
+        "long": 5.8e-05
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "instance": 1,
+  "repo": "tiiuae/Falcon-H1-0.5B-Instruct",
+  "revision": "8f2587ca06bff78d8fa1adfccbe8c24d5f86b368",
+  "license": "Falcon LLM License",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32 (dense_reference.py --long)",
+      "date": "2026-12-26",
+      "test": "DenseModelTests.falconH1MatchesReference",
+      "logits": {
+        "short": 5.9e-05,
+        "long": 0.00011
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

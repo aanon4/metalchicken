@@ -153,6 +153,8 @@ public struct Recipe: Sendable {
 /// The recipes a model can be read with.
 public struct RecipeBook: Sendable {
     public let recipes: [Recipe]
+    /// The files, by name (instances extend them).
+    let files: [String: Recipe.File]
 
     /// Every recipe in `directories` (later directories may add, not replace).
     public init(directories: [URL]) throws {
@@ -165,6 +167,7 @@ public struct RecipeBook: Sendable {
                 files[name] = try Recipe.File(name: name, json: Data(contentsOf: url))
             }
         }
+        self.files = files
         recipes = try files.keys.sorted().map { try Recipe(files[$0]!, files: files) }
         var owner: [String: String] = [:]
         for r in recipes {
@@ -175,9 +178,23 @@ public struct RecipeBook: Sendable {
         }
     }
 
+    /// Where the library's recipes are.
+    static var bundledDirectory: URL { Bundle.module.resourceURL!.appendingPathComponent("Recipes", isDirectory: true) }
+
     /// The library's recipes.
     public static let bundled: Result<RecipeBook, Error> = Result {
-        try RecipeBook(directories: [Bundle.module.resourceURL!.appendingPathComponent("Recipes", isDirectory: true)])
+        try RecipeBook(directories: [bundledDirectory])
+    }
+
+    /// The library's recipes and the user's ($METALCHICKEN_RECIPES, else
+    /// ~/Library/Application Support/MetalChicken/Recipes; they may extend
+    /// the library's, not replace them), read now.
+    public static func standard() throws -> RecipeBook {
+        let user = userDirectory(env: "METALCHICKEN_RECIPES", folder: "Recipes")
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: user.path)) ?? []
+        guard items.contains(where: { $0.hasSuffix(".json") }) else { return try bundled.get() }
+        return try RecipeBook(directories: [bundledDirectory,
+                                            user])
     }
 
     public func recipe(modelType: String) -> Recipe? { recipes.first { $0.modelTypes.contains(modelType) } }

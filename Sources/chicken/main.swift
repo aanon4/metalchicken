@@ -15,6 +15,9 @@ func usage() -> Never {
                                  Models): those this engine can run here, and
                                  with --all the others with the reason;
                                  --dir adds a folder of converted models
+      instances                  the models this engine has instance files for
+                                 (repo, revision, licence, what was verified),
+                                 where each is on this Mac or how to get it
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir> [--json]  parse config.json and summarise the weights
                                  (--json: the architecture description as JSON)
@@ -137,7 +140,20 @@ do {
             print("\(mark) \(e.name)\(rev)  [\(e.source == .huggingFace ? "hub" : "converted"), \(e.format), \(size) GPU]"
                   + (e.isMain ? " main" : ""))
             print("    \(e.directory.path)")
+            if let i = e.instance { print("    instance \(i)" + (e.verified ? ", verified against transformers" : ", this format not verified")) }
             if let why = e.support.reason { print("    not runnable: \(why)") }
+        }
+    case "instances":
+        guard args.count == 1 else { usage() }
+        let book = try InstanceBook.standard()
+        let local = ModelCatalog(modelsDirectories: [ModelCatalog.defaultModelsDirectory], gpuBudget: gpuBudget()).entries
+        for i in book.instances {
+            let checked = i.verified.map(\.format).joined(separator: ", ")
+            print("\(i.name)  \(i.repo)@\(i.revision.prefix(8))  [\(i.license ?? "licence ?")\(i.gated ? ", gated" : "")]"
+                  + (checked.isEmpty ? "" : "  verified: \(checked)") + (i.hasOverrides ? "  (overrides)" : ""))
+            let here = local.filter { $0.instance == i.name }
+            for e in here { print("    here: \(e.format) \(e.directory.path)") }
+            if here.isEmpty { print("    get:  \(i.howToGet)") }
         }
     case "info":
         let ctx = try MetalContext()
@@ -166,6 +182,10 @@ do {
             break
         }
         print(arch.summary)
+        if let i = try InstanceBook.standard().instance(for: dir) {
+            print("instance       \(i.name) (\(i.repo)@\(i.revision.prefix(8)))" + (i.hasOverrides ? ", with overrides" : "")
+                  + (i.verified.isEmpty ? "" : "; verified: " + i.verified.map(\.format).joined(separator: ", ")))
+        }
         if let store = try? WeightStore(directory: dir) {
             var byType: [DType: (count: Int, bytes: Int)] = [:]
             for name in store.tensorNames {

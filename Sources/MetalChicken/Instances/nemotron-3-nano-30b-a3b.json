@@ -1,0 +1,22 @@
+{
+  "instance": 1,
+  "repo": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+  "revision": "bf77c3174f68ad409e1c2aa60daeb46e32d1c606",
+  "license": "NVIDIA Open Model License",
+  "fetch": "tools/fetch_models.sh nemotron3-nano (int4 experts)",
+  "verified": [
+    {
+      "format": "int4",
+      "against": "transformers 5.x float32, int4 decoded exactly (dense_reference.py --layerwise --long)",
+      "date": "2026-12-26",
+      "test": "HubFamilyTests",
+      "logits": {
+        "short": 4.2e-05,
+        "long": 0.0012
+      },
+      "greedyTokens": 16,
+      "tokenizer": true,
+      "notes": "long-prompt logits move in steps of ~5e-4 from near-tie expert choices (tolerance 2e-3)"
+    }
+  ]
+}

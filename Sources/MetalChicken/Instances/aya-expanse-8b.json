@@ -1,0 +1,22 @@
+{
+  "instance": 1,
+  "repo": "CohereLabs/aya-expanse-8b",
+  "revision": "5062468bf9bc0c6035fd64e06274333ec127d980",
+  "license": "CC-BY-NC-4.0",
+  "gated": true,
+  "fetch": "accept the licence on Hugging Face, download with the logged-in client, then tools/quantize_int4.py --shard ... --linears --head --bf16 to Models/aya-expanse-8b/int4 (F16 source)",
+  "verified": [
+    {
+      "format": "int4",
+      "against": "transformers 5.x float32 on the converted copy (dense_reference.py --layerwise --long --bos; int4 linears and head)",
+      "date": "2026-12-26",
+      "test": "HubFamilyTests",
+      "logits": {
+        "short": 4.1e-05,
+        "long": 5.1e-05
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

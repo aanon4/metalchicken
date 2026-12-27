@@ -1,0 +1,20 @@
+{
+  "instance": 1,
+  "repo": "zai-org/GLM-4-9B-0414",
+  "revision": "645b8482494e31b6b752272bf7f7f273ef0f3caf",
+  "license": "MIT",
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "transformers 5.x float32 (dense_reference.py --layerwise --long)",
+      "date": "2026-12-26",
+      "test": "HubFamilyTests",
+      "logits": {
+        "short": 0.00014,
+        "long": 0.00043
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

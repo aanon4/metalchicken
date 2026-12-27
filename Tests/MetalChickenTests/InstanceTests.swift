@@ -1,0 +1,142 @@
+import Foundation
+import Testing
+@testable import MetalChicken
+
+/// Model instance files (Config/Instance.swift, Instances/*.json) and user
+/// recipe folders.
+@Suite struct InstanceTests {
+    static let llamaConfig = TestPaths.fixtures.appendingPathComponent("architectures/synthetic-llama/config.json")
+    static let revision = String(repeating: "ab12", count: 10)
+
+    static func temp() throws -> URL {
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent("instances-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+
+    /// A hub-cache-shaped snapshot of the synthetic Llama config (model_type
+    /// replaced if given).
+    static func hubSnapshot(in root: URL, repo: String = "Org/Model", modelType: String? = nil) throws -> URL {
+        let dir = root.appendingPathComponent("models--" + repo.replacingOccurrences(of: "/", with: "--"))
+            .appendingPathComponent("snapshots/\(revision)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var c = try JSONSerialization.jsonObject(with: Data(contentsOf: llamaConfig)) as! [String: Any]
+        if let modelType { c["model_type"] = modelType }
+        try JSONSerialization.data(withJSONObject: c).write(to: dir.appendingPathComponent("config.json"))
+        return dir
+    }
+
+    static func book(_ files: [String: String]) throws -> InstanceBook {
+        let d = try temp()
+        for (name, text) in files { try Data(text.utf8).write(to: d.appendingPathComponent("\(name).json")) }
+        return try InstanceBook(directories: [d])
+    }
+
+    @Test func bundledInstancesAreConsistent() throws {
+        let book = try InstanceBook.bundled.get()
+        let recipes = try RecipeBook.bundled.get()
+        #expect(book.instances.count >= 21)
+        for i in book.instances {
+            if let r = i.recipe { #expect(recipes.recipe(named: r) != nil, "\(i.name)") }
+            #expect(!i.verified.isEmpty, "\(i.name): bundled instances record what they were checked against")
+            #expect(i.license != nil, "\(i.name)")
+        }
+    }
+
+    /// Every model here that matches an instance is read through it (and,
+    /// with no overrides, exactly as by its model_type).
+    @Test func localModelsMatchTheirInstances() throws {
+        let book = try InstanceBook.bundled.get()
+        let none = try InstanceBook(directories: [])
+        var matched: [String] = []
+        for dir in ArchitectureJSONTests.modelDirectories() {
+            guard let i = book.instance(for: dir) else { continue }
+            matched.append(i.name)
+            let via = try ModelArchitecture.load(directory: dir, instances: book)
+            if !i.hasOverrides { #expect(via == (try ModelArchitecture.load(directory: dir, instances: none)), "\(i.name)") }
+        }
+        print("INSTANCES matched here: \(Set(matched).sorted())")
+    }
+
+    @Test func sourcesOfFolders() throws {
+        let root = try Self.temp()
+        let snap = try Self.hubSnapshot(in: root, repo: "Some-Org/Name--With-Dashes")
+        #expect(ModelSource.of(directory: snap) == ModelSource(repo: "Some-Org/Name/With-Dashes", revision: Self.revision))
+        let converted = root.appendingPathComponent("converted")
+        try FileManager.default.createDirectory(at: converted, withIntermediateDirectories: true)
+        #expect(ModelSource.of(directory: converted) == nil)
+        try Data(#"{"source": "Org/Model", "revision": "\#(Self.revision)", "format": "int4"}"#.utf8)
+            .write(to: converted.appendingPathComponent("metalchicken.json"))
+        #expect(ModelSource.of(directory: converted) == ModelSource(repo: "Org/Model", revision: Self.revision))
+    }
+
+    /// Overrides change this model only; a named recipe reads a model_type
+    /// no recipe claims; other revisions are not matched.
+    @Test func overridesAndNamedRecipes() throws {
+        let root = try Self.temp()
+        let snap = try Self.hubSnapshot(in: root)
+        let plain = try ModelArchitecture.load(directory: snap, instances: InstanceBook(directories: []))
+        let book = try Self.book(["model": #"""
+            {"instance": 1, "repo": "org/model", "revision": "\#(Self.revision)", "license": "MIT",
+             "overrides": {"let": {"eps": 0.001}, "architecture": {"names": {"mlp": "ffn"}}}}
+            """#])
+        let a = try ModelArchitecture.load(directory: snap, instances: book)
+        #expect(a.norm.eps == 0.001 && plain.norm.eps != 0.001)
+        #expect(a.names.mlp == "ffn" && plain.names.mlp == "mlp")
+        #expect(a.layers.count == plain.layers.count && a.vocabSize == plain.vocabSize)
+
+        // Another revision of the repo: no instance.
+        #expect(book.instance(repo: "Org/Model", revision: String(repeating: "0", count: 40)) == nil)
+
+        // A model_type without a recipe, read by the one the instance names.
+        let other = try Self.temp()
+        let renamed = try Self.hubSnapshot(in: other, modelType: "my_llama")
+        #expect(throws: ConfigError.self) { try ModelArchitecture.load(directory: renamed, instances: InstanceBook(directories: [])) }
+        let named = try Self.book(["model": #"""
+            {"instance": 1, "repo": "Org/Model", "revision": "\#(Self.revision)", "recipe": "llama"}
+            """#])
+        let r = try ModelArchitecture.load(directory: renamed, instances: named)
+        #expect(r.modelType == "my_llama" && r.family == plain.family && r.layers == plain.layers)
+    }
+
+    @Test func malformedInstancesAreRefused() throws {
+        let rev = Self.revision
+        let bad = [
+            #"{"instance": 2, "repo": "a/b", "revision": "\#(rev)"}"#,
+            #"{"instance": 1, "repo": "ab", "revision": "\#(rev)"}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "main"}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "verifed": []}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "overrides": {"lets": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "verified": [{"format": "bf16"}]}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "gated": "yes"}"#,
+            #"{"instance": 1, "repo": "a/b""#,
+        ]
+        for text in bad { #expect(throws: InstanceError.self, "\(text)") { try Self.book(["x": text]) } }
+        // One instance per repo and revision.
+        let one = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)"}"#
+        #expect(throws: InstanceError.self) { try Self.book(["x": one, "y": one.replacingOccurrences(of: "a/b", with: "A/B")]) }
+        // A recipe that does not exist is the instance's mistake.
+        let root = try Self.temp()
+        let snap = try Self.hubSnapshot(in: root)
+        let missing = try Self.book(["m": #"{"instance": 1, "repo": "Org/Model", "revision": "\#(rev)", "recipe": "nope"}"#])
+        #expect(throws: InstanceError.self) { try ModelArchitecture.load(directory: snap, instances: missing) }
+    }
+
+    /// A user folder adds recipes (extending the library's), never replaces one.
+    @Test func userRecipes() throws {
+        let library = try RecipeBook.bundled.get()
+        let user = try Self.temp()
+        try Data(#"{"recipe": 1, "extends": "llama", "modelTypes": ["my_llama"]}"#.utf8)
+            .write(to: user.appendingPathComponent("my_llama.json"))
+        let recipesDir = RecipeBook.bundledDirectory
+        let book = try RecipeBook(directories: [recipesDir, user])
+        var c = try JSONSerialization.jsonObject(with: Data(contentsOf: Self.llamaConfig)) as! [String: Any]
+        let base = try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: c), recipes: library)
+        c["model_type"] = "my_llama"
+        let mine = try ModelArchitecture.parse(json: JSONSerialization.data(withJSONObject: c), recipes: book)
+        #expect(mine.modelType == "my_llama" && mine.family == base.family && mine.layers == base.layers)
+
+        try Data(#"{"recipe": 1, "family": "X", "modelTypes": ["llama"]}"#.utf8).write(to: user.appendingPathComponent("llama.json"))
+        #expect(throws: RecipeError.self) { try RecipeBook(directories: [recipesDir, user]) }
+    }
+}

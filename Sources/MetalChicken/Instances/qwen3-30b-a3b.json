@@ -1,0 +1,21 @@
+{
+  "instance": 1,
+  "repo": "Qwen/Qwen3-30B-A3B",
+  "revision": "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
+  "license": "Apache-2.0",
+  "fetch": "tools/fetch_models.sh qwen3-30b (int4 routed experts)",
+  "verified": [
+    {
+      "format": "int4",
+      "against": "transformers 5.x float32, int4 decoded exactly (dense_reference.py --layerwise --long)",
+      "date": "2026-12-26",
+      "test": "DenseModelTests.qwen3MoEMatchesReference",
+      "logits": {
+        "short": 5.5e-05,
+        "long": 3.4e-05
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}

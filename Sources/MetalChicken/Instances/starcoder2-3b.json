@@ -1,0 +1,20 @@
+{
+  "instance": 1,
+  "repo": "bigcode/starcoder2-3b",
+  "revision": "733247c55e3f73af49ce8e9c7949bf14af205928",
+  "license": "BigCode OpenRAIL-M",
+  "verified": [
+    {
+      "format": "f32",
+      "against": "transformers 5.x float32 (dense_reference.py --long; F32 weights run as stored)",
+      "date": "2026-12-26",
+      "test": "HubFamilyTests",
+      "logits": {
+        "short": 3.7e-05,
+        "long": 0.00011
+      },
+      "greedyTokens": 16,
+      "tokenizer": true
+    }
+  ]
+}
