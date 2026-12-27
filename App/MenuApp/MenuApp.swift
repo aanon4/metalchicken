@@ -504,6 +504,19 @@ struct SettingsForm: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
+        VStack(spacing: 0) { form; buttons }
+    }
+
+    var buttons: some View {
+        HStack {
+            Spacer()
+            Button("Cancel") { cancel(); editing = false }.disabled(!editing)
+            Button("Apply") { apply(); editing = false }.keyboardShortcut(.defaultAction).disabled(!editing)
+        }
+        .padding(.horizontal, 20).padding(.bottom, 12)
+    }
+
+    var form: some View {
         Form {
             TextField("Port", value: $draft.port, format: .number.grouping(.never))
             TextField("Context (tokens)", value: $draft.context, format: .number.grouping(.never))
@@ -516,13 +529,10 @@ struct SettingsForm: View {
                 .onChange(of: launchAtLogin) { _, on in
                     try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
                 }
-            HStack {
-                Spacer()
-                Button("Cancel") { cancel(); editing = false }.disabled(!editing)
-                Button("Apply") { apply(); editing = false }.keyboardShortcut(.defaultAction).disabled(!editing)
-            }
         }
         .formStyle(.grouped)
+        // A grouped form scrolls: give it room for every row.
+        .frame(height: 380)
         .onChange(of: draft) { _, _ in editing = true }
     }
 }
