@@ -127,13 +127,20 @@ read it before making structural decisions.
   (`dev.metalchicken.helper`, RunAtLoad, mach service
   `dev.metalchicken.helper.xpc`); XPC protocol in `App/Shared/Control.swift`
   with JSON payloads of the library's Codable types; the helper accepts
-  only the app's signing identifier and logs to ~/Library/Logs/
-  MetalChicken/helper.log. Works ad hoc signed (no team yet): then
-  macOS ignores AssociatedBundleIdentifiers and the XPC check can only
-  name the identifier (pin the team once there is one), and a replaced
-  build can hit a launch constraint violation until unregistered and
-  registered again with the new build (install.sh retries with growing
-  waits: 3 s was not always enough, 8 was). The menu (2026-12-27): one
+  only the menu app and logs to ~/Library/Logs/MetalChicken/helper.log.
+  Signed by Tim's Personal Team (2026-12-27, `DEVELOPMENT_TEAM`
+  JAQ8839UNZ in project.yml; install.sh `DEVELOPMENT_TEAM=` builds ad
+  hoc): the helper reads its own team from its signature and requires
+  clients to be `anchor apple generic`, the app's identifier and that
+  team (an ad hoc copy of the app gets no answer); ad hoc it can only
+  name the identifier. Needs Apple's WWDR G3 intermediate in the
+  keychain (this Mac had only the expired G1: the identity was invalid).
+  A replaced build can hit a launch constraint violation: Background
+  Task Management keeps the app's record from its first registration
+  (going ad hoc -> team, the parent record had no team), so install.sh
+  re-registers the app with LaunchServices (`lsregister -f`), then
+  unregisters and registers the helper with growing waits, launching the
+  app (which registers it) if it still does not answer. The menu (2026-12-27): one
   row per instance, a format picker (offered formats and copies here, ✓
   marking copies), the chosen format's copy (serve, delete with
   confirmation) or its download (button, progress, cancel, retry).

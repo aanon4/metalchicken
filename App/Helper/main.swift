@@ -52,12 +52,30 @@ final class Service: NSObject, ChickenControl {
 }
 
 final class Delegate: NSObject, NSXPCListenerDelegate {
+    static let clientRequirement: String = {
+        let id = "identifier \"\(Control.appIdentifier)\""
+        guard let team = ownTeam() else { return id }
+        return "anchor apple generic and \(id) and certificate leaf[subject.OU] = \"\(team)\""
+    }()
+
+    /// The team that signed this helper (nil when ad hoc).
+    static func ownTeam() -> String? {
+        var code: SecCode?
+        var staticCode: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess
+        else { return nil }
+        return (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String
+    }
+
     let service: Service
     init(service: Service) { self.service = service }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection c: NSXPCConnection) -> Bool {
-        // Only the menu app. Ad hoc signing can only name its identifier;
-        // with a team certificate this should also pin the team.
-        c.setCodeSigningRequirement("identifier \"\(Control.appIdentifier)\"")
+        // Only the menu app: its identifier, signed by our own team when we
+        // have one (an ad hoc build can only name the identifier).
+        c.setCodeSigningRequirement(Self.clientRequirement)
         c.exportedInterface = NSXPCInterface(with: ChickenControl.self)
         c.exportedObject = service
         c.resume()

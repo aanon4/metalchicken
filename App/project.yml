@@ -12,9 +12,9 @@ settings:
     SWIFT_VERSION: "6.0"
     MACOSX_DEPLOYMENT_TARGET: "26.0"
     CODE_SIGN_STYLE: Automatic
-    # Empty: sign to run locally (ad hoc). Set your team in Xcode, or pass
-    # DEVELOPMENT_TEAM=... to xcodebuild, for a Development certificate.
-    DEVELOPMENT_TEAM: ""
+    # The team's Apple Development certificate (a Personal Team works).
+    # DEVELOPMENT_TEAM= (empty) to xcodebuild / install.sh signs ad hoc.
+    DEVELOPMENT_TEAM: JAQ8839UNZ
     ENABLE_HARDENED_RUNTIME: YES
 packages:
   MetalChicken:
