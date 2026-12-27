@@ -161,7 +161,9 @@ read it before making structural decisions.
   light lines, the picker small and clear of the scroll bar; settings
   in a window of their own (a `Window` scene, opened by Settings… in the
   panel's bottom row, which closes the panel first: it floats above
-  normal windows; Apply / Cancel, Cancel restores the helper's; Open
+  normal windows; Apply / Undo, lit while the window differs from the
+  settings in effect (the login item included, applied with the rest);
+  Open
   Log, Models Folder, Quit); the panel's bottom row is Settings… and
   Free Memory; a full-width filter field above the list (every word,
   any case, in the name, repo, description, licence or a format; kept

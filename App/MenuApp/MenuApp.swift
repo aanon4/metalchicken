@@ -113,7 +113,45 @@ final class Model: ObservableObject {
     @Published var entries: [ModelCatalog.Entry] = []
     @Published var message: String?
     @Published var draft = ModelHost.Settings()
-    @Published var editing = false
+    /// "Open this menu at login" as the settings window shows it, and as it is.
+    @Published var loginDraft = SMAppService.mainApp.status == .enabled
+    @Published var loginEnabled = SMAppService.mainApp.status == .enabled
+
+    /// The settings window differs from what is in effect (Apply / Undo).
+    var editing: Bool {
+        (snapshot.map { !Self.sameSettings(draft, $0.settings) } ?? false) || loginDraft != loginEnabled
+    }
+
+    /// Equal but for the model served (chosen in the panel, not the window).
+    static func sameSettings(_ a: ModelHost.Settings, _ b: ModelHost.Settings) -> Bool {
+        var a = a
+        a.model = b.model
+        return a == b
+    }
+
+    /// Applies the settings window: the login item here, the rest in the helper.
+    func applySettings() {
+        if loginDraft != loginEnabled {
+            do {
+                try loginDraft ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+                message = nil
+            } catch {
+                message = "Could not change opening at login: \(error.localizedDescription)"
+            }
+            loginEnabled = SMAppService.mainApp.status == .enabled
+            loginDraft = loginEnabled
+        }
+        if let current = snapshot?.settings, !Self.sameSettings(draft, current) {
+            let s = draft
+            run { $0.update(s) }
+        }
+    }
+
+    /// Puts the settings window back to what is in effect.
+    func undoSettings() {
+        if let s = snapshot?.settings { draft = s }
+        loginDraft = loginEnabled
+    }
     /// The format picked per instance (default: a copy here, else the first offered).
     @Published var picked: [String: String] = [:]
     /// The list's filter: every word must appear (any case) in the name,
@@ -192,8 +230,9 @@ final class Model: ObservableObject {
             || Set(snapshot?.downloads.map(\.id) ?? []) != Set(s.downloads.map(\.id)) {
             refreshCatalog(version: s.catalogVersion)
         }
+        let unsaved = editing       // against the previous snapshot
         snapshot = s
-        if !editing { draft = s.settings }
+        if !unsaved { draft = s.settings }
     }
 
     func refreshCatalog(version: Int? = nil) {
@@ -472,9 +511,8 @@ struct SettingsWindow: View {
                 Text("The helper is not reachable: changes cannot be applied.")
                     .font(.caption).foregroundStyle(.orange).padding([.horizontal, .top], 16)
             }
-            SettingsForm(draft: $model.draft, editing: $model.editing,
-                         apply: { let s = model.draft; model.run { $0.update(s) } },
-                         cancel: { if let s = model.snapshot?.settings { model.draft = s } })
+            SettingsForm(draft: $model.draft, launchAtLogin: $model.loginDraft, editing: model.editing,
+                         apply: model.applySettings, undo: model.undoSettings)
             if let m = model.message {
                 Text(m).font(.caption).foregroundStyle(.orange).lineLimit(4).padding([.horizontal, .bottom], 16)
             }
@@ -498,10 +536,10 @@ struct SettingsWindow: View {
 
 struct SettingsForm: View {
     @Binding var draft: ModelHost.Settings
-    @Binding var editing: Bool
+    @Binding var launchAtLogin: Bool
+    let editing: Bool
     let apply: () -> Void
-    let cancel: () -> Void
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    let undo: () -> Void
 
     var body: some View {
         VStack(spacing: 0) { form; buttons }
@@ -510,8 +548,8 @@ struct SettingsForm: View {
     var buttons: some View {
         HStack {
             Spacer()
-            Button("Cancel") { cancel(); editing = false }.disabled(!editing)
-            Button("Apply") { apply(); editing = false }.keyboardShortcut(.defaultAction).disabled(!editing)
+            Button("Undo") { undo() }.disabled(!editing).help("Back to the settings in effect")
+            Button("Apply") { apply() }.keyboardShortcut(.defaultAction).disabled(!editing)
         }
         .padding(.horizontal, 20).padding(.bottom, 12)
     }
@@ -526,14 +564,10 @@ struct SettingsForm: View {
             Toggle("Prefix cache", isOn: $draft.prefixCache)
             Toggle("Load the last model when the helper starts", isOn: $draft.loadAtStart)
             Toggle("Open this menu at login", isOn: $launchAtLogin)
-                .onChange(of: launchAtLogin) { _, on in
-                    try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
-                }
         }
         .formStyle(.grouped)
         // A grouped form scrolls: give it room for every row.
         .frame(height: 380)
-        .onChange(of: draft) { _, _ in editing = true }
     }
 }
 
