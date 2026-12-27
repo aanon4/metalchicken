@@ -276,7 +276,7 @@ import Testing
             "prompt": prompt, "max_tokens": 30, "temperature": 0, "ignore_eos": true, "stop": text(full[0..<2])])
         #expect(Self.choice(Self.object(atStart))["text"] as? String == "")
         // The scheduler's requests end too (cancelled when the stop string appears).
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = Date().addingTimeInterval(60)   // generous: the suite runs tests in parallel
         while running.server.finishedCounts[.cancelled] != 3 && Date() < deadline { usleep(10_000) }
         #expect(running.server.finishedCounts == [.cancelled: 3])
         #expect(running.server.backend.counts == (0, 0))

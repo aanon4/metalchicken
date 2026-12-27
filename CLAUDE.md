@@ -648,8 +648,32 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   TypeScript-style namespaces, calls, results, builtin tools, identity).
   M1 Pro, 13.2 GB locked: decode step 32.2 ms GPU (attention 9.9, MoE
   15.3 at ~88 GB/s, head 6.5), 512-token prefill 301 tok/s (MoE 82%).
-  Not yet: harmony channels in the server (reasoning / final split, tool
-  calls in its format; content now comes back as raw harmony text).
+  Harmony in the server (2026-12-26, `Chat/ChatOutput.swift`):
+  `ChatOutputFormat` .tagged (`<think>` markers, Qwen4 calls: the old
+  behaviour) or .harmony (`HarmonyFormat`: the tokenizer has <|start|>
+  <|end|> <|message|> <|channel|> <|call|> <|return|> and the template
+  writes channels); `ChatOutputParser` gives each generated token its part
+  (reasoning, content, tool, hidden markup) and parses the calls at the
+  end, so `Completion` only sends parts. Harmony: the prompt ends with
+  `<|start|>assistant`, so a response starts in a header; analysis
+  bodies are reasoning, final and commentary preambles content,
+  commentary with a recipient a call (`to=functions.NAME` before or after
+  the channel; arguments must be a JSON object, else the call comes back
+  as text, as without tools). Requests: assistant reasoning_content
+  becomes `thinking`, a null content is dropped (the template tests
+  `"<|channel|>…" in message.content` whenever the key is there; with
+  None transformers fails too), call arguments parsed to objects (its
+  `tojson`). Grammar (`ChatGrammar.harmony`): an optional analysis
+  message, then a final message with the JSON or one call (commentary
+  to=functions.NAME <|constrain|>json); <|call|> / <|return|> are stop
+  tokens. Tests (`HarmonyTests`): parser cases on byte tokens, gpt-oss's
+  own template and tokenizer (calls it writes parse back), and the server
+  over `ScriptedBackend` (plays back a token script, checks constraints
+  token by token): reasoning / content split, streaming order, calls
+  (auto, required, named), JSON schema, history rendering. gpt-oss-20b
+  served: answers with reasoning split, calls get_weather, answers from
+  the result, forced calls and schema JSON valid, reasoning streamed
+  first.
 - Mamba2 and Granite 4.0-H (2026-12-26, `Engine/Mamba2.swift`,
   `Kernels/recurrent/mamba2.metal`, `Config/Families/Granite.swift`, model
   type granitemoehybrid): `MixerSpec.mamba2(Mamba2Spec)` (heads x

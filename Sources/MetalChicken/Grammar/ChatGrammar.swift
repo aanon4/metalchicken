@@ -51,8 +51,8 @@ extension GrammarBuilder {
 }
 
 /// Grammars for chat responses: `response_format` JSON and forced tool
-/// calls (Qwen4's format, `ToolCallFormat`), after the reasoning if the
-/// prompt starts it.
+/// calls (Qwen4's format, `ToolCallFormat`, after the reasoning if the
+/// prompt starts it; or harmony messages after an optional analysis one).
 public enum ChatGrammar {
     public enum Choice: Equatable, Sendable {
         /// The model may answer or call tools (no constraint on calls).
@@ -75,7 +75,11 @@ public enum ChatGrammar {
     /// starts inside reasoning, ended by this special token (free text,
     /// then whitespace).
     public static func grammar(format: ResponseFormat?, tools: [Any]?, choice: Choice, parallel: Bool,
-                               toolFormat: ToolCallFormat?, reasoningClose: Int?) throws -> Grammar? {
+                               output: ChatOutputFormat, reasoningClose: Int?) throws -> Grammar? {
+        if case .harmony(let h) = output {
+            return try harmony(h, format: format, tools: tools, choice: choice)
+        }
+        guard case .tagged(_, let toolFormat) = output else { return nil }
         let b = GrammarBuilder()
         var body: GrammarExpr
         func calls() throws -> GrammarExpr {
@@ -117,6 +121,57 @@ public enum ChatGrammar {
         }
         return try b.build(root: b.rule(body))
     }
+
+    /// Harmony: an optional analysis message (free text), then a final
+    /// message holding the JSON, or one call (commentary to=functions.NAME,
+    /// <|constrain|>json, its arguments as JSON). A response holds one call
+    /// (<|call|> ends it), so `required` means one.
+    static func harmony(_ h: HarmonyFormat, format: ResponseFormat?, tools: [Any]?, choice: Choice) throws -> Grammar? {
+        let b = GrammarBuilder()
+        func calls() throws -> GrammarExpr {
+            guard let tools, !tools.isEmpty else { throw GrammarError.invalid("tool calls need tools") }
+            var alts: [GrammarExpr] = []
+            for t in tools {
+                guard let fn = (t as? JSONObject)?["function"] as? JSONObject, let name = fn["name"] as? String else {
+                    throw GrammarError.invalid("a tool needs a function with a name")
+                }
+                if case .function(let only) = choice, only != name { continue }
+                let args: GrammarExpr
+                if let p = fn["parameters"], !(p is NSNull) {
+                    guard let schema = p as? JSONObject else { throw GrammarError.invalid("parameters of \(name) must be a schema object") }
+                    if let t = schema["type"], (t as? String) != "object" {
+                        throw GrammarError.unsupported("parameters of \(name) that are not an object")
+                    }
+                    args = try JSONGrammar.Compiler(root: schema, builder: b).compile(schema)
+                } else {
+                    args = .ref(JSONGrammar.Compiler(root: true, builder: b).anyObject())
+                }
+                alts.append(.seq([.special(h.channel), .text("commentary to=functions.\(name) "),
+                                  h.constrain.map { .special($0) } ?? .empty, .text("json"), .special(h.message), args]))
+            }
+            if case .function(let only) = choice, alts.isEmpty {
+                throw GrammarError.invalid("tool_choice names \(only), which is not in tools")
+            }
+            return .alt(alts)
+        }
+        func final(_ j: GrammarExpr) -> GrammarExpr { .seq([.special(h.channel), .text("final"), .special(h.message), j]) }
+        var answer: GrammarExpr
+        switch choice {
+        case .required, .function: answer = try calls()
+        case .auto:
+            switch format {
+            case nil: return nil
+            case .jsonObject: answer = final(.ref(JSONGrammar.Compiler(root: true, builder: b).anyObject()))
+            case .jsonSchema(let s): answer = final(try JSONGrammar.Compiler(root: s, builder: b).compile(s))
+            }
+            if let tools, !tools.isEmpty { answer = .alt([answer, try calls()]) }
+        }
+        let any = GrammarExpr.alt([.bytes(ByteSet(0x01...0x7F)), GrammarBuilder.utf8Multibyte])
+        let analysis = GrammarExpr.seq([.special(h.channel), .text("analysis"), .special(h.message), .star(any),
+                                        .special(h.end), .special(h.start), .text("assistant")])
+        return try b.build(root: b.rule(.seq([.opt(analysis), answer])))
+    }
+
 
     /// One call: open, "\n<function=NAME>\n", its parameters in schema
     /// order ("<parameter=K>\nVALUE\n</parameter>\n", required ones

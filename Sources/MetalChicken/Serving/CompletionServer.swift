@@ -60,8 +60,8 @@ public final class CompletionServer: @unchecked Sendable {
     public let tokenizer: any Tokenizer
     /// nil: /v1/chat/completions answers 404.
     public let chatTemplate: ChatTemplate?
-    let reasoning: ReasoningMarkers?
-    let toolFormat: ToolCallFormat?
+    /// How chat responses divide into reasoning, content and tool calls.
+    let output: ChatOutputFormat
     /// The port listened on, once `start()` returns.
     public private(set) var port: UInt16 = 0
     /// One line per finished request, and server errors.
@@ -88,8 +88,7 @@ public final class CompletionServer: @unchecked Sendable {
         self.config = config
         self.tokenizer = tokenizer
         self.chatTemplate = chatTemplate
-        reasoning = ReasoningMarkers(tokenizer: tokenizer)
-        toolFormat = chatTemplate.flatMap { ToolCallFormat(tokenizer: tokenizer, template: $0) }
+        output = ChatOutputFormat(tokenizer: tokenizer, template: chatTemplate)
         let router = Router()
         self.router = router
         backend = try makeBackend(router.deliver)
@@ -338,7 +337,7 @@ public final class CompletionServer: @unchecked Sendable {
             if role == "function" || present(m["function_call"]) {
                 return .failure(.badRequest("messages[\(i)]: function messages are not supported (use tools)"))
             }
-            if (role == "tool" || present(m["tool_calls"])) && toolFormat == nil {
+            if (role == "tool" || present(m["tool_calls"])) && !output.takesTools {
                 return .failure(.badRequest(noTools))
             }
             // Arguments come as JSON text (OpenAI); the template takes objects.
@@ -362,6 +361,17 @@ public final class CompletionServer: @unchecked Sendable {
                 }
                 message = message.setting("tool_calls", parsed)
             }
+            // Harmony templates read an assistant's reasoning as `thinking`,
+            // and test `content` for markup whenever the key is there (a
+            // null content, as clients send with calls, would fail).
+            if case .harmony = output {
+                if role == "assistant", !present(m["thinking"]), let r = m["reasoning_content"] as? String {
+                    message = message.setting("thinking", r)
+                }
+                if message.pairs.contains(where: { $0.0 == "content" && $0.1 is NSNull }) {
+                    message = JSONObject(message.pairs.filter { $0.0 != "content" })
+                }
+            }
             messages.append(message)
             let content = m["content"]
             if let parts = content as? [Any] {
@@ -379,7 +389,7 @@ public final class CompletionServer: @unchecked Sendable {
         if !absent("tools") {
             guard let list = ordered["tools"] as? [Any] else { return .failure(.badRequest("tools must be an array")) }
             if !list.isEmpty {
-                guard toolFormat != nil else { return .failure(.badRequest(noTools)) }
+                guard output.takesTools else { return .failure(.badRequest(noTools)) }
                 for (i, t) in list.enumerated() {
                     guard let t = t as? JSONObject, (t["type"] as? String ?? "function") == "function",
                           let fn = t["function"] as? JSONObject, fn["name"] is String else {
@@ -474,12 +484,12 @@ public final class CompletionServer: @unchecked Sendable {
         // The default length: what the context has left (a prompt that
         // fills it is refused by the backend's submit).
         let room = max(1, backend.maxContext - prompt.count + 1)
-        let startsInReasoning = reasoning.map { prompt.last == $0.open } ?? false
+        let markers = output.reasoningMarkers
+        let startsInReasoning = markers.map { prompt.last == $0.open } ?? false
         let grammar: Grammar?
         do {
             grammar = try ChatGrammar.grammar(format: format, tools: tools, choice: choice, parallel: parallel,
-                                              toolFormat: toolFormat,
-                                              reasoningClose: startsInReasoning ? reasoning?.close : nil)
+                                              output: output, reasoningClose: startsInReasoning ? markers?.close : nil)
         } catch {
             return .failure(.badRequest(format != nil && choice == .auto ? "response_format: \(error)" : "tools: \(error)"))
         }
@@ -596,11 +606,10 @@ final class Completion: @unchecked Sendable {
     let stream: Bool
     let tokenizer: any Tokenizer
     let modelName: String
-    /// Chat responses (chat.completion objects); `reasoning` splits the text.
+    /// Chat responses (chat.completion objects); `parser` splits the text
+    /// into reasoning, content and tool calls.
     let chat: Bool
-    let reasoning: ReasoningMarkers?
-    /// nil: no tools in the request (calls, if any, stay text).
-    let toolFormat: ToolCallFormat?
+    let parser: ChatOutputParser?
     let promptTokens: Int
     let seed: UInt64?
     let created = Int(Date().timeIntervalSince1970)
@@ -623,10 +632,9 @@ final class Completion: @unchecked Sendable {
     private var contentLogprobs: [TokenLogprobs] = []
     private var sentLogprobs = 0
     private var textEnds: [Int] = []   // textEnd(k), once computed
-    /// From the first <tool_call> on: parsed when the response ends.
+    /// The tool part (calls): parsed when the response ends.
     private var toolTokens: [Int] = []
-    private var inReasoning: Bool
-    private var reasoningEnded = false
+    private var lastPart: ChatOutputParser.Part = .content
     private var sentReasoning = 0
     private var sentRole = false
     private var sentScalars = 0
@@ -634,16 +642,15 @@ final class Completion: @unchecked Sendable {
     private(set) var done = false
 
     init(id: String, conn: NWConnection, queue: DispatchQueue, stream: Bool, tokenizer: any Tokenizer,
-         modelName: String, chat: Bool = false, reasoning: ReasoningMarkers? = nil, startsInReasoning: Bool = false,
-         toolFormat: ToolCallFormat? = nil,
+         modelName: String, chat: Bool = false, output: ChatOutputFormat? = nil, startsInReasoning: Bool = false,
+         tools: Bool = false,
          promptTokens: Int, seed: UInt64?, stops: [String], logprobs: Int? = nil,
          log: (@Sendable (String) -> Void)?) {
         self.id = id
         logprobTop = logprobs
         self.chat = chat
-        self.reasoning = chat ? reasoning : nil
-        self.toolFormat = chat ? toolFormat : nil
-        inReasoning = chat && reasoning != nil && startsInReasoning
+        parser = chat ? output.map { ChatOutputParser(format: $0, tokenizer: tokenizer,
+                                                      startsInReasoning: startsInReasoning, tools: tools) } : nil
         self.conn = conn
         self.queue = queue
         self.stream = stream
@@ -661,26 +668,22 @@ final class Completion: @unchecked Sendable {
             guard !done else { return }
             if firstToken == nil { firstToken = Date() }
             tokens.append(t)
-            if let markers = reasoning {
-                if inReasoning {
-                    if t == markers.close {
-                        inReasoning = false
-                        reasoningEnded = true
-                        if stream { sendReasoning(final: true) }
-                    } else {
-                        reasoningTokens.append(t)
-                        if stream { sendReasoning(final: false) }
-                    }
+            if let parser {
+                let (part, ended) = parser.feed(t)
+                lastPart = part
+                switch part {
+                case .hidden:
+                    if ended && stream { sendReasoning(final: true) }
                     return
-                }
-                if t == markers.open && !reasoningEnded && contentTokens.isEmpty {
-                    inReasoning = true
+                case .reasoning:
+                    reasoningTokens.append(t)
+                    if stream { sendReasoning(final: false) }
                     return
+                case .tool:
+                    toolTokens.append(t)
+                    return
+                case .content: break
                 }
-            }
-            if let tf = toolFormat, !toolTokens.isEmpty || t == tf.open {
-                toolTokens.append(t)
-                return
             }
             contentTokens.append(t)
             if logprobTop != nil, let lp { contentLogprobs.append(lp) }
@@ -785,8 +788,8 @@ final class Completion: @unchecked Sendable {
 
     /// The tool calls (OpenAI form) and any text that did not parse as calls.
     private func toolCalls(stopToken: Bool) -> (calls: [[String: Any]]?, rest: String) {
-        guard let format = toolFormat, !toolTokens.isEmpty else { return (nil, "") }
-        let (parsed, text) = format.finish(toolTokens, endsWithStop: stopToken, tokenizer: tokenizer)
+        guard let parser else { return (nil, "") }
+        let (parsed, text) = parser.finish(toolTokens: toolTokens, endsWithStop: stopToken && lastPart == .tool)
         guard let calls = parsed else { return (nil, text) }
         return (calls.map { c in
             ["id": "call_" + Self.randomID(), "type": "function", "function": ["name": c.name, "arguments": c.arguments]]
@@ -808,13 +811,13 @@ final class Completion: @unchecked Sendable {
              + String(format: "%.2f s, total %.2f s", ttft, secs) + (seed.map { ", seed \($0)" } ?? ""))
         // Content tokens with log-probabilities: those whose text starts
         // within the response's (not a final stop token).
-        let lpEnd = text.count, lpLast = contentLogprobs.count - (stopToken && !contentTokens.isEmpty ? 1 : 0)
+        let lpEnd = text.count, lpLast = contentLogprobs.count - (stopToken && lastPart == .content && !contentTokens.isEmpty ? 1 : 0)
         if stream {
             let rest = text.count > sentScalars ? Self.string(text[(text.startIndex + sentScalars)...]) : ""
             var d = Data()
             let lp = logprobsUpTo(lpEnd, final: true, last: lpLast)
             if chat {
-                if inReasoning { sendReasoning(final: true) }
+                if parser?.inReasoning == true { sendReasoning(final: true) }
                 let content = rest + unparsed
                 if !content.isEmpty || lp != nil {
                     d.append(HTTPResponse.event(chatChunk(["content": content], finish: nil, logprobs: lp)))
@@ -834,7 +837,7 @@ final class Completion: @unchecked Sendable {
             var message: [String: Any] = ["role": "assistant",
                                           "content": calls != nil && content.isEmpty ? NSNull() : content]
             if let calls { message["tool_calls"] = calls }
-            message["reasoning_content"] = reasoning == nil || (reasoningTokens.isEmpty && !reasoningEnded && !inReasoning)
+            message["reasoning_content"] = parser.map { !$0.format.hasReasoning || (reasoningTokens.isEmpty && !$0.enteredReasoning) } ?? true
                 ? NSNull() : Self.string(reasoningText()[...])
             var body: [String: Any] = [
                 "id": id, "object": "chat.completion", "created": created, "model": modelName,
@@ -1036,9 +1039,9 @@ final class Connection: @unchecked Sendable {
                 do {
                     let c = try server.submit(req) { id in
                         Completion(id: id, conn: conn, queue: queue, stream: req.stream, tokenizer: server.tokenizer,
-                                   modelName: server.config.modelName, chat: req.chat, reasoning: server.reasoning,
+                                   modelName: server.config.modelName, chat: req.chat, output: server.output,
                                    startsInReasoning: req.startsInReasoning,
-                                   toolFormat: req.tools ? server.toolFormat : nil, promptTokens: req.prompt.count,
+                                   tools: req.tools, promptTokens: req.prompt.count,
                                    seed: req.sampling?.seed, stops: req.stops, logprobs: req.logprobs,
                                    log: server.log)
                     }

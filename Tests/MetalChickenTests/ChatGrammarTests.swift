@@ -96,7 +96,7 @@ import Testing
         let format = ToolCallFormat(open: open, close: close)
         let tok = Server.ByteTokenizer(specials: ["<tool_call>": open, "</tool_call>": close])
         let g = try #require(try ChatGrammar.grammar(format: nil, tools: Self.tools, choice: choice, parallel: parallel,
-                                                     toolFormat: format, reasoningClose: nil))
+                                                     output: .tagged(reasoning: nil, tools: format), reasoningClose: nil))
         let walks = Self.walks(g, count: 120, seed: parallel ? 1 : 2)
         #expect(walks.count > 40)
         var counts: Set<Int> = []
@@ -133,7 +133,7 @@ import Testing
     @Test func callTexts() throws {
         let open = 300, close = 301
         let g = try #require(try ChatGrammar.grammar(format: nil, tools: Self.tools, choice: .required, parallel: true,
-                                                     toolFormat: ToolCallFormat(open: open, close: close),
+                                                     output: .tagged(reasoning: nil, tools: ToolCallFormat(open: open, close: close)),
                                                      reasoningClose: nil))
         let st = GrammarStacks(grammar: g)
         func matches(_ calls: [String]) -> Bool {
@@ -168,7 +168,7 @@ import Testing
     @Test func reasoningComesFirst() throws {
         let close = 302
         let g = try #require(try ChatGrammar.grammar(format: .jsonObject, tools: nil, choice: .auto, parallel: true,
-                                                     toolFormat: nil, reasoningClose: close))
+                                                     output: .tagged(reasoning: nil, tools: nil), reasoningClose: close))
         let st = GrammarStacks(grammar: g)
         func run(_ parts: [Any]) -> Bool {
             var s = st.initial()
@@ -184,7 +184,7 @@ import Testing
         #expect(run([close, "{}"]))
         #expect(!run(["{}"]), "reasoning must be closed first")
         #expect(!run(["x", close, "\n\nhello"]))
-        #expect(try ChatGrammar.grammar(format: nil, tools: nil, choice: .auto, parallel: true, toolFormat: nil,
+        #expect(try ChatGrammar.grammar(format: nil, tools: nil, choice: .auto, parallel: true, output: .tagged(reasoning: nil, tools: nil),
                                         reasoningClose: close) == nil)
     }
 
