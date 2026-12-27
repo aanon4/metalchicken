@@ -334,10 +334,12 @@ struct ModelList: View {
                 .help(serving ? "Stop serving (unload)" : copy != nil ? "Serve this model"
                       : canDownload ? "Download \(f)" : download != nil ? "Downloading" : "Not offered for download")
                 if let c = copy {
+                    Spacer(minLength: 0)
                     Button { confirmDelete = c } label: { Image(systemName: "trash") }
                         .buttonStyle(.borderless).disabled(serving).help(serving ? "Unload it to delete" : "Delete this copy")
                 }
             }
+            .frame(maxHeight: .infinity)    // the row's height (see fixedSize below)
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text(e.id).fontWeight(copy?.support.isSupported == true ? .medium : .regular)
@@ -363,6 +365,8 @@ struct ModelList: View {
                 }
             }
         }
+        // The row's own height, so the left column can fill it (trash at the bottom).
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder func downloadView(_ d: ModelHost.Download) -> some View {
