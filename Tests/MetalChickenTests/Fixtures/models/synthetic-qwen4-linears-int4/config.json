@@ -126,7 +126,7 @@
       "re:.*shared_expert_gate.*",
       "re:.*linear_attn\\.in_proj_(a|b)$",
       "re:.*indexer.*",
-      "re:.*hyper_connection\\.block_inject_weight$",
+      "re:.*hyper_connection.*",
       "re:.*ple.*"
     ],
     "kv_cache_scheme": null,

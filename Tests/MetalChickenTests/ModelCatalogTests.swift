@@ -82,6 +82,29 @@ import Testing
         #expect(fresh.copies.isEmpty && fresh.formats == ["bf16"])
     }
 
+    /// Two int4 formats of one instance ("int4", "int4-linears"): a copy is
+    /// named by the instance format whose options give its recorded scope,
+    /// wherever its folder is; a scope no format gives keeps "int4".
+    @Test func int4VariantsByScope() throws {
+        let t = Tree()
+        let book = try Self.book(["q": Self.instance("test/q", Self.revA, recipe: "llama",
+                                                     formats: #"{"int4": {}, "int4-linears": {"linears": true, "head": true}}"#,
+                                                     verified: ["int4", "int4-linears"])])
+        func info(_ scope: String) -> ModelCatalog.ConvertedInfo {
+            .init(source: "test/q", revision: Self.revA, format: "int4", int4: scope)
+        }
+        try t.copy("q/int4", fixture: "synthetic-llama-int4", info: info("experts"))
+        try t.copy("elsewhere", fixture: "synthetic-llama-int4", info: info("experts+linears+head"))
+        let e = try #require(t.catalog(book).entries.first)
+        #expect(e.formats == ["int4", "int4-linears"])
+        #expect(e.copies.map(\.id) == ["q:int4", "q:int4-linears"] && e.copies.allSatisfy(\.verified))
+        #expect(e.copy(format: "int4-linears")?.directory.lastPathComponent == "elsewhere")
+        let i = try #require(book.instances.first)
+        #expect(i.formatName(recorded: "int4", int4: "experts+linears") == "int4")
+        #expect(i.formatName(recorded: "BF16", int4: nil) == "bf16")
+        #expect(i.formats["int4-linears"] == ConversionOptions(linears: true, head: true))
+    }
+
     /// Reasons a copy cannot run; the GPU budget (CPU-side n-gram files
     /// do not count); two copies of one format: the fetcher's place wins.
     @Test func supportAndDuplicates() throws {

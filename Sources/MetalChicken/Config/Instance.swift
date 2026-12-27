@@ -21,9 +21,12 @@ import Foundation
 //                {} (the published floats; F16 is written BF16), "int4":
 //                {"linears", "head": bool} (routed experts int4, and with
 //                those the plain linears / lm_head), "mxfp4": {} (its
-//                MXFP4 experts rewritten)}: `chicken get` and the menu
-//                app download and convert it so; every verified format
-//                must be one
+//                MXFP4 experts rewritten)}; further int4 conversions are
+//                named "int4-VARIANT" (lower case letters, digits, "-":
+//                Qwen4's "int4-linears"), each with its own options, no
+//                two int4 formats alike: `chicken get` and the menu app
+//                download and convert it so (into <instance>/<format>);
+//                every verified format must be one
 //   chatTemplate a bundled chat template (ChatTemplates/NAME.jinja)
 //                written into a converted folder whose source has none
 //   config       values merged over config.json (its text config when
@@ -78,8 +81,23 @@ public struct ModelInstance: Sendable {
 
     public var hasOverrides: Bool { overrides != nil }
 
-    /// The format names a conversion can take.
+    /// The format names a conversion can take (and "int4-VARIANT").
     public static let formatNames: Set<String> = ["bf16", "f32", "int4", "mxfp4"]
+
+    /// Whether `f` names an int4 conversion: "int4" or "int4-VARIANT".
+    public static func isInt4(_ f: String) -> Bool {
+        f == "int4" || (f.hasPrefix("int4-") && f.count > 5 && !f.hasSuffix("-")
+                        && f.dropFirst(5).allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "-" })
+    }
+
+    /// The format name of a copy here: its recorded format ("int4", "bf16",
+    /// ...) and, for int4, the instance's int4 format whose options give the
+    /// recorded scope ("experts+linears+head"); else the recorded format.
+    public func formatName(recorded: String, int4 scope: String?) -> String {
+        let f = recorded.lowercased()
+        guard f == "int4", let scope else { return f }
+        return formats.filter { Self.isInt4($0.key) && $0.value.scope == scope }.keys.sorted().first ?? f
+    }
 
     /// The command that downloads and converts it.
     public var howToGet: String { "chicken get \(name)" + (formats.count > 1 ? " --format \(formats.keys.sorted().joined(separator: "|"))" : "") }
@@ -126,15 +144,20 @@ public struct ModelInstance: Sendable {
         guard let fs = top["formats"] as? [String: Any], !fs.isEmpty else { throw bad("formats: an object naming at least one format") }
         var formats: [String: ConversionOptions] = [:]
         for (f, v) in fs {
-            guard Self.formatNames.contains(f) else { throw bad("formats: unknown format '\(f)' (\(Self.formatNames.sorted().joined(separator: ", ")))") }
+            guard Self.formatNames.contains(f) || Self.isInt4(f) else {
+                throw bad("formats: unknown format '\(f)' (\(Self.formatNames.sorted().joined(separator: ", ")), int4-VARIANT)")
+            }
             guard let o = v as? [String: Any] else { throw bad("formats.\(f): an object") }
-            try only(o, f == "int4" ? ["linears", "head"] : [], "formats.\(f).")
+            try only(o, Self.isInt4(f) ? ["linears", "head"] : [], "formats.\(f).")
             for (k, v) in o where !((v as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false) {
                 throw bad("formats.\(f).\(k): true or false")
             }
-            formats[f] = ConversionOptions(experts: f == "int4" || f == "mxfp4", linears: o["linears"] as? Bool ?? false,
+            formats[f] = ConversionOptions(experts: Self.isInt4(f) || f == "mxfp4", linears: o["linears"] as? Bool ?? false,
                                            head: o["head"] as? Bool ?? false)
         }
+        // A copy's int4 format is told by its scope, so no two may share one.
+        let scopes = formats.filter { Self.isInt4($0.key) }.map(\.value.scope)
+        guard Set(scopes).count == scopes.count else { throw bad("formats: two int4 formats with the same options") }
         self.formats = formats
         guard top["gated"] == nil || top["gated"] is Bool else { throw bad("gated: true or false") }
         gated = top["gated"] as? Bool ?? false

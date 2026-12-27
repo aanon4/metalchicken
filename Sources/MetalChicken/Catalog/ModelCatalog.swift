@@ -114,7 +114,7 @@ public struct ModelCatalog: Sendable {
             for (dir, info) in Self.scan(d) {
                 guard let repo = info?.source, let inst = book.instance(repo: repo, revision: info?.revision) else { continue }
                 let facts = Self.examine(dir, gpuBudget: gpuBudget)
-                let format = (info?.format ?? facts.format).lowercased()
+                let format = inst.formatName(recorded: info?.format ?? facts.format, int4: info?.int4)
                 let copy = Copy(id: "\(inst.name):\(format)", instance: inst.name, format: format, directory: dir,
                                 diskBytes: facts.diskBytes, gpuBytes: facts.gpuBytes, support: facts.support,
                                 verified: inst.isVerified(format: format))

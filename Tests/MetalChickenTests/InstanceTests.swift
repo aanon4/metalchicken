@@ -142,7 +142,16 @@ import Testing
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {"head": 1}}}"#,
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}, "verified": [{"format": "int4", "against": "x"}]}"#,
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}, "fetch": "x"}"#,
+            // int4 variants: lower case letters, digits and "-"; no two alike; options only for int4.
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4-": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4-Big": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4x": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16-x": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}, "int4-same": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4-a": {"head": true}, "int4-b": {"head": true}}}"#,
         ]
+        let variants = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}, "int4-all-2": {"linears": true}}}"#
+        #expect(try Self.book(["v": variants]).instances.first?.formats.keys.sorted() == ["int4", "int4-all-2"])
         for text in bad { #expect(throws: InstanceError.self, "\(text)") { try Self.book(["x": text]) } }
         // One instance per repo and revision.
         let one = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}}"#

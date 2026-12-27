@@ -234,7 +234,16 @@ read it before making structural decisions.
   Real: Qwen3.5-0.8B over the network (1.6 GB, 20 s) and cloned from the
   cache (1.4 s, ~0 disk), Qwen3-1.7B int4 from the cache (4 s, weights
   identical to the Python conversion); fetched folders generate the
-  same text as the originals.
+  same text as the originals. A converted folder (with metalchicken.json)
+  converts further (`Converter.convert(file:)`): int4 / int8 tensors pass
+  through, group files (embed- / mtp- / ngram-) keep their names, a file
+  whose tensors all pass through is cloned when its header is what the
+  writer would write (`Stats.clonedFiles`), else rewritten; refused: an
+  int4 tensor the options would not make, a tensor leaving its file's
+  group (tied head from the embedding), linears beside rewritten MXFP4
+  experts (a copy's FP4 group counts as MXFP4). ConverterTests:
+  experts-only copies of four fixtures converted with --linears --head
+  equal the direct conversions; 7 of 7 mutations caught.
 - `Sources/MetalChicken/Common/` — order-keeping JSON (`JSONObject`,
   parser, `JSONText.quoted`) shared by chat, server and grammars
   (`JinjaObject` is an alias)
@@ -659,7 +668,11 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   its model_type), description, license, gated, formats (2026-12-27,
   replacing the free-text fetch: what `chicken get` and the app make,
   {"bf16" | "f32": {}, "int4": {linears, head}, "mxfp4": {}} as
-  `ConversionOptions`; each verified format must be one, and only
+  `ConversionOptions`, plus further int4 conversions "int4-VARIANT"
+  (lower case, digits, "-"; no two int4 formats with the same options:
+  a copy's metalchicken.json says int4 and its scope, and
+  `formatName(recorded:int4:)` names it by the format whose options give
+  that scope; folder <instance>/<format>); each verified format must be one, and only
   verified ones are offered, `offeredFormats`), chatTemplate (a bundled
   one for sources without: Qwen4), config (values merged over config.json's (text) config before the
   recipe reads it: what transformers' config class resolves that the
@@ -1343,8 +1356,24 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   on the dequantised weights (`dense_reference.py --int4 DIR`), greedy
   tokens equal; decode step 23.3 -> 11.2 ms GPU (generate 36.4 -> 62.0
   tok/s, 0.97 GB locked vs 3.44), 512-token prefill 899 -> 846 tok/s
-  (compute-bound: int4 decode in the staging). Not yet: int4 embedding,
-  int4 in the MLA / DeltaNet / hyper kernels. DeepSeek-shaped models run
+  (compute-bound: int4 decode in the staging).
+  DeltaNet and Qwen4 (2026-12-27): --linears also takes Gated DeltaNet's
+  in_proj_qkv / in_proj_z / out_proj (b / a stay float; DeltaNetWeights
+  loads them with `ModelWeights.linear`; quantization_config's ignore then
+  names in_proj_a / b only; fixtures `synthetic-qwen4-linears-int4`,
+  `synthetic-qwen3_5-int4`). Qwen4-35B-A3B converted from its int4 copy
+  (`chicken convert .../int4 .../int4-linears --linears --head`, 26 s,
+  ~4 GB new: the rest cloned): attention, shared experts, DeltaNet, MTP
+  and head int4, 258 matrices; decode step 39.5 -> ~25 ms GPU (24.4 ->
+  ~38 tok/s: DeltaNet 13.7 -> 5.4 ms, head 6.3 -> 1.7, attention 4.1 ->
+  1.8), 512-token prefill 207 -> ~300 tok/s (all 20.5 GB locked: before,
+  2.5 GB did not fit the wire limit). Hyper-connection reads int4 too
+  (fused `hc_down_inject_int4_*` / `hc_up_mix_r*_int4`, bit-identical to
+  the unfused and dequantised paths, kept and tested) broke the model:
+  transformers on those weights answers "The capital of Germany is" with
+  "  .\nA. Birminghan" (KL 2.3 nats from the float-hyper copy; hyper
+  reads 4.2 -> 3.7 ms only, latency-bound), so the converter leaves them
+  float. Not yet: int4 embedding, int4 in the MLA kernels. DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
   `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference
   kernels in `Kernels/` attention/, recurrent/, hyper/ (linear layers and routed experts use the
