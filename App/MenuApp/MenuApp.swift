@@ -248,21 +248,31 @@ struct StatusView: View {
                 Text(phaseText(s)).foregroundStyle(st.phase == .failed ? .red : .secondary)
                 if let e = st.error { Text(e).font(.caption).foregroundStyle(.red).lineLimit(3) }
                 if let endpoint = s.endpoint {
-                    HStack {
-                        Text(endpoint).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(endpoint, forType: .string)
-                        } label: { Image(systemName: "doc.on.doc") }
-                            .buttonStyle(.borderless).help("Copy the API address")
-                    }
+                    endpointRow(endpoint)
+                } else {
+                    placeholderRow
                 }
             } else {
                 Text("Helper not reachable").font(.headline)
                 Text("Helper: \(helperState)").font(.caption).foregroundStyle(.secondary)
+                placeholderRow
             }
         }
     }
+
+    func endpointRow(_ endpoint: String) -> some View {
+        HStack {
+            Text(endpoint).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(endpoint, forType: .string)
+            } label: { Image(systemName: "doc.on.doc") }
+                .buttonStyle(.borderless).help("Copy the API address")
+        }
+    }
+
+    /// The address line's space while there is none, so the panel keeps its height.
+    var placeholderRow: some View { endpointRow("http://127.0.0.1:8080/v1").hidden().accessibilityHidden(true) }
 
     func phaseText(_ s: ModelHost.Snapshot) -> String {
         let st = s.status
