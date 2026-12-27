@@ -6,7 +6,11 @@
   "description": "Qwen4-35B-A3B text: Gated DeltaNet + sparse attention, hyper-connections, n-gram embedding, MTP head (vision encoder dropped).",
   "license": "Apache-2.0",
   "formats": {
-    "int4": {}
+    "int4": {},
+    "int4-linears": {
+      "linears": true,
+      "head": true
+    }
   },
   "chatTemplate": "qwen4",
   "verified": [
@@ -20,6 +24,17 @@
       },
       "greedyTokens": 16,
       "notes": "MTP head checked by draft acceptance (78.6% teacher-forced)"
+    },
+    {
+      "format": "int4-linears",
+      "against": "transformers 5.x float32, every int4 matrix dequantised, deterministic indexer (tools/reference/qwen4_reference.py --model .../int4-linears)",
+      "date": "2026-12-27",
+      "test": "Qwen4ModelTests",
+      "logits": {
+        "short": 2.96e-05
+      },
+      "greedyTokens": 16,
+      "notes": "Attention, shared experts, DeltaNet qkv / z / out, MTP and head int4 too (hyper-connections float). Against the int4 copy's reference: KL 0.031 nats, same greedy text. MTP draft agreement 68.4% (int4: 72.6%)."
     }
   ]
 }

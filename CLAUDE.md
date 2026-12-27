@@ -1373,7 +1373,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   transformers on those weights answers "The capital of Germany is" with
   "  .\nA. Birminghan" (KL 2.3 nats from the float-hyper copy; hyper
   reads 4.2 -> 3.7 ms only, latency-bound), so the converter leaves them
-  float. Not yet: int4 embedding, int4 in the MLA kernels. DeepSeek-shaped models run
+  float. Checked (instance format "int4-linears", reference
+  Models/qwen4-35b-a3b/reference-linears from qwen4_reference.py --model):
+  logits 2.96e-5 from transformers on its dequantised weights, 16 greedy
+  tokens equal; against the int4 copy's reference KL 0.031 nats, same
+  greedy text; MTP draft agreement 68.4% (int4 72.6%; bar 0.65 for this
+  copy). `chicken generate` with speculation, 64 tokens: 13.8 -> 25.9
+  tok/s (the int4 copy now misses 2.5 GB of the wire limit and pages).
+  Not yet: int4 embedding, int4 in the MLA kernels. DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
   `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference
   kernels in `Kernels/` attention/, recurrent/, hyper/ (linear layers and routed experts use the
