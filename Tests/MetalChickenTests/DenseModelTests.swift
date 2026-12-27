@@ -2,12 +2,12 @@ import Foundation
 import Testing
 @testable import MetalChicken
 
-/// A real Llama-family checkpoint (Qwen/Qwen3-1.7B, BF16, revision 70d244cc,
-/// from the Hugging Face cache) against transformers in float32
-/// (tools/reference/dense_reference.py). Opt-in: METALCHICKEN_SLOW_TESTS=1,
-/// the model in the hub cache (`hf download Qwen/Qwen3-1.7B --revision
-/// 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e --exclude "*.py"`) and the
-/// reference in Models/qwen3-1.7b/reference.
+/// A real Llama-family checkpoint (Qwen/Qwen3-1.7B, BF16, revision 70d244cc)
+/// against transformers in float32 (tools/reference/dense_reference.py).
+/// Opt-in: METALCHICKEN_SLOW_TESTS=1, the model's published floats in the
+/// models folder (`chicken get qwen3-1.7b`; every real model here is found
+/// by its instance, `TestPaths.checkpoint`) and the reference in
+/// Models/qwen3-1.7b/reference.
 @Suite(.serialized) struct DenseModelTests {
     struct Reference: Decodable {
         let prompt_ids: [Int]
@@ -27,10 +27,10 @@ import Testing
     static var referenceURL: URL { TestPaths.models.appendingPathComponent("qwen3-1.7b/reference/reference.json") }
     static var directory: URL? { TestPaths.checkpoint(id) }
     /// The same model converted with `quantize_int4.py --linears --head`
-    /// into ~/Library/Application Support/MetalChicken/Models/Qwen3-1.7B-int4,
+    /// into ~/Library/Application Support/MetalChicken/Models/qwen3-1.7b/int4 (chicken get qwen3-1.7b --format int4),
     /// its reference from `dense_reference.py ... --int4 CONVERTED_DIR`.
     static var int4Directory: URL {
-        ModelCatalog.defaultModelsDirectory.appendingPathComponent("Qwen3-1.7B-int4")
+        ModelCatalog.defaultModelsDirectory.appendingPathComponent("qwen3-1.7b/int4")
     }
     static var int4ReferenceURL: URL { TestPaths.models.appendingPathComponent("qwen3-1.7b-int4/reference/reference.json") }
     static var enabled: Bool {
@@ -59,7 +59,7 @@ import Testing
         #expect(out == ref.generated)
     }
 
-    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B in the hub cache + dense_reference.py"))
+    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B (chicken get) + dense_reference.py"))
     func logitsAndGreedyMatchReference() throws {
         // Measured max abs error 7.8e-5, logits up to 26 (2026-12-25, M1 Pro).
         try Self.check(directory: Self.directory!, reference: Self.referenceURL, atol: 5e-4, name: "Qwen3-1.7B")
@@ -73,7 +73,7 @@ import Testing
                        name: "Qwen3-1.7B int4")
     }
 
-    /// TinyLlama-1.1B-Chat (BF16, revision fe8a4ea1, from the hub cache):
+    /// TinyLlama-1.1B-Chat (BF16, revision fe8a4ea1, `chicken get`):
     /// a Llama 2 byte-fallback tokenizer read as transformers'
     /// LlamaTokenizer reads it. Reference: dense_reference.py into
     /// Models/tinyllama-1.1b-chat/reference.
@@ -89,7 +89,7 @@ import Testing
             && FileManager.default.fileExists(atPath: tinyLlamaReferenceURL.path)
     }
 
-    @Test(.enabled(if: tinyLlamaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs TinyLlama in the hub cache + dense_reference.py"))
+    @Test(.enabled(if: tinyLlamaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs TinyLlama (chicken get) + dense_reference.py"))
     func tinyLlamaMatchesReference() throws {
         try Self.check(directory: Self.tinyLlamaDirectory!, reference: Self.tinyLlamaReferenceURL, atol: 5e-4,
                        name: "TinyLlama-1.1B")
@@ -115,7 +115,7 @@ import Testing
             && FileManager.default.fileExists(atPath: gemmaReferenceURL.path)
     }
 
-    @Test(.enabled(if: gemmaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Gemma 3 1B in the hub cache + dense_reference.py"))
+    @Test(.enabled(if: gemmaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Gemma 3 1B (chicken get) + dense_reference.py"))
     func gemma3MatchesReference() throws {
         try Self.check(directory: Self.gemmaDirectory!, reference: Self.gemmaReferenceURL, atol: 5e-4, name: "Gemma-3-1B")
         let ref = try Self.reference(Self.gemmaReferenceURL)
@@ -178,7 +178,7 @@ import Testing
             && FileManager.default.fileExists(atPath: graniteReferenceURL.path)
     }
 
-    @Test(.enabled(if: graniteEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Granite 4.0-H-1B in the hub cache + dense_reference.py"))
+    @Test(.enabled(if: graniteEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Granite 4.0-H-1B (chicken get) + dense_reference.py"))
     func graniteHybridMatchesReference() throws {
         try Self.check(directory: Self.graniteDirectory!, reference: Self.graniteReferenceURL, atol: 5e-4,
                        name: "Granite-4.0-H-1B")
@@ -196,7 +196,7 @@ import Testing
     }
 
     /// nvidia/Nemotron-H-4B-Instruct-128K (revision f3c0b6c3, NVIDIA Open Model
-    /// License; hub cache, 2 BF16 shards 8.98 GB, SHA-256 checked; reference
+    /// License; 2 BF16 shards 8.98 GB, SHA-256 checked; reference
     /// `dense_reference.py MODEL_DIR Models/nemotron-h-4b/reference --long`):
     /// 52 single-block layers (24 Mamba2, 4 NoPE attention, 24 relu2 MLPs).
     static let nemotronHID = "nvidia/Nemotron-H-4B-Instruct-128K@f3c0b6c3b7fcb39e132b6007386e33a586d6e6cb"
@@ -209,7 +209,7 @@ import Testing
             && FileManager.default.fileExists(atPath: nemotronHReferenceURL.path)
     }
 
-    @Test(.enabled(if: nemotronHEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Nemotron-H-4B-Instruct in the hub cache + dense_reference.py"))
+    @Test(.enabled(if: nemotronHEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Nemotron-H-4B-Instruct (chicken get) + dense_reference.py"))
     func nemotronHMatchesReference() throws {
         let dir = try #require(Self.nemotronHDirectory)
         try Self.check(directory: dir, reference: Self.nemotronHReferenceURL, atol: 5e-4, name: "Nemotron-H-4B")
@@ -227,7 +227,7 @@ import Testing
     }
 
     /// tiiuae/Falcon-H1-0.5B-Instruct (revision 8f2587ca, Falcon LLM license;
-    /// hub cache, BF16 1.04 GB, model.safetensors SHA-256 checked; reference
+    /// BF16 1.04 GB, model.safetensors SHA-256 checked; reference
     /// `dense_reference.py MODEL_DIR Models/falcon-h1-0.5b/reference --long`):
     /// 36 layers of Mamba2 + attention side by side, every multiplier, gate
     /// without the Mamba norm, Punctuation + digit pre-tokenizer steps.
@@ -241,7 +241,7 @@ import Testing
             && FileManager.default.fileExists(atPath: falconH1ReferenceURL.path)
     }
 
-    @Test(.enabled(if: falconH1Enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Falcon-H1-0.5B-Instruct in the hub cache + dense_reference.py"))
+    @Test(.enabled(if: falconH1Enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Falcon-H1-0.5B-Instruct (chicken get) + dense_reference.py"))
     func falconH1MatchesReference() throws {
         let dir = try #require(Self.falconH1Directory)
         try Self.check(directory: dir, reference: Self.falconH1ReferenceURL, atol: 5e-4, name: "Falcon-H1-0.5B")
@@ -297,7 +297,7 @@ import Testing
         #expect(argmax(logits) == argmax(expected))
     }
 
-    /// ibm-ai-platform/Bamba-9B-v2 (revision b42852dc, Apache-2.0; hub cache,
+    /// ibm-ai-platform/Bamba-9B-v2 (revision b42852dc, Apache-2.0;
     /// one 19.6 GB F16 file, SHA-256 checked), copied as BF16 by
     /// `quantize_int4.py --bf16 MODEL_DIR Models/bamba-9b-v2/bf16` (the engine
     /// does not read F16); reference `dense_reference.py --layerwise
@@ -359,7 +359,7 @@ import Testing
     }
 
     /// tokenizer.json with its NFC normalizer, as transformers' tokenizer.
-    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B in the hub cache + dense_reference.py"))
+    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B (chicken get) + dense_reference.py"))
     func tokenizerMatchesReference() throws {
         let ref = try Self.reference()
         let tok = try loadTokenizer(directory: Self.directory!)
@@ -379,7 +379,7 @@ import Testing
     struct Case: CustomStringConvertible, Sendable {
         let id: String          // org/name@revision
         let referenceDir: String
-        /// A converted copy under Models/ (fetch_models.sh) instead of the hub cache.
+        /// A converted copy under Models/ (fetch_models.sh) instead of the published floats.
         var local: String? = nil
         /// Long-prompt logit tolerance (most models: 1e-3).
         var longAtol: Float = 1e-3

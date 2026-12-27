@@ -89,8 +89,14 @@ read it before making structural decisions.
   [--all] [--dir D]` (also `instances`: --all lists instances without a
   copy; missing formats with their `chicken get` lines); model arguments
   take a copy id or an instance name (its first runnable copy) as well
-  as a folder. Tests find real checkpoints with `TestPaths.checkpoint`
-  (the hub cache snapshot, else a fetched float copy).
+  as a folder. Tests find real checkpoints with `TestPaths.checkpoint`:
+  the instance's published-float copy in the models folder (`chicken
+  get NAME`). 2026-12-27: the Hugging Face cache was deleted after every
+  model the tests read from it was cloned into the models folder; the
+  converted copies under the repo's Models/ (fetch_models.sh,
+  quantize_int4.py) moved there too as <instance>/<format>, and
+  Models/<name>/<format> are links to them, so tests and the app share
+  one copy.
   `ModelService` (`Serving/ModelService.swift`, 2026-12-25): one served
   model at a time for long-running front ends (`chicken serve`, the
   coming helper): load (by folder; model, locked weights, scheduler and
