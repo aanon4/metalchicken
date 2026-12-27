@@ -528,21 +528,16 @@ struct Panel: View {
                 Text(m).font(.caption).foregroundStyle(.orange).lineLimit(4)
             }
             Divider()
-            HStack {
-                Text("Models").font(.headline)
-                Spacer(minLength: 12)
-                HStack(spacing: 4) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Filter", text: $model.filter).textFieldStyle(.plain)
-                    if !model.filter.isEmpty {
-                        Button { model.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.borderless).foregroundStyle(.secondary).help("Clear the filter")
-                    }
+            HStack(spacing: 4) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Filter Models ...", text: $model.filter).textFieldStyle(.plain)
+                if !model.filter.isEmpty {
+                    Button { model.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary).help("Clear the filter")
                 }
-                .padding(.horizontal, 6).padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12)))
-                .frame(maxWidth: 200)
             }
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12)))
             ScrollView(.vertical) {
                 ModelList(entries: model.filtered, snapshot: model.snapshot, picked: $model.picked,
                           filtering: !model.filter.isEmpty) { refresh, work in
