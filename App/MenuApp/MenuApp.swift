@@ -89,6 +89,9 @@ final class Model: ObservableObject {
     @Published var editing = false
     /// The format picked per instance (default: a copy here, else the first offered).
     @Published var picked: [String: String] = [:]
+    /// The helper's catalog version of `entries` (nil: none fetched yet).
+    private var catalogVersion: Int?
+    private var fetchingCatalog = false
     let link = HelperLink()
     let agent = SMAppService.agent(plistName: Control.agentPlist)
     private var timer: Timer?
@@ -97,7 +100,6 @@ final class Model: ObservableObject {
         if agent.status != .enabled {
             do { try agent.register() } catch { message = "Could not register the helper: \(error.localizedDescription)" }
         }
-        refreshCatalog()
         poll()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
@@ -119,19 +121,31 @@ final class Model: ObservableObject {
         Task.detached {
             let s = link.snapshot()
             await MainActor.run {
-                // A download finished or stopped: the copies changed.
-                if Set(self.snapshot?.downloads.map(\.id) ?? []) != Set(s?.downloads.map(\.id) ?? []) { self.refreshCatalog() }
+                // Fetch the catalog when there is none yet (the helper may
+                // not have answered at launch), when the helper says it
+                // changed, or when a download stopped (a failed one too).
+                if let s, s.catalogVersion != self.catalogVersion || self.entries.isEmpty
+                    || Set(self.snapshot?.downloads.map(\.id) ?? []) != Set(s.downloads.map(\.id)) {
+                    self.refreshCatalog(version: s.catalogVersion)
+                }
                 self.snapshot = s
                 if let s, !self.editing { self.draft = s.settings }
             }
         }
     }
 
-    func refreshCatalog() {
+    func refreshCatalog(version: Int? = nil) {
+        guard !fetchingCatalog else { return }
+        fetchingCatalog = true
         let link = self.link
         Task.detached {
-            let e = link.catalog() ?? []
-            await MainActor.run { self.entries = e }
+            let e = link.catalog()
+            await MainActor.run {
+                self.fetchingCatalog = false
+                guard let e else { return }     // no answer: tried again at the next poll
+                self.entries = e
+                if let version { self.catalogVersion = version }
+            }
         }
     }
 
@@ -368,12 +382,14 @@ struct Panel: View {
                 Button { model.refreshCatalog() } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).help("Scan for models again")
             }
-            ScrollView {
+            ScrollView(.vertical) {
                 ModelList(entries: model.entries, snapshot: model.snapshot, picked: $model.picked) { refresh, work in
                     model.run(refresh: refresh, work)
                 }
             }
-            .frame(maxHeight: 360)
+            // A fixed height: in a menu bar window a ScrollView shrinks to
+            // its smallest size (one row) otherwise.
+            .frame(height: 420)
             Divider()
             DisclosureGroup("Settings") {
                 SettingsForm(draft: $model.draft, editing: $model.editing) {

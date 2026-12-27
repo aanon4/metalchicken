@@ -96,6 +96,10 @@ public final class ModelHost: @unchecked Sendable {
         /// phase shows it).
         public var pending: Bool
         public var pid: Int32
+        /// Changes whenever the catalog may have: a watched folder changed,
+        /// a download finished, a copy was deleted (front ends fetch the
+        /// catalog again when it differs from theirs).
+        public var catalogVersion: Int = 0
     }
 
     public enum HostError: Error, CustomStringConvertible, Equatable {
@@ -140,6 +144,8 @@ public final class ModelHost: @unchecked Sendable {
     private let loads = DispatchQueue(label: "chicken.host.loads")
     private let fetches = DispatchQueue(label: "chicken.host.downloads")
     private var downloads: [Download] = []
+    private var catalogVersion = 0
+    private var watcher: DirectoryWatcher?
     private var cancelled: Set<String> = []
 
     public init(settingsFile: URL = ModelHost.defaultSettingsFile,
@@ -174,11 +180,27 @@ public final class ModelHost: @unchecked Sendable {
             let st = service.status
             return Snapshot(status: st, settings: settings, modelID: modelID, downloads: downloads,
                             endpoint: st.port.map { "http://127.0.0.1:\($0)/v1" }, pending: pendingWork > 0,
-                            pid: getpid())
+                            pid: getpid(), catalogVersion: catalogVersion)
         }
     }
 
     public func catalog() -> ModelCatalog { makeCatalog() }
+
+    /// The folders whose contents make the catalog: the models folder and
+    /// the user's instances and recipes.
+    public static var catalogDirectories: [URL] {
+        [ModelCatalog.defaultModelsDirectory, InstanceBook.userDirectory, RecipeBook.userDirectory]
+    }
+
+    /// Watches `directories` and bumps `Snapshot.catalogVersion` when
+    /// anything in them changes (not a download's partial work).
+    public func watchCatalog(_ directories: [URL] = ModelHost.catalogDirectories) {
+        let w = DirectoryWatcher(directories) { [weak self] in self?.catalogChanged() }
+        lock.withLock { watcher = w }
+        if w == nil { log?("cannot watch \(directories.map(\.path))") }
+    }
+
+    func catalogChanged() { lock.withLock { catalogVersion += 1 } }
 
     /// Starts serving the copy `id` ("instance:format", or an instance's
     /// name: its first copy that runs here), replacing any model; returns
@@ -273,7 +295,7 @@ public final class ModelHost: @unchecked Sendable {
                 let dst = try fetcher.run(progress: { p in set { $0.progress = p } },
                                           cancelled: { [weak self] in self?.lock.withLock { self?.cancelled.contains(id) } ?? true })
                 log?("downloaded \(id) to \(dst.path)")
-                lock.withLock { downloads.removeAll { $0.id == id } }
+                lock.withLock { downloads.removeAll { $0.id == id }; catalogVersion += 1 }
             } catch HubError.cancelled {
                 try? fetcher.discardPartial()
                 log?("download \(id) cancelled")
@@ -302,6 +324,7 @@ public final class ModelHost: @unchecked Sendable {
         if (try? FileManager.default.contentsOfDirectory(atPath: parent.path))?.isEmpty == true {
             try? FileManager.default.removeItem(at: parent)
         }
+        catalogChanged()
         log?("deleted \(id) (\(copy.directory.path))")
     }
 

@@ -200,6 +200,52 @@ import Testing
         #expect(slow.snapshot().downloads.isEmpty)
     }
 
+    /// The catalog version changes when a watched folder's contents do
+    /// (sub-folders too), not for a download's partial work; downloads
+    /// and deletes change it themselves.
+    @Test func catalogVersionFollowsTheFolders() async throws {
+        let t = try Setup()
+        let host = t.host()
+        let instances = t.root.appendingPathComponent("Instances")
+        host.watchCatalog([t.models, instances])
+        func version() -> Int { host.snapshot().catalogVersion }
+        func changes(within seconds: Double, from v0: Int) async throws -> Bool {
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end {
+                if version() != v0 { return true }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            return false
+        }
+        try await Task.sleep(for: .milliseconds(500))      // events from setting up the tree
+        var v = version()
+        #expect(FileManager.default.fileExists(atPath: instances.path))     // made to be watched
+        try Data("{}".utf8).write(to: instances.appendingPathComponent("new.json"))
+        #expect(try await changes(within: 5, from: v))
+
+        // The instance folder a download starts in is a change of its own.
+        try FileManager.default.createDirectory(at: t.models.appendingPathComponent("llama"), withIntermediateDirectories: true)
+        try await Task.sleep(for: .milliseconds(1500))
+        v = version()
+        let partial = t.models.appendingPathComponent("llama/bf16.partial/out")
+        try FileManager.default.createDirectory(at: partial, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: partial.appendingPathComponent("model.safetensors.part"))
+        #expect(try await !changes(within: 2.5, from: v))
+
+        try Data("{}".utf8).write(to: t.models.appendingPathComponent("mla/bf16/extra.json"))
+        #expect(try await changes(within: 5, from: v))
+
+        // Without a watcher: downloads and deletes still count.
+        let quiet = t.host()
+        v = quiet.snapshot().catalogVersion
+        try FileManager.default.removeItem(at: t.models.appendingPathComponent("llama"))
+        try quiet.download(t.id("llama"))
+        quiet.waitForDownloads()
+        #expect(quiet.snapshot().catalogVersion == v + 1)
+        try quiet.delete(t.id("llama"))
+        #expect(quiet.snapshot().catalogVersion == v + 2)
+    }
+
     /// Old settings files (missing keys) and unknown keys still load.
     @Test func settingsDecodeLeniently() throws {
         let s = try JSONDecoder().decode(ModelHost.Settings.self, from: Data(#"{"port": 9000, "future": 1}"#.utf8))

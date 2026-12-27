@@ -204,8 +204,10 @@ public struct RecipeBook: Sendable {
     /// The library's recipes and the user's ($METALCHICKEN_RECIPES, else
     /// ~/Library/Application Support/MetalChicken/Recipes; they may extend
     /// the library's, not replace them), read now.
+    public static var userDirectory: URL { MetalChicken.userDirectory(env: "METALCHICKEN_RECIPES", folder: "Recipes") }
+
     public static func standard() throws -> RecipeBook {
-        let user = userDirectory(env: "METALCHICKEN_RECIPES", folder: "Recipes")
+        let user = userDirectory
         let items = (try? FileManager.default.contentsOfDirectory(atPath: user.path)) ?? []
         guard items.contains(where: { $0.hasSuffix(".json") }) else { return try bundled.get() }
         return try RecipeBook(directories: [bundledDirectory,

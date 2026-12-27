@@ -254,8 +254,10 @@ public struct InstanceBook: Sendable {
 
     /// The library's instances and the user's ($METALCHICKEN_INSTANCES, else
     /// ~/Library/Application Support/MetalChicken/Instances), read now.
+    public static var userDirectory: URL { MetalChicken.userDirectory(env: "METALCHICKEN_INSTANCES", folder: "Instances") }
+
     public static func standard() throws -> InstanceBook {
-        let user = userDirectory(env: "METALCHICKEN_INSTANCES", folder: "Instances")
+        let user = userDirectory
         let items = (try? FileManager.default.contentsOfDirectory(atPath: user.path)) ?? []
         guard items.contains(where: { $0.hasSuffix(".json") }) else { return try bundled.get() }
         return try InstanceBook(directories: [Bundle.module.resourceURL!.appendingPathComponent("Instances", isDirectory: true),

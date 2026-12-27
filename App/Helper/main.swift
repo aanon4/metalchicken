@@ -90,5 +90,6 @@ let delegate = Delegate(service: Service(host: host))
 let listener = NSXPCListener(machServiceName: Control.machService)
 listener.delegate = delegate
 listener.resume()
+host.watchCatalog()
 host.start()
 dispatchMain()
