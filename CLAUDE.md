@@ -158,7 +158,9 @@ read it before making structural decisions.
   confirmation) or its download (the row's cloud icon starts it;
   progress, cancel, retry);
   clicking the selected model's circle again unloads it; rows divided by
-  light lines, the picker small and clear of the scroll bar; the
+  light lines, the picker small and clear of the scroll bar; settings
+  in a window of their own (a `Window` scene, opened by Settings… in the
+  panel's bottom row; Apply / Cancel, Cancel restores the helper's); the
   list has a fixed height (a ScrollView in a menu bar window shrinks to
   one row otherwise).
   The helper pushes changes, nothing polls (2026-12-27): the app's

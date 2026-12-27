@@ -436,10 +436,33 @@ struct ModelList: View {
     }
 }
 
+/// The settings in a window of their own (opened from the panel).
+struct SettingsWindow: View {
+    static let id = "settings"
+    @ObservedObject var model: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if model.snapshot == nil {
+                Text("The helper is not reachable: changes cannot be applied.")
+                    .font(.caption).foregroundStyle(.orange).padding([.horizontal, .top], 16)
+            }
+            SettingsForm(draft: $model.draft, editing: $model.editing,
+                         apply: { let s = model.draft; model.run { $0.update(s) } },
+                         cancel: { if let s = model.snapshot?.settings { model.draft = s } })
+            if let m = model.message {
+                Text(m).font(.caption).foregroundStyle(.orange).lineLimit(4).padding([.horizontal, .bottom], 16)
+            }
+        }
+        .frame(width: 460)
+    }
+}
+
 struct SettingsForm: View {
     @Binding var draft: ModelHost.Settings
     @Binding var editing: Bool
     let apply: () -> Void
+    let cancel: () -> Void
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -456,8 +479,9 @@ struct SettingsForm: View {
                     try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
                 }
             HStack {
-                Button("Apply") { apply(); editing = false }
-                Button("Cancel") { editing = false }
+                Spacer()
+                Button("Cancel") { cancel(); editing = false }.disabled(!editing)
+                Button("Apply") { apply(); editing = false }.keyboardShortcut(.defaultAction).disabled(!editing)
             }
         }
         .formStyle(.grouped)
@@ -467,6 +491,7 @@ struct SettingsForm: View {
 
 struct Panel: View {
     @ObservedObject var model: Model
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -486,14 +511,11 @@ struct Panel: View {
             // its smallest size (one row) otherwise.
             .frame(height: 420)
             Divider()
-            DisclosureGroup("Settings") {
-                SettingsForm(draft: $model.draft, editing: $model.editing) {
-                    let s = model.draft
-                    model.run { $0.update(s) }
-                }
-            }
-            Divider()
             HStack {
+                Button("Settings…") {
+                    openWindow(id: SettingsWindow.id)
+                    NSApplication.shared.activate()     // no Dock icon: bring the window forward
+                }
                 Button("Open Log") { NSWorkspace.shared.open(Control.logFile) }
                 Button("Models Folder") {
                     let d = ModelCatalog.defaultModelsDirectory
@@ -509,6 +531,7 @@ struct Panel: View {
                 Button("Quit") { NSApplication.shared.terminate(nil) }
                     .help("Quits the menu; the helper keeps serving")
             }
+            .controlSize(.small)
         }
         .padding(12)
         .frame(width: 380)
@@ -577,5 +600,10 @@ struct MetalChickenApp: App {
             Image(systemName: model.symbol)
         }
         .menuBarExtraStyle(.window)
+
+        Window("MetalChicken Settings", id: SettingsWindow.id) {
+            SettingsWindow(model: model)
+        }
+        .windowResizability(.contentSize)
     }
 }
