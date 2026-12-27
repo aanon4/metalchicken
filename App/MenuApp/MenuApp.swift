@@ -315,23 +315,29 @@ struct ModelList: View {
         // Not here, offered, not already downloading: the cloud downloads it.
         let canDownload = copy == nil && download == nil && e.formats.contains(f)
         HStack(alignment: .top, spacing: 8) {
-            Button {
-                if serving {
-                    run(false) { $0.unload() ? nil : "The helper did not answer" }
-                } else if let c = copy, c.support.isSupported {
-                    run(false) { $0.select(c.id) }
-                } else if canDownload {
-                    run(false) { $0.download(id) }
+            VStack(spacing: 6) {
+                Button {
+                    if serving {
+                        run(false) { $0.unload() ? nil : "The helper did not answer" }
+                    } else if let c = copy, c.support.isSupported {
+                        run(false) { $0.select(c.id) }
+                    } else if canDownload {
+                        run(false) { $0.download(id) }
+                    }
+                } label: {
+                    Image(systemName: serving ? "checkmark.circle.fill"
+                          : copy != nil ? "circle" : download != nil ? "arrow.down.circle" : "icloud.and.arrow.down")
+                        .foregroundStyle(copy?.support.isSupported == true || canDownload ? Color.accentColor : .secondary)
                 }
-            } label: {
-                Image(systemName: serving ? "checkmark.circle.fill"
-                      : copy != nil ? "circle" : download != nil ? "arrow.down.circle" : "icloud.and.arrow.down")
-                    .foregroundStyle(copy?.support.isSupported == true || canDownload ? Color.accentColor : .secondary)
+                .buttonStyle(.borderless)
+                .disabled(!serving && copy?.support.isSupported != true && !canDownload)
+                .help(serving ? "Stop serving (unload)" : copy != nil ? "Serve this model"
+                      : canDownload ? "Download \(f)" : download != nil ? "Downloading" : "Not offered for download")
+                if let c = copy {
+                    Button { confirmDelete = c } label: { Image(systemName: "trash") }
+                        .buttonStyle(.borderless).disabled(serving).help(serving ? "Unload it to delete" : "Delete this copy")
+                }
             }
-            .buttonStyle(.borderless)
-            .disabled(!serving && copy?.support.isSupported != true && !canDownload)
-            .help(serving ? "Stop serving (unload)" : copy != nil ? "Serve this model"
-                  : canDownload ? "Download \(f)" : download != nil ? "Downloading" : "Not offered for download")
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text(e.id).fontWeight(copy?.support.isSupported == true ? .medium : .regular)
@@ -350,12 +356,7 @@ struct ModelList: View {
                 Text("\(e.repo)" + (e.license.map { " · \($0)" } ?? "") + (e.gated ? " · gated" : ""))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 if let c = copy {
-                    HStack {
-                        Text("\(size(c.gpuBytes))" + (c.verified ? "" : " · not verified")).font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button { confirmDelete = c } label: { Image(systemName: "trash") }
-                            .buttonStyle(.borderless).disabled(serving).help("Delete this copy")
-                    }
+                    Text("\(size(c.gpuBytes))" + (c.verified ? "" : " · not verified")).font(.caption).foregroundStyle(.secondary)
                     if let why = c.support.reason { Text(why).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
                 } else if let d = download {
                     downloadView(d)
@@ -458,14 +459,6 @@ struct Panel: View {
             if let m = model.message {
                 Text(m).font(.caption).foregroundStyle(.orange).lineLimit(4)
             }
-            HStack {
-                Button("Unload") { model.run { $0.unload() ? nil : "The helper did not answer" } }
-                    .disabled(model.snapshot?.modelID == nil)
-                Button("Free memory now") {
-                    model.run { $0.freeMemory() ? nil : "Nothing to release (or a request is running)" }
-                }
-                .disabled(!(model.snapshot?.status.phase == .ready && (model.snapshot?.status.lockedBytes ?? 0) > 0))
-            }
             Divider()
             Text("Models").font(.headline)
             ScrollView(.vertical) {
@@ -492,6 +485,11 @@ struct Panel: View {
                     try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
                     NSWorkspace.shared.open(d)
                 }
+                Button("Free Memory") {
+                    model.run { $0.freeMemory() ? nil : "Nothing to release (or a request is running)" }
+                }
+                .disabled(!(model.snapshot?.status.phase == .ready && (model.snapshot?.status.lockedBytes ?? 0) > 0))
+                .help("Release the served model's locked memory now (it is locked again for the next request)")
                 Spacer()
                 Button("Quit") { NSApplication.shared.terminate(nil) }
                     .help("Quits the menu; the helper keeps serving")
