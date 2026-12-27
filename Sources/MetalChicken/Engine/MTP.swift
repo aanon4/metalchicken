@@ -40,13 +40,13 @@ public final class MTPHead: @unchecked Sendable {
         normEmbedding = try w.tensor("mtp.pre_fc_norm_embedding.weight", shape: [h])
         normHidden = try w.tensor("mtp.pre_fc_norm_hidden.weight", shape: [streams * h])
         mixer = try HyperWeights(weights: w, prefix: "mtp.hyper_connection_mixer", hidden: h, streams: streams,
-                                 rank: rank, inject: false)
+                                 rank: rank, inject: false, quantization: quantization)
         let p = "mtp.layers.0"
         let pair = Model.HyperPair(
             attn: try HyperWeights(weights: w, prefix: "\(p).attn_hyper_connection", hidden: h, streams: streams,
-                                   rank: rank, inject: true),
+                                   rank: rank, inject: true, quantization: quantization),
             ffn: try HyperWeights(weights: w, prefix: "\(p).mlp_hyper_connection", hidden: h, streams: streams,
-                                  rank: rank, inject: true))
+                                  rank: rank, inject: true, quantization: quantization))
         layer = Model.Layer(
             index: layerIndex,
             mixer: .attention(try AttentionWeights(weights: w, prefix: "\(p).self_attn", spec: att, hidden: h,

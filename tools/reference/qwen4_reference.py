@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Reference activations for Qwen4-35B-A3B (text) from the converted
-checkpoint: int4 routed experts and the int8-per-row n-gram table.
+checkpoint: int4 routed experts (with --linears / --head conversions also
+int4 attention, shared experts, DeltaNet projections and head) and the
+int8-per-row n-gram table.
 
 The float32 model does not fit on the dev Mac (the n-gram table alone is
 82 GB in float32), so transformers' Qwen4MoeForCausalLM is built on the meta
 device and each decoder layer's weights are loaded just before it runs and
 dropped right after, as in moonlight_reference.py: BF16 weights -> float32
-(exact), routed experts dequantised exactly from int4 (q * scale, decoded
+(exact), int4 matrices dequantised exactly (q * scale, decoded
 independently of tools/quantize_int4.py) into transformers' fused layout.
 The n-gram embedding table is replaced by a module that reads only the
 looked-up rows from the int8 shards (q * scale per row, exact in float32);
@@ -15,12 +17,13 @@ hyper-connections, DeltaNet, the indexer (deterministic tie rule, see
 make_fixtures.deterministic_indexer), attention, routing and the activation
 hooks - is transformers' code, as for the synthetic fixture.
 
-Writes to Models/qwen4-35b-a3b/reference/ (git-ignored, like the weights):
+Writes to Models/qwen4-35b-a3b/reference/ (git-ignored, like the weights;
+--out DIR elsewhere) from Models/qwen4-35b-a3b/int4 (--model DIR):
   forward.safetensors + manifest.json   prompt activations (capture_qwen4
                                         conventions; logits of the last token)
   greedy.json                           greedy continuation with margins
 
-Usage: .venv/bin/python -I tools/reference/qwen4_reference.py [--steps N]
+Usage: .venv/bin/python -I tools/reference/qwen4_reference.py [--steps N] [--model DIR] [--out DIR]
 """
 import json
 import re
@@ -40,8 +43,8 @@ import make_fixtures as mf  # noqa: E402  (our own helpers: capture hooks, encod
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / "Models" / "qwen4-35b-a3b"
-INT4 = MODEL / "int4"
-OUT = MODEL / "reference"
+INT4 = Path(sys.argv[sys.argv.index("--model") + 1]) if "--model" in sys.argv else MODEL / "int4"
+OUT = Path(sys.argv[sys.argv.index("--out") + 1]) if "--out" in sys.argv else MODEL / "reference"
 PROMPT = "The capital of France is Paris. The capital of Germany is"
 PREFIX = "model.language_model."
 
@@ -113,6 +116,12 @@ def layer_state(w, cfg, i):
     for name in w.map:
         if not name.startswith(p) or ".mlp.experts." in name or ".ngram_embedding." in name:
             continue
+        if name.endswith((".weight_scale", ".weight_shape")):
+            continue   # read with their weight_packed
+        if name.endswith(".weight_packed"):
+            base = name[: -len("_packed")]
+            sd[base[len(p):]] = w.float(base)
+            continue
         t = w.get(name)
         sd[name[len(p):]] = t if t.dtype == torch.int64 else t.to(torch.float32)
     e, inter, h = cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size
@@ -134,9 +143,9 @@ def build_model(w):
     with torch.device("meta"):
         model = Qwen4MoeForCausalLM(cfg)
     model.eval()
-    top = {"lm_head.weight": w.get("lm_head.weight").to(torch.float32)}
+    top = {"lm_head.weight": w.float("lm_head.weight")}
     for name in w.map:
-        if name.startswith(PREFIX) and not name.startswith(PREFIX + "layers."):
+        if name.startswith(PREFIX) and not name.startswith(PREFIX + "layers.") and not name.endswith((".weight_packed", ".weight_scale", ".weight_shape")):
             top["model." + name[len(PREFIX):]] = w.get(name).to(torch.float32)
     missing, unexpected = model.load_state_dict(top, strict=False, assign=True)
     assert not unexpected, unexpected
@@ -183,7 +192,7 @@ def main():
     tensors.update(caps)
     save_file(tensors, str(OUT / "forward.safetensors"), metadata={"generator": "qwen4_reference.py"})
     manifest = {
-        "model": "qwen4-35b-a3b-int4",
+        "model": "qwen4-35b-a3b-" + INT4.name,
         "transformers_version": transformers.__version__,
         "torch_version": torch.__version__,
         "compute_dtype": "float32",
@@ -192,7 +201,7 @@ def main():
         "input_ids": ids,
         "tensors": {k: list(v.shape) for k, v in sorted(tensors.items())},
         "notes": ["Conventions as make_fixtures.capture_qwen4; logits only for the last token.",
-                  "Routed experts dequantised exactly from int4, n-gram rows from int8 per row;"
+                  "int4 matrices dequantised exactly, n-gram rows from int8 per row;"
                   " other weights BF16 -> float32. Deterministic indexer selection."],
     }
     (OUT / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")

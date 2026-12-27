@@ -226,11 +226,13 @@ public struct HyperWeights: Sendable {
     public let up: GPUTensor        // [streams * hidden, rank]
     public let inject: GPUTensor?   // [streams, streams * hidden]
 
-    init(weights w: ModelWeights, prefix p: String, hidden: Int, streams: Int, rank: Int, inject: Bool) throws {
+    /// down and up may be int4 (`quantize_int4.py --linears`); the inject projection stays float.
+    init(weights w: ModelWeights, prefix p: String, hidden: Int, streams: Int, rank: Int, inject: Bool,
+         quantization: WeightQuantization? = nil) throws {
         let width = streams * hidden
         norm = try w.tensor("\(p).hc_norm.weight", shape: [width])
-        down = try w.tensor("\(p).input_mix_weight_down.weight", shape: [rank, width])
-        up = try w.tensor("\(p).input_mix_weight_up.weight", shape: [width, rank])
+        down = try w.linear("\(p).input_mix_weight_down", out: rank, in: width, quantization: quantization)
+        up = try w.linear("\(p).input_mix_weight_up", out: width, in: rank, quantization: quantization)
         self.inject = inject ? try w.tensor("\(p).block_inject_weight.weight", shape: [streams, width]) : nil
     }
 
@@ -264,15 +266,18 @@ extension Ops {
             // Bit-identical to the dispatches below.
             let rank = w.down.shape[0], width = w.down.shape[1], injectOuts = w.inject?.shape[0] ?? 0
             let rowsPer = 8   // kLinRows in include/linear.h
-            let pd = try weightPipeline("hc_down_inject", w.down)
+            let wi = w.inject ?? w.down
+            // An int4 down projection runs beside the float inject projection.
+            let pd = w.down.int4 != nil ? try pipeline("hc_down_inject_int4_\(wi.int4 == nil && wi.dtype == .f32 ? "f32" : "bf16")")
+                : try weightPipeline("hc_down_inject", w.down)
             enc.setComputePipelineState(pd)
             bind(enc, BufferSlice(s.xn), 0)
             enc.setBuffer(w.down.buffer, offset: w.down.offset, index: 1)
-            let wi = w.inject ?? w.down
             enc.setBuffer(wi.buffer, offset: wi.offset, index: 2)
             bind(enc, BufferSlice(s.down), 3); bind(enc, injectOut, 4)
+            let downShift = bindScales(enc, w.down, index: 8)
             set(enc, LinearParams(rows: UInt32(tokens), inDim: UInt32(width), outDim: UInt32(rank), inStride: UInt32(width),
-                                  outStride: UInt32(rank), wStride: UInt32(w.down.rowStride)), index: 5)
+                                  outStride: UInt32(rank), wStride: UInt32(w.down.rowStride), groupShift: downShift), index: 5)
             set(enc, UInt32(injectOuts), index: 6); set(enc, 1 / Float(n), index: 7)
             enc.dispatchThreadgroups(MTLSize(width: rank + injectOuts, height: (tokens + rowsPer - 1) / rowsPer, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
@@ -282,8 +287,9 @@ extension Ops {
             bind(enc, BufferSlice(s.down), 0)
             enc.setBuffer(w.up.buffer, offset: w.up.offset, index: 1)
             bind(enc, BufferSlice(s.xn), 2); bind(enc, mixed, 3)
+            let upShift = bindScales(enc, w.up, index: 6)
             set(enc, LinearParams(rows: UInt32(tokens), inDim: UInt32(rank), outDim: UInt32(width), inStride: UInt32(rank),
-                                  outStride: UInt32(width), wStride: UInt32(w.up.rowStride)), index: 4)
+                                  outStride: UInt32(width), wStride: UInt32(w.up.rowStride), groupShift: upShift), index: 4)
             set(enc, hyperParams(tokens, hidden, n), index: 5)
             let simdgroups = 4, outs = simdgroups * 1   // kLinOutsPerGroup, x kHcUpOuts in hyper/hyper.metal
             enc.dispatchThreadgroups(MTLSize(width: (hidden + outs - 1) / outs, height: (tokens + upRows - 1) / upRows, depth: 1),
@@ -311,7 +317,9 @@ extension Ops {
         guard fastLinearSupported(w.down), usesWideLinear(w.down),
               fastLinearSupported(w.up), !usesWideLinear(w.up) else { return false }
         if let inj = w.inject {
-            guard fastLinearSupported(inj), usesWideLinear(inj), inj.dtype == w.down.dtype,
+            // The same format, or an int4 down projection beside a float inject projection.
+            let formats = w.down.int4 == nil ? inj.int4 == nil && inj.dtype == w.down.dtype : inj.int4 == nil
+            guard fastLinearSupported(inj), usesWideLinear(inj), formats,
                   inj.rowStride == w.down.rowStride else { return false }
         }
         return true

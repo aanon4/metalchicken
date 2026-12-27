@@ -15,7 +15,8 @@ import Foundation
 // [E, H, 2I] with gate / up columns interleaved and biases); an MXFP4
 // checkpoint's experts are rewritten exactly. `linears` / `head` also
 // quantise the plain linears (attention q / k / v / o outside MLA, dense
-// MLP and shared expert, Gated DeltaNet's qkv / z / out projections) and lm_head (a tied head becomes its own, the
+// MLP and shared expert, Gated DeltaNet's qkv / z / out projections,
+// hyper-connection reads' down / up) and lm_head (a tied head becomes its own, the
 // embedding kept). N-gram tables become int8 rows in `ngram-*` files; MTP
 // weights go to `mtp-*`, the token embedding to `embed-*`. F16 tensors
 // kept float are written BF16 (the engine reads BF16 / F32). Vision
@@ -118,6 +119,10 @@ public final class Converter {
     /// Gated DeltaNet's large projections (its b / a projections stay float).
     static let deltaNet = rx(#"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$"#)
     static let deltaNetPacked = rx(#"(^|\.)linear_attn\.[a-z_]+\.weight_packed$"#)
+    /// Hyper-connection reads' down / up projections (the inject projection stays float; a
+    /// projection whose input width is no multiple of the group stays float too).
+    static let hyper = rx(#"hyper_connection(_mixer)?\.input_mix_weight_(down|up)\.weight$"#)
+    static let hyperPacked = rx(#"hyper_connection(_mixer)?\.input_mix_weight_(down|up)\.weight_packed$"#)
 
     /// The capture groups of `re`'s match in `s` (nil: no match).
     static func groups(_ re: NSRegularExpression, _ s: String) -> [String?]? {
@@ -251,7 +256,7 @@ public final class Converter {
     func quantizes(_ name: String) -> Bool {
         if options.experts, Self.matches(Self.anyExpert, name) { return true }
         if options.linears, (quantizeAttention && Self.matches(Self.attention, name)) || Self.matches(Self.mlp, name)
-            || Self.matches(Self.deltaNet, name) { return true }
+            || Self.matches(Self.deltaNet, name) || Self.matches(Self.hyper, name) { return true }
         return options.head && name == "lm_head.weight"
     }
 
@@ -297,7 +302,7 @@ public final class Converter {
             return out
         }
         if options.linears, (quantizeAttention && Self.matches(Self.attention, name)) || Self.matches(Self.mlp, name)
-            || Self.matches(Self.deltaNet, name) {
+            || Self.matches(Self.deltaNet, name) || (Self.matches(Self.hyper, name) && info.shape.last! % Quantize.group == 0) {
             return int4(String(name.dropLast("weight".count)), try float2D(info, bytes), &stats)
         }
         if options.head, name == "lm_head.weight" {

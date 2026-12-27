@@ -181,14 +181,20 @@ import Testing
 
     struct HyperCase: Sendable, CustomTestStringConvertible {
         let dtype: DType, hidden: Int, streams: Int, rank: Int, inject: Bool, tokens: Int
+        /// Down and up int4 (group 32), the norm and inject projection `dtype`.
+        var int4 = false
         var testDescription: String {
-            "\(dtype.rawValue) \(streams) x \(hidden) rank \(rank)\(inject ? " inject" : "") tokens \(tokens)"
+            "\(int4 ? "int4/" : "")\(dtype.rawValue) \(streams) x \(hidden) rank \(rank)\(inject ? " inject" : "") tokens \(tokens)"
         }
     }
 
     /// hc_down_inject + hc_up_mix == norm, linear (wide) down, scale_silu,
-    /// linear (fast) up, hc_mix and linear (wide) inject.
-    @Test(arguments: [HyperCase(dtype: .bf16, hidden: 2048, streams: 4, rank: 256, inject: true, tokens: 1),
+    /// linear (fast) up, hc_mix and linear (wide) inject. With int4 down /
+    /// up both also equal the same on the weights dequantised to float32.
+    @Test(arguments: [HyperCase(dtype: .bf16, hidden: 2048, streams: 4, rank: 256, inject: true, tokens: 1, int4: true),
+                      HyperCase(dtype: .f32, hidden: 256, streams: 3, rank: 64, inject: true, tokens: 13, int4: true),
+                      HyperCase(dtype: .bf16, hidden: 256, streams: 4, rank: 32, inject: false, tokens: 3, int4: true),
+                      HyperCase(dtype: .bf16, hidden: 2048, streams: 4, rank: 256, inject: true, tokens: 1),
                       HyperCase(dtype: .bf16, hidden: 256, streams: 3, rank: 32, inject: true, tokens: 13),
                       HyperCase(dtype: .bf16, hidden: 256, streams: 4, rank: 64, inject: true, tokens: 2),
                       HyperCase(dtype: .f32, hidden: 200, streams: 3, rank: 40, inject: false, tokens: 5)])
@@ -197,15 +203,24 @@ import Testing
         var rng = SplitMix(seed: UInt64(c.hidden + c.rank + c.tokens))
         let width = c.streams * c.hidden
         func rand(_ n: Int, _ s: Float) -> [Float] { (0..<n).map { _ in Float(rng.normal()) * s } }
-        let w = HyperWeights(norm: Self.weight(ctx, rand(width, 0.1), dtype: c.dtype, shape: [width]),
+        let norm = Self.weight(ctx, rand(width, 0.1), dtype: c.dtype, shape: [width])
+        let inject = c.inject ? Self.weight(ctx, rand(c.streams * width, 0.05), dtype: c.dtype, shape: [c.streams, width]) : nil
+        var w = HyperWeights(norm: norm,
                              down: Self.weight(ctx, rand(c.rank * width, 0.05), dtype: c.dtype, shape: [c.rank, width]),
                              up: Self.weight(ctx, rand(width * c.rank, 0.2), dtype: c.dtype, shape: [width, c.rank]),
-                             inject: c.inject ? Self.weight(ctx, rand(c.streams * width, 0.05), dtype: c.dtype,
-                                                            shape: [c.streams, width]) : nil)
+                             inject: inject)
+        var dequantised: HyperWeights? = nil
+        if c.int4 {
+            let d = try Int4LinearTests.weights(ctx, out: c.rank, inDim: width, group: 32, seed: 11)
+            let u = try Int4LinearTests.weights(ctx, out: width, inDim: c.rank, group: 32, seed: 12)
+            w = HyperWeights(norm: norm, down: d.int4, up: u.int4, inject: inject)
+            dequantised = HyperWeights(norm: norm, down: d.float, up: u.float, inject: inject)
+        }
         let x = try ctx.floatBuffer(rand(c.tokens * width, 2))
-        func run(fused: Bool) throws -> [Float] {
+        func run(fused: Bool, _ w: HyperWeights, twin: Bool = false) throws -> [Float] {
             ops.fusedDecode = fused
-            #expect(ops.canFuseHyperRead(w, tokens: c.tokens) == fused)
+            // The float twin of int4 weights beside a BF16 inject is not fusable (mixed float types).
+            if !twin { #expect(ops.canFuseHyperRead(w, tokens: c.tokens) == fused) }
             let scratch = try HyperScratch(context: ctx, maxTokens: c.tokens, hidden: c.hidden, streams: c.streams,
                                            rank: c.rank)
             let mixed = try ctx.floatBuffer(count: c.tokens * c.hidden)
@@ -218,9 +233,13 @@ import Testing
                 + scratch.down.floats(count: c.tokens * c.rank)
                 + (c.inject ? scratch.inject.floats(count: c.tokens * c.streams) : [])
         }
-        let plain = try run(fused: false), fused = try run(fused: true)
+        let plain = try run(fused: false, w), fused = try run(fused: true, w)
         #expect(plain.contains { $0 != 0 })
         #expect(fused == plain)
+        if let f = dequantised {
+            #expect(try run(fused: false, f, twin: true) == plain)
+            #expect(try run(fused: true, f, twin: true) == plain)
+        }
     }
 
     struct DeltaCase: Sendable, CustomTestStringConvertible {

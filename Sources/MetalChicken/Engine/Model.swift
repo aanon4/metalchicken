@@ -193,14 +193,14 @@ public final class Model: @unchecked Sendable {
                 }
                 let pair = HyperPair(
                     attn: try HyperWeights(weights: w, prefix: "\(p).attn_hyper_connection", hidden: h, streams: streams,
-                                           rank: rank, inject: true),
+                                           rank: rank, inject: true, quantization: arch.quantization),
                     ffn: try HyperWeights(weights: w, prefix: "\(p).mlp_hyper_connection", hidden: h, streams: streams,
-                                          rank: rank, inject: true))
+                                          rank: rank, inject: true, quantization: arch.quantization))
                 return Layer(index: l.index, mixers: mixers, ffn: ffn, attnNorm: nil, ffnNorm: nil, hyper: pair)
             }
             if let (streams, rank) = hyperShape {
                 finalMixer = try HyperWeights(weights: w, prefix: "\(root)hyper_connection_mixer", hidden: h,
-                                              streams: streams, rank: rank, inject: false)
+                                              streams: streams, rank: rank, inject: false, quantization: arch.quantization)
                 finalNorm = nil
                 mtp = try MTPHead.load(weights: w, arch: arch, plan: plan)
                 if let g = arch.ngram {

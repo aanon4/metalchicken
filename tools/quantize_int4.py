@@ -91,6 +91,11 @@ ATTENTION = re.compile(r"(^|\.)self_attn\.(q|k|v|o)_proj\.weight$")
 MLP = re.compile(r"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$")
 # Gated DeltaNet's large projections (its b / a projections stay float).
 DELTANET = re.compile(r"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$")
+# Hyper-connection reads' down / up projections (the inject projection stays float;
+# a projection whose input width is no multiple of the group stays float too).
+HYPER = re.compile(r"hyper_connection(_mixer)?\.input_mix_weight_(down|up)\.weight$")
+HYPER_PACKED = re.compile(r"hyper_connection(_mixer)?\.input_mix_weight_(down|up)\.weight_packed$")
+HYPER_FLOAT = "re:.*hyper_connection\\.block_inject_weight$"   # ignored when the rest is int4
 HEAD = re.compile(r"^lm_head\.weight$")
 DELTANET_PACKED = re.compile(r"(^|\.)linear_attn\.[a-z_]+\.weight_packed$")
 DELTANET_FLOAT = "re:.*linear_attn\\.in_proj_(a|b)$"   # ignored when the rest of DeltaNet is int4
@@ -362,7 +367,8 @@ def transform(name: str, t: torch.Tensor, stats, get=None):
             else:
                 out += int4_outputs(f"{prefix}{e}.down_proj.", t[e], stats)
         return out, []
-    if OPTIONS["linears"] and ((OPTIONS["attention"] and ATTENTION.search(name)) or MLP.search(name) or DELTANET.search(name)):
+    if OPTIONS["linears"] and ((OPTIONS["attention"] and ATTENTION.search(name)) or MLP.search(name) or DELTANET.search(name)
+                               or (HYPER.search(name) and t.shape[-1] % GROUP == 0)):
         assert t.ndim == 2, name
         return int4_outputs(name[: -len("weight")], t, stats), []
     if OPTIONS["head"] and HEAD.search(name):
@@ -442,6 +448,8 @@ def finish(src: Path, dst: Path):
             ignore.append("re:.*lm_head.*")
         if any(DELTANET_PACKED.search(k) for k in weight_map):
             ignore[ignore.index("re:.*linear_attn.*")] = DELTANET_FLOAT
+        if any(HYPER_PACKED.search(k) for k in weight_map):
+            ignore[ignore.index("re:.*hyper_connection.*")] = HYPER_FLOAT
         quant["ignore"] = ignore
     if OPTIONS["head"] and OPTIONS["tied"]:
         if "text_config" in config:
