@@ -155,7 +155,9 @@ read it before making structural decisions.
   app (which registers it) if it still does not answer. The menu (2026-12-27): one
   row per instance, a format picker (offered formats and copies here, ✓
   marking copies), the chosen format's copy (serve, delete with
-  confirmation) or its download (button, progress, cancel, retry); the
+  confirmation) or its download (button, progress, cancel, retry);
+  clicking the selected model's circle again unloads it; rows divided by
+  light lines, the picker small and clear of the scroll bar; the
   list has a fixed height (a ScrollView in a menu bar window shrinks to
   one row otherwise).
   The helper pushes changes, nothing polls (2026-12-27): the app's

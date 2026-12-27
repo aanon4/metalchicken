@@ -285,7 +285,10 @@ struct ModelList: View {
             if entries.isEmpty {
                 Text("No instances (the helper did not answer?).").font(.caption).foregroundStyle(.secondary)
             }
-            ForEach(entries) { e in row(e) }
+            ForEach(Array(entries.enumerated()), id: \.element.id) { i, e in
+                if i > 0 { Divider().opacity(0.5) }
+                row(e)
+            }
         }
         .confirmationDialog("Delete \(confirmDelete?.id ?? "")?", isPresented: .init(get: { confirmDelete != nil },
                                                                                    set: { if !$0 { confirmDelete = nil } })) {
@@ -307,15 +310,22 @@ struct ModelList: View {
         let id = "\(e.id):\(f)"
         let copy = e.copy(format: f)
         let download = snapshot?.downloads.first { $0.id == id }
+        // Selected: serving, or loading / starting to.
         let serving = snapshot?.modelID == id
         HStack(alignment: .top, spacing: 8) {
-            Button { if let c = copy, c.support.isSupported { run(false) { $0.select(c.id) } } } label: {
+            Button {
+                if serving {
+                    run(false) { $0.unload() ? nil : "The helper did not answer" }
+                } else if let c = copy, c.support.isSupported {
+                    run(false) { $0.select(c.id) }
+                }
+            } label: {
                 Image(systemName: serving ? "checkmark.circle.fill" : copy == nil ? "icloud.and.arrow.down" : "circle")
                     .foregroundStyle(copy?.support.isSupported == true ? Color.accentColor : .secondary)
             }
             .buttonStyle(.borderless)
-            .disabled(copy?.support.isSupported != true)
-            .help(copy == nil ? "Not on this Mac" : "Serve this model")
+            .disabled(!serving && copy?.support.isSupported != true)
+            .help(serving ? "Stop serving (unload)" : copy == nil ? "Not on this Mac" : "Serve this model")
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text(e.id).fontWeight(copy?.support.isSupported == true ? .medium : .regular)
@@ -326,6 +336,7 @@ struct ModelList: View {
                             ForEach(formats, id: \.self) { Text($0 + (e.copy(format: $0) != nil ? " ✓" : "")).tag($0) }
                         }
                         .labelsHidden().fixedSize()
+                        .controlSize(.mini).font(.caption)
                     } else {
                         Text(f).font(.caption).foregroundStyle(.secondary)
                     }
@@ -424,16 +435,12 @@ struct Panel: View {
                 .disabled(!(model.snapshot?.status.phase == .ready && (model.snapshot?.status.lockedBytes ?? 0) > 0))
             }
             Divider()
-            HStack {
-                Text("Models").font(.headline)
-                Spacer()
-                Button { model.refreshCatalog() } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless).help("Scan for models again")
-            }
+            Text("Models").font(.headline)
             ScrollView(.vertical) {
                 ModelList(entries: model.entries, snapshot: model.snapshot, picked: $model.picked) { refresh, work in
                     model.run(refresh: refresh, work)
                 }
+                .padding(.trailing, 14)     // clear of the scroll bar
             }
             // A fixed height: in a menu bar window a ScrollView shrinks to
             // its smallest size (one row) otherwise.
