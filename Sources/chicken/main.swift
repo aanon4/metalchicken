@@ -16,7 +16,8 @@ func usage() -> Never {
                                  with --all the others with the reason;
                                  --dir adds a folder of converted models
       selftest                   compile the trivial kernel and run it on the GPU
-      inspect <model-dir>        parse config.json and summarise the weights
+      inspect <model-dir> [--json]  parse config.json and summarise the weights
+                                 (--json: the architecture description as JSON)
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
       generate <model-dir> TEXT [-n N] [--no-lock] [--no-speculative] [--draft-vocab K]
                [--temperature T] [--top-k K] [--top-p P] [--seed S]
@@ -160,6 +161,10 @@ do {
     case "inspect":
         let dir = modelDir(1)
         let arch = try ModelArchitecture.load(directory: dir)
+        if args.dropFirst(2).contains("--json") {
+            print(String(decoding: try arch.jsonData(), as: UTF8.self))
+            break
+        }
         print(arch.summary)
         if let store = try? WeightStore(directory: dir) {
             var byType: [DType: (count: Int, bytes: Int)] = [:]

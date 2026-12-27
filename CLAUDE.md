@@ -484,6 +484,19 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   now drive the engine (the (1 + w) norms were hard-coded `offset: 1`).
   Restructure bit-identical on every model and kernel setting (logit
   snapshots, Moonlight and Qwen4 included).
+  JSON form (2026-12-26, `Config/ArchitectureJSON.swift`, format 1;
+  decision: models are to be described by JSON recipes (one per
+  architecture, values read from config.json) plus a short file per model
+  instance (repo, revision, recipe, overrides, what it was checked
+  against), replacing the Swift adapters once every model gives an equal
+  description): `ModelArchitecture.fromJSON` / `jsonData()`, strict (an
+  unknown key in any object is an error), defaults documented beside each
+  key and left out when writing; enums with payloads are one-key
+  objects; weight names written as differences from
+  `WeightNames.standard`; a layer with one unscaled mixer is {"mixer",
+  "ffn"}. `chicken inspect DIR --json`. `ArchitectureJSONTests`: every
+  architecture here (fixtures, config fixtures, Models/, the hub cache:
+  86) round-trips equal and byte-stable.
   Llama-shaped dense family (2026-12-25, `Config/Families/Llama.swift`:
   llama, mistral, qwen2, qwen3; covers Llama 2 / 3.x, SmolLM, Mistral,
   Qwen2 / 2.5, Qwen3) runs on the general path: one residual stream
