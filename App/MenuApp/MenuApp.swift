@@ -381,14 +381,27 @@ struct ModelList: View {
                 .buttonStyle(.borderless).help(d.state == .failed ? "Forget" : "Cancel (removes its partial files)")
             }
             if d.state != .failed {
-                Text(d.state == .queued ? "Queued" : progressText(d.progress)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                if d.state == .queued {
+                    Text("Queued").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    progressLine(d.progress)
+                }
             }
         }
     }
 
-    func progressText(_ p: ModelFetcher.Progress?) -> String {
-        guard let p else { return "Starting…" }
-        return "\(p.phase.rawValue.capitalized) \(p.file) · \(size(Int(p.done))) of \(size(Int(p.total)))"
+    /// "Phase file · X of Y": the sizes always shown in full, the file name
+    /// shortened in the middle to fit.
+    @ViewBuilder func progressLine(_ p: ModelFetcher.Progress?) -> some View {
+        if let p {
+            HStack(spacing: 0) {
+                Text("\(p.phase.rawValue.capitalized) \(p.file)").lineLimit(1).truncationMode(.middle)
+                Text(" · \(size(Int(p.done))) of \(size(Int(p.total)))").lineLimit(1).fixedSize()
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        } else {
+            Text("Starting…").font(.caption).foregroundStyle(.secondary)
+        }
     }
 }
 
