@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "tiiuae/Falcon-H1-0.5B-Instruct",
   "revision": "8f2587ca06bff78d8fa1adfccbe8c24d5f86b368",
+  "recipe": "falcon_h1",
   "license": "Falcon LLM License",
   "verified": [
     {

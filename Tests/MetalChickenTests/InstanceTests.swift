@@ -37,7 +37,7 @@ import Testing
         let recipes = try RecipeBook.bundled.get()
         #expect(book.instances.count >= 21)
         for i in book.instances {
-            if let r = i.recipe { #expect(recipes.recipe(named: r) != nil, "\(i.name)") }
+            #expect(recipes.recipe(named: i.recipe) != nil, "\(i.name): recipe \(i.recipe)")
             #expect(!i.verified.isEmpty, "\(i.name): bundled instances record what they were checked against")
             #expect(i.license != nil, "\(i.name)")
         }
@@ -52,6 +52,10 @@ import Testing
         for dir in ArchitectureJSONTests.modelDirectories() {
             guard let i = book.instance(for: dir) else { continue }
             matched.append(i.name)
+            // The recipe it names is the one that claims its model_type.
+            let config = try ModelArchitecture.configParts(Data(contentsOf: dir.appendingPathComponent("config.json")))
+            let type = try #require(config.root["model_type"] as? String)
+            #expect(try RecipeBook.bundled.get().recipe(modelType: type)?.name == i.recipe, "\(i.name): \(type)")
             let via = try ModelArchitecture.load(directory: dir, instances: book)
             if !i.hasOverrides { #expect(via == (try ModelArchitecture.load(directory: dir, instances: none)), "\(i.name)") }
         }
@@ -77,7 +81,7 @@ import Testing
         let snap = try Self.hubSnapshot(in: root)
         let plain = try ModelArchitecture.load(directory: snap, instances: InstanceBook(directories: []))
         let book = try Self.book(["model": #"""
-            {"instance": 1, "repo": "org/model", "revision": "\#(Self.revision)", "license": "MIT",
+            {"instance": 1, "repo": "org/model", "revision": "\#(Self.revision)", "recipe": "llama", "license": "MIT",
              "overrides": {"let": {"eps": 0.001}, "architecture": {"names": {"mlp": "ffn"}}}}
             """#])
         let a = try ModelArchitecture.load(directory: snap, instances: book)
@@ -102,18 +106,19 @@ import Testing
     @Test func malformedInstancesAreRefused() throws {
         let rev = Self.revision
         let bad = [
-            #"{"instance": 2, "repo": "a/b", "revision": "\#(rev)"}"#,
-            #"{"instance": 1, "repo": "ab", "revision": "\#(rev)"}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "main"}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "verifed": []}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "overrides": {"lets": {}}}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "verified": [{"format": "bf16"}]}"#,
-            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "gated": "yes"}"#,
+            #"{"instance": 2, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama"}"#,
+            #"{"instance": 1, "repo": "ab", "revision": "\#(rev)", "recipe": "llama"}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "main", "recipe": "llama"}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "verifed": []}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "overrides": {"lets": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "verified": [{"format": "bf16"}]}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "gated": "yes"}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)"}"#,
             #"{"instance": 1, "repo": "a/b""#,
         ]
         for text in bad { #expect(throws: InstanceError.self, "\(text)") { try Self.book(["x": text]) } }
         // One instance per repo and revision.
-        let one = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)"}"#
+        let one = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama"}"#
         #expect(throws: InstanceError.self) { try Self.book(["x": one, "y": one.replacingOccurrences(of: "a/b", with: "A/B")]) }
         // A recipe that does not exist is the instance's mistake.
         let root = try Self.temp()

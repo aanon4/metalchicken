@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "deepseek-ai/DeepSeek-V2-Lite-Chat",
   "revision": "85864749cd611b4353ce1decdb286193298f64c7",
+  "recipe": "deepseek_v2",
   "license": "DeepSeek License",
   "fetch": "tools/fetch_models.sh deepseek-v2-lite (int4 routed experts)",
   "verified": [

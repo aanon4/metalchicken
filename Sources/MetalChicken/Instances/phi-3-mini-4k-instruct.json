@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "microsoft/Phi-3-mini-4k-instruct",
   "revision": "f39ac1d28e925b323eae81227eaba4464caced4e",
+  "recipe": "phi3",
   "license": "MIT",
   "verified": [
     {

@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "Qwen/Qwen3-1.7B",
   "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "recipe": "qwen3",
   "license": "Apache-2.0",
   "verified": [
     {

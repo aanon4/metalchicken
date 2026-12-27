@@ -13,7 +13,8 @@ import Foundation
 //   instance     1 (the format)
 //   repo         "org/name"
 //   revision     the commit (40 hex digits)
-//   recipe       recipe name (default: the one for config.json's model_type)
+//   recipe       the recipe that reads it, by name (the file name in
+//                Recipes/ without .json)
 //   description, license (strings), gated (bool: the repo needs an
 //                accepted licence to download)
 //   fetch        how to get it, when not a plain hub download (a command)
@@ -48,8 +49,8 @@ public struct ModelInstance: Sendable {
     public let name: String
     public let repo: String
     public let revision: String
-    /// Recipe by name (nil: by model_type).
-    public let recipe: String?
+    /// The recipe that reads it, by name.
+    public let recipe: String
     public let description: String?
     public let license: String?
     public let gated: Bool
@@ -98,7 +99,7 @@ public struct ModelInstance: Sendable {
         guard repo.split(separator: "/").count == 2 else { throw bad("repo: \"org/name\"") }
         revision = try string(top, "revision", required: true)!
         guard revision.count == 40, revision.allSatisfy(\.isHexDigit) else { throw bad("revision: a 40-digit commit") }
-        recipe = try string(top, "recipe")
+        recipe = try string(top, "recipe", required: true)!
         description = try string(top, "description")
         license = try string(top, "license")
         fetch = try string(top, "fetch")
@@ -127,20 +128,10 @@ public struct ModelInstance: Sendable {
         }
     }
 
-    /// The recipe that reads this model: the named one or the one for
-    /// `modelType`, with the overrides on top.
-    func recipe(in book: RecipeBook, modelType: String) throws -> Recipe {
-        let base: Recipe
-        if let r = recipe {
-            guard let named = book.recipe(named: r) else {
-                throw InstanceError(instance: name, message: "names recipe '\(r)', which does not exist")
-            }
-            base = named
-        } else {
-            guard let byType = book.recipe(modelType: modelType) else {
-                throw ConfigError.unsupported("model_type '\(modelType)' (no recipe, and instance \(name) names none)")
-            }
-            base = byType
+    /// The recipe that reads this model, with the overrides on top.
+    func recipe(in book: RecipeBook) throws -> Recipe {
+        guard let base = book.recipe(named: recipe) else {
+            throw InstanceError(instance: name, message: "names recipe '\(recipe)', which does not exist")
         }
         guard var o = overrides else { return base }
         o.extends = [base.name]

@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "nvidia/Nemotron-H-4B-Instruct-128K",
   "revision": "f3c0b6c3b7fcb39e132b6007386e33a586d6e6cb",
+  "recipe": "nemotron_h",
   "license": "NVIDIA Open Model License",
   "verified": [
     {

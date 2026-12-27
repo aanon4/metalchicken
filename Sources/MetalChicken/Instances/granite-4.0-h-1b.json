@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "ibm-granite/granite-4.0-h-1b",
   "revision": "d18cca4c121edb87d022116d281ce212c9136f57",
+  "recipe": "granitemoehybrid",
   "license": "Apache-2.0",
   "verified": [
     {

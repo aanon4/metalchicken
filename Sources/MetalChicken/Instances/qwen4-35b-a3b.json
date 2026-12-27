@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "Qwen/Qwen4-35B-A3B",
   "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "recipe": "qwen4_moe_text",
   "description": "Qwen4-35B-A3B text: Gated DeltaNet + sparse attention, hyper-connections, n-gram embedding, MTP head (vision encoder dropped).",
   "license": "Apache-2.0",
   "fetch": "tools/fetch_models.sh qwen4 (shard by shard: int4 experts, int8 n-gram table)",

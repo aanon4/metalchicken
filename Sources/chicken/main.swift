@@ -149,7 +149,7 @@ do {
         let local = ModelCatalog(modelsDirectories: [ModelCatalog.defaultModelsDirectory], gpuBudget: gpuBudget()).entries
         for i in book.instances {
             let checked = i.verified.map(\.format).joined(separator: ", ")
-            print("\(i.name)  \(i.repo)@\(i.revision.prefix(8))  [\(i.license ?? "licence ?")\(i.gated ? ", gated" : "")]"
+            print("\(i.name)  \(i.repo)@\(i.revision.prefix(8))  recipe \(i.recipe)  [\(i.license ?? "licence ?")\(i.gated ? ", gated" : "")]"
                   + (checked.isEmpty ? "" : "  verified: \(checked)") + (i.hasOverrides ? "  (overrides)" : ""))
             let here = local.filter { $0.instance == i.name }
             for e in here { print("    here: \(e.format) \(e.directory.path)") }
@@ -183,7 +183,7 @@ do {
         }
         print(arch.summary)
         if let i = try InstanceBook.standard().instance(for: dir) {
-            print("instance       \(i.name) (\(i.repo)@\(i.revision.prefix(8)))" + (i.hasOverrides ? ", with overrides" : "")
+            print("instance       \(i.name) (\(i.repo)@\(i.revision.prefix(8)), recipe \(i.recipe))" + (i.hasOverrides ? ", with overrides" : "")
                   + (i.verified.isEmpty ? "" : "; verified: " + i.verified.map(\.format).joined(separator: ", ")))
         }
         if let store = try? WeightStore(directory: dir) {

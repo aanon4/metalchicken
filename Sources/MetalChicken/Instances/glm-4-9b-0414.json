@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "zai-org/GLM-4-9B-0414",
   "revision": "645b8482494e31b6b752272bf7f7f273ef0f3caf",
+  "recipe": "glm4",
   "license": "MIT",
   "verified": [
     {

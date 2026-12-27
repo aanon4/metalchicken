@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "CohereLabs/aya-expanse-8b",
   "revision": "5062468bf9bc0c6035fd64e06274333ec127d980",
+  "recipe": "cohere",
   "license": "CC-BY-NC-4.0",
   "gated": true,
   "fetch": "accept the licence on Hugging Face, download with the logged-in client, then tools/quantize_int4.py --shard ... --linears --head --bf16 to Models/aya-expanse-8b/int4 (F16 source)",

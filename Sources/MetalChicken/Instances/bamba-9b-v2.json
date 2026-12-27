@@ -2,6 +2,7 @@
   "instance": 1,
   "repo": "ibm-ai-platform/Bamba-9B-v2",
   "revision": "b42852dc9eb96c8ae3359dc8df0e4c3f5c37eb21",
+  "recipe": "bamba",
   "description": "Bamba 9B v2. Its config.json says bos 1 / eos 2 (the tokens '\"' and '#'), so generation stops on '#', as in transformers.",
   "license": "Apache-2.0",
   "fetch": "download the F16 file, then tools/quantize_int4.py --bf16 SRC Models/bamba-9b-v2/bf16 --source ibm-ai-platform/Bamba-9B-v2@b42852dc9eb96c8ae3359dc8df0e4c3f5c37eb21 (the engine does not read F16)",

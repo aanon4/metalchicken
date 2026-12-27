@@ -536,9 +536,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   not Swift.
   Instances (2026-12-27, `Config/Instance.swift`, `Instances/*.json`,
   bundled): one file per published model: instance (format 1), repo,
-  revision (40-hex commit, required), recipe (by name; default the
-  model_type's, so a model_type no recipe claims can run through a
-  named one), description, license, gated, fetch (how to get it when
+  revision (40-hex commit), recipe (by name, required: the explicit
+  binding; a model_type no recipe claims can run through a named one;
+  InstanceTests check each bundled instance names the recipe that claims
+  its model_type), description, license, gated, fetch (how to get it when
   not a plain `hf download REPO --revision REV --exclude "*.py"`),
   overrides ({let, checks, architecture}, applied as a recipe extending
   the instance's), verified ([{format, against, date, test, logits
