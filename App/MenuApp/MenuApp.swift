@@ -274,6 +274,10 @@ struct StatusView: View {
 /// the chosen format's copy here (use / delete) or its download (start /
 /// progress / cancel).
 struct ModelList: View {
+    /// The title line's height (name and picker), shared with the row's
+    /// icon so the two are centred on one line.
+    static let titleHeight: CGFloat = 20
+
     let entries: [ModelCatalog.Entry]
     let snapshot: ModelHost.Snapshot?
     @Binding var picked: [String: String]
@@ -330,6 +334,7 @@ struct ModelList: View {
                         .foregroundStyle(copy?.support.isSupported == true || canDownload ? Color.accentColor : .secondary)
                 }
                 .buttonStyle(.borderless)
+                .frame(height: Self.titleHeight)      // centred on the name beside it
                 .disabled(!serving && copy?.support.isSupported != true && !canDownload)
                 .help(serving ? "Stop serving (unload)" : copy != nil ? "Serve this model"
                       : canDownload ? "Download \(f)" : download != nil ? "Downloading" : "Not offered for download")
@@ -355,6 +360,7 @@ struct ModelList: View {
                         Text(f).font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .frame(height: Self.titleHeight)
                 Text("\(e.repo)" + (e.license.map { " · \($0)" } ?? "") + (e.gated ? " · gated" : ""))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 if let c = copy {
