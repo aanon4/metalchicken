@@ -339,7 +339,7 @@ struct ModelList: View {
                         .buttonStyle(.borderless).disabled(serving).help(serving ? "Unload it to delete" : "Delete this copy")
                 }
             }
-            .frame(maxHeight: .infinity)    // the row's height (see fixedSize below)
+            .frame(maxHeight: .infinity, alignment: .top)    // the row's height (see fixedSize below)
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text(e.id).fontWeight(copy?.support.isSupported == true ? .medium : .regular)
