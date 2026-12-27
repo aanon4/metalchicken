@@ -163,7 +163,9 @@ read it before making structural decisions.
   panel's bottom row, which closes the panel first: it floats above
   normal windows; Apply / Cancel, Cancel restores the helper's; Open
   Log, Models Folder, Quit); the panel's bottom row is Settings… and
-  Free Memory; the
+  Free Memory; a filter field beside the Models heading (every word,
+  any case, in the name, repo, description, licence or a format; kept
+  while the panel is closed); the
   list has a fixed height (a ScrollView in a menu bar window shrinks to
   one row otherwise).
   The helper pushes changes, nothing polls (2026-12-27): the app's

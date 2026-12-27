@@ -116,6 +116,19 @@ final class Model: ObservableObject {
     @Published var editing = false
     /// The format picked per instance (default: a copy here, else the first offered).
     @Published var picked: [String: String] = [:]
+    /// The list's filter: every word must appear (any case) in the name,
+    /// repo, description, licence or a format.
+    @Published var filter = ""
+
+    var filtered: [ModelCatalog.Entry] {
+        let words = filter.lowercased().split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return entries }
+        return entries.filter { e in
+            let text = ([e.id, e.repo, e.description ?? "", e.license ?? ""] + e.formats + e.copies.map(\.format))
+                .joined(separator: " ").lowercased()
+            return words.allSatisfy { text.contains($0) }
+        }
+    }
     /// The helper's catalog version of `entries` (nil: none fetched yet).
     private var catalogVersion: Int?
     private var fetchingCatalog = false
@@ -286,13 +299,15 @@ struct ModelList: View {
     let entries: [ModelCatalog.Entry]
     let snapshot: ModelHost.Snapshot?
     @Binding var picked: [String: String]
+    var filtering = false
     let run: (Bool, @escaping @Sendable (HelperLink) -> String?) -> Void
     @State private var confirmDelete: ModelCatalog.Copy?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if entries.isEmpty {
-                Text("No instances (the helper did not answer?).").font(.caption).foregroundStyle(.secondary)
+                Text(filtering ? "No models match the filter." : "No instances (the helper did not answer?).")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(Array(entries.enumerated()), id: \.element.id) { i, e in
                 if i > 0 { Divider().opacity(0.5) }
@@ -513,9 +528,24 @@ struct Panel: View {
                 Text(m).font(.caption).foregroundStyle(.orange).lineLimit(4)
             }
             Divider()
-            Text("Models").font(.headline)
+            HStack {
+                Text("Models").font(.headline)
+                Spacer(minLength: 12)
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Filter", text: $model.filter).textFieldStyle(.plain)
+                    if !model.filter.isEmpty {
+                        Button { model.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.borderless).foregroundStyle(.secondary).help("Clear the filter")
+                    }
+                }
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12)))
+                .frame(maxWidth: 200)
+            }
             ScrollView(.vertical) {
-                ModelList(entries: model.entries, snapshot: model.snapshot, picked: $model.picked) { refresh, work in
+                ModelList(entries: model.filtered, snapshot: model.snapshot, picked: $model.picked,
+                          filtering: !model.filter.isEmpty) { refresh, work in
                     model.run(refresh: refresh, work)
                 }
                 .padding(.trailing, 14)     // clear of the scroll bar
