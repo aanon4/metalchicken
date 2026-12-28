@@ -114,7 +114,7 @@ import Testing
 
     /// The M5 Max built-ins are pinned likewise, and are its alone: chips
     /// not measured keep the defaults. Its numerics are the defaults' but for
-    /// the routed experts and the prefill linears, which run on TensorOps.
+    /// the routed experts and prefill linears (TensorOps) and MLA prefill (whole keys).
     @Test func m5MaxBuiltInsArePinned() throws {
         let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m5-max.json")
         let pinned = try JSONDecoder().decode(KernelTuning.self, from: Data(contentsOf: file))
@@ -123,6 +123,7 @@ import Testing
         var numerics = KernelTuning.defaults.numerics
         numerics.expertKernels = .tensor
         numerics.linearKernels = .tensor
+        numerics.attentionWholeFrom = 16
         #expect(pinned.numerics == numerics)
         try pinned.validate(for: d)
         #expect(KernelTuning.measured(for: d).chip == "Apple M5 Max")

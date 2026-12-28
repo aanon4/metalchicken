@@ -61,6 +61,9 @@ public final class MLAScratch: @unchecked Sendable {
     let partO, partML: MTLBuffer
     let maxSplits: Int
     let splitGroup: Int
+    /// Tokens per pass of the whole-key kernels, at most (tests; any value
+    /// gives the same bits).
+    var wholeTokens: Int?
     /// Budget for the split-key partials.
     static let splitBudgetBytes = 64 << 20
 
@@ -73,7 +76,9 @@ public final class MLAScratch: @unchecked Sendable {
         maxSplits = (maxContext + MLAAttention.splitKeys - 1) / MLAAttention.splitKeys
         let perToken = h * maxSplits * (m.kvLoraRank + 2) * 4
         splitGroup = group ?? max(1, min(maxTokens, Self.splitBudgetBytes / max(perToken, 1)))
-        partO = try context.floatBuffer(count: splitGroup * h * maxSplits * m.kvLoraRank)
+        // Also the whole-key kernels' scores, at least `wholeMinTokens` rows of them.
+        partO = try context.floatBuffer(count: h * maxSplits * max(splitGroup * m.kvLoraRank,
+                                                                   MLAAttention.wholeMinTokens * MLAAttention.splitKeys))
         partML = try context.floatBuffer(count: splitGroup * h * maxSplits * 2)
         kvA = try context.floatBuffer(count: t * m.kvCacheEntryWidth)
         qA = try context.floatBuffer(count: t * (m.qLoraRank ?? 1))
@@ -111,6 +116,9 @@ public final class MLAAttention: @unchecked Sendable {
     /// Tokens per head-batched attention threadgroup, at most (fewer when
     /// heads x tokens would pass `headBatchedMaxRows`). Results do not depend on it.
     public var attentionTokensPerGroup: Int
+    /// Tokens of a sequence from which its attention runs over all keys at
+    /// once (mla/attention_whole.metal; 0: never).
+    var wholeFrom: Int
     /// Forces the head-batched kernel's shape (paired row tiles, threads per
     /// threadgroup) instead of choosing by threadgroup count. Tests only:
     /// every shape gives the same bits.
@@ -130,6 +138,7 @@ public final class MLAAttention: @unchecked Sendable {
         kernels = context.tuning.numerics.attentionKernels
         tuning = context.tuning.performance
         attentionTokensPerGroup = tuning.attentionTokensPerGroup
+        wholeFrom = context.tuning.numerics.attentionWholeFrom
     }
 
     // Mirrors of the Metal parameter structs.
@@ -298,14 +307,20 @@ public final class MLAAttention: @unchecked Sendable {
         // one merge where the head-batched kernels apply, else per sequence.
         let headBatchedAll = fastKernels && h % 8 == 0 && h <= Self.headBatchedMaxRows && m.kvLoraRank % 8 == 0
             && m.qkRopeHeadDim % 8 == 0
-        if headBatchedAll && sequences.count > 1 && sequences.count <= Self.maxSequences && t <= scratch.splitGroup {
+        let anyWhole = sequences.contains { usesWhole(tokens: $0.tokens, heads: h) }
+        if headBatchedAll && !anyWhole && sequences.count > 1 && sequences.count <= Self.maxSequences && t <= scratch.splitGroup {
             try encodeAttentionMulti(enc, ops: ops, sequences: sequences, rows: t, heads: h, q: q,
                                      positions: allPositions, scratch: scratch)
         } else {
         for sq in sequences {
         let t = sq.tokens, startPosition = sq.start, cache = sq.cache, positions = rowPositions(sq)
         let latentBase = sq.row * h * m.kvLoraRank * 4, qBase = sq.row * h * m.qkHeadDim * 4
-        if fastKernels {
+        if usesWhole(tokens: t, heads: h) {
+            try encodeWhole(enc, ops: ops, tokens: t, start: startPosition, heads: h,
+                            qAbs: BufferSlice(scratch.qAbs, offset: latentBase), q: q.advanced(byBytes: qBase),
+                            cache: cache, positions: positions,
+                            out: BufferSlice(scratch.outLatent, offset: latentBase), scratch: scratch)
+        } else if fastKernels {
             // Split-key: blocks of splitKeys keys in parallel, then a fixed-order
             // merge; tokens in groups so the partials fit their scratch.
             let headBatched = h % 8 == 0 && h <= Self.headBatchedMaxRows && m.kvLoraRank % 8 == 0

@@ -1,6 +1,7 @@
 {
   "numerics" : {
     "attentionKernels" : "fast",
+    "attentionWholeFrom" : 0,
     "batchedExpertMinTokens" : 16,
     "deltaNetChunkFrom" : 16,
     "deltaNetKernels" : "fast",

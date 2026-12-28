@@ -610,6 +610,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Max: Moonlight 2160 -> 2380 tok/s (shared experts 1.66 -> 1.20 ms per
   layer, dense MLP 6.6 -> 4.7), Qwen3.5-0.8B 7915 -> 10400; same text,
   errors against transformers unchanged.
+  MLA prefill over all keys at once (2026-12-27,
+  `mla/attention_whole.metal`, `Engine/MLAWhole.swift`,
+  `numerics.attentionWholeFrom`: tokens of one sequence; M5 Max 16, M1 Pro
+  0 = never, not measured there): scores [rows, keys] into the split
+  kernels' partials buffer, one softmax per row, one output product, instead
+  of a partial output per 64-key block (over 1 GB per 512-token chunk at
+  context 4096). Not TensorOps: queries and cache are both float32, so
+  float32 accuracy takes three 16-bit products, ~13 TFLOPS against ~12 for
+  simdgroup matrices reading both operands from device memory. One
+  simdgroup per 32 x 32 tile (16-row and 16-column tiles slower, 64 no
+  better); ~11 TFLOPS. A row's bits do not depend on pass, chunk or
+  neighbours; any head count from 2. Attention block, 512 tokens, ms per
+  layer at context 0 / 4096: 2.5 / 21.4 -> 1.7 / ~9 (4096 estimated from
+  the stages). Moonlight: 512-token
+  prefill 2385 -> 2660 tok/s, a 9,230-token prompt + 64 tokens 14.5 -> 8.2
+  s, same text. `WholeAttentionTests`: 14 of 14 mutations caught.
   `chicken info` prints the device, its resolved tuning and the numerics
   fingerprint. `chicken tune <model-dir> [--dry-run] [--output FILE]`
   (`Tuner`) sweeps the performance settings with the model's shapes (expert

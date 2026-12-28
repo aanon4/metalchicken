@@ -10,7 +10,8 @@ import Testing
     static func run(_ m: ReferenceHarnessTests.Model, start: Int, tokens: Int, fast: Bool,
                     heads: Range<Int>? = nil, cacheScale: Float = 1, splitGroup: Int? = nil,
                     garbagePastStart: Bool = false, tokensPerGroup: Int? = nil, fused: Bool = true,
-                    withCache: Bool = false, shape: (paired: Bool, threads: Int)? = nil) throws -> [Float] {
+                    withCache: Bool = false, shape: (paired: Bool, threads: Int)? = nil,
+                    whole: Int = 0, wholeTokens: Int? = nil) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         ops.fusedDecode = fused
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
@@ -22,6 +23,7 @@ import Testing
         attn.kernels = fast ? .fast : .reference
         if let tokensPerGroup { attn.attentionTokensPerGroup = tokensPerGroup }
         attn.headBatchedShape = shape
+        attn.wholeFrom = whole
         let maxCtx = start + tokens
         let cache = try KVCache(context: ctx, spec: spec, numLayers: 1, maxPositions: maxCtx)
         var rng = SplitMix(seed: 3)
@@ -33,6 +35,7 @@ import Testing
             for i in (start * spec.kvCacheEntryWidth)..<all { gp[i] = 5 * Float(rng.normal()) }
         }
         let scratch = try MLAScratch(context: ctx, spec: spec, maxTokens: tokens, maxContext: maxCtx, splitGroup: splitGroup)
+        scratch.wholeTokens = wholeTokens
         let h = arch.hiddenSize
         let x = try ctx.floatBuffer((0..<(tokens * h)).map { _ in Float(rng.normal()) })
         let pos = try ctx.int32Buffer((0..<tokens).map { Int32(start + $0) })

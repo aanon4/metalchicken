@@ -47,6 +47,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var matmulWideMaxOutputs = 8
         /// Attention: `MLAAttention`, and general attention (`Ops.attention`).
         public var attentionKernels: KernelFamily = .fast
+        /// MLA attention: tokens of one sequence from which it runs over all
+        /// keys at once (mla/attention_whole) rather than in 64-key blocks,
+        /// where shapes allow. 0: never.
+        public var attentionWholeFrom = 0
         /// General attention's KV cache (`AttentionCache`) in BF16 (rounded
         /// to nearest even when written; read as float), else float32.
         /// Half the cache memory and the bytes decode reads per key.
@@ -129,11 +133,13 @@ public struct KernelTuning: Sendable, Equatable, Codable {
     /// Moonlight int4): 512-token prefill 1482 -> 1573 tok/s, decode at
     /// context 2000 91 -> 93 (performance settings: same bits as `defaults`).
     /// Routed experts and prefill linears on TensorOps (numerics settings,
-    /// within tolerance of `fast`): 1573 -> 2160 -> 2380 tok/s.
+    /// within tolerance of `fast`): 1573 -> 2160 -> 2380 tok/s. MLA prefill
+    /// over all keys at once (also numerics): -> 2660.
     static let m5Max: KernelTuning = {
         var t = defaults
         t.numerics.expertKernels = .tensor
         t.numerics.linearKernels = .tensor
+        t.numerics.attentionWholeFrom = 16
         t.performance.expertTileRows = 16
         t.performance.attentionTokensPerGroup = 1
         t.performance.attentionPairedFrom = 126
@@ -201,6 +207,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.batchedExpertMinTokens >= 1, "batchedExpertMinTokens must be >= 1")
         try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")
         try require(n.matmulWideMaxOutputs >= 0, "matmulWideMaxOutputs must be >= 0")
+        try require(n.attentionWholeFrom >= 0, "attentionWholeFrom must be >= 0")
         try require(n.deltaNetChunkFrom >= 0, "deltaNetChunkFrom must be >= 0")
         try require(n.mamba2ChunkFrom >= 0, "mamba2ChunkFrom must be >= 0")
         try require(p.attentionTokensPerGroup >= 1, "attentionTokensPerGroup must be >= 1")
