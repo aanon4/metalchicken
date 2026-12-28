@@ -160,8 +160,7 @@ public final class ModelFetcher: @unchecked Sendable {
 
     func requireDisk(_ bytes: Int64) throws {
         let dir = destination.deletingLastPathComponent().deletingLastPathComponent()
-        let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? Int64.max
+        let free = DiskSpace.free(at: dir) ?? Int64.max
         if free < bytes + Self.diskMargin { throw FetchError.noDiskSpace(needed: bytes + Self.diskMargin, free: free) }
     }
 

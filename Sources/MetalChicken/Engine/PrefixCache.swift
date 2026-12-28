@@ -99,8 +99,7 @@ public final class PrefixCache: @unchecked Sendable {
             if let b = config.diskBytes {
                 diskBudget = b
             } else {
-                let free = (try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-                    .volumeAvailableCapacityForImportantUsage.map(Int.init) ?? 0
+                let free = DiskSpace.free(at: root).map(Int.init) ?? 0
                 diskBudget = min(free / 4, 32 << 30)
             }
             try loadDiskIndex()
