@@ -34,7 +34,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Models
 
-- [ ] Kimi K2.6: the `language_model.` prefix of its weight names.
+- [ ] The `language_model.` prefix of weight names (Kimi K2.6, Mistral Small 4).
+- [ ] Mistral 5 Nano (NemoChonk 95B-A7B): Mistral's params.json, no transformers
+      class yet; new maths (three residual streams, shortcut experts, its own
+      DeltaNet and shared indexer), FP8 weights, 63 GB.
 - [ ] F16 weights read directly (now converted to BF16 first).
 - [ ] Sliding window checked on a real Mistral-style checkpoint (Gemma 3 and
       gpt-oss are checked past theirs).

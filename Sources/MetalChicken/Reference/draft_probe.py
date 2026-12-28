@@ -2,7 +2,10 @@
 say a checkpoint's config means, and a tiny random model of the same class
 with reference logits.
 
-    .venv/bin/python -I tools/reference/draft_probe.py MODEL_DIR OUT_DIR [--seed N] [--layers N]
+    python -I draft_probe.py MODEL_DIR OUT_DIR [--seed N] [--layers N] [--repo ORG/NAME --revision REV]
+
+`chicken draft` runs it in its own Python (Draft/ReferencePython.swift).
+Exit status 3: this transformers has no class for the model.
 
 MODEL_DIR is a checkpoint folder (only its config.json is read). A
 multimodal checkpoint whose decoder has no causal LM class of its own is
@@ -39,9 +42,14 @@ os.environ["USE_HUB_KERNELS"] = "NO"   # never fetch compiled kernels from the H
 import torch
 import transformers
 from safetensors.torch import save_file
-from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
+from transformers import CONFIG_MAPPING, AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
 ATOL, RTOL = 1e-4, 1e-3   # the Swift side's comparison
+
+
+def unsupported(why):
+    print(f"unsupported: {why}")
+    sys.exit(3)
 
 
 def text_config(cfg):
@@ -68,7 +76,7 @@ class Family:
         except KeyError:
             pass
         if real is cfg:
-            sys.exit(f"transformers has no built-in causal LM class for {type(real).__name__}")
+            unsupported(f"transformers has no built-in causal LM class for {type(real).__name__}")
         for auto in (AutoModelForCausalLM, AutoModelForImageTextToText):
             try:
                 self.cls = auto._model_mapping[type(cfg)]
@@ -76,7 +84,7 @@ class Family:
                 return
             except KeyError:
                 continue
-        sys.exit(f"transformers has no built-in causal LM class for {type(real).__name__} "
+        unsupported(f"transformers has no built-in causal LM class for {type(real).__name__} "
                  f"nor a text-capable class for {type(cfg).__name__}")
 
     def config(self, text):
@@ -156,6 +164,14 @@ def shrink_rules(c):
         "mamba_n_groups": 2 if (c.get("mamba_n_groups") or 1) > 1 else 1,
         "mamba_d_ssm": 128 if c.get("mamba_d_ssm") else c.get("mamba_d_ssm"),
         "mamba_chunk_size": 8, "chunk_size": 8,
+        # Nemotron-H
+        "mamba_num_heads": 8, "mamba_head_dim": 16, "ssm_state_size": 16,
+        "n_groups": 2 if (c.get("n_groups") or 1) > 1 else 1,
+        "moe_latent_size": 24 if c.get("moe_latent_size") else c.get("moe_latent_size"),
+        # Qwen4: hyper-connections, indexer (its budget stays: all keys taken, no ties), n-gram table
+        "hc_lowrank": 16, "indexer_n_heads": 2, "indexer_head_dim": 16,
+        "ple_embed_dim": 32, "heads_per_ngram": 2, "ngram_vocab_size_base": 1000,
+        "make_ngram_vocab_size_divisible_by": 64, "split_ngram_parts": 1,
         "sliding_window": 4 if c.get("sliding_window") else c.get("sliding_window"),
     }
     if "num_experts" not in c and "num_local_experts" not in c and "n_routed_experts" not in c:
@@ -166,6 +182,26 @@ def shrink_rules(c):
 def per_layer_keys(c, n):
     """Keys holding one entry per layer (lists of length num_hidden_layers)."""
     return [k for k, v in c.items() if isinstance(v, list) and len(v) == n and n > 1]
+
+
+def layer_count(cfg):
+    """num_hidden_layers, or what the class derives it from (Nemotron-H: its list of blocks)."""
+    n = getattr(cfg, "num_hidden_layers", None)
+    if not isinstance(n, int):
+        unsupported(f"{type(cfg).__name__} has no num_hidden_layers")
+    return n
+
+
+def check_tiny(family, cfg, most=50_000_000):
+    """Refuses a "tiny" model that is not: a size nobody listed in
+    shrink_rules. Counted on the meta device, before any memory is used."""
+    with torch.device("meta"):
+        model = family.build(cfg)
+    sizes = sorted(((p.numel(), n, list(p.shape)) for n, p in model.named_parameters()), reverse=True)
+    total = sum(x[0] for x in sizes)
+    if total > most:
+        unsupported(f"the probe cannot shrink this model ({total:,} parameters left; largest: "
+                    + ", ".join(f"{n} {shape}" for _, n, shape in sizes[:3]) + ")")
 
 
 def tiny_layer_count(c, n, requested):
@@ -180,7 +216,7 @@ def tiny_layer_count(c, n, requested):
 
 def tiny_config(real, layers):
     c = real.to_dict()
-    n = c["num_hidden_layers"]
+    n = layer_count(real)
     m = tiny_layer_count(c, n, layers)
     d = copy.deepcopy(c)
     d.update(shrink_rules(c))
@@ -189,7 +225,8 @@ def tiny_config(real, layers):
     for k in ("mlp_only_layers", "attn_layer_indices"):
         if isinstance(d.get(k), list):
             d[k] = [i for i in d[k] if i < m]
-    d["num_hidden_layers"] = m
+    if "num_hidden_layers" in d:
+        d["num_hidden_layers"] = m
     for k in ("bos_token_id", "pad_token_id"):
         if isinstance(d.get(k), int):
             d[k] = 0
@@ -380,18 +417,26 @@ def main():
     ap.add_argument("--seed", type=int, default=5101)
     ap.add_argument("--layers", type=int, default=None)
     ap.add_argument("--tokens", type=int, default=24)
+    ap.add_argument("--repo")
+    ap.add_argument("--revision")
     a = ap.parse_args()
     torch.set_grad_enabled(False)
 
     raw_top = json.loads((a.model_dir / "config.json").read_text())
     raw = raw_top.get("text_config", raw_top)
+    kind = raw_top.get("model_type")
+    if kind not in CONFIG_MAPPING:
+        unsupported(f"transformers {transformers.__version__} does not know model type {kind!r}")
     cfg = AutoConfig.from_pretrained(a.model_dir, trust_remote_code=False)
     real = text_config(cfg)
+    for c in {id(x): x for x in (cfg, real)}.values():   # how the weights are stored: not part of the maths
+        if getattr(c, "quantization_config", None) is not None:
+            del c.quantization_config
     family = Family(cfg)
     cls = family.cls
     resolved = real.to_dict()
     defaults = type(real)().to_dict()
-    n = resolved["num_hidden_layers"]
+    n = layer_count(real)
     derived = {}
     for k in per_layer_keys(resolved, n):
         e = derivation(type(real), raw, k)
@@ -400,6 +445,7 @@ def main():
 
     tiny_cfg = tiny_config(real, a.layers)
     m = tiny_cfg.num_hidden_layers
+    check_tiny(family, tiny_cfg)
     g = torch.Generator().manual_seed(77)
     ids = torch.randint(2, tiny_cfg.vocab_size, (1, a.tokens), generator=g)
     tiny = a.out_dir / "tiny"
@@ -423,8 +469,12 @@ def main():
         sys.exit("no seed found whose logits are stable under weight noise")
 
     save_file({f"logits.{k}": v.contiguous() for k, v in logits.items()}, str(a.out_dir / "probe.safetensors"))
-    repo, revision = model_source(a.model_dir)
+    repo, revision = (a.repo, a.revision) if a.repo else model_source(a.model_dir)
     keys = sensitive_keys(family, tiny_cfg, model, ids, logits[m])
+    resolved_json = {k: v for k, v in json.loads(real.to_json_string(use_diff=False)).items()
+                     if k != "_name_or_path"}     # a local path, not a setting
+    if raw.get("quantization_config") is not None:
+        resolved_json["quantization_config"] = raw["quantization_config"]
     probe = {
         "probe": 1,
         "modelType": real.model_type,
@@ -437,8 +487,7 @@ def main():
         "repo": repo,
         "revision": revision,
         "rawConfig": raw_top,
-        "resolvedConfig": {k: v for k, v in json.loads(real.to_json_string(use_diff=False)).items()
-                           if k != "_name_or_path"},     # a local path, not a setting
+        "resolvedConfig": resolved_json,
         "defaults": json.loads(type(real)().to_json_string(use_diff=False)),
         "derived": derived,
         "sensitive": keys,

@@ -137,6 +137,27 @@ public final class HubClient: HubSource, @unchecked Sendable {
         return d.status
     }
 
+    /// The commit `revision` (a branch, tag or commit) names.
+    func commit(repo: String, revision: String) throws -> String {
+        let (data, _) = try get(URL(string: "\(endpoint.absoluteString)/api/models/\(repo)/revision/\(Self.encoded(revision))")!,
+                                what: "\(repo)@\(revision)", repo: repo)
+        guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any], let sha = o["sha"] as? String,
+              sha.count == 40, sha.allSatisfy(\.isHexDigit) else { throw HubError.badListing("no commit for \(repo)@\(revision)") }
+        return sha
+    }
+
+    /// `count` bytes of a file from `offset` (fewer at its end).
+    func bytes(repo: String, revision: String, path: String, offset: Int, count: Int) throws -> Data {
+        var r = request(URL(string: "\(endpoint.absoluteString)/\(repo)/resolve/\(revision)/\(Self.encoded(path))")!)
+        r.setValue("bytes=\(offset)-\(offset + count - 1)", forHTTPHeaderField: "Range")
+        var body = Data(), ranged = false
+        let status = try run(r, onResponse: { ranged = $0.statusCode == 206; return ranged },
+                             onData: { body.append($0); return body.count <= count })
+        if status == 401 || status == 403 { throw HubError.gated(repo) }
+        guard ranged, body.count <= count else { throw HubError.http(status, "part of \(path)") }
+        return body
+    }
+
     func get(_ url: URL, what: String, repo: String) throws -> (Data, HTTPURLResponse?) {
         var body = Data(), resp: HTTPURLResponse?
         let status = try run(request(url), onResponse: { resp = $0; return true }, onData: { body.append($0); return true })

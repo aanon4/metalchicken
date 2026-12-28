@@ -906,8 +906,41 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   mutations caught).
   Drafting (2026-12-27, `chicken draft`, `Draft/`; decision: a recipe
   and an instance drafted from transformers' own classes, checked
-  numerically, rather than read from its modelling code):
-  `tools/reference/draft_probe.py MODEL_DIR OUT` (no remote code) builds
+  numerically, rather than read from its modelling code).
+  One command since 2026-12-28 (Tim's decision: a single tool others can use;
+  Python only where transformers itself is needed, set up and run by the
+  tool): `chicken draft ORG/NAME[@REV] | MODEL_DIR | PROBE_DIR [--no-check]
+  [--output DIR] [--hide RECIPES]` (`DraftCommand`), 1 to 7 s a model:
+  (1) `WeightDraft`: config.json and the weight files' headers (ranged
+  requests, no weights downloaded) written as sparse files of the full size,
+  so that `Model` itself loads them: a recipe fits when every tensor it wants
+  is there at its shape and no decoder tensor is left over (`WeightFit`,
+  `WeightStore.startRecording`); the recipe that claims the type, else every
+  other, else with up to 4 switches changed. F16 headers read as BF16;
+  weight_shape values are filled in from weight_packed. Not compared: what
+  `chicken convert` rewrites first (mxfp4, fp8, fused experts).
+  (2) `ReferencePython`: a Python of our own in ~/Library/Application
+  Support/MetalChicken/Python ($METALCHICKEN_PYTHON; ~20 s the first time, ~1
+  GB): uv (fixed release, SHA-256), Reference/requirements.lock (every
+  package by hash; made with `MACOSX_DEPLOYMENT_TARGET=14.0 uv pip compile
+  --generate-hashes`), offline and without the user's environment when it runs;
+  a model type the locked transformers does not know is tried with the newest
+  release (env-newest). The search below must agree, and the result must fit
+  the weights too. Unknown to transformers, or --no-check: the draft of (1)
+  is written, marked UNVERIFIED, with the unread config keys and the other
+  recipes that fit.
+  Why not without Python (measured on Qwen3.5-0.8B, Gemma 3 1B, gpt-oss-20b,
+  one mistake at a time, 3000 tokens of text): how well the real weights
+  predict text catches gross mistakes, not small numbers or single layers,
+  and on gpt-oss wrong settings did better (top-k not normalized -1.4 nats,
+  swiglu alpha 1 -1.0, no YaRN -0.6).
+  Checked so on Qwen3.5 and SmolLM3 (recipes hidden), Granite 4 Tiny, Muse
+  Glimmer, gpt-oss, DeepSeek-V2-Lite, Gemma 3, Nemotron 3 Nano, Qwen4 and
+  TinyLlama. Not: Mistral Small 4 (weights under `language_model.model.`),
+  NemoChonk / Mistral 5 Nano (params.json only, no transformers class).
+  `Reference/draft_probe.py MODEL_DIR OUT` (no remote code; quantization
+  left out; refuses a "tiny" model over 50 M parameters, a size its
+  shrink_rules do not know) builds
   a tiny random model of the checkpoint's class (sizes shrunk, 4-8
   layers covering every per-layer list's values, a seed whose logits
   are stable under 1e-7 weight noise) and writes OUT/tiny, the logits
@@ -915,8 +948,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   resolved config, the class's defaults, recipe expressions for the
   per-layer lists the class derives (periodic rules over int keys,
   checked at several layer counts), the scalar keys that change the
-  tiny logits when changed alone, repo and revision (no paths).
-  `chicken draft OUT [--hide RECIPES] [--output DIR]` (`Drafter`): every
+  tiny logits when changed alone, repo and revision (no paths). Fused
+  experts (gpt-oss) are then split as `chicken convert --floats` does.
+  The search (`Drafter`): every
   recipe (and piece, with lets its leaves give) runs the tiny model;
   from each, a search over the engine's switches (`DraftSwitch`: global
   and per-layer switches, every rope's interleaving, scalars from unread

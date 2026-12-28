@@ -4,7 +4,7 @@ import Testing
 
 /// `chicken draft` (Draft/): the search over the engine's switches and the
 /// recipe and instance it writes, on committed probes of three real
-/// checkpoints (Fixtures/probes, made by tools/reference/draft_probe.py:
+/// checkpoints (Fixtures/probes, made by Reference/draft_probe.py:
 /// transformers' own class on a tiny random model of the checkpoint's
 /// config, with the logits of each layer prefix).
 @Suite(.serialized) struct DraftTests {

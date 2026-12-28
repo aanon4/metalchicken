@@ -32,13 +32,19 @@ func usage() -> Never {
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir> [--json]  parse config.json and summarise the weights
                                  (--json: the architecture description as JSON)
-      draft <probe-dir> [--hide RECIPES] [--output DIR] [--verbose]
-                                 draft a recipe and an instance from a probe
-                                 (tools/reference/draft_probe.py); --hide
-                                 leaves recipes out (comma-separated); writes
-                                 Recipes/ and Instances/ to DIR (default the
-                                 probe folder); --verbose logs every base's
-                                 search
+      draft <org/name[@rev] | model-dir | probe-dir> [--no-check] [--output DIR]
+            [--hide RECIPES] [--verbose]
+                                 draft a recipe and an instance for a model,
+                                 without downloading its weights: fits the
+                                 recipes to the weights' names and shapes, then
+                                 checks against transformers on a tiny model
+                                 (the first time this sets up a Python of its
+                                 own, about 1 GB); --no-check, or a model
+                                 transformers does not know: the draft is
+                                 marked unverified; writes Recipes/ and
+                                 Instances/ to DIR (default draft-NAME);
+                                 --hide leaves recipes out (comma-separated);
+                                 --verbose logs every base's search
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
       generate <model-dir> TEXT [-n N] [--no-lock] [--no-speculative] [--draft-vocab K]
                [--temperature T] [--top-k K] [--top-p P] [--seed S]
@@ -186,41 +192,16 @@ do {
         print("selftest OK: vector_add over \(n) elements on \(ctx.device.name)")
     case "draft":
         guard args.count > 1 else { usage() }
-        let probeDir = URL(fileURLWithPath: args[1])
         let rest = Array(args.dropFirst(2))
-        var hide: Set<String> = []
+        var draft = DraftCommand(source: args[1])
         if let i = rest.firstIndex(of: "--hide"), i + 1 < rest.count {
-            hide = Set(rest[i + 1].split(separator: ",").map(String.init))
+            draft.hide = Set(rest[i + 1].split(separator: ",").map(String.init))
         }
-        var out = probeDir
-        if let i = rest.firstIndex(of: "--output"), i + 1 < rest.count { out = URL(fileURLWithPath: rest[i + 1]) }
-        let probe = try DraftProbe(directory: probeDir)
-        let drafter = try Drafter(probe: probe, recipes: RecipeBook.standard(), hide: hide, context: MetalContext()) {
-            print($0)
-        }
-        drafter.verbose = rest.contains("--verbose")
-        let r = try drafter.run()
-        print("base recipe    \(r.base.recipe)" + (r.base.claimsType ? " (claims \(probe.modelType))" : ""))
-        print("changes        " + (r.changeDescriptions.isEmpty ? "none" : r.changeDescriptions.joined(separator: "\n               ")))
-        print("result         " + (r.failingLayers.map { "layers 1...\($0) still disagree" } ?? "all \(probe.layers) layer prefixes agree"))
-        for n in r.notes { print("note           \(n)") }
-        print("unread keys    \(r.unread.joined(separator: ", "))")
-        guard r.failingLayers == nil else { exit(1) }
-        let d = try drafter.emit(r)
-        let fm = FileManager.default
-        if let name = d.recipeName, let data = d.recipe {
-            let dir = out.appendingPathComponent("Recipes")
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            try data.write(to: dir.appendingPathComponent("\(name).json"))
-            print("recipe         \(dir.path)/\(name).json" + (d.recipeGeneral ? "" : " (not general: see the instance)"))
-        }
-        let idir = out.appendingPathComponent("Instances")
-        try fm.createDirectory(at: idir, withIntermediateDirectories: true)
-        try d.instance.write(to: idir.appendingPathComponent("\(d.instanceName).json"))
-        print("instance       \(idir.path)/\(d.instanceName).json")
-        for c in d.checks { print("check          \(c)") }
-        for g in d.gaps { print("gap            \(g) (in the instance only)") }
-        print("use            METALCHICKEN_RECIPES=\(out.path)/Recipes METALCHICKEN_INSTANCES=\(idir.path) chicken ...")
+        if let i = rest.firstIndex(of: "--output"), i + 1 < rest.count { draft.output = URL(fileURLWithPath: rest[i + 1]) }
+        draft.check = !rest.contains("--no-check")
+        draft.verbose = rest.contains("--verbose")
+        setvbuf(stdout, nil, _IOLBF, 0)     // in order with errors when piped
+        if try draft.run(log: { print($0) }) == .failed { exit(1) }
     case "get":
         guard args.count > 1 else { usage() }
         let rest = Array(args.dropFirst(2))

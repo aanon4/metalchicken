@@ -27,6 +27,8 @@ extension Drafter {
         public let gaps: [String]
         /// Whether the recipe gives the real config's description by itself.
         public let recipeGeneral: Bool
+        /// What the instance makes of the real config.
+        let architecture: RValue
     }
 
     // MARK: configs
@@ -191,9 +193,10 @@ extension Drafter {
     // MARK: emitting
 
     /// "f32" for a checkpoint stored in float32 (its config's torch_dtype /
-    /// dtype, the text config's first), else "bf16".
+    /// dtype, the text config's first), "mxfp4" for MXFP4 experts, else "bf16".
     static func publishedFormat(_ raw: [String: RValue]) -> String {
         let text = raw["text_config"]?.members ?? [:]
+        if (raw["quantization_config"] ?? text["quantization_config"])?.members?["quant_method"] == .str("mxfp4") { return "mxfp4" }
         for c in [text, raw] {
             for k in ["torch_dtype", "dtype"] { if let d = c[k]?.string { return d == "float32" ? "f32" : "bf16" } }
         }
@@ -326,7 +329,9 @@ extension Drafter {
             let tinyTarget = (gaps.isEmpty ? result.architecture : target).setting(["family"], .str(family))
             checks.append(tinyArch.canonical == tinyTarget.canonical
                 ? "recipe on the tiny config: the description found" : "recipe on the tiny config: DIFFERS from the description found")
-            if let k = firstFailing(tinyArch) {
+            if !probe.hasReference {
+                checks.removeLast()     // no tiny config
+            } else if let k = firstFailing(tinyArch) {
                 checks.append("recipe on the tiny model: layers 1...\(k) disagree with transformers")
             } else {
                 checks.append("recipe on the tiny model: all \(probe.layers) layer prefixes agree with transformers")
@@ -381,7 +386,9 @@ extension Drafter {
                 "recipe": .str(recipeForInstance),
                 // The published floats (F32 checkpoints as stored, others BF16).
                 "formats": .obj([Self.publishedFormat(probe.rawConfig): .obj([:])]),
-                "description": .str("Drafted by `chicken draft` (\(probe.className)); not yet checked against transformers on the real weights"),
+                "description": .str(probe.hasReference
+                    ? "Drafted by `chicken draft` (\(probe.className)); not yet checked against transformers on the real weights"
+                    : "UNVERIFIED: drafted by `chicken draft` (\(probe.className)) from config.json and the weights' names and shapes only"),
             ]
             if !cfg.isEmpty { o["config"] = .obj(cfg) }
             if !arch.isEmpty { o["overrides"] = .obj(["architecture": .obj(arch)]) }
@@ -405,6 +412,6 @@ extension Drafter {
         }
         if probe.revision == nil { checks.append("instance: repo and revision unknown (fill them in)") }
         return Draft(recipeName: name, recipe: recipeData, instanceName: instanceName, instance: instanceData,
-                     checks: checks, gaps: gaps, recipeGeneral: general)
+                     checks: checks, gaps: gaps, recipeGeneral: general, architecture: expected)
     }
 }

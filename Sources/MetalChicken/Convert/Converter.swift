@@ -408,15 +408,23 @@ public final class Converter {
                 }
             }
         default:                                                      // float [E, H, 2I] / [E, I, H]
-            guard options.experts else { stats.copied += 1; return [copy(name, info, bytes)] }
+            // One matrix per expert in any case: the engine reads no fused ones here.
+            func expert(_ base: String, _ v: MatrixView) -> [Out] {
+                if options.experts { return int4(base, v, &stats) }
+                stats.copied += 1
+                let type: DType = v.dtype == .f16 ? .bf16 : v.dtype
+                return [Out(name: base + "weight", dtype: type, shape: [v.rows, v.cols]) { sink in
+                    try v.gathered(toBF16: true).1.withUnsafeBytes { try sink($0) }
+                }]
+            }
             let (h, w) = (info.shape[1], info.shape[2])
             for x in 0..<e {
                 let q = "\(prefix)\(x).", at = x * h * w
                 if gateUp {   // gate = t[e][:, 0::2].T: (r, c) at c * 2I + 2r
-                    out += int4(q + "gate_proj.", MatrixView(bytes, dtype: info.dtype, offset: at, rows: w / 2, cols: h, rowStride: 2, colStride: w), &stats)
-                    out += int4(q + "up_proj.", MatrixView(bytes, dtype: info.dtype, offset: at + 1, rows: w / 2, cols: h, rowStride: 2, colStride: w), &stats)
+                    out += expert(q + "gate_proj.", MatrixView(bytes, dtype: info.dtype, offset: at, rows: w / 2, cols: h, rowStride: 2, colStride: w))
+                    out += expert(q + "up_proj.", MatrixView(bytes, dtype: info.dtype, offset: at + 1, rows: w / 2, cols: h, rowStride: 2, colStride: w))
                 } else {      // down = t[e].T
-                    out += int4(q + "down_proj.", MatrixView(bytes, dtype: info.dtype, offset: at, rows: w, cols: h, rowStride: 1, colStride: w), &stats)
+                    out += expert(q + "down_proj.", MatrixView(bytes, dtype: info.dtype, offset: at, rows: w, cols: h, rowStride: 1, colStride: w))
                 }
             }
         }

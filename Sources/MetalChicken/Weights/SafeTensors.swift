@@ -238,6 +238,13 @@ public final class WeightStore: @unchecked Sendable {
     public let directory: URL
     public let files: [SafeTensorsFile]
     private let owner: [String: Int]
+    /// The tensors asked for, after `startRecording` (`chicken draft`:
+    /// which weights a description reads).
+    private var use: Set<String>?
+    private let useLock = NSLock()
+
+    func startRecording() { useLock.lock(); use = []; useLock.unlock() }
+    var used: Set<String> { useLock.lock(); defer { useLock.unlock() }; return use ?? [] }
 
     public init(directory: URL) throws {
         self.directory = directory
@@ -274,6 +281,7 @@ public final class WeightStore: @unchecked Sendable {
 
     public func file(for name: String) throws -> SafeTensorsFile {
         guard let i = owner[name] else { throw SafeTensorsError.tensorNotFound(name) }
+        useLock.lock(); use?.insert(name); useLock.unlock()
         return files[i]
     }
 

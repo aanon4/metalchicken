@@ -1,7 +1,7 @@
 import Foundation
 
 // Drafting a description for a model family (`chicken draft`): the probe
-// that tools/reference/draft_probe.py writes from transformers' own
+// that Reference/draft_probe.py writes from transformers' own
 // classes. A tiny random model of the checkpoint's class (OUT/tiny), the
 // logits of its first K layers for K = 1 ... layers (OUT/probe.safetensors),
 // and what the class makes of the real config (OUT/probe.json: raw,
@@ -69,6 +69,32 @@ public struct DraftProbe: Sendable {
         let st = try SafeTensorsFile(url: directory.appendingPathComponent("probe.safetensors"))
         reference = try (1...l).map { try st.floats("logits.\($0)") }
     }
+
+    /// Without transformers: the config as written, no reference logits and
+    /// no class defaults (`WeightDraft`).
+    init(config: [String: RValue], repo: String?, revision: String?) throws {
+        directory = URL(fileURLWithPath: "/nonexistent")
+        rawConfig = config
+        let text = config["text_config"]?.members ?? config
+        guard let type = text["model_type"]?.string ?? config["model_type"]?.string else { throw DraftError("config.json: no model_type") }
+        modelType = type
+        wrapperModelType = config["text_config"] == nil ? nil : config["model_type"]?.string
+        className = config["architectures"]?.items?.first?.string ?? type
+        transformersVersion = ""
+        self.repo = repo
+        self.revision = revision
+        tokens = []
+        layers = text["num_hidden_layers"]?.int ?? 0
+        resolvedConfig = text
+        defaults = [:]
+        derived = [:]
+        sensitive = []
+        tinyConfig = text
+        reference = []
+    }
+
+    /// Whether there are transformers' logits to check against.
+    var hasReference: Bool { !reference.isEmpty }
 
     /// The same probe with other reference logits (tests).
     func withReference(_ r: [[Float]]) -> DraftProbe {
