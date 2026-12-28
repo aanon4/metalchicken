@@ -1,4 +1,5 @@
 #include "../include/attention.h"
+#include "../include/fragment.h"
 
 // ---- prefill: the same partials on simdgroup matrices ------------------------------------
 //
@@ -10,26 +11,13 @@
 // 8 x 64 per block and O = P V 8 x headDim. kQSAMMTokens tokens share a
 // threadgroup, so each block of keys and values is read from memory once
 // for all of them. Close to the split kernel, not equal (other sum order);
-// used for prefill chunks only (Ops.matmulMinRows), like the matrix linears.
+// used for prefill chunks only (Ops.matmulMinRows), like the matrix linears,
+// where attention/whole.metal does not run (numerics.attentionWholeFrom).
 // headDim must be a multiple of 8; the caches must hold whole 8-key rows
 // past the last position (IndexedAttentionCache pads them).
 
 constant uint kQSAMMTokens = 4;   // simdgroups (tokens) per threadgroup (Ops.qsaMMTokens)
 constant uint kQSAMMCols = 64;    // dims per staged chunk; = kQSASplitKeys (one buffer serves both)
-
-// An 8 x 8 fragment of the KV cache as float (BF16 fragments converted
-// element by element: the same shape keeps each thread's elements).
-static inline void kv_fragment(thread simdgroup_float8x8 &f, device const float *p, uint stride, ulong2 origin,
-                               bool transpose) {
-    simdgroup_load(f, p, stride, origin, transpose);
-}
-static inline void kv_fragment(thread simdgroup_float8x8 &f, device const ushort *p, uint stride, ulong2 origin,
-                               bool transpose) {
-    simdgroup_bfloat8x8 b;
-    simdgroup_load(b, (device const bfloat *)p, stride, origin, transpose);
-    f.thread_elements()[0] = float(b.thread_elements()[0]);
-    f.thread_elements()[1] = float(b.thread_elements()[1]);
-}
 
 // Grid: (kvHeads, blocks, ceil(tokens / kQSAMMTokens)) x (32 * kQSAMMTokens).
 // KV: the cache's element format (LoadF32 / LoadBF16).

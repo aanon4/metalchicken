@@ -4,7 +4,7 @@ import Metal
 extension MLAAttention {
     static let wholeTileRows = 32, wholeTileCols = 32   // 8 x kWholeRows / kWholeCols
 
-    /// Tokens a pass has room for at least; a chunk's passes are of equal
+    /// Tokens a pass has room for at least; a chunk's passes are of nearly equal
     /// size, so each has at least 4 tokens (8 rows with 2 heads).
     static let wholeMinTokens = 8
 
@@ -33,9 +33,8 @@ extension MLAAttention {
         let maxKeys = (start + t + block - 1) / block * block
         let room = min(scratch.partO.length / (h * maxKeys * 4), scratch.wholeTokens ?? t)
         precondition(room >= Self.wholeMinTokens, "attention scratch too small")
-        let passes = (t + room - 1) / room, pass = (t + passes - 1) / passes
-        for t0 in stride(from: 0, to: t, by: pass) {
-            let g = min(pass, t - t0), rows = g * h
+        for r in Ops.wholePasses(t, room: room) {
+            let t0 = r.lowerBound, g = r.count, rows = g * h
             let keys = (start + t0 + g + block - 1) / block * block
             let p = WholeParams(tokens: UInt32(g), heads: UInt32(h), kvLora: UInt32(m.kvLoraRank),
                                 rope: UInt32(m.qkRopeHeadDim), entryWidth: UInt32(m.kvCacheEntryWidth),

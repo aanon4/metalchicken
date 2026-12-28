@@ -20,6 +20,8 @@ public final class Ops: @unchecked Sendable {
     /// Row count from which `linear` uses the tiled matrix kernel
     /// (`linear_mm`); below it, `linear_fast`. `Int.max` disables it.
     public var matmulMinRows: Int
+    /// General attention over all keys at once (`usesWholeAttention`).
+    var attentionWholeFrom: Int
     /// `linearKernels` `.tensor`: rows and outputs from which `linear_tensor` runs.
     public var tensorLinearMinRows: Int
     public var tensorLinearMinOutputs: Int
@@ -79,6 +81,7 @@ public final class Ops: @unchecked Sendable {
         let v = Ops(context: context, cache: cache)
         v.linearKernels = linearKernels
         v.matmulMinRows = matmulMinRows
+        v.attentionWholeFrom = attentionWholeFrom
         v.tensorLinearMinRows = tensorLinearMinRows
         v.tensorLinearMinOutputs = tensorLinearMinOutputs
         v.fusedDecode = fusedDecode
@@ -104,6 +107,7 @@ public final class Ops: @unchecked Sendable {
         let t = context.tuning
         linearKernels = t.numerics.linearKernels
         matmulMinRows = t.numerics.matmulMinRows
+        attentionWholeFrom = t.numerics.attentionWholeFrom
         tensorLinearMinRows = t.numerics.tensorLinearMinRows
         tensorLinearMinOutputs = t.numerics.tensorLinearMinOutputs
         fusedDecode = t.performance.fusedDecode

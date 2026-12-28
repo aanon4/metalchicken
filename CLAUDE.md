@@ -26,7 +26,7 @@ read it before making structural decisions.
   element-wise, `sample` (samplers), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
   (Qwen4's group scores and selection), `attention_ref`, `split`
-  (split-key decode + merges), `matrix` (prefill)), `mla/`, `moe/`
+  (split-key decode + merges), `matrix` and `whole` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked, Mamba2, Mamba2 chunked), `hyper/` (hyper-
@@ -37,7 +37,8 @@ read it before making structural decisions.
   sampler's `better_skip_nan`; `moe.h` / `mla.h` params shared by
   reference and fast kernels; `rows.h` (row_sum, also LayerNorm's),
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
-  params), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
+  params), `fragment.h` / `whole.h` (8 x 8 cache fragments, whole-key
+  attention tiles), `tensor.h` (TensorOps staging), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
   `drafts/` (early TensorOps
   drafts, not compiled, reference only), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
@@ -626,6 +627,23 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the stages). Moonlight: 512-token
   prefill 2385 -> 2660 tok/s, a 9,230-token prompt + 64 tokens 14.5 -> 8.2
   s, same text. `WholeAttentionTests`: 14 of 14 mutations caught.
+  General attention likewise (2026-12-27, `attention/whole.metal`,
+  `Engine/AttentionWhole.swift`, same setting; tile products shared with
+  MLA's in `include/whole.h`): instead of `qsa_attention_mm`, every option
+  kept (window, sinks, key selection, BF16 cache). A tile is 32 tokens of
+  one query head; S is [heads, tokens, keys] from the window's start
+  rounded down to 128 keys, so the softmax's lanes, and its bits, do not
+  move. Passes come from `Ops.wholePasses` (nearly equal sizes, never too
+  small for a tile; MLA's too: equal ceil-sized ones could leave a last
+  pass of one token). Kernel alone, 512 tokens at context 4096, ms:
+  Qwen3-1.7B shape 18.7 -> 3.1, Qwen3-30B 11.8 -> 6.3, Qwen4 11.8 -> 4.8,
+  gpt-oss 12.3 -> 9.9 (window layers 1.27 -> 0.29), Gemma window layers
+  0.98 -> 0.16; at 16 tokens equal or faster. Real model on M5 Max:
+  Qwen3.5-0.8B (6 of 24 layers attend) 512-token prefill 10,400 -> 11,000
+  tok/s, a 10,154-token prompt + 64 tokens 2.8 -> 1.6 s, same text, errors
+  against transformers unchanged. `WholeIndexedAttentionTests`: 16 of 18
+  mutations caught (2 equivalent: the sink left out of the maximum, the
+  column clamp, which only prevents reads past the edge).
   `chicken info` prints the device, its resolved tuning and the numerics
   fingerprint. `chicken tune <model-dir> [--dry-run] [--output FILE]`
   (`Tuner`) sweeps the performance settings with the model's shapes (expert

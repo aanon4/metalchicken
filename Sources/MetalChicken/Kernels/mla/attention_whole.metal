@@ -1,4 +1,5 @@
 #include "../include/common.h"
+#include "../include/whole.h"
 
 // Prefill MLA attention over all keys at once: scores, softmax and output as
 // three dispatches, instead of mla/attention_split.metal's partial output
@@ -13,9 +14,6 @@
 // so its result does not depend on the pass, the chunk or its neighbours.
 // Requires kvLora % 8 == 0, rope % 8 == 0, tokens * heads >= 8.
 
-constant uint kWholeRows = 4;    // 8-row fragments per tile (MLAAttention.wholeTileRows / 8)
-constant uint kWholeCols = 4;    // 8-column fragments per tile (keys, or latent columns; wholeTileCols / 8)
-
 struct WholeParams {
     uint tokens;       // tokens in this pass
     uint heads;
@@ -27,28 +25,6 @@ struct WholeParams {
     uint keys;         // row stride of S
     float scale;
 };
-
-// First row (or column) of fragment i of a tile. The last one is moved back
-// to end at `total`: rows it shares with the one before get the same bits
-// from both. Fragments wholly past the end are computed but not stored.
-static inline uint whole_fragment(uint first, uint i, uint total) { return min(first + 8 * i, total - 8); }
-
-// acc += Q K^T over `dims` columns of the tile's rows (from row r0 of q) and
-// the keys from kb.
-static inline void whole_products(thread simdgroup_float8x8 (&acc)[kWholeRows][kWholeCols], device const float *q,
-                                  uint qStride, uint r0, uint R, device const float *kb, uint kStride, uint dims) {
-    simdgroup_float8x8 a[kWholeRows], b[kWholeCols];
-    for (uint c = 0; c < dims; c += 8) {
-#pragma clang loop unroll(full)
-        for (uint i = 0; i < kWholeRows; ++i) simdgroup_load(a[i], q, qStride, ulong2(c, whole_fragment(r0, i, R)));
-#pragma clang loop unroll(full)
-        for (uint j = 0; j < kWholeCols; ++j) simdgroup_load(b[j], kb, kStride, ulong2(c, 8 * j), true);
-#pragma clang loop unroll(full)
-        for (uint i = 0; i < kWholeRows; ++i)
-#pragma clang loop unroll(full)
-            for (uint j = 0; j < kWholeCols; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
-    }
-}
 
 // S[r, s] = q_r . k_s, latent part then rope part (unscaled).
 // Grid: (keys / tile, ceil(rows / tile)) x 32.
@@ -64,19 +40,11 @@ kernel void mla_whole_scores(device const float *qAbs    [[buffer(0)]],
     uint last = min(r0 + 8 * kWholeRows, R) - 1;
     if (s0 > uint(positions[last / p.heads])) return;        // every key of the tile is masked
     device const float *kb = cache + s0 * p.entryWidth;
-    simdgroup_float8x8 acc[kWholeRows][kWholeCols];
-#pragma clang loop unroll(full)
-    for (uint i = 0; i < kWholeRows; ++i)
-#pragma clang loop unroll(full)
-        for (uint j = 0; j < kWholeCols; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
-    whole_products(acc, qAbs, p.kvLora, r0, R, kb, p.entryWidth, p.kvLora);
-    whole_products(acc, q + p.nope, p.qkHead, r0, R, kb + p.kvLora, p.entryWidth, p.rope);
-#pragma clang loop unroll(full)
-    for (uint i = 0; i < kWholeRows; ++i) {
-        if (r0 + 8 * i >= R) break;
-#pragma clang loop unroll(full)
-        for (uint j = 0; j < kWholeCols; ++j) simdgroup_store(acc[i][j], S, p.keys, ulong2(s0 + 8 * j, whole_fragment(r0, i, R)));
-    }
+    WholeAcc acc;
+    whole_clear(acc);
+    whole_scores(acc, qAbs, p.kvLora, r0, R, kb, p.entryWidth, p.kvLora);
+    whole_scores(acc, q + p.nope, p.qkHead, r0, R, kb + p.kvLora, p.entryWidth, p.rope);
+    whole_store(acc, S, p.keys, r0, R, s0, p.keys);
 }
 
 // Each row of S -> its softmax over the keys up to the token's position, the
@@ -122,29 +90,8 @@ kernel void mla_whole_output(device const float *S       [[buffer(0)]],
 {
     uint R = p.tokens * p.heads, r0 = tg.y * 8 * kWholeRows, c0 = tg.x * 8 * kWholeCols;
     uint n = uint(positions[(min(r0 + 8 * kWholeRows, R) - 1) / p.heads]) + 1;   // the tile's last token sees most
-    simdgroup_float8x8 acc[kWholeRows][kWholeCols], a[kWholeRows], b[kWholeCols];
-#pragma clang loop unroll(full)
-    for (uint i = 0; i < kWholeRows; ++i)
-#pragma clang loop unroll(full)
-        for (uint j = 0; j < kWholeCols; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
-    for (uint s = 0; s < n; s += 8) {
-#pragma clang loop unroll(full)
-        for (uint i = 0; i < kWholeRows; ++i) simdgroup_load(a[i], S, p.keys, ulong2(s, whole_fragment(r0, i, R)));
-#pragma clang loop unroll(full)
-        for (uint j = 0; j < kWholeCols; ++j)
-            simdgroup_load(b[j], cache, p.entryWidth, ulong2(whole_fragment(c0, j, p.kvLora), s));
-#pragma clang loop unroll(full)
-        for (uint i = 0; i < kWholeRows; ++i)
-#pragma clang loop unroll(full)
-            for (uint j = 0; j < kWholeCols; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
-    }
-#pragma clang loop unroll(full)
-    for (uint i = 0; i < kWholeRows; ++i) {
-        if (r0 + 8 * i >= R) break;
-#pragma clang loop unroll(full)
-        for (uint j = 0; j < kWholeCols; ++j) {
-            if (c0 + 8 * j >= p.kvLora) break;
-            simdgroup_store(acc[i][j], outLatent, p.kvLora, ulong2(c0 + 8 * j, whole_fragment(r0, i, R)));
-        }
-    }
+    WholeAcc acc;
+    whole_clear(acc);
+    whole_values(acc, S, p.keys, r0, R, cache, p.entryWidth, c0, p.kvLora, 0, n);
+    whole_store(acc, outLatent, p.kvLora, r0, R, c0, p.kvLora);
 }

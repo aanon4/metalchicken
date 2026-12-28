@@ -36,9 +36,10 @@ import Testing
 
     static func run(_ sh: Shape, positions: Int, chunks: [Int], fast: Bool, splitTokens: Int? = nil,
                     simdgroups: Int? = nil, minThreadgroups: Int? = nil, matrixRows: Int? = nil,
-                    cache: CacheFormat = .f32) throws -> [Float] {
+                    cache: CacheFormat = .f32, whole: Int = 0, wholeTokens: Int? = nil) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         if let m = matrixRows { ops.matmulMinRows = m }
+        ops.attentionWholeFrom = whole
         let spec = AttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
                                         softmaxScale: 1 / Float(sh.headDim).squareRoot(), outputGate: false,
                                         slidingWindow: sh.window, sinks: sh.sinks, rope: nil, indexer: nil)
@@ -47,6 +48,7 @@ import Testing
         let scratch = try AttentionScratch(context: ctx, spec: spec, maxTokens: maxChunk,
                                                   maxPositions: positions, splitTokens: splitTokens)
         scratch.kernels = fast ? .fast : .reference
+        scratch.wholeTokens = wholeTokens
         if let simdgroups { scratch.splitSimdgroups = simdgroups }
         if let minThreadgroups { scratch.splitMinThreadgroups = minThreadgroups }
         let (kv, vv, qAll) = inputs(sh, positions: positions)

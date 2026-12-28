@@ -744,6 +744,9 @@ final class AttentionScratch: @unchecked Sendable {
     func splitThreads(_ pipeline: MTLComputePipelineState) -> Int {
         min(32 * (splitSimdgroups ?? 1), pipeline.maxTotalThreadsPerThreadgroup / 32 * 32)
     }
+    /// Tokens per pass of the whole-key kernels, at most (tests; any value
+    /// from Ops.wholeMinTokens gives the same bits).
+    var wholeTokens: Int?
     /// Keys per split block (= kQSASplitKeys in include/attention.h).
     static let splitKeys = 64
     /// Tokens per prefill matrix threadgroup (= kQSAMMTokens in attention/matrix.metal).
@@ -799,7 +802,10 @@ final class AttentionScratch: @unchecked Sendable {
             maxBlocks = (maxPositions + Self.splitKeys - 1) / Self.splitKeys
             let perToken = a.numHeads * maxBlocks * (a.headDim + 2) * 4
             splitTokens = max(1, min(t, group ?? Self.splitBudgetBytes / perToken))
-            partO = try c.floatBuffer(count: splitTokens * a.numHeads * maxBlocks * a.headDim)
+            // Also the whole-key kernels' scores: at least wholeMinTokens rows, their keys from
+            // an aligned position (one block more at most).
+            partO = try c.floatBuffer(count: a.numHeads * max(splitTokens * maxBlocks * a.headDim,
+                                                              min(t, Ops.wholeMinTokens) * (maxBlocks + 1) * Self.splitKeys))
             partML = try c.floatBuffer(count: splitTokens * a.numHeads * maxBlocks * 2)
         } else {
             maxBlocks = 0; splitTokens = 0; partO = nil; partML = nil
@@ -1095,6 +1101,13 @@ extension Ops {
             // Dims per lane: the smallest instantiated power of two with 32 R >= headDim.
             let rows = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
             let matrix = n >= matmulMinRows && hd % 8 == 0
+            if matrix && usesWholeAttention(tokens: n) {
+                return try encodeWholeAttention(enc, q: q, keys: keys, values: values,
+                                                selected: selected.map { BufferSlice($0, offset: selectedOffset) },
+                                                out: BufferSlice(out, offset: outBase), tokens: n, start: start, spec: a,
+                                                ratio: ratio, groups: groups, scores: partO, maxTokens: s.wholeTokens,
+                                                sinks: sinks, format: fmt)
+            }
             let decode = !matrix && AttentionScratch.decodeSupported(a)
             let pm = try hybridPipeline("qsa_attention_merge")
             var t0 = 0
