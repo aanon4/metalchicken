@@ -34,4 +34,28 @@ import Testing
         let logits = try model.makeSession(maxContext: 64).forward(ref.inputIDs, logits: .all)
         expectClose(logits, try ref.activation("logits").values, atol: 1e-4, rtol: 1e-3, "\(name) after profiling")
     }
+
+    /// Blocks are timed as a step runs them: every pass runs each block's
+    /// layers once, in order, and the blocks take turns (a layer repeated
+    /// back to back would find its weights in the cache), or run in the
+    /// step's order when given. Long chunks give the same order over
+    /// several command buffers.
+    @Test func passesRunEachLayerOnceInTurn() throws {
+        let model = try MetalChicken.Model(directory: TestPaths.syntheticModel, context: MetalContext())
+        var ran: [String] = []
+        func block(_ name: String, _ layers: Int) -> MetalChicken.Model.TimedBlock {
+            .init(name: name, bytes: 10 * layers, runs: (0..<layers).map { i in { _ in ran.append("\(name)\(i)") } })
+        }
+        let once = ["a0", "a1", "a2", "b0"]
+        let budget = model.context.tuning.performance.commandBufferTokenLayers
+        for tokens in [1, budget] {
+            ran = []
+            let e = try model.passTimes([block("a", 3), block("b", 1)], tokens: tokens, passes: 2)
+            #expect(ran == once + once + once)   // a warm-up pass, then 2
+            #expect(e.map(\.name) == ["a", "b"] && e.map(\.count) == [3, 1] && e.map(\.bytes) == [10, 10])
+            ran = []
+            let o = try model.passTimes([block("a", 3), block("b", 1)], order: [0, 1, 0, 0], tokens: tokens, passes: 1)
+            #expect(ran == ["a0", "b0", "a1", "a2", "a0", "b0", "a1", "a2"] && o.map(\.count) == [3, 1])
+        }
+    }
 }

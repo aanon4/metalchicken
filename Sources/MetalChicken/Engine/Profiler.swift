@@ -2,15 +2,17 @@ import Foundation
 import Metal
 
 /// GPU-time breakdown of one decode step (one token, single node), built from
-/// the model's real weights and shapes. Each block is encoded `reps` times in
-/// one command buffer and timed with the command buffer's GPU timestamps, so
-/// launch overhead is excluded and only GPU work is counted. The blocks are
-/// then weighted by how often a step runs them and compared with a measured
-/// full step, which shows whether the breakdown accounts for the whole step.
+/// the model's real weights and shapes, timed with command buffers' GPU
+/// timestamps, so only GPU work is counted. A block's executions (one per
+/// layer) run once each per pass, among the other blocks', so weights are
+/// read from memory as in a real step: a layer repeated back to back finds
+/// them in the system-level cache (Qwen4 int4-linears on M5 Max: blocks
+/// summed to 8.6 ms of an 11.6 ms step). The sum is compared with a measured
+/// full step, which shows whether the breakdown accounts for all of it.
 public struct DecodeProfile: CustomStringConvertible, Sendable {
     public struct Entry: Sendable {
         public let name: String
-        /// GPU time of one execution, seconds.
+        /// Mean GPU time of one execution, seconds.
         public let seconds: Double
         /// Executions per decode step.
         public let count: Int
@@ -45,8 +47,7 @@ public struct DecodeProfile: CustomStringConvertible, Sendable {
             lines.append(String(format: "prefill chunk of %d tokens, by block:", prefillTokens))
             lines += table(prefillEntries, total: prefillSeconds)
         }
-        lines.append("(blocks are timed repeated back to back, so weights small enough for the system-level")
-        lines.append(" cache can show more GB/s than DRAM delivers; the whole-step time is the real figure)")
+        lines.append("(each layer is timed once per pass, so weights are read from memory as in a real step)")
         return lines.joined(separator: "\n")
     }
 
@@ -70,9 +71,6 @@ extension Model {
         precondition(plan.worldSize == 1, "profile on a single-node model")
         if isHybrid { return try profileSteps(context: ctxLen, reps: reps, prefill: prefill) }
         let ctx = context, h = arch.hiddenSize, v = arch.vocabSize
-        func time(_ body: (MTLComputeCommandEncoder) throws -> Void) throws -> Double {
-            try gpuTime(reps: reps, body)
-        }
         func bytes(_ ts: GPUTensor?...) -> Int { ts.compactMap { $0 }.reduce(0) { $0 + $1.byteCount } }
 
         // Whole step, as a session runs it.
@@ -107,62 +105,53 @@ extension Model {
             let x = try ctx.floatBuffer((0..<(n * h)).map { Float(($0 % 7) - 3) * 0.1 })
             let out = try ctx.floatBuffer(count: max(v, n * h * 8))
             let ops = self.ops
-            var entries: [DecodeProfile.Entry] = []
-            let attnLayer = layers[min(1, layers.count - 1)]
+            var timed: [TimedBlock] = []
 
-            // Attention block (norm + MLA) at this context.
-            let cache = try KVCache(context: ctx, spec: mla, numLayers: 1, maxPositions: ctxLen + n)
+            // Attention block (norm + MLA) at this context, each layer on its own cache.
+            let cache = try KVCache(context: ctx, spec: mla, numLayers: layers.count, maxPositions: ctxLen + n)
             let scratch = try MLAScratch(context: ctx, spec: mla, maxTokens: n, maxContext: ctxLen + n)
             let pos = try ctx.int32Buffer((0..<n).map { Int32(ctxLen + $0) })
-            let aw: MLAWeights = attnLayer.attention
-            let qBytes: Int
-            switch aw.query {
-            case .direct(let q): qBytes = q.byteCount
-            case .compressed(let a, _, let b): qBytes = a.byteCount + b.byteCount
+            func queryBytes(_ w: MLAWeights) -> Int {
+                switch w.query {
+                case .direct(let q): return q.byteCount
+                case .compressed(let a, _, let b): return a.byteCount + b.byteCount
+                }
             }
-            entries.append(.init(name: "attention (norm + MLA)", seconds: try time { enc in
-                try ops.rmsNorm(enc, x: BufferSlice(x), weight: attnLayer.attnNorm, out: BufferSlice(out), rows: n,
-                                eps: arch.rmsNormEps)
-                try attention.encode(enc, ops: ops, weights: aw, x: BufferSlice(out), out: BufferSlice(out, offset: n * h * 4),
-                                     tokens: n, startPosition: ctxLen, positions: BufferSlice(pos),
-                                     cache: cache.layers[0], scratch: scratch)
-            }, count: layers.count, bytes: qBytes + bytes(aw.kvA, aw.kvB, aw.o)))
+            timed.append(.init(name: "attention (norm + MLA)",
+                               bytes: layers.reduce(0) { $0 + queryBytes($1.attention) + bytes($1.attention.kvA, $1.attention.kvB, $1.attention.o) },
+                               runs: layers.enumerated().map { i, layer in { enc in
+                try ops.rmsNorm(enc, x: BufferSlice(x), weight: layer.attnNorm, out: BufferSlice(out), rows: n,
+                                eps: self.arch.rmsNormEps)
+                try self.attention.encode(enc, ops: ops, weights: layer.attention, x: BufferSlice(out),
+                                          out: BufferSlice(out, offset: n * h * 4), tokens: n, startPosition: ctxLen,
+                                          positions: BufferSlice(pos), cache: cache.layers[i], scratch: scratch)
+            } }))
             // Its projections alone, to separate weight streaming from the attention core.
-            if case .direct(let q) = aw.query {
-                entries.append(.init(name: "  of which q_proj", seconds: try time { enc in
-                    try ops.linear(enc, x: BufferSlice(x), weight: q, out: BufferSlice(out), rows: n)
-                }, count: layers.count, bytes: q.byteCount, isPart: true))
+            func projection(_ name: String, _ ws: [GPUTensor]) {
+                guard !ws.isEmpty else { return }
+                timed.append(.init(name: name, bytes: ws.reduce(0) { $0 + $1.byteCount }, isPart: true,
+                                   runs: ws.map { w in { enc in
+                    try ops.linear(enc, x: BufferSlice(x), weight: w, out: BufferSlice(out), rows: n)
+                } }))
             }
-            entries.append(.init(name: "  of which o_proj", seconds: try time { enc in
-                try ops.linear(enc, x: BufferSlice(x), weight: aw.o, out: BufferSlice(out), rows: n)
-            }, count: layers.count, bytes: aw.o.byteCount, isPart: true))
+            projection("  of which q_proj", layers.compactMap { if case .direct(let q) = $0.attention.query { return q } else { return nil } })
+            projection("  of which o_proj", layers.map(\.attention.o))
 
             // FFNs.
             let moeLayers = layers.compactMap { l -> MoEWeights? in if case .moe(let w) = l.ffn { return w } else { return nil } }
             let denseLayers = layers.compactMap { l -> SwiGLUWeights? in if case .dense(let w) = l.ffn { return w } else { return nil } }
-            if let w = denseLayers.first {
-                let s = try SwiGLUScratch(context: ctx, maxTokens: n, intermediate: w.intermediate)
-                entries.append(.init(name: "dense MLP", seconds: try time { enc in
+            func mlps(_ name: String, _ ws: [SwiGLUWeights], _ s: SwiGLUScratch) {
+                timed.append(.init(name: name, bytes: ws.reduce(0) { $0 + bytes($1.gate, $1.up, $1.down) },
+                                   runs: ws.map { w in { enc in
                     try ops.swiGLUMLP(enc, weights: w, x: BufferSlice(x), out: BufferSlice(out), rows: n, scratch: s)
-                }, count: denseLayers.count, bytes: bytes(w.gate, w.up, w.down)))
+                } }))
             }
+            if let w = denseLayers.first {
+                mlps("dense MLP", denseLayers, try SwiGLUScratch(context: ctx, maxTokens: n, intermediate: w.intermediate))
+            }
+            let whole = "MoE", routed = "MoE routed experts (rest)", shared = "MoE shared experts", router = "MoE router + select"
             if let w = moeLayers.first, let moe {
                 let s = try MoEScratch(context: ctx, spec: w.spec, hidden: h, maxTokens: n)
-                let moeTime = try time { enc in
-                    try moe.encode(enc, ops: ops, weights: w, x: BufferSlice(x), out: BufferSlice(out), tokens: n, scratch: s)
-                }
-                let router = try time { enc in
-                    try ops.linear(enc, x: BufferSlice(x), weight: w.router, out: BufferSlice(s.logits), rows: n)
-                    try moe.encodeSelect(enc, ops: ops, logits: BufferSlice(s.logits), bias: w.bias,
-                                         indices: BufferSlice(s.indices), weights: BufferSlice(s.weights), tokens: 1)
-                }
-                var shared = 0.0, sharedBytes = 0
-                if let sw = w.shared, let ss = s.shared {
-                    shared = try time { enc in
-                        try ops.swiGLUMLP(enc, weights: sw, x: BufferSlice(x), out: BufferSlice(out), rows: n, scratch: ss)
-                    }
-                    sharedBytes = bytes(sw.gate, sw.up, sw.down)
-                }
                 // Routed experts actually read: topK experts x (gate, up, down).
                 let perMatrix: Double
                 switch w.expertFormat {
@@ -171,19 +160,30 @@ extension Model {
                 case .int4(let g), .fp4(let g): perMatrix = 0.5 + 2 / Double(g)
                 }
                 let expertBytes = Int(Double(w.spec.topK * 3 * h * w.spec.expertIntermediateSize) * perMatrix)
-                entries.append(.init(name: "MoE routed experts (rest)", seconds: max(moeTime - router - shared, 0),
-                                     count: moeLayers.count, bytes: expertBytes))
-                entries.append(.init(name: "MoE shared experts", seconds: shared, count: moeLayers.count, bytes: sharedBytes))
-                entries.append(.init(name: "MoE router + select", seconds: router, count: moeLayers.count,
-                                     bytes: w.router.byteCount))
+                timed.append(.init(name: whole, bytes: expertBytes * moeLayers.count, runs: moeLayers.map { w in { enc in
+                    try moe.encode(enc, ops: ops, weights: w, x: BufferSlice(x), out: BufferSlice(out), tokens: n, scratch: s)
+                } }))
+                if let ss = s.shared { mlps(shared, moeLayers.compactMap(\.shared), ss) }
+                timed.append(.init(name: router, bytes: moeLayers.reduce(0) { $0 + $1.router.byteCount },
+                                   runs: moeLayers.map { w in { enc in
+                    try ops.linear(enc, x: BufferSlice(x), weight: w.router, out: BufferSlice(s.logits), rows: n)
+                    try moe.encodeSelect(enc, ops: ops, logits: BufferSlice(s.logits), bias: w.bias,
+                                         indices: BufferSlice(s.indices), weights: BufferSlice(s.weights), tokens: n)
+                } }))
             }
 
             // Head.
-            entries.append(.init(name: "final norm + lm_head", seconds: try time { enc in
-                try ops.rmsNorm(enc, x: BufferSlice(x), weight: finalNorm, out: BufferSlice(out, offset: v * 4 - h * 4),
-                                rows: 1, eps: arch.rmsNormEps)
-                try ops.linear(enc, x: BufferSlice(x), weight: head, out: BufferSlice(out), rows: 1)
-            }, count: 1, bytes: head.byteCount))
+            timed.append(.init(name: "final norm + lm_head", bytes: head.byteCount, runs: [{ enc in
+                try ops.rmsNorm(enc, x: BufferSlice(x), weight: self.finalNorm, out: BufferSlice(out, offset: v * 4 - h * 4),
+                                rows: 1, eps: self.arch.rmsNormEps)
+                try ops.linear(enc, x: BufferSlice(x), weight: self.head, out: BufferSlice(out), rows: 1)
+            }]))
+            var entries = try passTimes(timed, tokens: n, passes: reps)
+            // The routed experts are what is left of the whole MoE block.
+            if let i = entries.firstIndex(where: { $0.name == whole }) {
+                let rest = entries.filter { $0.name == shared || $0.name == router }.reduce(entries[i].seconds) { $0 - $1.seconds }
+                entries[i] = .init(name: routed, seconds: max(rest, 0), count: entries[i].count, bytes: entries[i].bytes)
+            }
             return entries
         }
         let entries = try blocks(1, start: ctxLen)
@@ -193,28 +193,61 @@ extension Model {
                              prefillSeconds: prefillTime, prefillEntries: prefillEntries, context: ctxLen)
     }
 
-    /// GPU time of `body`, encoded `reps` times in one command buffer, per
-    /// repetition (after one warm-up run: pipelines, page-in).
-    func gpuTime(reps: Int, _ body: (MTLComputeCommandEncoder) throws -> Void) throws -> Double {
-        func once(_ n: Int) throws -> Double {
-            guard let cmd = context.queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
-                throw MetalChickenError.commandBufferFailed("profile")
+    /// A block of the breakdown: its executions in one step, in layer
+    /// order, and the weight bytes they read in all.
+    struct TimedBlock {
+        let name: String
+        var bytes = 0
+        var isPart = false
+        var runs: [(MTLComputeCommandEncoder) throws -> Void] = []
+    }
+
+    /// Median GPU time of each block over `passes` passes (after one warm-up
+    /// pass: pipelines, page-in). A pass runs every block's executions once
+    /// each, so a block's weights are as cold as in a step: block after
+    /// block, or in `order` (the block of each execution, in step order).
+    /// Neighbours of one block share a command buffer, up to
+    /// `commandBufferTokenLayers` as in a step (GPU watchdog).
+    func passTimes(_ blocks: [TimedBlock], order: [Int]? = nil, tokens: Int, passes: Int) throws -> [DecodeProfile.Entry] {
+        let budget = context.tuning.performance.commandBufferTokenLayers
+        let per = budget > 0 ? max(budget / tokens, 1) : Int.max
+        let order = order ?? blocks.indices.flatMap { [Int](repeating: $0, count: blocks[$0].runs.count) }
+        var groups: [(block: Int, runs: Range<Int>)] = [], next = [Int](repeating: 0, count: blocks.count)
+        for b in order {
+            if let g = groups.last, g.block == b, g.runs.count < per {
+                groups[groups.count - 1].runs = g.runs.lowerBound..<g.runs.upperBound + 1
+            } else {
+                groups.append((b, next[b]..<next[b] + 1))
             }
-            do { for _ in 0..<n { try body(enc) } } catch { enc.endEncoding(); throw error }
-            enc.endEncoding()
-            cmd.commit()
-            cmd.waitUntilCompleted()
-            if let e = cmd.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
-            return cmd.gpuEndTime - cmd.gpuStartTime
+            next[b] += 1
         }
-        _ = try once(1)
-        return try once(reps) / Double(reps)
+        precondition(next == blocks.map(\.runs.count), "order must name every execution once")
+        var times = [[Double]](repeating: [], count: blocks.count)
+        for pass in 0...max(passes, 1) {
+            var seconds = [Double](repeating: 0, count: blocks.count)
+            for g in groups {
+                guard let cmd = context.queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
+                    throw MetalChickenError.commandBufferFailed("profile")
+                }
+                do { for run in blocks[g.block].runs[g.runs] { try run(enc) } } catch { enc.endEncoding(); throw error }
+                enc.endEncoding()
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                if let e = cmd.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
+                seconds[g.block] += cmd.gpuEndTime - cmd.gpuStartTime
+            }
+            if pass > 0 { for i in blocks.indices { times[i].append(seconds[i]) } }
+        }
+        return zip(blocks, times).map { b, t in
+            .init(name: b.name, seconds: t.sorted()[t.count / 2] / Double(b.runs.count), count: b.runs.count,
+                  bytes: b.bytes / b.runs.count, isPart: b.isPart)
+        }
     }
 
     /// Profile from the session's own labelled work items (hybrid models):
-    /// every item of one real step is timed on its own (replaying an item is
-    /// harmless: recurrent state goes slot to slot, caches are positional),
-    /// then items are summed by label. Host actions (the CPU n-gram lookup)
+    /// the items of one real step are timed by label (`passTimes`; replaying
+    /// an item is harmless: recurrent state goes slot to slot, caches are
+    /// positional). Host actions (the CPU n-gram lookup)
     /// are timed on the CPU.
     func profileSteps(context ctxLen: Int, reps: Int, prefill: Int) throws -> DecodeProfile {
         // Whole step, as a session runs it.
@@ -236,26 +269,30 @@ extension Model {
         func items(_ s: Session, tokens: [Int]) throws -> [DecodeProfile.Entry] {
             s.writeInputs(slot: 0, tokens: tokens, startPosition: s.position)
             let segs = s.buildSegments(tokens: tokens.count, slot: 0, startPosition: s.position, headRows: 1, sample: nil)
-            var order: [String] = []
-            var sums: [String: (seconds: Double, count: Int, bytes: Int)] = [:]
-            func add(_ label: String, _ seconds: Double, _ bytes: Int) {
-                if sums[label] == nil { order.append(label) }
-                let e = sums[label] ?? (0, 0, 0)
-                sums[label] = (e.seconds + seconds, e.count + 1, e.bytes + bytes)
-            }
+            var blocks: [TimedBlock] = [], order: [Int] = [], hosts: [() throws -> Void] = []
             for seg in segs {
-                for w in seg.work { add(w.label, try gpuTime(reps: reps) { try w.body($0) }, w.bytes) }
-                if let host = seg.host {
-                    try host()
-                    let t0 = Date()
-                    for _ in 0..<reps { try host() }
-                    add("n-gram lookup (CPU)", Date().timeIntervalSince(t0) / Double(reps), 0)
+                for w in seg.work {
+                    let i = blocks.firstIndex { $0.name == w.label } ?? blocks.count
+                    if i == blocks.count { blocks.append(.init(name: w.label)) }
+                    blocks[i].runs.append(w.body)
+                    blocks[i].bytes += w.bytes
+                    order.append(i)
                 }
+                if let host = seg.host { hosts.append(host) }
             }
-            return order.map { l in
-                let e = sums[l]!
-                return .init(name: l, seconds: e.seconds / Double(e.count), count: e.count, bytes: e.bytes / e.count)
+            for host in hosts { try host() }   // the GPU items after it read its output
+            // A chunk's time depends on its data (which experts its tokens
+            // choose), so it runs in step order, each layer on its own
+            // input. One token's does not, and its items are so short that a
+            // command buffer each (~2 us) would show: block after block.
+            var entries = try passTimes(blocks, order: tokens.count > 1 ? order : nil, tokens: tokens.count, passes: reps)
+            if !hosts.isEmpty {
+                let t0 = Date()
+                for _ in 0..<reps { for host in hosts { try host() } }
+                entries.append(.init(name: "n-gram lookup (CPU)", seconds: Date().timeIntervalSince(t0) / Double(reps * hosts.count),
+                                     count: hosts.count, bytes: 0))
             }
+            return entries
         }
         let entries = try items(session, tokens: [1])
 

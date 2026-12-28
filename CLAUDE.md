@@ -1585,7 +1585,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   text, windows 1-3). Single node only; Tuner refuses hybrids.
   `chicken profile` on a hybrid times each labelled work item of a real
   step (`Segment.add(label, bytes:)`; replays are harmless: state goes slot
-  to slot, caches are positional) and sums by label. Qwen4 on M1 Pro
+  to slot, caches are positional) and sums by label. Since 2026-12-28 each
+  layer is timed once per pass (`Model.passTimes`, the MLA path too; median
+  of the passes): repeated back to back, as before, a layer found its
+  weights in the system-level cache and small blocks looked too fast
+  (Qwen4 int4-linears, M5 Max: blocks summed to 8.6 of an 11.6 ms step, now
+  11.3 of 11.5; int4 16.4 of 16.4, Moonlight 9.6 of 9.6), so earlier
+  per-block figures here are too low for small blocks. Decode runs block
+  after block; chunks in step order, since grouped layers all saw one
+  input and chose other experts (MoE +14%). True decode read speeds,
+  int4-linears: MoE 167 GB/s, attention 184, DeltaNet 205, hyper reads 291,
+  head 374. Its 4-bit shared experts cost 0.1-0.2 ms per token against BF16
+  (small matrices: unpacking outweighs the bytes saved). Qwen4 on M5 Max:
+  decode step int4 16.4 ms GPU (57 tok/s), int4-linears 11.5 (80; with
+  drafts ~82-89 generated), 512-token prefill 1682 / 1619 tok/s.
+  Earlier figures: Qwen4 on M1 Pro
   (2026-12-23, weights locked): decode 77.6 ms GPU at context 32, of
   which MoE 35.7 (24 GB/s: the reference softmax router took 0.72 of
   each layer's 1.0 ms). The fast router now covers softmax (bit-identical:
