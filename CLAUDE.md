@@ -1947,14 +1947,20 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `generateSpeculative` too.
   Second guess right given the first: code 90%, chat 77, prose 54, French
   55. Which drafts to check (`Serving/DraftPlanner.swift`, the scheduler's
-  choice): per request running averages of first drafts right and second
-  given first (`DraftHistory`, from 0.7, 0.1 per draft), scored against the
-  tokens that come, so drafts made but not checked count too and a request
-  can earn checking back; `DraftPlanner` takes the drafts that make the sum
-  of the logs of the requests' expected speeds largest (Tim's decision:
-  fairer; the most total tokens per time took prose's only draft to give
-  code a second one: prose -37% at 2 sessions for +3% in total). Drafts not
-  wanted are made every `draftProbeEvery` (4) steps (each step: 0-6% slower).
+  choice): every request that may draft does each step, and the head's own
+  probability of its draft (`token_logprobs` over the draft vocabulary)
+  says how good it is. `DraftConfidence` corrects it by how recent drafts of
+  like probability did (checked or not; 8 bins, greedy / sampled, first /
+  second), as the head is too sure in the middle (second drafts at 70-90%:
+  62% right). `DraftPlanner` takes the drafts that make the sum of the logs of
+  the requests' expected speeds largest (Tim's decision: fairer; the most
+  total tokens per time took prose's only draft to give code a second one:
+  prose -37% at 2 sessions for +3% in total). A second draft is made only
+  after a first with chance 0.8 (`Entry.secondDraftFrom`).
+  Before that: a running average of each request's recent drafts (committed
+  in 47b9384). Telling right from wrong drafts (AUC, 2,844 drafts): 0.89 by
+  confidence, 0.69 by the average. Tried on recorded drafts: no drafting for
+  3 tokens after a bad one, slower (the next draft is still 58% right).
   Step times by rows are measured, not built in (`StepRunner.
   measureStepTimes`, `Scheduler.prepare`, by ModelService before serving, or
   the first step; `performance.measuresStepTimes`, on for M5 Max, elsewhere
@@ -1963,11 +1969,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   part is checked by unit tests only). The log has them. Qwen4 int4-linears,
   M5 Max, ms: 11.6 13.1 14.8 16.3 | 20.6 21.8 23.3 24.9 | 31.4 ... 43.1 (16)
   | 50.5: rows go in blocks of 4 and 8 (the dips at 5 and 9 sessions).
-  Total tok/s, mixed texts, no drafts / one each / this: 1 session 88 / 128 /
-  132, 2 146 / 195 / 198, 3 182 / 202 / 218, 4 216 / 234 / 229, 5 207 / 218 /
-  240, 6 229 / 238 / 255, 8 260 / 268 / 265, 10 246 / 255 / 279; same text.
-  Against one each: code +2 to +26%, prose -2 to -17, French -2 to -16. A
-  reply going from French to code went from 1.0-1.2 to 2.9 tokens per step.
+  Total tok/s, mixed texts, greedy, no drafts / one each / average (2 runs) /
+  confidence (3 runs, up to 3% apart; the others measured earlier the same
+  day): 1 session 88 / 128 / 134 / 135, 2 146 / 195 / 198 / 198, 3 182 / 202 /
+  214 / 221, 4 216 / 234 / 229 / 240, 5 207 / 218 / 243 / 248, 6 229 / 238 /
+  254 / 261, 8 260 / 268 / 262 / 276, 10 246 / 255 / 279 / 284. Sampled (T 0.7,
+  top-p 0.95), average / confidence: 1 128 / 135, 3 209 / 214, 5 245 / 243, 8
+  268 / 272. Same text. Which drafts are checked depends on measured times,
+  so tests that compare the drafts of two runs set `decodeStepCosts`.
   Priorities (`performance.favouredMaxDecoding` 2; others 0 = never): with
   `favouredMinDecoding` (3) or more decoding, while at most 2 of them have
   the best priority and others are worse, only those draft (second drafts too), also above

@@ -145,7 +145,7 @@ import Testing
         let m = StepManifest(step: 3, entries: [
             .init(requestID: 1, tokens: [5, 6], startPosition: 10, logits: .last,
                   sample: .init(params: SamplingParams(temperature: 0.7, topK: 5, topP: 0.9, seed: 99), logprobs: 3,
-                                masks: [[1, 2], nil]), verify: true, draft: false, secondDraft: true),
+                                masks: [[1, 2], nil]), verify: true, draft: false, secondDraft: true, secondDraftFrom: 0.5),
             .init(requestID: 2, tokens: [7, 8, 9], startPosition: 0, logits: .none, next: 11),
         ], starts: [2], releases: [4])
         let back = try JSONDecoder().decode(StepManifest.self, from: JSONEncoder().encode(m))
@@ -153,6 +153,6 @@ import Testing
         // Older manifests (no new fields) still decode.
         let old = #"{"step": 1, "entries": [{"requestID": 1, "tokens": [2], "startPosition": 0, "logits": "last"}]}"#
         let o = try JSONDecoder().decode(StepManifest.self, from: Data(old.utf8))
-        #expect(o.entries[0].sample == nil && !o.entries[0].verify && !o.entries[0].secondDraft && o.starts.isEmpty)
+        #expect(o.entries[0].sample == nil && !o.entries[0].verify && !o.entries[0].secondDraft && o.entries[0].secondDraftFrom == 0 && o.starts.isEmpty)
     }
 }

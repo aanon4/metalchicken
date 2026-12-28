@@ -1,30 +1,60 @@
 import Foundation
 
-/// How often a request's drafts are right: running averages, of first drafts
-/// and of second ones given a right first. Every draft made is scored against
-/// the token that came, checked in a step or not, so a request whose drafts
-/// were not worth checking can earn it back.
-struct DraftHistory {
-    private(set) var first = 0.7, second = 0.7
-    /// Drafts whose tokens have not come yet: the token's index, the draft
-    /// and, for a second one, the first it follows.
-    private var pending: [(index: Int, token: Int, after: Int?)] = []
+/// A request's drafts whose tokens have not come yet, to be scored against
+/// them, checked in a step or not.
+struct PendingDrafts {
+    /// The token's index, the draft, the first draft a second one follows, and
+    /// the head's probability.
+    private var pending: [(index: Int, token: Int, after: Int?, confidence: Double)] = []
 
     /// Drafts of the tokens after `out`.
-    mutating func made(_ drafts: [Int], after out: Int) {
-        for (j, t) in drafts.enumerated() { pending.append((out + j, t, j == 0 ? nil : drafts[j - 1])) }
+    mutating func made(_ drafts: [Int], confidence: [Double], after out: Int) {
+        for (j, (t, c)) in zip(drafts, confidence).enumerated() {
+            pending.append((out + j, t, j == 0 ? nil : drafts[j - 1], c))
+        }
     }
 
-    mutating func score(_ out: [Int]) {
+    /// Calls `scored` for each draft whose token is in `out`, once: second
+    /// ones only after a right first.
+    mutating func score(_ out: [Int], _ scored: (_ confidence: Double, _ right: Bool, _ second: Bool) -> Void) {
         for p in pending where p.index < out.count {
-            let x = out[p.index] == p.token ? 1.0 : 0
-            if let after = p.after {
-                if out[p.index - 1] == after { second += 0.1 * (x - second) }
-            } else {
-                first += 0.1 * (x - first)
-            }
+            if let after = p.after, out[p.index - 1] != after { continue }
+            scored(p.confidence, out[p.index] == p.token, p.after != nil)
         }
         pending.removeAll { $0.index < out.count }
+    }
+}
+
+/// The chance that a draft is right, from the head's probability for it. The
+/// head is too sure of itself in the middle, more so for second drafts, so
+/// its numbers are corrected by how recent drafts of like probability did,
+/// over all requests; greedy and sampled ones apart.
+struct DraftConfidence {
+    static let edges = [0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 0.99]
+    private struct Bin { var right = 0.0, seen = 0.0 }
+    private var bins = [Bin](repeating: Bin(), count: 4 * (edges.count + 1))
+
+    private static func bin(_ p: Double, second: Bool, sampled: Bool) -> Int {
+        ((second ? 2 : 0) + (sampled ? 1 : 0)) * (edges.count + 1) + (edges.firstIndex { p < $0 } ?? edges.count)
+    }
+
+    /// Of a second draft: given a right first.
+    func chance(_ p: Double, second: Bool, sampled: Bool) -> Double {
+        let b = bins[Self.bin(p, second: second, sampled: sampled)]
+        return min(0.99, max(0.01, (b.right + 4 * p) / (b.seen + 4)))   // the head's word counts as 4 drafts
+    }
+
+    mutating func add(_ p: Double, right: Bool, second: Bool, sampled: Bool) {
+        let i = Self.bin(p, second: second, sampled: sampled)
+        bins[i].right += right ? 1 : 0
+        bins[i].seen += 1
+        if bins[i].seen >= 400 { bins[i].right /= 2; bins[i].seen /= 2 }   // recent ones count more
+    }
+
+    /// The least probability from which a first draft is likely enough right
+    /// (0.8) for a second to be worth making.
+    func secondFrom(sampled: Bool) -> Double {
+        ([0] + Self.edges).first { chance($0, second: false, sampled: sampled) >= 0.8 } ?? Self.edges.last!
     }
 }
 

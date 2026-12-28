@@ -28,7 +28,6 @@
     "attentionTokensPerGroup" : 8,
     "attentionWideThreads" : 512,
     "commandBufferTokenLayers" : 4096,
-    "draftProbeEvery" : 4,
     "expertThinBelow" : 24,
     "expertTileK" : 16,
     "expertTileRows" : 32,

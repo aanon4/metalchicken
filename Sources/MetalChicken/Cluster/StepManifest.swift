@@ -46,6 +46,8 @@ public struct StepManifest: Sendable, Equatable, Codable {
         /// With `draft` or `verify`: also a draft of the token after that
         /// one.
         public var secondDraft: Bool
+        /// ... only if the head gives the first at least this probability.
+        public var secondDraftFrom: Double
         /// The token after `tokens`, when the caller knows it (a prompt's
         /// next chunk): the MTP head's input for the last row.
         public var next: Int?
@@ -56,7 +58,8 @@ public struct StepManifest: Sendable, Equatable, Codable {
 
         public init(requestID: Int, tokens: [Int], startPosition: Int, logits: Logits = .last,
                     sample: Sample? = nil, verify: Bool = false, draft: Bool = false, next: Int? = nil,
-                    snapshot: Bool = false, secondDraft: Bool = false) {
+                    snapshot: Bool = false, secondDraft: Bool = false, secondDraftFrom: Double = 0) {
+            self.secondDraftFrom = secondDraftFrom
             self.secondDraft = secondDraft
             self.requestID = requestID
             self.tokens = tokens
@@ -71,7 +74,7 @@ public struct StepManifest: Sendable, Equatable, Codable {
 
         public var positions: Range<Int> { startPosition..<(startPosition + tokens.count) }
 
-        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next, snapshot, secondDraft }
+        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next, snapshot, secondDraft, secondDraftFrom }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -85,6 +88,7 @@ public struct StepManifest: Sendable, Equatable, Codable {
             next = try c.decodeIfPresent(Int.self, forKey: .next)
             snapshot = try c.decodeIfPresent(Bool.self, forKey: .snapshot) ?? false
             secondDraft = try c.decodeIfPresent(Bool.self, forKey: .secondDraft) ?? false
+            secondDraftFrom = try c.decodeIfPresent(Double.self, forKey: .secondDraftFrom) ?? 0
         }
     }
 

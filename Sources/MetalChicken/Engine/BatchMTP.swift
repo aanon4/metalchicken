@@ -50,6 +50,12 @@ extension Batch {
         Int(mtp!.drafts.contents().load(fromByteOffset: i * 4, as: Int32.self))
     }
 
+    /// The head's probability of draft `i` among the ids it scores (steps
+    /// with `draftConfidence`).
+    func confidence(_ i: Int) -> Double {
+        Double(exp(TokenLogprobs(results: mtp!.logprobs, row: i, top: 0).logprob))
+    }
+
     /// Second drafts, after a finished step whose drafts have been read:
     /// the head runs on its own output, one row per entry. `es`: `row` is the
     /// head row of the last step whose draft was used, `start` the position
@@ -193,6 +199,15 @@ extension Batch {
             if !sampled.isEmpty {
                 try ops.sample(enc, logits: BufferSlice(self.logits), vocab: k, stride: v, rows: sampled)
             }
+            if self.draftConfidence {
+                let rows = zip(draftEntries, es).flatMap { e, d in
+                    (0..<e.headRows).map { j in
+                        LogprobRow(logitsRow: firstLogitRow + e.logitRow + j,
+                                   chosen: BufferSlice(mb.drafts, offset: (d.draftIndex + j) * 4), top: 0, out: d.draftIndex + j)
+                    }
+                }
+                try ops.tokenLogprobs(enc, logits: BufferSlice(self.logits), vocab: k, stride: v, rows: rows, results: mb.logprobs)
+            }
         }
         return seg.work
     }
@@ -212,10 +227,13 @@ final class BatchMTPBuffers: @unchecked Sendable {
     /// Drafts ([maxRows] Int32), then as many slots for the samplers'
     /// unused next-id writes.
     let drafts: MTLBuffer
+    /// Their log-probabilities ([maxRows] rows of `TokenLogprobs.words`).
+    let logprobs: MTLBuffer
 
     init(context: MetalContext, maxRows: Int) throws {
         ids = try context.floatBuffer(count: maxRows)
         positions = try context.floatBuffer(count: maxRows)
         drafts = try context.floatBuffer(count: 2 * maxRows)
+        logprobs = try context.floatBuffer(count: maxRows * TokenLogprobs.words)
     }
 }

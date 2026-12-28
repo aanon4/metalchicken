@@ -52,6 +52,8 @@ public final class Batch: @unchecked Sendable {
     let slotCount: Int
     /// The MTP head's inputs and drafts (models with a head).
     let mtp: BatchMTPBuffers?
+    /// The head also reports how sure it is of its drafts (`confidence`).
+    var draftConfidence = false
     /// Log-probabilities of sampled tokens, one row per logits row.
     let logprobResults: MTLBuffer
     /// Token masks of a step's sampled rows (`SampleTarget.masks`), grown

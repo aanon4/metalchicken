@@ -65,6 +65,9 @@ public final class StepRunner {
         /// The head's draft of the token after `draft` (entries with
         /// `secondDraft`).
         public var secondDraft: Int? = nil
+        /// How sure the head is of each (`draftConfidence`).
+        public var confidence: Double? = nil
+        public var secondConfidence: Double? = nil
         /// Tests (`recordDraftLogits`): hashes of the drafts' logits rows.
         public var draftLogits: Int? = nil
         public var secondDraftLogits: Int? = nil
@@ -163,10 +166,13 @@ public final class StepRunner {
 
     /// The device's default for how many requests priority may favour.
     public var defaultFavouredMaxDecoding: Int { model.context.tuning.performance.favouredMaxDecoding }
-    /// The device's defaults: whether to measure step times, and how often to
-    /// make drafts that will not be checked.
+    /// The device's default: whether to measure step times.
     var defaultMeasuresStepTimes: Bool { model.context.tuning.performance.measuresStepTimes }
-    var defaultDraftProbeEvery: Int { model.context.tuning.performance.draftProbeEvery }
+    /// The head reports how sure it is of its drafts.
+    var draftConfidence: Bool {
+        get { batch.draftConfidence }
+        set { batch.draftConfidence = newValue }
+    }
     /// ... and from how many decoding.
     var favouredMinDecoding: Int { model.context.tuning.performance.favouredMinDecoding }
 
@@ -348,6 +354,9 @@ public final class StepRunner {
             if e.draft && (!speculative || e.sample == nil) {
                 throw ManifestError.unsupported("drafts need a sampled entry in a speculative session")
             }
+            if e.secondDraftFrom > 0 && !draftConfidence {
+                throw ManifestError.unsupported("secondDraftFrom needs draftConfidence")
+            }
             if e.secondDraft && !(e.draft || e.verify) {
                 throw ManifestError.unsupported("a second draft needs a first")
             }
@@ -450,6 +459,7 @@ public final class StepRunner {
             }
             func headDraft(_ d: Int) {
                 r.draft = batch.draft(d)
+                if draftConfidence { r.confidence = batch.confidence(d) }
                 if recordDraftLogits { r.draftLogits = batch.logitsHash(row: logitRow + d, count: draftVocabulary) }
             }
             keep(0)
@@ -467,7 +477,7 @@ public final class StepRunner {
             }
             // The head's row of that draft, run once more on its own output
             // (its position, the next step's first, must be in the caches).
-            if e.secondDraft, maxVerifyTokens >= 3, s.position < config.maxContext {
+            if e.secondDraft, maxVerifyTokens >= 3, s.position < config.maxContext, r.confidence ?? 1 >= e.secondDraftFrom {
                 let last = mtpRow[k]! + (e.verify ? r.accepted! : e.tokens.count - 1)
                 again.append((results.count, Batch.MTPEntry(session: s, row: last, tokens: 1, start: s.position, headRows: 1,
                                                             draftIndex: again.count, sampling: sm.params), r.draft!))
@@ -480,6 +490,7 @@ public final class StepRunner {
             try batch.draftAgain(again.map(\.head), drafts: again.map(\.draft), vocabulary: config.draftVocabulary)
             for (i, a) in again.enumerated() {
                 results[a.result].secondDraft = batch.draft(i)
+                if draftConfidence { results[a.result].secondConfidence = batch.confidence(i) }
                 if recordDraftLogits { results[a.result].secondDraftLogits = batch.logitsHash(row: i, count: draftVocabulary) }
             }
         }

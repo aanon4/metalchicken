@@ -132,9 +132,6 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// starts, and check only drafts worth their time (`DraftPlanner`).
         /// Off: all are checked.
         public var measuresStepTimes = false
-        /// Requests whose drafts are not being checked still make them every
-        /// this many steps, to be scored against the tokens that follow.
-        public var draftProbeEvery = 4
         /// Only the best-priority requests draft while at most this many have
         /// that priority and others are decoding (0: priorities do not
         /// matter for drafting). Same tokens.
@@ -301,7 +298,6 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(p.secondDraftMaxDecoding >= 0, "secondDraftMaxDecoding must be >= 0")
         try require(p.favouredMaxDecoding >= 0, "favouredMaxDecoding must be >= 0")
         try require(p.favouredMinDecoding >= 2, "favouredMinDecoding must be at least 2")
-        try require(p.draftProbeEvery >= 1, "draftProbeEvery must be >= 1")
     }
 
     /// Built-in values, overlaid with a JSON file if one applies: the file

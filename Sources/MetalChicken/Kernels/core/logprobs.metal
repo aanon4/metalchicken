@@ -48,11 +48,13 @@ static void logprob_pick(device const float *l, uint vocab, float pv, uint pi, t
 // ones) and their log-probabilities. The sum of exp(logit - max) runs over
 // 1024 fixed lanes (lane j: indices j, j + 1024, ... in order; 32 groups of
 // 32 lanes summed in order, then the groups in order), so nothing depends
-// on the threadgroup size (a multiple of 32, at most 1024).
+// on the threadgroup size (a multiple of 32, at most 1024). Rows are
+// `stride` logits apart; the first `vocab` of each count.
 kernel void token_logprobs(device const float *logits   [[buffer(0)]],
                            constant LogprobRow *rows    [[buffer(1)]],
                            constant uint &vocab         [[buffer(2)]],
                            device uint *results         [[buffer(3)]],
+                           constant uint &stride        [[buffer(4)]],
                            uint row      [[threadgroup_position_in_grid]],
                            uint tid      [[thread_index_in_threadgroup]],
                            uint nthreads [[threads_per_threadgroup]],
@@ -61,7 +63,7 @@ kernel void token_logprobs(device const float *logits   [[buffer(0)]],
                            uint nsg      [[simdgroups_per_threadgroup]])
 {
     const LogprobRow r = rows[row];
-    device const float *l = logits + ulong(r.logitsRow) * vocab;
+    device const float *l = logits + ulong(r.logitsRow) * stride;
     device uint *out = results + ulong(r.out) * kLogprobWords;
     threadgroup float tv[kMaxSimdgroups];
     threadgroup uint ti[kMaxSimdgroups];

@@ -93,17 +93,21 @@ import Testing
     }
 
     /// Speculative sessions: the head's cache is restored too (draft
-    /// logits are solo's: hashes compared with an uncached run).
+    /// logits are solo's: hashes compared with an uncached run). With step
+    /// times measured (`costs` nil on some chips) which drafts are checked, and
+    /// so which tokens get one, varies from run to run: only those of both runs
+    /// are compared.
     @Test(arguments: SchedulerSpeculativeTests.models)
     func speculativeDraftsAfterRestore(_ name: String) throws {
         let model = try Self.load(name)
-        for odd in [false, true] {
+        for odd in [false, true] { for costs in [[], nil] as [[Double]?] {
         let (a, b, _) = Self.prompts(try ReferenceFixture(name).inputIDs, odd: odd)
         func drafts(cached: Bool) throws -> ([Int], [Int: DraftRecord]) {
             let log = SchedulerTests.Log()
             let s = try Scheduler(model: model,
                                   config: .init(maxContext: Self.context, chunkTokens: Self.chunk, maxSessions: 2,
-                                                prefixCache: cached ? .init(memoryBytes: 1 << 30, directory: nil) : nil),
+                                                prefixCache: cached ? .init(memoryBytes: 1 << 30, directory: nil) : nil,
+                                                decodeStepCosts: costs),
                                   onEvent: { log.record($0) }).scrubbing()
             #expect(s.speculative)
             s.recordDrafts = true
@@ -113,8 +117,11 @@ import Testing
             return (out, s.draftLog[1] ?? [:])
         }
         let plain = try drafts(cached: false), cached = try drafts(cached: true)
-        #expect(cached.0 == plain.0 && cached.1 == plain.1 && !plain.1.isEmpty, "\(name) odd \(odd)")
-        }
+        #expect(cached.0 == plain.0 && !plain.1.isEmpty, "\(name) odd \(odd)")
+        let both = Set(plain.1.keys).intersection(cached.1.keys)
+        #expect(!both.isEmpty && both.allSatisfy { cached.1[$0] == plain.1[$0] }, "\(name) odd \(odd)")
+        if costs != nil { #expect(cached.1.count == plain.1.count && both.count == plain.1.count, "\(name) odd \(odd)") }
+        } }
     }
 
     /// On disk: with no memory budget the snapshot goes to disk at once;

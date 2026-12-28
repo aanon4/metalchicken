@@ -217,7 +217,7 @@ extension Ops {
     /// row, all rows in one dispatch (several if the row table passes 4 KB).
     /// `threads` (tests): the threadgroup size, a multiple of 32, which must
     /// not change a result.
-    public func tokenLogprobs(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int, rows: [LogprobRow],
+    public func tokenLogprobs(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int, stride: Int? = nil, rows: [LogprobRow],
                               results: MTLBuffer, threads: Int? = nil) throws {
         struct Row {
             var chosen: UInt64
@@ -231,6 +231,7 @@ extension Ops {
         bind(enc, logits, 0)
         set(enc, UInt32(vocab), index: 2)
         enc.setBuffer(results, offset: 0, index: 3)
+        set(enc, UInt32(stride ?? vocab), index: 4)
         var buffers: [ObjectIdentifier: MTLBuffer] = [:]
         for r in rows { buffers[ObjectIdentifier(r.chosen.buffer)] = r.chosen.buffer }
         for b in buffers.values { enc.useResource(b, usage: .read) }
