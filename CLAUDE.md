@@ -1878,6 +1878,13 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   at most 3% and costs accuracy (5e-7 -> 2e-4). BF16 instead of 4-bit linears:
   prompts 4% faster, decode step 9.6 -> 15.7 ms. The 4-bit prompt tiles read
   at 211 GB/s against BF16's 313, so their staging may have room.
+- 8-bit hyper-connections (tried 2026-12-28 on M5 Max, Qwen4
+  int4-linears, dropped): decode step 9.6 -> 8.9 ms GPU (+7% tok/s), but KL
+  0.016 from BF16 (rounding alone: 0.0007), 95.4% same top token,
+  prediction loss +1% (one scale per 32 values; one per row is worse: KL
+  0.020). Real-model tests that hold log-probs: one variant per process,
+  weights not locked, results on disk; doing it all in one process probably
+  caused a kernel panic (36 GB all wired).
 - Decision 2026-12-23: indexer group ties go to the lowest index.
   Scores are sums of ReLUs, so exact ties (0) are common; transformers'
   default torch.topk order among ties is unspecified, so fixtures are made
