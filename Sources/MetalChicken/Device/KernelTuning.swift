@@ -183,7 +183,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.normThreads = 512
         t.numerics.prefillChunk = 2048
         t.numerics.serveChunk = 512
-        t.performance.speculativeMaxDecoding = 6
+        t.performance.speculativeMaxDecoding = 12   // +5% at 12, a loss from 14
         t.performance.sampleSplitFrom = 16384
         return t
     }()

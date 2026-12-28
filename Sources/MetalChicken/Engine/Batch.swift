@@ -115,10 +115,11 @@ public final class Batch: @unchecked Sendable {
 
 extension Model {
     /// A batch for sessions of this model: steps of up to `maxRows` rows,
-    /// sequences of up to `maxContext` positions.
-    public func makeBatch(maxRows: Int = 1024, maxContext: Int, maxWindow: Int = 3,
+    /// sequences of up to `maxContext` positions. Several sequences' rows may
+    /// add up to more than one context, so only the default is cut to it.
+    public func makeBatch(maxRows: Int? = nil, maxContext: Int, maxWindow: Int = 3,
                           collective: Collective = LocalCollective()) throws -> Batch {
-        try Batch(model: self, maxRows: min(maxRows, max(maxContext, 2)), maxContext: maxContext, maxWindow: maxWindow,
+        try Batch(model: self, maxRows: maxRows ?? min(1024, max(maxContext, 2)), maxContext: maxContext, maxWindow: maxWindow,
                   collective: collective)
     }
 }

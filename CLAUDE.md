@@ -616,7 +616,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   compromise. `numerics.normThreads` 512 (256; ROW_THREADS, all row-wise
   norms): 0.1-0.2 ms per token. `numerics.prefillChunk` 2048 (1024;
   `makeSession` without maxChunk): 1-2% on 8192 tokens, more scratch.
-  `speculativeMaxDecoding` 6 (2): 4 requests 199 -> 207 tok/s, 6 206 -> 210.
+  `speculativeMaxDecoding` 6 (2; later 12, see drafts at 3 to 10 sessions): 4 requests 199 -> 207 tok/s, 6 206 -> 210.
   Sampler over all cores (`core/sample_split.metal`,
   `performance.sampleSplitFrom` vocabulary size, 0 = never; M5 Max 16384):
   `sample_tokens` runs a row in one threadgroup, so on one core. Here each
@@ -1917,6 +1917,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   -> 11.8 (not explained), step 27.7 -> 26.0 ms GPU, 270 -> 287 tok/s; at 4
   225 -> 232. Hyper reads have loops of their own (not tried).
   Benchmark the engine's own source, not a copy of the loop.
+- Drafts at 3 to 10 sessions (2026-12-28; `speculativeMaxDecoding` on M5
+  Max 6 -> 12; M1 Pro stays 2). Qwen4 int4-linears,
+  `chicken serve`, the same prompts (prose, code, questions) with drafts
+  always on and always off, 128 greedy tokens each, counted while every
+  session generates, total tok/s off / on: 3 183 / 204, 4 217 / 238, 5 208 /
+  224, 6 229 / 249, 7 249 / 268, 8 265 / 283, 9 234 / 257, 10 247 / 268: +7
+  to 12% everywhere, same text. An estimate from the one-token profile had
+  said a loss at 8. The dips at 5 and 9 are not explained (row blocks of
+  up to 8, perhaps). A second run (other prompts, context 600): 10 247 / 268,
+  12 272 / 284, 14 292 / 282, 16 307 / 293, without drafts 18 285, 20 290:
+  drafts pay up to 12 and cost 3-4% from 14. 20 drafting sessions passed 31.5
+  GB wired (stopped by a guard). The scheduler never drafts for more than 16
+  (2 rows each of the 32 it keeps beside a chunk).
+  Found and fixed there: `Model.makeBatch` cut the scheduler's step rows
+  (chunk + 32) to maxContext, so with a shorter context enough prompts
+  arriving together trapped (`SchedulerTests.stepsLongerThanTheContext`).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

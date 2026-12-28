@@ -121,6 +121,26 @@ import Testing
         #expect(log.finished[b] == .length && log.finished[c] == .length)
     }
 
+    /// Prompts arriving together may fill a step with more rows than one
+    /// sequence's context (chunk + 32 > maxContext).
+    @Test(arguments: ReferenceHarnessTests.endToEndModels)
+    func stepsLongerThanTheContext(_ m: ReferenceHarnessTests.Model) throws {
+        let model = try Self.model(m), context = 24
+        let ids = try ReferenceFixture(m.name).inputIDs
+        let prompts = (0..<4).map { Self.prompt(ids, $0, 15) }
+        let log = Log()
+        let sched = try Scheduler(model: model, config: .init(maxContext: context, chunkTokens: Self.chunk, maxSessions: 4),
+                                  onEvent: log.record)
+        let requests = try prompts.map { try sched.submit(prompt: $0, maxNewTokens: 5) }
+        #expect(try sched.step())
+        #expect(sched.lastStep.reduce(0) { $0 + $1.tokens } > context, "the step must hold more rows than a context")
+        try sched.runUntilIdle()
+        for (r, p) in zip(requests, prompts) {
+            let solo = try model.makeSession(maxContext: context, maxChunk: Self.chunk).generate(prompt: p, maxNewTokens: 5, sampling: nil)
+            #expect(log.tokens[r] == solo)
+        }
+    }
+
     /// Requests submitted from another thread while steps run all finish
     /// with their solo tokens.
     @Test func submitWhileStepping() throws {

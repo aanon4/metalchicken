@@ -39,6 +39,6 @@
     "overlappingLaunches" : true,
     "routerKernels" : "fast",
     "sampleSplitFrom" : 16384,
-    "speculativeMaxDecoding" : 6
+    "speculativeMaxDecoding" : 12
   }
 }
