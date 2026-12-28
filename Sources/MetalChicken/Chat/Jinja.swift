@@ -34,8 +34,10 @@ public struct JinjaTemplate: Sendable {
     /// Renders with `context` (JSON-like values: String, Bool, numbers,
     /// arrays, dictionaries, NSNull). Adjacent template text merges into
     /// one segment; empty segments are dropped.
-    public func render(_ context: [String: Any]) throws -> [Segment] {
+    /// `now`: strftime_now's time (nil: the clock's; fixed in tests).
+    public func render(_ context: [String: Any], now: Date? = nil) throws -> [Segment] {
         let r = JRenderer()
+        r.now = now?.timeIntervalSince1970
         var scope = JScope()
         for (k, v) in context { scope.set(k, JValue(any: v)) }
         try r.render(nodes, &scope)

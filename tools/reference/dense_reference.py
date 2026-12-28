@@ -218,6 +218,26 @@ def module_state(w, prefix, module):
     return sd
 
 
+def model_class(cfg):
+    """transformers' causal LM class for the config, or (a multimodal
+    checkpoint whose text decoder has none: Muse Glimmer) its image-text
+    class, run on text only."""
+    from transformers import AutoModelForImageTextToText
+    if type(cfg) in AutoModelForCausalLM._model_mapping:
+        return AutoModelForCausalLM
+    return AutoModelForImageTextToText
+
+
+def decoder(model):
+    """The module holding the decoder layers, and their weight prefix."""
+    lm = getattr(model.model, "language_model", None)
+    return (lm, "model.language_model.") if lm is not None else (model.model, "model.")
+
+
+# A wrapper's other sub-models (vision): never run on text, not converted.
+OTHER = ("model.vision_tower.", "model.vision_adapter.", "model.vision_projection.")
+
+
 def layerwise_model(directory):
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(directory, trust_remote_code=False)
@@ -225,28 +245,30 @@ def layerwise_model(directory):
     if hasattr(cfg, "__dict__"):
         cfg.__dict__.pop("quantization_config", None)
     with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=False)
+        model = model_class(cfg).from_config(cfg, trust_remote_code=False)
     model.eval()
     w = LazyWeights(directory)
-    layers = model.model.layers
+    dec, root = decoder(model)
+    layers = dec.layers
     top = {}
     for key, ref in model.state_dict().items():
-        if key.startswith("model.layers."):
+        if key.startswith(root + "layers.") or key.startswith(OTHER):
             continue
         if key == "lm_head.weight" and not w.has(key):
             continue   # tied: set below
         top[key] = w.float(key)
     missing, unexpected = model.load_state_dict(top, strict=False, assign=True)
     assert not unexpected, unexpected
-    assert all(k.startswith("model.layers.") or k == "lm_head.weight" for k in missing), missing
+    assert all(k.startswith(root + "layers.") or k.startswith(OTHER) or k == "lm_head.weight" for k in missing), missing
     if "lm_head.weight" not in top:
-        model.lm_head.weight = model.model.embed_tokens.weight
-    for name, mod in list(model.model.named_children()):
+        model.lm_head.weight = dec.embed_tokens.weight
+    text_cfg = getattr(cfg, "text_config", None) or cfg
+    for name, mod in list(dec.named_children()):
         if "rotary" in name:   # computed buffers, not stored
-            setattr(model.model, name, type(mod)(config=cfg))
+            setattr(dec, name, type(mod)(config=text_cfg))
 
     def load(layer, _args, i):
-        layer.load_state_dict(module_state(w, f"model.layers.{i}.", layer), strict=True, assign=True)
+        layer.load_state_dict(module_state(w, f"{root}layers.{i}.", layer), strict=True, assign=True)
 
     def unload(layer, _args, _out):
         layer.to("meta")   # returns None: a hook's return value replaces the output
@@ -268,7 +290,9 @@ def main(model_dir, out_dir, int4=None, bos=False, long=False, layerwise=False, 
     if layerwise:
         model = layerwise_model(model_dir)
     else:
-        model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32, trust_remote_code=False)
+        from transformers import AutoConfig
+        auto = model_class(AutoConfig.from_pretrained(model_dir, trust_remote_code=False))
+        model = auto.from_pretrained(model_dir, dtype=torch.float32, trust_remote_code=False)
     if int4:
         load_int4(model, int4)
     model.eval()

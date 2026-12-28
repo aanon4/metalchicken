@@ -1,0 +1,49 @@
+{
+  "recipe": 1,
+  "extends": ["decoder", "layer-types"],
+  "family": "Muse Glimmer",
+  "modelTypes": ["muse_glimmer_text"],
+  "description": "Muse Glimmer text (MuseGlimmerTextConfig, the text_config of muse_glimmer): sandwich (1 + w) RMSNorms (eps rms_norm_eps before blocks, post_norm_eps after), a plain final norm, token embeddings through a weightless RMSNorm, GQA with weightless per-head q / k RMSNorms, queries times qk_scale_factor (folded into the softmax scale), a sigmoid output gate from its own gate_proj, sliding layers (sliding_window) and full layers by layer_types, rope off where layer_rope_theta is 0 (both lists by default: every 4th layer counted back from the last full and without rope), SwiGLU MLP (hidden_activation), untied head, logits times output_multiplier then capped by final_logit_softcapping. Weights under model.language_model.; the vision tower is not read.",
+  "let": {
+    "maxPositionsDefault": 131072,
+    "headDimDefault": 128,
+    "kvHeadsDefault": 2,
+    "epsDefault": 1e-5,
+    "activationKey": "hidden_activation",
+    "activationDefault": "silu",
+    "qkNorm": true,
+    "qkNormWeight": false,
+    "outputGate": true,
+    "gateProjection": true,
+    "weightOffset": 1,
+    "placement": "sandwich",
+    "qkScale": {"$config": "qk_scale_factor", "type": "number", "default": 3.87},
+    "softmaxScale": {"$div": ["$qkScale", {"$sqrt": "$headDim"}]},
+    "window": {"$config": "sliding_window", "type": "int", "default": 2048},
+    "lastFull": {"$map": {"$range": "$numLayers"}, "as": "i",
+      "to": {"$eq": [{"$mod": [{"$sub": [{"$sub": ["$numLayers", 1]}, "$i"]}, 4]}, 0]}},
+    "sliding": {"$if": {"$ne": ["$layerTypes", null]},
+      "then": {"$map": "$layerTypes", "as": "t", "to": {"$switch": "$t",
+               "cases": {"full_attention": false, "sliding_attention": true}, "unsupported": "layer_types entry"}},
+      "else": {"$map": "$lastFull", "as": "f", "to": {"$not": "$f"}}},
+    "layerTheta": {"$config": "layer_rope_theta", "type": "list"},
+    "ropes": {"$if": {"$ne": ["$layerTheta", null]},
+      "then": {"$map": "$layerTheta", "as": "t", "to": {"$if": {"$eq": ["$t", 0]}, "then": null, "else": "$rope"}},
+      "else": {"$map": "$lastFull", "as": "f", "to": {"$if": "$f", "then": null, "else": "$rope"}}}
+  },
+  "checks": {
+    "g_window": {"$require": {"$gt": ["$window", 0]}, "field": "sliding_window"},
+    "h_ropeTheta": {"$require": {"$or": [{"$eq": ["$layerTheta", null]}, {"$eq": [{"$len": "$layerTheta"}, "$numLayers"]}]},
+                    "field": "layer_rope_theta"}
+  },
+  "architecture": {
+    "norm": {"weightOffset": "$weightOffset",
+             "outputEps": {"$config": "post_norm_eps", "type": "number", "default": 1e-8},
+             "finalWeightOffset": 0},
+    "embeddingNorm": true,
+    "logitScale": {"$config": "output_multiplier", "type": "number", "default": 0.19611613513818404},
+    "finalLogitSoftcap": {"$config": "final_logit_softcapping", "type": "number", "default": 20.0},
+    "names": {"roots": ["model.language_model.", "model."], "ffnNorm": "pre_feedforward_layernorm",
+              "attnOutNorm": "post_attention_layernorm", "ffnOutNorm": "post_feedforward_layernorm"}
+  }
+}

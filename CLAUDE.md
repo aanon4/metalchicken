@@ -647,7 +647,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   mamba_* keys), mamba-layers (hybrid layer lists), qwen-hybrid (Qwen4
   and Qwen3.5: DeltaNet / gated attention layers from layer_types or
   full_attention_interval, (1 + w) norms, `model.language_model.` roots,
-  one FFN per layer). 27 model types in 26 files, plus the 8 pieces. `RecipeBook(directories:)` (unique names and model types),
+  one FFN per layer). 28 model types in 27 files, plus the 8 pieces. `RecipeBook(directories:)` (unique names and model types),
   `RecipeBook.bundled`; `ModelArchitecture.parse(json:recipes:)` /
   `load(directory:recipes:)` (default the bundled book);
   `supportedFamilies` lists the book's families. `RecipeTests`: the 83
@@ -1331,6 +1331,61 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   parallel Hermes calls (its template drops assistant calls and renders
   results as user turns, so given results it calls again). Granite 4.1
   served: answers, calls tools. Generate ~25 / 22 tok/s on M1 Pro.
+- Muse Glimmer (2026-12-27, `Recipes/muse_glimmer_text.json`, family
+  "Muse Glimmer"; the text decoder of meta-models' image-text model,
+  read through text_config): sandwich (1 + w) RMSNorms with eps
+  rms_norm_eps before blocks and post_norm_eps after
+  (`NormSpec.outputEps`), a plain final norm (`NormSpec.finalWeightOffset`
+  0), token embeddings through a weightless RMSNorm
+  (`ModelArchitecture.embeddingNorm`), weightless per-head q / k norms
+  (`AttentionSpec.qkNormWeight` false), queries times qk_scale_factor
+  (folded into the softmax scale), a sigmoid output gate from its own
+  `self_attn.gate_proj` (`AttentionSpec.gateProjection`; `gateInQ` is
+  Qwen's q_proj-doubling gate), sliding / full layers by layer_types, rope
+  off where layer_rope_theta is 0 (defaults: every 4th layer counted back
+  from the last), logits times output_multiplier then
+  `finalLogitSoftcap` (`softcap_floats` after the head, precise tanh;
+  no longer refused, except with an MTP head). Weightless norms use
+  constant F32 weights of 1 - offset (`ModelWeights.constant`): no kernel
+  change. These switches run on the general single-stream path only.
+  `WeightNames.standard` roots are now model. then model.language_model.
+  (a multimodal checkpoint's decoder; the first whose embedding exists);
+  the decoder piece has lets qkNormWeight / outputGate / gateProjection.
+  Fixtures `synthetic-muse-glimmer` (transformers'
+  MuseGlimmerForConditionalGeneration, vision one narrow layer; eps 0.05
+  before / 1e-6 after so mixing them shows, window 4, NoPE full layers,
+  cap 4) and `-int4` (--linears --head) in the end-to-end and converter
+  lists; 6 of 6 mutations caught. Converters (both): vision_tower. /
+  vision_adapter. / vision_projection. dropped, `self_attn.gate_proj` int4
+  with --linears. `SafeTensorsWriter` writes large pieces in 1 GB slices
+  (write(2) refuses > 2 GB: the 2.7 GB embedding failed with EINVAL).
+  Drafting: draft_probe.py probes a multimodal checkpoint through its
+  wrapper class (`Family`: other sub-models one narrow layer; the
+  wrapper's logit processing is probed too) and DraftProbe reads the tiny
+  config's text part; the bundled recipe agrees on every prefix with no
+  change. With it hidden the drafter does not find Glimmer (seven
+  differences on layer 1 at once, from Gemma 3); new switches in its
+  search: embeddingNorm, finalWeightOffset, qkNormWeight, gateProjection,
+  finalLogitSoftcap as a scalar. Template check (reusable):
+  `tools/reference/template_cases.py MODEL_DIR Models/<name>/reference/
+  template.json` renders 10 conversations (system, turns, tools, call and
+  result, reasoning, efforts, a refused effort, unicode) with transformers
+  at a fixed date; `HubFamilyTests` compares ours (`JinjaTemplate.render(
+  now:)` pins strftime_now) for each case that has the file. Glimmer's
+  replies use its own format (harmony-like recipients self / commentary,
+  `<atem:function_calls>` calls): the server renders its prompts but does
+  not yet split reasoning or parse its calls.
+  Real model meta-models/Muse-Glimmer-1.5-30B (revision 4bc2b405,
+  Apache-2.0; 52 layers, hidden 6656, 32 / 2 heads x 128, vocab 202048;
+  59.6 GB BF16): `chicken get muse-glimmer-1.5-30b --format int4` (55.5 GB
+  over the network, converted shard by shard, 11.5 min, 17 GB: linears and
+  head int4, embedding BF16); reference `dense_reference.py --layerwise
+  --long --bos` on that copy (it now builds image-text classes on text
+  only, vision tower skipped; equal to the fixtures' references exactly):
+  logits 4.9e-5 / 4.3e-4 (800 tokens), 16 greedy tokens, tokenizer cases
+  and template cases equal (`HubFamilyTests`). M1 Pro, 14.9 GB locked:
+  decode step 110 ms GPU (MLP 81, attention 22; ~145 GB/s), 9 tok/s;
+  512-token prefill 41 tok/s (compute-bound: ~29 TFLOP per chunk).
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

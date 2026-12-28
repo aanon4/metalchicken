@@ -280,6 +280,14 @@ public final class Ops: @unchecked Sendable {
         dispatch1D(enc, p, count: count)
     }
 
+    /// x[i] = cap * tanh(x[i] / cap) over `count` floats.
+    public func softcap(_ enc: MTLComputeCommandEncoder, x: BufferSlice, cap: Float, count: Int) throws {
+        let p = try pipeline("softcap_floats")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); set(enc, cap, index: 1); set(enc, UInt32(count), index: 2)
+        dispatch1D(enc, p, count: count)
+    }
+
     /// x[i] *= s over `count` floats.
     public func scale(_ enc: MTLComputeCommandEncoder, x: BufferSlice, by s: Float, count: Int) throws {
         let p = try pipeline("scale_floats")

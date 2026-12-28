@@ -179,6 +179,7 @@ extension ModelArchitecture: Codable {
         mlpBias = try r.get("mlpBias", false)
         embeddingScale = try r.opt("embeddingScale")
         finalLogitSoftcap = try r.opt("finalLogitSoftcap")
+        embeddingNorm = try r.get("embeddingNorm", false)
         names = try r.get("names", .standard)
         residualScale = try r.opt("residualScale")
         mlpGateScale = try r.opt("mlpGateScale")
@@ -216,6 +217,7 @@ extension ModelArchitecture: Codable {
         try w.put("mlpBias", mlpBias, default: false)
         try w.opt("embeddingScale", embeddingScale)
         try w.opt("finalLogitSoftcap", finalLogitSoftcap)
+        try w.put("embeddingNorm", embeddingNorm, default: false)
         try w.put("names", names, default: .standard)
         try w.opt("residualScale", residualScale)
         try w.opt("mlpGateScale", mlpGateScale)
@@ -281,7 +283,8 @@ extension NormSpec: Codable {
     public init(from d: Decoder) throws {
         let r = try ObjectReader(d)
         self.init(kind: try r.get("kind", .rms), eps: try r.req("eps"), weightOffset: try r.get("weightOffset", 0),
-                  placement: try r.get("placement", .pre), bias: try r.get("bias", true))
+                  placement: try r.get("placement", .pre), bias: try r.get("bias", true),
+                  outputEps: try r.opt("outputEps"), finalWeightOffset: try r.opt("finalWeightOffset"))
         try r.finish()
     }
     public func encode(to e: Encoder) throws {
@@ -291,6 +294,8 @@ extension NormSpec: Codable {
         try w.put("weightOffset", weightOffset, default: 0)
         try w.put("placement", placement, default: .pre)
         try w.put("bias", bias, default: true)
+        try w.opt("outputEps", outputEps)
+        try w.opt("finalWeightOffset", finalWeightOffset)
     }
 }
 
@@ -399,6 +404,8 @@ extension AttentionSpec: Codable {
                   outputBias: try r.get("outputBias", false), slidingWindow: try r.opt("slidingWindow"),
                   logitSoftcap: try r.opt("logitSoftcap"), sinks: try r.get("sinks", false), rope: try r.opt("rope"),
                   indexer: try r.opt("indexer"), qkNormWhole: try r.get("qkNormWhole", false))
+        gateProjection = try r.get("gateProjection", false)
+        qkNormWeight = try r.get("qkNormWeight", true)
         try r.finish()
     }
     /// No "rope": a NoPE layer.
@@ -411,6 +418,8 @@ extension AttentionSpec: Codable {
         try w.put("outputGate", outputGate, default: false)
         try w.put("qkNorm", qkNorm, default: false)
         try w.put("qkNormWhole", qkNormWhole, default: false)
+        try w.put("gateProjection", gateProjection, default: false)
+        try w.put("qkNormWeight", qkNormWeight, default: true)
         try w.put("qkvBias", qkvBias, default: false)
         try w.put("outputBias", outputBias, default: false)
         try w.opt("slidingWindow", slidingWindow)

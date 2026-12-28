@@ -111,10 +111,12 @@ public final class Converter {
     static let graniteFused = rx(#"(^|\.)block_sparse_moe\.(input_linear|output_linear)\.weight$"#)
     static let gptOss = rx(#"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)(_bias|_blocks|_scales)?$"#)
     static let table = rx(#"\.ngram_embedding\.shard_\d+\.weight$"#)
-    static let vision = rx(#"(^|\.)visual\."#)
+    /// Vision encoders (text only): Qwen's visual., Muse Glimmer's tower and adapter.
+    static let vision = rx(#"(^|\.)(visual|vision_tower|vision_adapter|vision_projection)\."#)
     static let mtp = rx(#"^mtp\."#)
     static let embed = rx(#"(^|\.)embed_tokens\.weight$"#)
-    static let attention = rx(#"(^|\.)self_attn\.(q|k|v|o)_proj\.weight$"#)
+    /// q / k / v / o, and an output gate's own projection (Muse Glimmer).
+    static let attention = rx(#"(^|\.)self_attn\.(q|k|v|o|gate)_proj\.weight$"#)
     static let mlp = rx(#"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$"#)
     /// Gated DeltaNet's large projections (its b / a projections stay float).
     static let deltaNet = rx(#"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$"#)

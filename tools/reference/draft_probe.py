@@ -4,7 +4,9 @@ with reference logits.
 
     .venv/bin/python -I tools/reference/draft_probe.py MODEL_DIR OUT_DIR [--seed N] [--layers N]
 
-MODEL_DIR is a checkpoint folder (only its config.json is read). Only
+MODEL_DIR is a checkpoint folder (only its config.json is read). A
+multimodal checkpoint whose decoder has no causal LM class of its own is
+probed through its wrapper class (other sub-models one narrow layer). Only
 transformers' built-in classes are used (no trust_remote_code). Writes:
 
     OUT_DIR/tiny/          a random model of the same causal-LM class with
@@ -37,7 +39,7 @@ os.environ["USE_HUB_KERNELS"] = "NO"   # never fetch compiled kernels from the H
 import torch
 import transformers
 from safetensors.torch import save_file
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
 ATOL, RTOL = 1e-4, 1e-3   # the Swift side's comparison
 
@@ -48,12 +50,80 @@ def text_config(cfg):
     return sub if sub is not None else cfg
 
 
-def causal_lm_class(cfg):
-    mapping = AutoModelForCausalLM._model_mapping
-    try:
-        return mapping[type(cfg)]
-    except KeyError:
-        sys.exit(f"transformers has no built-in causal LM class for {type(cfg).__name__}")
+class Family:
+    """How to build the checkpoint's class around a text config: its own
+    causal LM class, or (a multimodal checkpoint whose decoder has none) the
+    wrapper class with the other sub-models shrunk to almost nothing; the
+    wrapper's own logit processing (multipliers, softcaps) is then part of
+    what is probed. Text-only inputs never reach the other sub-models."""
+
+    def __init__(self, cfg):
+        self.top = cfg
+        real = text_config(cfg)
+        self.wrapped = False
+        try:
+            self.cls = AutoModelForCausalLM._model_mapping[type(real)]
+            self.auto = AutoModelForCausalLM
+            return
+        except KeyError:
+            pass
+        if real is cfg:
+            sys.exit(f"transformers has no built-in causal LM class for {type(real).__name__}")
+        for auto in (AutoModelForCausalLM, AutoModelForImageTextToText):
+            try:
+                self.cls = auto._model_mapping[type(cfg)]
+                self.auto, self.wrapped = auto, True
+                return
+            except KeyError:
+                continue
+        sys.exit(f"transformers has no built-in causal LM class for {type(real).__name__} "
+                 f"nor a text-capable class for {type(cfg).__name__}")
+
+    def config(self, text):
+        """The class's config around text config `text`."""
+        if not self.wrapped:
+            return text
+        d = self.top.to_dict()
+        d["text_config"] = text.to_dict()
+        hidden = text_config(self.top).hidden_size
+        for k, v in list(d.items()):
+            if isinstance(v, dict) and k.endswith("_config") and k != "text_config":
+                d[k] = shrink_sub_config(v)
+            elif isinstance(v, int) and not isinstance(v, bool) and v >= 256 and not k.endswith(("_id", "_index")):
+                d[k] = text.hidden_size if v == hidden else 32
+        for k in ("auto_map", "_name_or_path", "transformers_version", "architectures"):
+            d.pop(k, None)
+        return type(self.top).from_dict(d)
+
+    def build(self, text):
+        return self.cls(self.config(text))
+
+    def decoder(self, model):
+        """(the decoder module holding `layers`, its config)."""
+        inner = model.model
+        if self.wrapped:
+            inner = getattr(inner, "language_model", inner)
+        return inner, inner.config
+
+
+def shrink_sub_config(c):
+    """A non-text sub-config (vision, audio) at a token size: one layer,
+    narrow, its per-layer lists cut to that layer."""
+    d = copy.deepcopy(c)
+    n = d.get("num_hidden_layers") or d.get("depth")
+    small = {"hidden_size": 32, "intermediate_size": 64, "num_attention_heads": 2, "num_key_value_heads": 2,
+             "out_hidden_size": 32, "embed_dim": 32, "num_heads": 2, "head_dim": 16}
+    for k, v in small.items():
+        if k in d and isinstance(d[k], int):
+            d[k] = v
+    for k in ("num_hidden_layers", "depth"):
+        if isinstance(d.get(k), int):
+            d[k] = 1
+    if n:
+        for k, v in list(d.items()):
+            if isinstance(v, list) and len(v) == n:
+                d[k] = v[-1:]
+    return d
 
 
 # Sizes to shrink, by config key: a value, or a function of the resolved
@@ -142,19 +212,19 @@ def randomize(model, seed):
             p.copy_(p.to(torch.bfloat16).to(torch.float32))
 
 
-def truncated_logits(model, ids, k):
+def truncated_logits(family, model, ids, k):
     """Logits of the model with only its first k layers."""
-    inner = model.model
+    inner, config = family.decoder(model)
     layers = inner.layers
-    saved = model.config.num_hidden_layers
+    saved = config.num_hidden_layers
     inner.layers = torch.nn.ModuleList(list(layers)[:k])
-    model.config.num_hidden_layers = k
+    config.num_hidden_layers = k
     try:
         with torch.inference_mode():
             return model(input_ids=ids, use_cache=False).logits[0].to(torch.float32)
     finally:
         inner.layers = layers
-        model.config.num_hidden_layers = saved
+        config.num_hidden_layers = saved
 
 
 def sensitive(model, ids, base):
@@ -259,7 +329,7 @@ def perturbed(d, key):
     return out
 
 
-def sensitive_keys(cls, tiny_cfg, model, ids, base):
+def sensitive_keys(family, tiny_cfg, model, ids, base):
     """Scalar config keys (bools, numbers, unset windows) that change the
     tiny model's logits when changed alone: what a recipe must read, or
     refuse other values of."""
@@ -276,7 +346,7 @@ def sensitive_keys(cls, tiny_cfg, model, ids, base):
             continue
         try:
             other_cfg = type(tiny_cfg).from_dict(over)
-            other = cls(other_cfg).to(torch.float32)
+            other = family.build(other_cfg).to(torch.float32)
             other.load_state_dict(state, strict=False)
             other.eval()
             with torch.inference_mode():
@@ -317,7 +387,8 @@ def main():
     raw = raw_top.get("text_config", raw_top)
     cfg = AutoConfig.from_pretrained(a.model_dir, trust_remote_code=False)
     real = text_config(cfg)
-    cls = causal_lm_class(real)
+    family = Family(cfg)
+    cls = family.cls
     resolved = real.to_dict()
     defaults = type(real)().to_dict()
     n = resolved["num_hidden_layers"]
@@ -334,7 +405,7 @@ def main():
     tiny = a.out_dir / "tiny"
     for attempt in range(12):
         seed = a.seed + attempt
-        model = cls(tiny_cfg).to(torch.float32)
+        model = family.build(tiny_cfg).to(torch.float32)
         randomize(model, seed)
         model.eval()
         if tiny.exists():
@@ -342,9 +413,9 @@ def main():
                 f.unlink()
         tiny.mkdir(parents=True, exist_ok=True)
         model.to(torch.bfloat16).save_pretrained(tiny, safe_serialization=True)
-        model = AutoModelForCausalLM.from_pretrained(tiny, dtype=torch.float32)
+        model = family.auto.from_pretrained(tiny, dtype=torch.float32)
         model.eval()
-        logits = {k: truncated_logits(model, ids, k) for k in range(1, m + 1)}
+        logits = {k: truncated_logits(family, model, ids, k) for k in range(1, m + 1)}
         if not sensitive(model, ids, logits[m]):
             break
         print(f"seed {seed}: logits sensitive to weight noise (near-tie choices); trying another")
@@ -353,7 +424,7 @@ def main():
 
     save_file({f"logits.{k}": v.contiguous() for k, v in logits.items()}, str(a.out_dir / "probe.safetensors"))
     repo, revision = model_source(a.model_dir)
-    keys = sensitive_keys(cls, tiny_cfg, model, ids, logits[m])
+    keys = sensitive_keys(family, tiny_cfg, model, ids, logits[m])
     probe = {
         "probe": 1,
         "modelType": real.model_type,

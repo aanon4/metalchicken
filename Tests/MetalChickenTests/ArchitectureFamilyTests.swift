@@ -66,7 +66,11 @@ import Testing
         q = qwen; q.mlpBias = true; cases.append((q, "FFN biases with MLA, hyper-connections or experts"))
         q = qwen; q.gatedFFN = false; cases.append((q, "ungated FFN with MLA or hyper-connections"))
         q = qwen; q.embeddingScale = 8; cases.append((q, "scaled token embeddings with hyper-connections"))
-        q = qwen; q.finalLogitSoftcap = 30; cases.append((q, "final logit softcapping"))
+        q = qwen; q.finalLogitSoftcap = 30; cases.append((q, "final logit softcapping with an MTP head"))
+        // Muse Glimmer's switches are checked on one stream only.
+        q = qwen; q.embeddingNorm = true
+        cases.append((q, "embedding norm or separate output-norm eps / final-norm offset with MLA or hyper-connections"))
+        cases.append((attention(qwen) { $0.gateProjection = true }, "attention gate projection with hyper-connections"))
         q = qwen; q.norm.placement = .sandwich; cases.append((q, "sandwich norm placement with hyper-connections"))
         q = qwen; q.norm.placement = .post
         cases.append((q, "post norm placement outside one-stream classic layers; post norm placement with hyper-connections"))
@@ -400,7 +404,9 @@ import Testing
                                                 "sliding_attention": ["rope_type": "default", "rope_theta": 2.0e4]]])
         #expect(attn(v5, 0).slidingWindow == nil && attn(v5, 0).rope?.theta == 5e5 && attn(v5, 1).rope?.theta == 2e4)
         #expect(throws: ConfigError.self) { try parse(["use_bidirectional_attention": true]) }
-        #expect(try parse(["final_logit_softcapping": 30]).unsupportedFeatures == ["final logit softcapping"])
+        // The final softcap runs (checked on synthetic-muse-glimmer).
+        let capped = try parse(["final_logit_softcapping": 30])
+        #expect(capped.finalLogitSoftcap == 30 && capped.unsupportedFeatures.isEmpty)
     }
 
     /// The catalog shows the engine's reasons.

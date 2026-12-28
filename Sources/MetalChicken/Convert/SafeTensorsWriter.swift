@@ -100,7 +100,8 @@ public struct SafeTensorsWriter {
 
     /// Writes `tensors` to `url`. Returns the file's size.
     @discardableResult
-    public static func write(_ tensors: [Tensor], to url: URL, metadata: [String: String] = ["format": "pt"]) throws -> Int {
+    public static func write(_ tensors: [Tensor], to url: URL, metadata: [String: String] = ["format": "pt"],
+                             maxWrite: Int = 1 << 30) throws -> Int {
         let sorted = Self.sorted(tensors)
         for (a, b) in zip(sorted, sorted.dropFirst()) where a.name == b.name { throw WriteError.duplicate(a.name) }
         let tmp = url.appendingPathExtension("tmp")
@@ -130,8 +131,15 @@ public struct SafeTensorsWriter {
                 written += bytes.count
                 if bytes.count >= 4 << 20 {
                     try flush()
-                    try fh.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes.baseAddress!),
-                                                  count: bytes.count, deallocator: .none))
+                    // In slices: write(2) refuses more than 2 GB at once (EINVAL;
+                    // a 2.7 GB embedding passed through whole).
+                    var at = 0
+                    while at < bytes.count {
+                        let n = min(maxWrite, bytes.count - at)
+                        try fh.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes.baseAddress! + at),
+                                                      count: n, deallocator: .none))
+                        at += n
+                    }
                 } else if !bytes.isEmpty {
                     buffer.append(bytes.bindMemory(to: UInt8.self))
                     if buffer.count >= 8 << 20 { try flush() }

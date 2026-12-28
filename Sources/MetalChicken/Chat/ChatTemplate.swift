@@ -59,14 +59,14 @@ public struct ChatTemplate: Sendable {
     /// Renders `messages` (JSON-like: dictionaries or `JinjaObject`s) and
     /// `tools` (nil: None, as transformers without tools).
     public func render(messages: [Any], tools: [Any]? = nil, addGenerationPrompt: Bool = true,
-                       options: [String: Any] = [:]) throws -> [JinjaTemplate.Segment] {
+                       options: [String: Any] = [:], now: Date? = nil) throws -> [JinjaTemplate.Segment] {
         var context: [String: Any] = [
             "messages": messages, "add_generation_prompt": addGenerationPrompt,
             "tools": tools.map { $0 as Any } ?? NSNull(), "documents": NSNull(),
             "bos_token": bosToken.map { $0 as Any } ?? NSNull(), "eos_token": eosToken.map { $0 as Any } ?? NSNull(),
         ]
         for (k, v) in options { context[k] = v }
-        return try template.render(context)
+        return try template.render(context, now: now)
     }
 
     /// The prompt's token ids.

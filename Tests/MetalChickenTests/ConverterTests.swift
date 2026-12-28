@@ -30,7 +30,8 @@ import Testing
         Case(source: "convert/gpt-oss-mxfp4-src", converted: "convert/gpt-oss-mxfp4", options: .init()),
         Case(source: "convert/llama-f16", converted: "convert/llama-f16-bf16", options: .init(experts: false)),
         Case(source: "convert/llama-f16", converted: "convert/llama-f16-int4", options: .init(linears: true, head: true)),
-    ] + ["synthetic-llama", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe", "synthetic-qwen3_5"].map {
+    ] + ["synthetic-llama", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe", "synthetic-qwen3_5",
+           "synthetic-muse-glimmer"].map {
         Case(source: "models/\($0)", converted: "models/\($0)-int4", options: .init(linears: true, head: true))
     }
 
@@ -209,5 +210,27 @@ import Testing
         #expect(abs(r[0] - 0.02) < 1e-7 && r[1] == 0)
         // BF16 rounding: to nearest, ties to even.
         #expect(Quantize.bf16(Float(bitPattern: 0x3F80_8000)) == 0x3F80 && Quantize.bf16(Float(bitPattern: 0x3F81_8000)) == 0x3F82)
+    }
+
+    /// Large pieces go to the file in slices (write(2) refuses more than
+    /// 2 GB at once): a 6 MB tensor written 1 MB (and 1 MB + 3 bytes) at a
+    /// time gives the same file as written whole.
+    @Test func largePiecesAreWrittenInSlices() throws {
+        let d = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: d) }
+        var rng = SystemRandomNumberGenerator()
+        let big = Data((0..<(6 << 20)).map { _ in UInt8.random(in: 0...255, using: &rng) })
+        let small = Data([1, 2, 3, 4, 5, 6, 7, 8])
+        let tensors = [SafeTensorsWriter.Tensor(name: "big", dtype: .u8, shape: [6 << 20], data: big),
+                       SafeTensorsWriter.Tensor(name: "small", dtype: .u8, shape: [8], data: small)]
+        let whole = d.appendingPathComponent("whole.safetensors")
+        try SafeTensorsWriter.write(tensors, to: whole)
+        for slice in [1 << 20, (1 << 20) + 3] {
+            let url = d.appendingPathComponent("sliced-\(slice).safetensors")
+            try SafeTensorsWriter.write(tensors, to: url, maxWrite: slice)
+            #expect(try Data(contentsOf: url) == Data(contentsOf: whole))
+        }
+        let st = try SafeTensorsFile(url: whole)
+        #expect(Data(try st.bytes("big")) == big)
     }
 }

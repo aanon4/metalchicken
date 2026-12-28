@@ -34,8 +34,10 @@ extension Drafter {
     /// The real config for the recipe: raw (as config.json says) or as
     /// transformers' class resolves it.
     func realParts(resolved: Bool) -> (root: [String: Any], outer: [String: Any]?, wrapper: String?) {
-        let text = resolved ? probe.resolvedConfig : probe.rawText
         let wrapped = probe.rawConfig["text_config"] != nil
+        // A wrapped config's resolved text part says null for what it leaves
+        // to the wrapper (dtype): absent, so the recipe reads the wrapper's.
+        let text = resolved ? probe.resolvedConfig.filter { !(wrapped && $0.value.isNull) } : probe.rawText
         return (text.mapValues(\.json), wrapped ? probe.rawConfig.mapValues(\.json) : nil,
                 wrapped ? probe.wrapperModelType : nil)
     }

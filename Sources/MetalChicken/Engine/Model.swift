@@ -84,6 +84,8 @@ public final class Model: @unchecked Sendable {
     public let finalNorm: GPUTensor!
     /// LayerNorm models with norm biases: the final norm's.
     public private(set) var finalNormBias: GPUTensor? = nil
+    /// `arch.embeddingNorm`: ones, the weight of the embeddings' plain RMSNorm.
+    public private(set) var embeddingNormWeight: GPUTensor? = nil
     /// Hyper-connection models: the stream mix before the head.
     public let finalMixer: HyperWeights?
     /// Multi-token prediction head (hyper-connection models that have one).
@@ -137,6 +139,7 @@ public final class Model: @unchecked Sendable {
             mla = nil
             attention = nil
             embedding = try w.tensor("\(root)\(names.embed).weight", shape: [arch.vocabSize, h])
+            if arch.embeddingNorm { embeddingNormWeight = try w.constant("embedding norm (none)", value: 1, count: h) }
             layers = try arch.layers.map { l in
                 let p = names.layer(root, l.index)
                 let mixers: [Layer.Branch] = try l.mixers.map { b in
@@ -146,7 +149,8 @@ public final class Model: @unchecked Sendable {
                     case .attention(let a):
                         mixer = .attention(try AttentionWeights(weights: w, prefix: "\(p).\(names.attention)", spec: a,
                                                                 hidden: h, quantization: arch.quantization,
-                                                                fusedQKV: names.fusedQKV))
+                                                                fusedQKV: names.fusedQKV,
+                                                                normOffset: arch.norm.weightOffset))
                     case .gatedDeltaNet(let d):
                         mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).\(names.linearAttention)",
                                                                    spec: d, hidden: h, quantization: arch.quantization))

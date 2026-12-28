@@ -90,6 +90,10 @@ extension Batch {
                 try ops.scale(enc, x: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), by: s,
                               count: rows * v)
             }
+            if let c = model.arch.finalLogitSoftcap {   // c * tanh(logits / c)
+                try ops.softcap(enc, x: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), cap: c,
+                                count: rows * v)
+            }
             i = j
         }
     }

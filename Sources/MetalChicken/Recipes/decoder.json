@@ -20,6 +20,9 @@
     "mlpBias": false,
     "qkNorm": false,
     "qkNormWhole": false,
+    "qkNormWeight": true,
+    "outputGate": false,
+    "gateProjection": false,
     "sinks": false,
     "window": null,
     "sliding": {"$repeat": [false, "$numLayers"]},
@@ -53,7 +56,8 @@
     "layers": {"$map": {"$range": "$numLayers"}, "as": "i", "to": {
       "mixer": {"attention": {
         "numHeads": "$heads", "numKVHeads": "$kvHeads", "headDim": "$headDim", "softmaxScale": "$softmaxScale",
-        "qkNorm": "$qkNorm", "qkNormWhole": "$qkNormWhole", "qkvBias": "$qkvBias", "outputBias": "$outputBias",
+        "qkNorm": "$qkNorm", "qkNormWhole": "$qkNormWhole", "qkNormWeight": "$qkNormWeight",
+        "outputGate": "$outputGate", "gateProjection": "$gateProjection", "qkvBias": "$qkvBias", "outputBias": "$outputBias",
         "slidingWindow": {"$if": {"$at": ["$sliding", "$i"]}, "then": "$window"},
         "logitSoftcap": "$softcap", "sinks": "$sinks",
         "rope": {"$at": ["$ropes", "$i"]}}},

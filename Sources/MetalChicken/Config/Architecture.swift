@@ -32,8 +32,12 @@ public struct ModelArchitecture: Sendable, Equatable {
     public var mlpBias: Bool
     /// Token embeddings are multiplied by this (Gemma: sqrt(hidden)).
     public var embeddingScale: Float?
-    /// Final logits are capped: cap * tanh(logits / cap) (Gemma 2).
+    /// Final logits are capped: cap * tanh(logits / cap) (Gemma 2), after
+    /// `logitScale`.
     public var finalLogitSoftcap: Float?
+    /// Token embeddings (after `embeddingScale`) go through an RMSNorm
+    /// without weight, eps `norm.eps` (Muse Glimmer).
+    public var embeddingNorm: Bool = false
     /// Tensor names in the checkpoint.
     public var names: WeightNames
     /// Each block's output is multiplied by this before it joins the
@@ -192,8 +196,20 @@ public struct NormSpec: Sendable, Equatable {
     public var placement: Placement
     /// LayerNorms: whether they have a bias (StarCoder2 yes, Cohere no).
     public var bias: Bool = true
+    /// The eps of the norms after blocks (sandwich and post placement);
+    /// nil: `eps` (Muse Glimmer: 1e-8 after, 1e-5 before).
+    public var outputEps: Float? = nil
+    /// The final norm's weight offset; nil: `weightOffset` (Muse Glimmer:
+    /// (1 + w) layer norms, a plain final norm).
+    public var finalWeightOffset: Float? = nil
 
-    public init(kind: Kind = .rms, eps: Float, weightOffset: Float = 0, placement: Placement = .pre, bias: Bool = true) {
+    public var afterEps: Float { outputEps ?? eps }
+    public var finalOffset: Float { finalWeightOffset ?? weightOffset }
+
+    public init(kind: Kind = .rms, eps: Float, weightOffset: Float = 0, placement: Placement = .pre, bias: Bool = true,
+                outputEps: Float? = nil, finalWeightOffset: Float? = nil) {
+        self.outputEps = outputEps
+        self.finalWeightOffset = finalWeightOffset
         self.bias = bias
         self.kind = kind
         self.eps = eps
@@ -250,9 +266,10 @@ public struct WeightNames: Sendable, Equatable {
     public var layerSharedExpert: String? = nil
     public var moeBlock: String { moe ?? mlp }
 
-    /// Hugging Face's usual decoder names (Llama, DeepSeek, Qwen).
+    /// Hugging Face's usual decoder names (Llama, DeepSeek, Qwen); a
+    /// multimodal checkpoint's decoder under model.language_model.
     public static let standard = WeightNames(
-        roots: ["model."], embed: "embed_tokens", layers: "layers", attention: "self_attn",
+        roots: ["model.", "model.language_model."], embed: "embed_tokens", layers: "layers", attention: "self_attn",
         linearAttention: "linear_attn", mlp: "mlp", inputNorm: "input_layernorm",
         ffnNorm: "post_attention_layernorm", finalNorm: "norm", head: "lm_head")
 
@@ -299,10 +316,18 @@ public struct AttentionSpec: Sendable, Equatable {
     public var numKVHeads: Int
     public var headDim: Int
     public var softmaxScale: Float
-    /// q_proj also produces a sigmoid gate per output element (Qwen).
+    /// A sigmoid gate per output element: from q_proj (Qwen), or with
+    /// `gateProjection` from its own projection.
     public var outputGate: Bool
+    /// With `outputGate`: the gate is `gate_proj(x)` [heads * headDim]
+    /// (Muse Glimmer) rather than q_proj's second half of each head.
+    public var gateProjection: Bool = false
     /// Per-head norms of q and k before rope (Qwen3, Gemma 3, OLMo 2).
     public var qkNorm: Bool
+    /// With `qkNorm`: the norms have weights (false: plain RMS; Muse Glimmer).
+    public var qkNormWeight: Bool = true
+    /// q_proj holds the gate too (rows [heads * headDim * 2]).
+    public var gateInQ: Bool { outputGate && !gateProjection }
     /// With `qkNorm`: one RMSNorm over the whole q / k projection (all
     /// heads, weight [heads * headDim]; OLMo 2) instead of one per head.
     public var qkNormWhole: Bool = false

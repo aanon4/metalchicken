@@ -107,6 +107,17 @@ kernel void scale_floats(device float *x       [[buffer(0)]],
     x[i] *= s;
 }
 
+// x[i] = cap * tanh(x[i] / cap) (final logit softcapping; as torch: the
+// division, a precise tanh, then the product).
+kernel void softcap_floats(device float *x       [[buffer(0)]],
+                           constant float &cap   [[buffer(1)]],
+                           constant uint &count  [[buffer(2)]],
+                           uint i [[thread_position_in_grid]])
+{
+    if (i >= count) return;
+    x[i] = precise::tanh(x[i] / cap) * cap;
+}
+
 // out[i] = a[i] + b[i]
 kernel void add(device const float *a [[buffer(0)]],
                 device const float *b [[buffer(1)]],

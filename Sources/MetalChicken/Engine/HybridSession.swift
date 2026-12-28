@@ -181,6 +181,7 @@ extension Batch {
         cur.add("embed") { enc in
             try ops.embedding(enc, table: m.embedding, ids: idsIn, out: x, tokens: n)
             if let s = a.embeddingScale { try ops.scale(enc, x: x, by: s, count: n * h) }
+            if let w = m.embeddingNormWeight { try ops.rmsNorm(enc, x: x, weight: w, out: x, rows: n, eps: eps) }
             if hyperModel {
                 try ops.hyperExpand(enc, x: x, streams: streams, tokens: n, hidden: h, count: sN)
             }
@@ -217,7 +218,7 @@ extension Batch {
         func write(_ outNorm: GPUTensor? = nil) {
             if let outNorm {
                 cur.add("norm") { enc in
-                    try ops.normRows(enc, x: y, weight: outNorm, out: y, rows: n, dim: h, eps: eps,
+                    try ops.normRows(enc, x: y, weight: outNorm, out: y, rows: n, dim: h, eps: norm.afterEps,
                                      offset: norm.weightOffset)
                 }
             }
@@ -380,7 +381,7 @@ extension Batch {
                     } else {
                         try ops.residualNorm(enc, x: rows(x, first), delta: delta.map { rows($0, first) },
                                              weight: m.finalNorm, out: out, rows: e.headRows, eps: eps,
-                                             offset: norm.weightOffset, layerNorm: layerNorm, bias: m.finalNormBias)
+                                             offset: norm.finalOffset, layerNorm: layerNorm, bias: m.finalNormBias)
                     }
                 }
                 try self.encodeHead(enc, es)

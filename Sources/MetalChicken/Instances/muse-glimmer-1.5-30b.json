@@ -1,0 +1,30 @@
+{
+  "instance": 1,
+  "repo": "meta-models/Muse-Glimmer-1.5-30B",
+  "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+  "recipe": "muse_glimmer_text",
+  "description": "Muse Glimmer 1.5 30B (text only): dense 52-layer decoder, sliding and full NoPE attention, output-gated, softcapped logits",
+  "license": "Apache-2.0",
+  "formats": {
+    "bf16": {},
+    "int4": {
+      "linears": true,
+      "head": true
+    }
+  },
+  "verified": [
+    {
+      "format": "int4",
+      "against": "transformers 5.x float32 on the dequantised weights, layer by layer (dense_reference.py --layerwise --long --bos; MuseGlimmerForConditionalGeneration on text)",
+      "date": "2026-12-27",
+      "test": "HubFamilyTests",
+      "logits": {
+        "short": 4.9e-05,
+        "long": 4.3e-04
+      },
+      "greedyTokens": 16,
+      "tokenizer": true,
+      "notes": "Chat template renders as transformers (template_cases.py: 9 conversations, 1 refusal). Replies use Glimmer's own format (recipients, <atem:function_calls>), not parsed by the server yet."
+    }
+  ]
+}

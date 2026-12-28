@@ -436,6 +436,12 @@ import Testing
         // Granite 4.1 dense (drafted): Llama with embedding, residual,
         // attention and logit multipliers.
         Case(id: "ibm-granite/granite-4.1-3b@c0650403e44e78ec0262dab1c90914c65b196c4e", referenceDir: "granite-4.1-3b"),
+        // Apache-2.0; Muse Glimmer 1.5 (text of an image-text model): weightless
+        // embedding and q / k norms, gate_proj output gate, NoPE full layers,
+        // softcapped logits. 59.6 GB BF16, so int4 linears and head (`chicken get
+        // muse-glimmer-1.5-30b --format int4`); reference layer-wise on that copy.
+        Case(id: "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+             referenceDir: "muse-glimmer-1.5-30b", local: "muse-glimmer-1.5-30b/int4"),
     ]
 
     static func directory(_ c: Case) -> URL? {
@@ -450,6 +456,37 @@ import Testing
     }
     static var enabled: Bool { ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" }
 
+    /// tools/reference/template_cases.py's renders (reference/template.json,
+    /// when there is one): ours give the same text at the same time, and
+    /// refuse what transformers refuses.
+    static func checkTemplate(_ c: Case, directory dir: URL) throws {
+        let url = TestPaths.models.appendingPathComponent("\(c.referenceDir)/reference/template.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        // Order kept (tool schemas render in their key order, as transformers).
+        let doc = try #require(try JSONObject.parse(Data(contentsOf: url)) as? JSONObject)
+        let now = Date(timeIntervalSince1970: try #require(doc["now"] as? Double))
+        let template = try #require(try ChatTemplate.load(directory: dir))
+        var rendered = 0
+        for case let k as JSONObject in try #require(doc["cases"] as? [Any]) {
+            let name = k["name"] as? String ?? "?"
+            let messages = try #require(k["messages"] as? [Any])
+            let tools = k["tools"] as? [Any], options = Dictionary((k["options"] as? JSONObject)?.pairs ?? [], uniquingKeysWith: { $1 })
+            let add = k["addGenerationPrompt"] as? Bool ?? true
+            func render() throws -> String {
+                try template.render(messages: messages, tools: tools, addGenerationPrompt: add, options: options, now: now)
+                    .map(\.text).joined()
+            }
+            if let want = k["text"] as? String {
+                let got = try render()
+                #expect(got == want, "\(c) template case \(name):\n\(got)\n--- want ---\n\(want)")
+                rendered += 1
+            } else {
+                #expect(throws: (any Error).self, "\(c) template case \(name) should be refused") { try render() }
+            }
+        }
+        print("TEMPLATE \(c): \(rendered) cases rendered as transformers")
+    }
+
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1"), arguments: cases)
     func matchesReference(_ c: Case) throws {
         guard let dir = Self.directory(c), FileManager.default.fileExists(atPath: Self.referenceURL(c).path) else { return }
@@ -459,6 +496,7 @@ import Testing
         for t in ref.tokenizer_cases {
             #expect(try tok.encode(t.text) == t.ids, "\(c): \(t.text)")
         }
+        try Self.checkTemplate(c, directory: dir)
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
         let model = try MetalChicken.Model(directory: dir, context: MetalContext())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)

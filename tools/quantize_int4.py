@@ -86,10 +86,12 @@ ROUTED = re.compile(r"(^|\.)(mlp\.experts\.\d+\.(gate|up|down)_proj|block_sparse
 FUSED = re.compile(r"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)$")
 GRANITE_FUSED = re.compile(r"(^|\.)block_sparse_moe\.(input_linear|output_linear)\.weight$")
 TABLE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")
-VISION = re.compile(r"(^|\.)visual\.")
+# Vision encoders (text only): Qwen's visual., Muse Glimmer's tower and adapter.
+VISION = re.compile(r"(^|\.)(visual|vision_tower|vision_adapter|vision_projection)\.")
 MTP = re.compile(r"^mtp\.")
 EMBED = re.compile(r"(^|\.)embed_tokens\.weight$")
-ATTENTION = re.compile(r"(^|\.)self_attn\.(q|k|v|o)_proj\.weight$")
+# q / k / v / o, and an output gate's own projection (Muse Glimmer).
+ATTENTION = re.compile(r"(^|\.)self_attn\.(q|k|v|o|gate)_proj\.weight$")
 MLP = re.compile(r"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$")
 # Gated DeltaNet's large projections (its b / a projections stay float).
 DELTANET = re.compile(r"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$")

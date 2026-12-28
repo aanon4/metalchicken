@@ -63,7 +63,9 @@ public struct DraftProbe: Sendable {
         derived = p["derived"]?.members ?? [:]
         sensitive = p["sensitive"]?.items?.compactMap(\.string) ?? []
         let tc = try Data(contentsOf: directory.appendingPathComponent("tiny/config.json"))
-        tinyConfig = RValue(try JSONSerialization.jsonObject(with: tc)).members ?? [:]
+        // A wrapper class's tiny config (a multimodal probe): its text part.
+        let tiny = RValue(try JSONSerialization.jsonObject(with: tc)).members ?? [:]
+        tinyConfig = tiny["text_config"]?.members ?? tiny
         let st = try SafeTensorsFile(url: directory.appendingPathComponent("probe.safetensors"))
         reference = try (1...l).map { try st.floats("logits.\($0)") }
     }

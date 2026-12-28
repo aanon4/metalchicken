@@ -596,6 +596,8 @@ public struct AttentionWeights: Sendable {
     public let q, k, v, o: GPUTensor
     /// Per-head q / k norms (`spec.qkNorm`).
     public let qNorm, kNorm: GPUTensor?
+    /// `spec.gateProjection`: the output gate's own projection.
+    public let gate: GPUTensor?
     /// Biases (`spec.qkvBias`, `spec.outputBias`).
     public let qBias, kBias, vBias, oBias: GPUTensor?
     /// Indexer: query rows and key row of index_qk_proj, and their norms.
@@ -604,11 +606,13 @@ public struct AttentionWeights: Sendable {
     public let sinks: BufferSlice?
 
     /// Projections may be int4 under an int4 `quantization` (`ModelWeights.linear`).
+    /// `normOffset`: the model's norm weight offset (weightless q / k norms
+    /// get weights 1 - offset).
     init(weights w: ModelWeights, prefix p: String, spec a: AttentionSpec, hidden: Int,
-         quantization: WeightQuantization? = nil, fusedQKV: String? = nil) throws {
+         quantization: WeightQuantization? = nil, fusedQKV: String? = nil, normOffset: Float = 0) throws {
         spec = a
         let hd = a.headDim
-        let qRows = a.numHeads * hd * (a.outputGate ? 2 : 1), kvRows = a.numKVHeads * hd
+        let qRows = a.numHeads * hd * (a.gateInQ ? 2 : 1), kvRows = a.numKVHeads * hd
         if let f = fusedQKV {
             guard !a.qkvBias else { throw ConfigError.unsupported("fused q / k / v with biases") }
             let all = try w.linear("\(p).\(f)", out: qRows + 2 * kvRows, in: hidden, quantization: quantization)
@@ -621,8 +625,18 @@ public struct AttentionWeights: Sendable {
             v = try w.linear("\(p).v_proj", out: kvRows, in: hidden, quantization: quantization)
         }
         o = try w.linear("\(p).o_proj", out: hidden, in: a.numHeads * hd, quantization: quantization)
-        qNorm = a.qkNorm ? try w.tensor("\(p).q_norm.weight", shape: [a.qkNormWhole ? a.numHeads * hd : hd]) : nil
-        kNorm = a.qkNorm ? try w.tensor("\(p).k_norm.weight", shape: [a.qkNormWhole ? kvRows : hd]) : nil
+        let qnDim = a.qkNormWhole ? a.numHeads * hd : hd, knDim = a.qkNormWhole ? kvRows : hd
+        if !a.qkNorm {
+            qNorm = nil; kNorm = nil
+        } else if a.qkNormWeight {
+            qNorm = try w.tensor("\(p).q_norm.weight", shape: [qnDim])
+            kNorm = try w.tensor("\(p).k_norm.weight", shape: [knDim])
+        } else {
+            qNorm = try w.constant("\(p).q_norm (none)", value: 1 - normOffset, count: qnDim)
+            kNorm = try w.constant("\(p).k_norm (none)", value: 1 - normOffset, count: knDim)
+        }
+        gate = a.outputGate && a.gateProjection
+            ? try w.linear("\(p).gate_proj", out: a.numHeads * hd, in: hidden, quantization: quantization) : nil
         qBias = a.qkvBias ? try w.tensor("\(p).q_proj.bias", shape: [qRows]) : nil
         kBias = a.qkvBias ? try w.tensor("\(p).k_proj.bias", shape: [kvRows]) : nil
         vBias = a.qkvBias ? try w.tensor("\(p).v_proj.bias", shape: [kvRows]) : nil
@@ -913,7 +927,7 @@ extension Ops {
         if let qn = w.qNorm, !fusedPrep {
             try normRows(enc, x: BufferSlice(s.qg), weight: qn, out: BufferSlice(s.q), rows: n * heads / qUnit,
                          dim: hd * qUnit, eps: norm.eps, offset: norm.weightOffset,
-                         inStride: a.outputGate ? 2 * hd : hd * qUnit, outStride: hd * qUnit)
+                         inStride: a.gateInQ ? 2 * hd : hd * qUnit, outStride: hd * qUnit)
         }
         if !fusedPrep { try ropeAll(enc, x: BufferSlice(s.q), heads: heads, rowStride: heads * hd) }
         // Keys and values: k_proj (+ bias), [norm], rope; v_proj (+ bias).
@@ -929,7 +943,7 @@ extension Ops {
             let kSlot = kSlot(q)
             let kIn = w.kNorm != nil ? BufferSlice(s.out) : kSlot
             if let b = w.kBias { try addBias(enc, x: kIn, bias: b, rows: n) }
-            try headNormRope(enc, q: BufferSlice(qOut), qOut: BufferSlice(s.q), qInStride: a.outputGate ? 2 * hd : hd,
+            try headNormRope(enc, q: BufferSlice(qOut), qOut: BufferSlice(s.q), qInStride: a.gateInQ ? 2 * hd : hd,
                              qHeads: heads, k: kIn, kOut: kSlot, kHeads: kvh, qNorm: w.qNorm, kNorm: w.kNorm, rows: n,
                              headDim: hd, eps: norm.eps, offset: norm.weightOffset, positions: positions,
                              invFreq: invFreq, ropeDim: ropeDim, attnFactor: af, interleaved: r.interleaved,
@@ -1038,7 +1052,11 @@ extension Ops {
                                  bf16: q.cache.bf16)
             }
         }
-        if a.outputGate {
+        if let g = w.gate {
+            // Its own projection of the block input (q is done with s.qg).
+            try linear(enc, x: x, weight: g, out: BufferSlice(s.qg), rows: n)
+            try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg), rows: n * heads, cols: hd)
+        } else if a.outputGate {
             try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg, offset: hd * 4), rows: n * heads, cols: hd,
                            xStride: hd, gateStride: 2 * hd)
         }
@@ -1481,7 +1499,7 @@ extension DeltaNetWeights {
 }
 extension AttentionWeights {
     var byteCount: Int {
-        totalBytes([q, k, v, o, qNorm, kNorm, qBias, kBias, vBias, oBias, indexQ, indexK, indexQNorm, indexKNorm])
+        totalBytes([q, k, v, o, gate, qNorm, kNorm, qBias, kBias, vBias, oBias, indexQ, indexK, indexQNorm, indexKNorm])
     }
 }
 extension SwiGLUWeights {

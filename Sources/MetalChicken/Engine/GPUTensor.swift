@@ -201,6 +201,17 @@ public final class ModelWeights: @unchecked Sendable {
     /// A small tensor copied as F32 into a buffer of its own (whatever its
     /// stored float type), for kernels that take one type for several
     /// tensors stored in different ones.
+    /// An F32 tensor of `count` copies of `value`, not from the checkpoint:
+    /// the weight of a norm stored without one (value 1 - the norm's offset,
+    /// so offset + w is exactly 1).
+    public func constant(_ name: String, value: Float, count: Int) throws -> GPUTensor {
+        let v = [Float](repeating: value, count: count)
+        guard let b = device.makeBuffer(bytes: v, length: count * 4, options: .storageModeShared) else {
+            throw EngineError.bufferCreationFailed(name)
+        }
+        return GPUTensor(name: name, dtype: .f32, shape: [count], slice: BufferSlice(b))
+    }
+
     public func floatCopy(_ name: String, shape: [Int]) throws -> GPUTensor {
         let v = try store.floats(name)
         guard v.count == shape.reduce(1, *) else { throw EngineError.shapeMismatch(name, expected: shape, actual: [v.count]) }

@@ -41,6 +41,9 @@ Models:
                      past a 64-key block)
   synthetic-qwen2-window
                      Qwen2 with use_sliding_window, window 4 on layers 1-2
+  synthetic-muse-glimmer  Muse Glimmer (MuseGlimmerForConditionalGeneration, text
+                     only): weightless embedding and q / k norms, gate_proj
+                     output gate, two norm epsilons, NoPE full layers, softcap.
   synthetic-gemma3   Gemma 3 text: sandwich (1 + w) norms, scaled embeddings,
                      GELU-tanh, sliding / full layers with their own rope
   synthetic-mixtral, synthetic-qwen3-moe, synthetic-qwen2-moe
@@ -199,6 +202,7 @@ def capture_forward(model, input_ids):
         return fn
 
     m = model.model
+    m = getattr(m, "language_model", None) or m   # a multimodal wrapper's decoder (Muse Glimmer)
     embed = getattr(m, "embed_tokens", None) or m.embeddings   # Nemotron-H: embeddings
     hooks.append(embed.register_forward_hook(hook_out("embed")))
     for i, layer in enumerate(m.layers):
@@ -289,6 +293,7 @@ def write_reference(name, model, input_ids, extra_manifest):
     tensors.update(caps)
     save_file(tensors, str(out_dir / "forward.safetensors"), metadata={"generator": "make_fixtures.py"})
     m = model.model
+    m = getattr(m, "language_model", None) or m
     manifest = {
         "model": name,
         "transformers_version": transformers.__version__,
@@ -973,7 +978,12 @@ def int4_fixture(src_name, dst_name, flags, what):
         (Path(tmp) / "config.json").write_text(json.dumps(plain))
         save_file({k: v.contiguous() for k, v in deq.items()}, str(Path(tmp) / "model.safetensors"),
                   metadata={"format": "pt"})
-        model = AutoModelForCausalLM.from_pretrained(tmp, dtype=torch.float32)
+        # A multimodal wrapper (Muse Glimmer) loads through its own class; the
+        # converter dropped its vision tower, which text never reaches.
+        auto = AutoModelForCausalLM
+        if "text_config" in cfg:
+            from transformers import AutoModelForImageTextToText as auto
+        model = auto.from_pretrained(tmp, dtype=torch.float32)
     model.eval()
     ref = json.loads((FIXTURES / "reference" / src_name / "manifest.json").read_text())
     ids = torch.tensor([ref["input_ids"]])
@@ -1164,6 +1174,51 @@ def qwen3_5_fixture(name="synthetic-qwen3_5", moe=False, seed=4356):
     ids = torch.randint(2, cfg.vocab_size, (1, 40), generator=g)
     write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False, "weights": "bf16 -> float32"})
     write_greedy(name, model, ids[0, :10].tolist(), 32)
+
+
+def muse_glimmer_fixture(name="synthetic-muse-glimmer", seed=4810, cap=4.0):
+    """A random Muse Glimmer (transformers' MuseGlimmerForConditionalGeneration,
+    text only; the vision tower one narrow layer, never run): sandwich
+    (1 + w) norms with eps 0.05 before blocks and 1e-6 after (far apart so
+    mixing them up shows), a plain final norm, the weightless embedding and
+    q / k norms, queries times qk_scale_factor, the gate_proj output gate,
+    sliding (window 4) and full NoPE layers (S S S F S F), logits times
+    output_multiplier then capped at 4 so the cap acts (seed: greedy margins
+    0.015 here, 0.0075 in its int4 copy)."""
+    from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration, AutoModelForImageTextToText
+    types = ["sliding_attention"] * 3 + ["full_attention"] + ["sliding_attention", "full_attention"]
+    text = dict(vocab_size=256, hidden_size=64, intermediate_size=96, num_hidden_layers=6, num_attention_heads=4,
+                num_key_value_heads=2, head_dim=32, hidden_activation="silu", max_position_embeddings=512,
+                rms_norm_eps=0.05, post_norm_eps=1e-6, sliding_window=4, layer_types=types,
+                layer_rope_theta=[0 if t == "full_attention" else 10000.0 for t in types],
+                rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+                qk_scale_factor=3.87, output_multiplier=1.7, final_logit_softcapping=cap,
+                tie_word_embeddings=False, bos_token_id=1, eos_token_id=1, pad_token_id=0)
+    vision = dict(hidden_size=32, intermediate_size=64, num_attention_heads=2, num_hidden_layers=1,
+                  layer_types=["full_attention"])
+    cfg = MuseGlimmerConfig(text_config=text, vision_config=vision, out_hidden_size=32, projector_hidden_size=32)
+    torch.manual_seed(seed)
+    model = MuseGlimmerForConditionalGeneration(cfg).to(torch.float32)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if p.dim() == 1:
+                # (1 + w) layer norms store w near 0; the final norm w near 1.
+                base = 1.0 if n.endswith("language_model.norm.weight") or "vision" in n else 0.0
+                p.copy_(base + 0.1 * torch.randn_like(p))
+            else:
+                p.copy_(torch.randn_like(p) / math.sqrt(p.shape[-1]))
+            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+    model.eval()
+    dst = FIXTURES / "models" / name
+    if dst.exists():
+        shutil.rmtree(dst)
+    model.to(torch.bfloat16).save_pretrained(dst, safe_serialization=True)
+    model = AutoModelForImageTextToText.from_pretrained(dst, dtype=torch.float32)
+    model.eval()
+    g = torch.Generator().manual_seed(77)
+    ids = torch.randint(2, 256, (1, 12), generator=g)
+    write_reference(name, model, ids, {"prompt": None, "prompt_prefixed_with_bos": False, "weights": "bf16 -> float32"})
+    write_greedy(name, model, ids[0, :6].tolist(), 32)
 
 
 def init_mamba_model(model):
@@ -1641,6 +1696,12 @@ if __name__ == "__main__":
         falcon_h1_fixture("synthetic-falcon-h1-gate", seed=4416, rms_norm=False)
     if "synthetic-bamba" in parts:
         bamba_fixture()
+    if "synthetic-muse-glimmer" in parts:
+        muse_glimmer_fixture()
+    if "synthetic-muse-glimmer-int4" in parts:
+        # Every linear and the head int4 (gate_proj too); the vision tower dropped.
+        int4_fixture("synthetic-muse-glimmer", "synthetic-muse-glimmer-int4", ["--linears", "--head"],
+                     "attention (gate_proj too), MLP and head")
     if "synthetic-qwen3_5" in parts:
         qwen3_5_fixture()
     if "synthetic-qwen3_5-moe" in parts:

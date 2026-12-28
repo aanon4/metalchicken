@@ -95,12 +95,16 @@ struct DraftSwitch {
         .init(path: ["mlpBias"], domain: bools, absent: .bool(false)),
         .init(path: ["parallelBlocks"], domain: bools, absent: .bool(false)),
         .init(path: ["tieWordEmbeddings"], domain: bools, absent: .bool(false)),
+        .init(path: ["embeddingNorm"], domain: bools, absent: .bool(false)),
+        .init(path: ["norm", "finalWeightOffset"], domain: [.num(0), .num(1)], absent: nil),
     ]
 
     static let layer: [DraftSwitch] = [
         .init(path: ["mixer", "attention", "outputGate"], domain: bools, absent: .bool(false)),
         .init(path: ["mixer", "attention", "qkNorm"], domain: bools, absent: .bool(false)),
         .init(path: ["mixer", "attention", "qkNormWhole"], domain: bools, absent: .bool(false)),
+        .init(path: ["mixer", "attention", "qkNormWeight"], domain: bools, absent: .bool(true)),
+        .init(path: ["mixer", "attention", "gateProjection"], domain: bools, absent: .bool(false)),
         .init(path: ["mixer", "attention", "qkvBias"], domain: bools, absent: .bool(false)),
         .init(path: ["mixer", "attention", "outputBias"], domain: bools, absent: .bool(false)),
         .init(path: ["mixer", "attention", "sinks"], domain: bools, absent: .bool(false)),
@@ -116,7 +120,8 @@ struct DraftSwitch {
     ]
 
     /// Scalars a config value may set: model-wide, then per layer.
-    static let globalScalars: [[String]] = [["embeddingScale"], ["logitScale"], ["residualScale"]]
+    static let globalScalars: [[String]] = [["embeddingScale"], ["logitScale"], ["residualScale"],
+                                            ["finalLogitSoftcap"]]
     static let layerScalars: [[String]] = [["mixer", "attention", "softmaxScale"]]
 
     /// Whether a layer has this switch's block (the path's first two keys).

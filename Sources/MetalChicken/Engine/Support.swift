@@ -39,7 +39,13 @@ extension ModelArchitecture {
         if mlpBias && (isDeepseekShaped || residual != .single || layers.contains { $0.ffn?.isMoE == true }) {
             add("FFN biases with MLA, hyper-connections or experts")
         }
-        if finalLogitSoftcap != nil { add("final logit softcapping") }
+        // Final softcap after the head (Muse Glimmer); the MTP head's drafts would need it too.
+        if finalLogitSoftcap != nil && mtp != nil { add("final logit softcapping with an MTP head") }
+        // Muse Glimmer's norm switches, on the general single-stream path.
+        if (embeddingNorm || norm.outputEps != nil || norm.finalWeightOffset != nil)
+            && (isDeepseekShaped || residual != .single || mtp != nil) {
+            add("embedding norm or separate output-norm eps / final-norm offset with MLA or hyper-connections")
+        }
         let hasMoE = layers.contains { if case .moe = $0.ffn { true } else { false } }
         let moes = layers.compactMap { if case .moe(let m) = $0.ffn { m } else { nil } }
         // Experts run their own activation (`expertActivation`); SiLU ones would ignore the model's.
@@ -122,6 +128,11 @@ extension ModelArchitecture {
         for m in mixers {
             guard case .attention(let a) = m else { continue }
             if a.outputGate && !a.qkNorm { add("attention output gate without q/k norms") }
+            if a.gateProjection && !a.outputGate { add("a gate projection without an output gate") }
+            if a.gateProjection && (residual != .single || mtp != nil) { add("attention gate projection with hyper-connections") }
+            if !a.qkNormWeight && (a.qkNormWhole || residual != .single) {
+                add("q/k norms without weights over the whole projection or with hyper-connections")
+            }
             if a.qkNormWhole && (a.outputGate || a.indexer != nil || residual != .single) {
                 add("whole-projection q/k norms with an output gate, indexer or hyper-connections")
             }

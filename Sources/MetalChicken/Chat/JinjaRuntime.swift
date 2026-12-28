@@ -246,6 +246,8 @@ enum JFlow { case normal, breakLoop, continueLoop }
 
 final class JRenderer {
     var out = JOutput()
+    /// strftime_now's time (seconds since 1970); nil: now.
+    var now: Double? = nil
 
     @discardableResult
     func render(_ nodes: [JNode], _ scope: inout JScope) throws -> JFlow {
@@ -583,7 +585,7 @@ final class JRenderer {
             case "raise_exception": throw JinjaError.raised(a.first?.str ?? "")
             case "strftime_now":
                 guard let fmt = a.first?.text else { throw JinjaError.render("strftime_now needs a format") }
-                var t = time(nil)
+                var t = now.map { time_t($0) } ?? time(nil)
                 var tm = tm()
                 localtime_r(&t, &tm)
                 var buf = [Int8](repeating: 0, count: 256)
