@@ -137,6 +137,10 @@ public final class StepRunner {
     /// Tokens in a running request's session (after a start: those restored).
     public func position(of id: Int) -> Int? { sessions[id]?.position }
 
+    /// A hint: the tokens at `range` of a request's `prompt` come in a step
+    /// after the next `run` (data they need from disk is read meanwhile).
+    public func readAhead(prompt: [Int], range: Range<Int>) { model.readAhead(prompt, range: range) }
+
     /// Whether a running request's state could be saved now (pausing it).
     public func canPause(_ id: Int) -> Bool {
         guard let st = store, let s = sessions[id] else { return false }

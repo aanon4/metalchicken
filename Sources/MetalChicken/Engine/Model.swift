@@ -70,6 +70,15 @@ public final class Model: @unchecked Sendable {
         public let weights: NGramWeights
         public let table: NGramTable
     }
+    /// Read a prompt's next chunk of n-gram rows while the GPU runs the
+    /// current one (`NGramTable.readAhead`; same results). Settable to
+    /// compare, not while steps run.
+    public var nGramReadAhead = true
+
+    /// The tokens at `range` of `sequence` come in a later step.
+    func readAhead(_ sequence: [Int], range: Range<Int>) {
+        if nGramReadAhead { ngram?.table.readAhead(sequence, range: range) }
+    }
 
     public let arch: ModelArchitecture
     public let plan: PartitionPlan
@@ -672,6 +681,7 @@ extension Session {
             while start < prompt.count {
                 let n = min(maxChunk, prompt.count - start)
                 let isLast = start + n == prompt.count
+                model.readAhead(prompt, range: (start + n)..<min(start + n + maxChunk, prompt.count))
                 writeInputs(slot: 0, tokens: Array(prompt[start..<(start + n)]), startPosition: position)
                 let step = try encodeStep(tokens: n, slot: 0, headRows: isLast ? 1 : 0,
                                           sample: isLast ? SampleTarget(nextSlot: 1, outIndex: 0, sampling: sampling) : nil)

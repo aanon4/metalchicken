@@ -316,6 +316,11 @@ public final class Scheduler: @unchecked Sendable {
                                               logits: last ? .last : .none, sample: sample, verify: verify,
                                               draft: draft, next: next, snapshot: snapshot))
         }
+        // The prompt chunk that comes after this step.
+        if let i = prompting.first(where: { active[$0].fed + take[$0] < active[$0].prompt.count }) {
+            let r = active[i], from = r.fed + take[i]
+            runner.readAhead(prompt: r.prompt, range: from..<min(from + chunkTokens - from % chunkTokens, r.prompt.count))
+        }
         runner.recordDraftLogits = recordDrafts
         let results = try runner.run(StepManifest(step: steps, entries: entries))
         steps += 1

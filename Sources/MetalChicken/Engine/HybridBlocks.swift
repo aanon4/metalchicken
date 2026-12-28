@@ -1311,8 +1311,17 @@ public final class NGramTable: @unchecked Sendable {
     public let totalRows: Int
     /// Bytes of the F32 scale stored after an int8 row's values.
     static let scaleBytes = 4
+    /// Keeps the shards' files mapped: reads ahead may outlive the model.
+    private let store: WeightStore
+    /// Reads ahead waiting for the next lookup to finish (`readAhead`).
+    private let aheadLock = NSLock()
+    private var ahead: [[Int32]] = []
+    private let aheadQueue = DispatchQueue(label: "metalchicken.ngram-ahead", qos: .userInitiated)
+    /// Tests: the rows read ahead, if set.
+    var aheadLog: [[Int]]? = nil
 
     init(store: WeightStore, prefix p: String, spec g: NGramSpec) throws {
+        self.store = store
         spec = g
         func ints(_ name: String) throws -> [Int64] {
             let info = try store.info(name)
@@ -1423,7 +1432,46 @@ public final class NGramTable: @unchecked Sendable {
                 k += 32
             }
         }
+        startReadsAhead()
     }
+
+    /// Says that the tokens at `range` of `sequence` (from its start) come
+    /// in a later step: once the next lookup is done, their rows are read in
+    /// the background, so that step finds their pages in memory instead of
+    /// waiting for the SSD with the GPU idle (new text on M5 Max: ~64 ms
+    /// per 512 tokens). After the lookup, not beside it: both would share
+    /// the SSD. Changes no result; call it for one chunk ahead (a row is a
+    /// 16 KB page: ~130 MB per 512 tokens).
+    func readAhead(_ sequence: [Int], range: Range<Int>) {
+        guard !range.isEmpty else { return }
+        // With the tokens before it that its first n-grams reach back to
+        // (at the start of the sequence there are none, as in `rows`).
+        let from = max(0, range.lowerBound - (spec.ngramSize - 1))
+        // The first element counts those tokens.
+        let part = [Int32(range.lowerBound - from)] + sequence[from..<range.upperBound].map { Int32($0) }
+        aheadLock.withLock { ahead.append(part) }
+    }
+
+    private func startReadsAhead() {
+        let parts = aheadLock.withLock { let a = ahead; ahead = []; return a }
+        for part in parts {
+            aheadQueue.async { [self] in
+                let skip = Int(part[0]), n = part.count - 1 - skip, hd = spec.headDim
+                let work = part.withUnsafeBufferPointer { p in
+                    (0..<n).flatMap { rows(history: p.baseAddress! + 1, pos: skip + $0) }
+                }
+                aheadLock.withLock { aheadLog?.append(work) }
+                DispatchQueue.concurrentPerform(iterations: min(work.count, 32)) { lane in
+                    withUnsafeTemporaryAllocation(of: Float.self, capacity: hd) { unused in
+                        for k in stride(from: lane, to: work.count, by: 32) { copyRow(work[k], to: unused.baseAddress!) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tests: waits for the reads ahead started so far.
+    func finishReadsAhead() { aheadQueue.sync {} }
 
     /// Writes the [embedDim] embedding of the token at `pos` to `out`.
     func embed(history: UnsafePointer<Int32>, pos: Int, out: UnsafeMutablePointer<Float>) {

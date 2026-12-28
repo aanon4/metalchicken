@@ -1870,6 +1870,19 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (10.51 / 10.71 -> 10.52 / 10.54 ms), same logits and text. The local
   int4-linears copy has the new layout, int4 the old one. Old files kept in
   `Fixtures/convert/qwen4-split-scales` (ConverterTests).
+  Read ahead (2026-12-28; `NGramTable.readAhead`, `Model.nGramReadAhead`,
+  same results): new text waited ~64 ms per 512-token chunk for the SSD with
+  the GPU idle (already the fastest way to read: up to 256 threads no
+  better, madvise(WILLNEED) 434-1533 ms). The scheduler and solo generation
+  name the prompt chunk that comes after the step; its rows are read in the
+  background once the step's own lookup is done (not beside it: they would
+  share the SSD). One chunk ahead only: a row is a 16 KB page, ~130 MB per
+  512 tokens. The table keeps its files mapped (a read may outlive the
+  model). Qwen4 int4-linears, M5 Max, first token of a new 3500-token
+  prompt 2.89 -> 2.54 s (2.43 with the rows in memory; the first chunk
+  still waits). When timing prompts use text not seen before, or evict the
+  table (msync MS_INVALIDATE): repeated text is ~0.45 s faster.
+  `NGramReadAheadTests`: exactly the later chunks' rows, same tokens.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

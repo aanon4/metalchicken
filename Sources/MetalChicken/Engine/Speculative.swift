@@ -77,6 +77,7 @@ extension Session {
         while start < prompt.count {
             let n = min(maxChunk, prompt.count - start)
             let isLast = start + n == prompt.count
+            model.readAhead(prompt, range: (start + n)..<min(start + n + maxChunk, prompt.count))
             let p0 = position
             writeInputs(slot: 0, tokens: Array(prompt[start..<(start + n)]), startPosition: p0)
             var extra: [Work] = []
