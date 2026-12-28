@@ -5,10 +5,12 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Speed
 
-- [ ] Whole-key attention with key selection on the real Qwen4 on M5 Max:
-      checked on fixtures and random inputs only; needs its weights here
-      (~114 GB download). (Sliding windows and sinks: Gemma 3 1B and
-      gpt-oss-20b done.)
+- [ ] Expert and linear kernels that split activations once and let the M5's
+      matrix units read 4-bit and BF16 weights directly (measured outside the
+      engine 2026-12-28, see "Formats of the matrix units" in `CLAUDE.md`):
+      gpt-oss's expert products 2.37 -> 1.64 ms, Moonlight's 1.33 -> 1.11, not
+      Qwen4's (16 rows per expert). Int4 weights are stored q + 8, int4b wants
+      q: try uint4b with a correction by the activations' sums.
 - [ ] Measure `numerics.attentionWholeFrom` on an M1 Pro (off there; no
       neural accelerators needed).
 - [ ] More TensorOps kernels for the M5's GPU neural accelerators (done:
@@ -46,6 +48,7 @@ measurements) on 2026-12-27. Remove an item when it is done.
 ## Tests
 
 - [ ] Run the slow real-model tests on the M5 Max for the remaining models
-      (done: Moonlight, Qwen3.5-0.8B); each needs its weights downloaded.
+      (done: Moonlight, Qwen3.5-0.8B, Gemma 3 1B, gpt-oss-20b, Qwen4 int4);
+      each needs its weights downloaded.
 - [ ] `METALCHICKEN_HUB_CASES`: fail when a named model or its reference is
       missing (now it passes without checking anything).

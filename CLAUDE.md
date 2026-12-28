@@ -627,6 +627,35 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the stages). Moonlight: 512-token
   prefill 2385 -> 2660 tok/s, a 9,230-token prompt + 64 tokens 14.5 -> 8.2
   s, same text. `WholeAttentionTests`: 14 of 14 mutations caught.
+  Formats of the matrix units (2026-12-28, M5 Max, standalone benchmark:
+  matmul2d, both operands read from device memory, 512 x 2048 x 2048, one
+  simdgroup per 16 x 32 to 64 x 64 tile, the best tile; TFLOPS):
+  int8 x int8 or uint8 x uint8 -> int32 97, int8 x int2 95, int8 x int4
+  90, uint8 x uint4 77 (all exact); half or bfloat (or int8 / uint8
+  activations) x half / bfloat / int8 / int4 / int2 / fp8 / fp4 -> float
+  50-51 whatever the weight format, so smaller weights save memory traffic,
+  not arithmetic; fp4 x fp4 41; float32 on either side 12. Results into
+  half are no faster (error ~1e-3 to 2e-4), into bfloat 2e-3 to 1e-2: always
+  accumulate in float. Packed formats are only ever the right operand
+  (except fp4 / fp8 with themselves). Built-in block scales
+  (`tensor_blockwise`, one power of two per 32 values) work for half x
+  fp4 / int4 / e4m3 and bfloat x int4, at 43-45; int8 activations with them
+  do not compile, and half x int8 with them HANGS THE GPU until the process
+  is killed: do not use.
+  On expert shapes (hi + lo activations split once into device memory,
+  weights read directly by the accelerators, group scales applied by hand
+  after each 32-wide k step; error 2e-7, today's staged tiles 5e-7), one
+  gate product for all experts, ms staged -> direct: gpt-oss fp4 (64 rows
+  per expert) 2.37 -> 1.64, Moonlight int4 (48) 1.33 -> 1.11, Qwen4 (16)
+  0.86 -> 1.01 (splitting costs 0.33 there; gate and up could share it).
+  32 x 32 tiles for many rows, 16 x 32 for few. Built-in scales are slower
+  than staging there (gpt-oss 2.60). Activations as int8 digits with int4
+  weights: two digits 1.37 (gpt-oss's shape) but error 1e-3, three digits
+  1.83 at 3.4e-6: no gain over halves at equal accuracy. Int4 weights are
+  stored q + 8 and int4b wants q: the benchmark used a converted copy.
+  BF16 linears with activations split once: Moonlight's shared experts 0.32
+  -> 0.27 ms, dense MLP 1.20 -> 1.00, Qwen3.5-0.8B's MLP 0.30 -> 0.18, same
+  error. None of this is in the engine yet.
   General attention likewise (2026-12-27, `attention/whole.metal`,
   `Engine/AttentionWhole.swift`, same setting; tile products shared with
   MLA's in `include/whole.h`): instead of `qsa_attention_mm`, every option
@@ -647,6 +676,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (sinks and windows; slow test passes, with the TensorOps experts on its
   MXFP4 weights too) 2135 -> 2195 tok/s, a 9,424-token prompt + 64 tokens
   8.3 -> 7.8 s, same text (experts are 74% of its prefill).
+  Qwen4-35B-A3B int4 (all slow tests pass, 23.3 GB locked): prefill
+  attention 3.08 -> 2.54 ms per layer, 1650 -> 1690 tok/s, a 4,339-token
+  prompt + 64 tokens 4.2 -> 3.65 s, same text; decode 58 tok/s without
+  drafts. `Qwen4ModelTests.selectedKeysMatchReferenceAttention`: past the
+  indexer's budget (4,339 tokens) the first 4 layers match the reference
+  attention to 1.9e-6. Whole-model logits cannot be compared on that
+  prompt: any kernel change, or another chunk size, moves them by 0.5-0.9
+  (from 1000 tokens on; ~10x per 4 layers, selection on or off).
   `WholeIndexedAttentionTests`: 16 of 18
   mutations caught (2 equivalent: the sink left out of the maximum, the
   column clamp, which only prevents reads past the edge).
