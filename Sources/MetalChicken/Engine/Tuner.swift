@@ -93,6 +93,8 @@ public struct Tuner {
                 var c = t
                 c.performance.expertTileRows = rows
                 c.performance.expertTileK = k
+                // TensorOps tiles ignore these: measure the kernels that use them.
+                if c.numerics.expertKernels == .tensor { c.numerics.expertKernels = .fast }
                 let model = try load(c)
                 guard case .moe(let w) = model.layers[li].ffn, let moe = model.moe else { continue }
                 let ctx = model.context

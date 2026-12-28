@@ -6,7 +6,7 @@ import Testing
 /// Device description and kernel tuning (Device/).
 @Suite struct DeviceInfoTests {
     static func info(_ name: String, maxThreads: Int = 1024) -> DeviceInfo {
-        DeviceInfo(name: name, architecture: "test", gpuCores: 10, families: ["apple7"], maxThreadgroupMemory: 32768,
+        DeviceInfo(name: name, architecture: "test", gpuCores: 10, families: name.contains("M5") ? ["apple7", "apple10"] : ["apple7"], maxThreadgroupMemory: 32768,
                    maxThreadsPerThreadgroup: maxThreads, recommendedWorkingSet: 1 << 30)
     }
 
@@ -57,7 +57,7 @@ import Testing
         for (json, what) in [(#"{"performance": {"expertTileKK": 8}}"#, "unknown key"),
                              (#"{"perf": {}}"#, "unknown section"),
                              (#"{"performance": 3}"#, "section not an object"),
-                             (#"{"numerics": {"linearKernels": "tensor"}}"#, "unknown kernel family"),
+                             (#"{"numerics": {"linearKernels": "warp"}}"#, "unknown kernel family"),
                              (#"{"numerics": {"matmulMinRows": "16"}}"#, "wrong type"),
                              ("[1]", "not an object")] {
             #expect(throws: KernelTuning.TuningError.self, "\(what)") {
@@ -81,6 +81,23 @@ import Testing
         #expect(!invalid { $0.performance.expertTileRows = 64 })
     }
 
+    /// TensorOps kernels: only for routed experts, only on GPUs with neural accelerators.
+    @Test func tensorKernelsAreGated() throws {
+        var t = KernelTuning.defaults
+        t.numerics.expertKernels = .tensor
+        #expect(throws: (any Error).self) { try t.validate(for: DeviceInfoTests.info("Apple M1 Pro")) }
+        let m5 = DeviceInfoTests.info("Apple M5 Max", maxThreads: 1024)
+        try t.validate(for: m5)
+        let others: [WritableKeyPath<KernelTuning, KernelFamily>] = [
+            \.numerics.linearKernels, \.numerics.attentionKernels, \.numerics.deltaNetKernels,
+            \.numerics.mamba2Kernels, \.performance.routerKernels]
+        for path in others {
+            var o = KernelTuning.defaults
+            o[keyPath: path] = .tensor
+            #expect(throws: (any Error).self) { try o.validate(for: m5) }
+        }
+    }
+
     /// The M1 Pro built-ins are pinned: tuning for another chip must add an
     /// entry for it in `builtIn(for:)`, not change these. (A new setting
     /// changes the file too: decide its M1 Pro value and update it.)
@@ -93,13 +110,16 @@ import Testing
     }
 
     /// The M5 Max built-ins are pinned likewise, and are its alone: chips
-    /// not measured keep the defaults. Its numerics are the defaults'.
+    /// not measured keep the defaults. Its numerics are the defaults' but for
+    /// the routed experts, which run on TensorOps.
     @Test func m5MaxBuiltInsArePinned() throws {
         let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m5-max.json")
         let pinned = try JSONDecoder().decode(KernelTuning.self, from: Data(contentsOf: file))
         let d = DeviceInfoTests.info("Apple M5 Max", maxThreads: 1024)
         #expect(KernelTuning.builtIn(for: d) == pinned)
-        #expect(pinned.numerics == KernelTuning.defaults.numerics)
+        var numerics = KernelTuning.defaults.numerics
+        numerics.expertKernels = .tensor
+        #expect(pinned.numerics == numerics)
         try pinned.validate(for: d)
         #expect(KernelTuning.measured(for: d).chip == "Apple M5 Max")
         for name in ["Apple M1 Pro", "Apple M4 Max", "Apple M5", "Apple M5 Pro", "Apple M5 Ultra"] {

@@ -38,8 +38,8 @@ read it before making structural decisions.
   reference and fast kernels; `rows.h` (row_sum, also LayerNorm's),
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
   params), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
-  `drafts/` (TensorOps
-  drafts, not compiled), `basic.metal` (selftest). Each `.metal` file is
+  `drafts/` (early TensorOps
+  drafts, not compiled, reference only), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
   function name (`MetalContext.kernelIndex`, scanned from the sources
@@ -566,9 +566,30 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   JSON file (METALCHICKEN_TUNING, else ~/Library/Application Support/
   MetalChicken/tuning/<device id>.json); unknown keys and invalid values are
   errors. Tile sizes are compile-time macros of the kernels (EMM_ROWS,
-  EMM_K), and Swift reads the same values. A new kernel variant (e.g.
-  TensorOps on M5) is a new `KernelFamily` case: every selection point is a
+  EMM_K), and Swift reads the same values. A new kernel variant is a new
+  `KernelFamily` case (`.tensor`, below): every selection point is a
   switch, so each must decide; `validate(for:)` gates it by device.
+  TensorOps experts (2026-12-27, `moe/experts_tensor.metal`,
+  `numerics.expertKernels` `.tensor`; built in for M5 Max only, refused
+  without family apple10, whose tests also skip the file): batched
+  (prefill) 4-bit experts through Metal's `matmul2d` on the GPU's neural
+  accelerators; float experts and decode run `.fast`. Same worklist,
+  slots, expert table and biases as `experts_mm`; tiles of 32 slots x 64
+  outputs, k steps of 32, one 16 x 32 product per simdgroup. The
+  accelerators take 16-bit operands: float32 ones are slow (Moonlight's
+  shape 7 TFLOPS) or, with relaxed precision, inexact (1.5e-3 of the
+  output's RMS); activations rounded to half 22 TFLOPS at 7.6e-4. So each
+  activation is split into hi + lo halves, both multiplied: 17 TFLOPS at
+  3.5e-6, as float32. Rows are first scaled by exact powers of two
+  (`moe_row_scale` for x and h, each weight row by its largest scale) so
+  nothing overflows half (`TensorExpertTests.extremeMagnitudes`: x rows
+  1e-4 to 1e5, weight rows 2^-24 to 2^14). Bits do not depend on tile
+  height, chunk or batch mates. 48-row tiles were no faster, 16 and
+  64-wide k steps slower. Moonlight, M5 Max: routed experts 7.09 -> 3.70
+  ms per layer, 512-token prefill 1573 -> 2157 tok/s; whole-model chunk
+  vs stepwise error unchanged (1.2e-4), same text. Its library takes
+  0.2-0.35 s to compile (once per process): `Model.prepareKernels` starts
+  it in the background before the weights are locked.
   `chicken info` prints the device, its resolved tuning and the numerics
   fingerprint. `chicken tune <model-dir> [--dry-run] [--output FILE]`
   (`Tuner`) sweeps the performance settings with the model's shapes (expert
@@ -2159,7 +2180,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - Scheduler: interactive requests first, chunked prefill (4k-16k tokens per
   step), per-step token budget, preemption, prefix caching.
 
-## Kernels drafted so far (in `Kernels/drafts/`, NOT yet compiled — expect fixes)
+## Early kernel drafts (in `Kernels/drafts/`, never compiled; reference only)
+
+Superseded: new TensorOps kernels are written for the engine as it is
+(`moe/experts_tensor.metal` was, 2026-12-27), not from these.
 
 Written against Metal 4 TensorOps / MetalPerformancePrimitives with K2.6
 constants hard-coded; must be templated over dims. Lines marked `VERIFY` are

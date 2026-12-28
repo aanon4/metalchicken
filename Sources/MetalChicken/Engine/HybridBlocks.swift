@@ -566,7 +566,7 @@ extension Ops {
         }
         let fastRecurrent: Bool = switch deltaNetKernels {
         case .reference: false
-        case .fast: Int(dp.kDim) <= Self.deltaNetMaxKeyDim
+        case .fast, .tensor: Int(dp.kDim) <= Self.deltaNetMaxKeyDim
         }
         // Rows per lane: the smallest instantiated power of two with 32 R >= kDim.
         let rows = [1, 2, 4, 8].first { 32 * $0 >= Int(dp.kDim) } ?? 8
@@ -1085,7 +1085,7 @@ extension Ops {
         let useIndexer: UInt32 = selected != nil && groups > 0 ? 1 : 0
         let fast: Bool = switch s.kernels {
         case .reference: false
-        case .fast: AttentionScratch.splitSupported(a)
+        case .fast, .tensor: AttentionScratch.splitSupported(a)
         }
         if fast, let partO = s.partO, let partML = s.partML {
             // Split-key: blocks of keys in parallel per KV head (all its query

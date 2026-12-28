@@ -5,12 +5,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Speed
 
-- [ ] TensorOps kernels for the M5's GPU neural accelerators, experts first:
-      on M5 Max routed experts are ~55% of Moonlight's 512-token prefill.
-      The drafts in `Sources/MetalChicken/Kernels/drafts/` have never been
-      compiled, hard-code K2.6's sizes and have 36 `VERIFY` lines to check
-      against the real headers. A new `KernelFamily` case, tested against the
-      reference kernels.
+- [ ] More TensorOps kernels for the M5's GPU neural accelerators (experts are
+      done: `moe/experts_tensor.metal`). Next on M5 Max, by share of
+      Moonlight's 512-token prefill: attention, shared experts (the
+      `linear_mm` tiles), dense MLP.
 - [ ] Int4 in the MLA kernels (Moonlight, DeepSeek, Kimi) and for the token
       embedding.
 - [ ] Batched generation: queue steps ahead, as single-sequence decode does.

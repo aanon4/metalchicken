@@ -10,6 +10,7 @@ import Testing
     @Test(arguments: MetalContext.engineKernelFiles)
     func threadgroupMemoryFits(file: String) throws {
         let ctx = try MetalContext()
+        guard MetalContext.kernelFiles(for: ctx.info).contains(file) else { return }
         let lib = try ctx.library(file)
         #expect(!lib.functionNames.isEmpty)
         for name in lib.functionNames.sorted() {
@@ -31,6 +32,21 @@ extension KernelLimitsTests {
                 for base in ["linear_fast", "linear_swiglu_fast", "hc_up_mix"] where !(base == "hc_up_mix" && d == "int4") {
                     let p = try ops.pipeline("\(base)_r\(r)_\(d)")
                     #expect(p.maxTotalThreadsPerThreadgroup >= 128, "\(base)_r\(r)_\(d)")
+                }
+            }
+        }
+    }
+
+    /// TensorOps expert tiles: every row count allows its 4 threads per row.
+    @Test func tensorTilesAllowTheirThreadgroups() throws {
+        let ctx = try MetalContext()
+        guard ctx.info.supports("apple10") else { return }
+        for rows in MoEFFN.tensorRowChoices {
+            for base in ["moe_gate_up", "moe_up", "moe_down"] {
+                for d in ["int4", "fp4"] {
+                    let p = try ctx.pipeline(file: "moe/experts_tensor", function: "\(base)_tensor_r\(rows)_\(d)")
+                    #expect(p.maxTotalThreadsPerThreadgroup >= 4 * rows, "\(base) r\(rows) \(d)")
+                    #expect(p.threadExecutionWidth == 32)
                 }
             }
         }

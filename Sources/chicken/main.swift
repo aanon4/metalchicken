@@ -96,6 +96,7 @@ func usage() -> Never {
 /// from disk; warns when the system's wire limit refuses some.
 func lockInMemory(_ model: Model) {
     let t0 = Date()
+    model.prepareKernels()
     let r = model.weights.lockGPUFiles()
     let gb = { (b: Int) in String(format: "%.2f GB", Double(b) / 1e9) }
     var msg = "[locked \(gb(r.locked)) of weights in memory in " + String(format: "%.1f s", Date().timeIntervalSince(t0)) + "]\n"

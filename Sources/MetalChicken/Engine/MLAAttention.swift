@@ -99,7 +99,7 @@ public final class MLAAttention: @unchecked Sendable {
     var fastKernels: Bool {
         switch kernels {
         case .reference: false
-        case .fast: true
+        case .fast, .tensor: true
         }
     }
     /// Shape thresholds of the head-batched kernel (performance-only).

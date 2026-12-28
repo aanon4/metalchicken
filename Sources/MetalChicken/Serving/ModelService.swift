@@ -147,6 +147,7 @@ public final class ModelService: @unchecked Sendable {
         }
         do {
             let model = try Model(directory: directory, context: MetalContext())
+            model.prepareKernels()
             var locked = (locked: 0, refused: 0)
             if config.lockWeights { locked = model.weights.lockGPUFiles() }
             let chat = try ChatTemplate.load(directory: directory)

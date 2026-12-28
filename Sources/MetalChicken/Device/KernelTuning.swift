@@ -2,13 +2,14 @@ import Foundation
 
 /// Which implementation of an operation runs. `reference` is the oracle
 /// (mla/attention_ref, moe/*_ref, core's plain kernels); `fast` the tuned
-/// simdgroup kernels, which run on every Apple GPU this engine supports.
-/// A new variant (for example Metal 4 TensorOps on GPUs with neural
-/// accelerators) becomes a new case: every selection point then has to say
-/// what it does with it, and `KernelTuning.validate(for:)` says which devices
-/// may pick it.
+/// simdgroup kernels, which run on every Apple GPU this engine supports;
+/// `tensor` Metal 4 TensorOps on the GPU's neural accelerators (Apple10, M5),
+/// which only the batched 4-bit routed experts have so far
+/// (moe/experts_tensor.metal): where it does not apply they run `fast`.
+/// Every selection point says what it does with each case, and
+/// `KernelTuning.validate(for:)` says which devices and operations may pick it.
 public enum KernelFamily: String, Sendable, Codable, CaseIterable {
-    case reference, fast
+    case reference, fast, tensor
 }
 
 /// Every kernel choice and tuning value in one place. A `MetalContext` holds
@@ -120,9 +121,12 @@ public struct KernelTuning: Sendable, Equatable, Codable {
 
     /// Measured on Apple M5 Max (32 GPU cores, 2026-12-27, `chicken tune` on
     /// Moonlight int4): 512-token prefill 1482 -> 1573 tok/s, decode at
-    /// context 2000 91 -> 93. Performance settings only: same bits as `defaults`.
+    /// context 2000 91 -> 93 (performance settings: same bits as `defaults`).
+    /// Routed experts on TensorOps (a numerics setting: 4-bit experts' prefill
+    /// tiles, within tolerance of `fast`): 1573 -> 2157 tok/s.
     static let m5Max: KernelTuning = {
         var t = defaults
+        t.numerics.expertKernels = .tensor
         t.performance.expertTileRows = 16
         t.performance.attentionTokensPerGroup = 1
         t.performance.attentionPairedFrom = 126
@@ -147,6 +151,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         var t = measured(for: device).tuning
         // Hard limits, not tuning: never ask for more threads than the device has.
         let maxThreads = device.maxThreadsPerThreadgroup / 32 * 32
+        if !device.supports("apple10"), t.numerics.expertKernels == .tensor { t.numerics.expertKernels = .fast }
         t.performance.attentionWideThreads = min(t.performance.attentionWideThreads, maxThreads)
         t.performance.attentionNarrowThreads = min(t.performance.attentionNarrowThreads, maxThreads)
         t.performance.attentionSplitSimdgroups = min(t.performance.attentionSplitSimdgroups, maxThreads / 32)
@@ -174,6 +179,13 @@ public struct KernelTuning: Sendable, Equatable, Codable {
     public func validate(for device: DeviceInfo) throws {
         let p = performance, n = numerics
         func require(_ ok: Bool, _ what: String) throws { if !ok { throw TuningError.invalid(what) } }
+        for (name, k) in [("linearKernels", n.linearKernels), ("attentionKernels", n.attentionKernels),
+                          ("deltaNetKernels", n.deltaNetKernels), ("mamba2Kernels", n.mamba2Kernels),
+                          ("routerKernels", p.routerKernels)] {
+            try require(k != .tensor, "\(name): no tensor kernels yet")
+        }
+        try require(n.expertKernels != .tensor || device.supports("apple10"),
+                    "expertKernels tensor: needs a GPU with neural accelerators (apple10)")
         try require(n.matmulMinRows >= 1, "matmulMinRows must be >= 1")
         try require(n.batchedExpertMinTokens >= 1, "batchedExpertMinTokens must be >= 1")
         try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")

@@ -127,6 +127,15 @@ public final class MetalContext: @unchecked Sendable {
         }.sorted()
     }()
 
+    /// Files using Metal 4 TensorOps: compiled only for `KernelFamily.tensor`,
+    /// which `KernelTuning.validate(for:)` allows on GPUs with neural accelerators.
+    static let tensorKernelFiles: Set<String> = ["moe/experts_tensor"]
+
+    /// The engine kernel files this device can use.
+    static func kernelFiles(for device: DeviceInfo) -> [String] {
+        engineKernelFiles.filter { device.supports("apple10") || !tensorKernelFiles.contains($0) }
+    }
+
     /// Kernel function name -> the engine files defining it. Names come from
     /// non-template `kernel void NAME(`, `host_name("NAME")`, and
     /// instantiation macros whose body names kernels from their arguments

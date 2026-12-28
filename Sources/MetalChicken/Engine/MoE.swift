@@ -406,6 +406,8 @@ public final class MoEScratch: @unchecked Sendable {
     let latentX, latentSum: MTLBuffer?
     /// Batched (prefill) path: slots by expert, tiles, indirect dispatch sizes.
     let slotList, tiles, dispatchArgs: MTLBuffer
+    /// TensorOps tiles: the power of two of each input row (tokens, then slots).
+    let rowScale: MTLBuffer
     let shared: SwiGLUScratch?
 
     public init(context: MetalContext, spec: MoESpec, hidden: Int, maxTokens: Int) throws {
@@ -429,6 +431,7 @@ public final class MoEScratch: @unchecked Sendable {
         let rows = min(MoEFFN.batchRows(context), MoEFFN.thinRows)   // the most tiles either shape cuts
         tiles = try context.floatBuffer(count: 4 * ((t * k + rows - 1) / rows + spec.numRoutedExperts))
         dispatchArgs = try context.floatBuffer(count: 6)
+        rowScale = try context.floatBuffer(count: t * k)
         shared = spec.numSharedExperts > 0
             ? try SwiGLUScratch(context: context, maxTokens: t, intermediate: spec.sharedIntermediateSize) : nil
     }
@@ -478,6 +481,16 @@ public final class MoEFFN: @unchecked Sendable {
     static let batchOuts = 32                // kEMMOuts
     /// Thin tiles (moe_*_thin): rows, gate_up and down outputs, threads (kETRows, 2 / 4 x kETSubOuts, kETThreads).
     static let thinRows = 16, thinGateUpOuts = 64, thinDownOuts = 128, thinThreads = 128
+    /// TensorOps tiles (moe_*_tensor): rows (16 or 32, bit-identical; 32 is faster from 3 to 96
+    /// slots per expert, 48 was no faster) and outputs (kXTOuts).
+    var tensorRows = 32
+    static let tensorRowChoices = [16, 32]
+    static let tensorOuts = 64
+    /// The kernels a TensorOps chunk runs (`Model.prepareKernels`).
+    func tensorPipelines(_ format: ExpertFormat) -> [String] {
+        let gateUp = !spec.gatedExperts && ungatedKernels ? "moe_up_" : "moe_gate_up_"
+        return ["moe_row_scale"] + [gateUp, "moe_down_"].map { "\($0)tensor_r\(tensorRows)_\(format.kernelSuffix)" }
+    }
     /// Batched chunks whose average slots per expert (tokens x topK / experts)
     /// are below this use thin tiles; 0: never. Bit-identical either way.
     public var thinBelow: Int
@@ -552,16 +565,19 @@ public final class MoEFFN: @unchecked Sendable {
         let fast: Bool
         switch expertKernels {
         case .reference: fast = false
-        case .fast: fast = fastSupported(w.expertFormat, inter: w.localExpertIntermediate) && ed % 8 == 0
+        case .fast, .tensor: fast = fastSupported(w.expertFormat, inter: w.localExpertIntermediate) && ed % 8 == 0
         }
 
         let batched = fast && !ops.perTokenExperts && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
         if batched {
             struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX, tileRows: UInt32 }
-            let thin = tokens * spec.topK < thinBelow * spec.numRoutedExperts
-            let rows = thin ? Self.thinRows : Self.batchRows(ops.context)
-            let gateUpOuts = thin ? (ungated ? Self.thinDownOuts : Self.thinGateUpOuts) : Self.batchOuts
-            let downOuts = thin ? Self.thinDownOuts : Self.batchOuts
+            // TensorOps tiles: 4-bit experts only (their values are exact in half).
+            let tensor = expertKernels == .tensor && w.expertFormat.groupSize != nil
+            let thin = !tensor && tokens * spec.topK < thinBelow * spec.numRoutedExperts
+            let rows = tensor ? tensorRows : thin ? Self.thinRows : Self.batchRows(ops.context)
+            let gateUpOuts = tensor ? Self.tensorOuts
+                : thin ? (ungated ? Self.thinDownOuts : Self.thinGateUpOuts) : Self.batchOuts
+            let downOuts = tensor ? Self.tensorOuts : thin ? Self.thinDownOuts : Self.batchOuts
             let pw = try ops.pipeline("moe_worklist")
             enc.setComputePipelineState(pw)
             ops.bind(enc, BufferSlice(s.indices), 0)
@@ -575,10 +591,22 @@ public final class MoEFFN: @unchecked Sendable {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
                                                                     height: 1, depth: 1))
-            let tg = MTLSize(width: thin ? Self.thinThreads : 4 * rows, height: 1, depth: 1)   // kETThreads / kEMMThreads
-            let kind = !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
+            // kXTSimdgroups x 32 (rows / 16 x 2 simdgroups) and kEMMThreads are both 4 per row; kETThreads
+            let tg = MTLSize(width: thin ? Self.thinThreads : 4 * rows, height: 1, depth: 1)
+            let kind = tensor ? "tensor_r\(rows)_" : !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
             for (name, input, output, argOffset) in [(gateUp + kind, x, BufferSlice(s.h), 0),
                                                       ("moe_down_" + kind, BufferSlice(s.h), BufferSlice(s.y), 12)] {
+                if tensor {   // each input row's power of two: x per token, h per slot
+                    let slots = argOffset != 0
+                    let ps = try ops.pipeline("moe_row_scale")
+                    enc.setComputePipelineState(ps)
+                    ops.bind(enc, input, 0)
+                    ops.bind(enc, BufferSlice(s.rowScale), 1)
+                    ops.set(enc, UInt32(slots ? w.localExpertIntermediate : ed), index: 2)
+                    enc.dispatchThreadgroups(MTLSize(width: slots ? tokens * spec.topK : tokens, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                    ops.bind(enc, BufferSlice(s.rowScale), 6)
+                }
                 let pm = try ops.pipeline(name + suffix)
                 enc.setComputePipelineState(pm)
                 ops.bind(enc, input, 0)
@@ -682,7 +710,7 @@ public final class MoEFFN: @unchecked Sendable {
         let fast: Bool
         switch routerKernels {
         case .reference: fast = false
-        case .fast: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts
+        case .fast, .tensor: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts
         }
         let name = fast ? "router_select_fast_" : "router_select_"
         let p: MTLComputePipelineState

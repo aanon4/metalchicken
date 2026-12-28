@@ -99,7 +99,7 @@ public final class Ops: @unchecked Sendable {
     var fastLinear: Bool {
         switch linearKernels {
         case .reference: false
-        case .fast: true
+        case .fast, .tensor: true
         }
     }
 
@@ -123,6 +123,12 @@ public final class Ops: @unchecked Sendable {
         let p = try context.pipeline(function: function)
         cache.pipelines[function] = p
         return p
+    }
+
+    /// Names of the pipelines made so far (for tests).
+    var pipelineNames: Set<String> {
+        cache.lock.lock(); defer { cache.lock.unlock() }
+        return Set(cache.pipelines.keys)
     }
 
     func weightPipeline(_ base: String, _ w: GPUTensor) throws -> MTLComputePipelineState {

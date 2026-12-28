@@ -4,7 +4,7 @@
     "batchedExpertMinTokens" : 16,
     "deltaNetChunkFrom" : 16,
     "deltaNetKernels" : "fast",
-    "expertKernels" : "fast",
+    "expertKernels" : "tensor",
     "kvCacheBF16" : false,
     "linearKernels" : "fast",
     "linearWideRatio" : 8,

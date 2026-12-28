@@ -31,7 +31,9 @@ import Testing
 
     @Test(arguments: MetalContext.engineKernelFiles)
     func indexMatchesCompiledLibrary(file: String) throws {
-        let lib = try MetalContext().library(file)
+        let ctx = try MetalContext()
+        guard MetalContext.kernelFiles(for: ctx.info).contains(file) else { return }
+        let lib = try ctx.library(file)
         let indexed = Set(MetalContext.kernelIndex.filter { $0.value.contains(file) }.keys)
         #expect(indexed == Set(lib.functionNames), "\(file): index \(indexed.sorted()) vs compiled \(lib.functionNames.sorted())")
         #expect(!(try MetalContext.kernelSource(file)).contains("#include \""), "\(file): unexpanded include")
