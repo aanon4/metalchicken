@@ -1858,6 +1858,26 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   ~52 (encode 0.75, lookup wait ~1.6, commit and wake ~0.4), so deciding
   acceptance on the GPU to queue steps would save ~1 ms: not worth moving
   positions and attention lengths to the GPU.
+  Scales beside their rows (2026-12-28; group format
+  "int-quantized-inline-scale"): one SSD read per row instead of two.
+  Conversions before that keep `shard_K.weight_scale` F32 [rows] beside I8
+  [rows, d]; `NGramTable` reads both (by shape), builds before that refuse
+  the new layout, and converting an older copy again (`chicken convert SRC
+  DST` with the same options) moves the scales without requantising and
+  clones the rest. Qwen4 on M5 Max, cold rows, one token's lookup: median
+  0.66 -> 0.56 ms (a standalone C test had promised 0.70 -> 0.45; the
+  difference is not explained); per generated token no reliable gain
+  (10.51 / 10.71 -> 10.52 / 10.54 ms), same logits and text. The local
+  int4-linears copy has the new layout, int4 the old one. Old files kept in
+  `Fixtures/convert/qwen4-split-scales` (ConverterTests).
+- Larger weights do not feed the matrix units better (measured 2026-12-28,
+  M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
+  token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /
+  437 / 450 GB/s. Prompt, one layer's gate + up at 16 rows per expert: 1.43
+  / 1.94 / 3.42 ms; one pass (activations as one half) instead of two saves
+  at most 3% and costs accuracy (5e-7 -> 2e-4). BF16 instead of 4-bit linears:
+  prompts 4% faster, decode step 9.6 -> 15.7 ms. The 4-bit prompt tiles read
+  at 211 GB/s against BF16's 313, so their staging may have room.
 - Decision 2026-12-23: indexer group ties go to the lowest index.
   Scores are sums of ReLUs, so exact ties (0) are common; transformers'
   default torch.topk order among ties is unspecified, so fixtures are made
@@ -1865,8 +1885,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - Qwen4 conversion: `tools/quantize_int4.py` also takes fused experts
   (`experts.gate_up_proj` [E, 2I, H], gate rows first, `down_proj`
   [E, H, I]) and writes them per expert; n-gram table shards become int8
-  per row (`shard_K.weight` I8 + `weight_scale` F32 [rows], a second
-  quantization_config group, `WeightQuantization.int4Grouped.int8Rows`) in
+  per row (`shard_K.weight` I8 [rows, d + 4], each row's F32 scale after
+  its values, see below; a second quantization_config group, `WeightQuantization.int4Grouped.int8Rows`) in
   `ngram-*` files, which never become GPU buffers (buffers are made per
   file, lazily); MTP weights go to `mtp-*` and the token embedding to
   `embed-*` files (so either can later stay unmapped or move to the CPU

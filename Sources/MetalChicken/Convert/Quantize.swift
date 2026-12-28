@@ -130,27 +130,43 @@ enum Quantize {
         return (packed, scales)
     }
 
-    /// int8 per row of `w` [rows, d]: (I8 [rows, d], F32 scales [rows]).
-    static func int8Rows(_ w: MatrixView) -> (values: Data, scales: Data) {
+    /// int8 per row of `w` [rows, d]: I8 [rows, d + 4], each row's values
+    /// then its F32 scale (little endian), so a lookup reads one place.
+    static func int8Rows(_ w: MatrixView) -> Data {
         let rows = w.rows, d = w.cols
-        var values = Data(count: rows * d), scales = Data(count: rows * 4)
-        values.withUnsafeMutableBytes { vb in
-            scales.withUnsafeMutableBytes { sb in
-                let V = vb.baseAddress!.assumingMemoryBound(to: Int8.self)
-                let S = sb.baseAddress!.assumingMemoryBound(to: Float.self)
-                eachRow(rows) { rr in
-                    for r in rr {
-                        var m: Float = 0
-                        for c in 0..<d { m = max(m, abs(w.float(r, c))) }
-                        let scale = m / 127
-                        S[r] = scale
-                        let s = scale > 0 ? scale : 1
-                        for c in 0..<d { V[r * d + c] = Int8(min(127, max(-127, (w.float(r, c) / s).rounded(.toNearestOrEven)))) }
-                    }
+        var out = Data(count: rows * (d + 4))
+        out.withUnsafeMutableBytes { b in
+            let base = b.baseAddress!
+            eachRow(rows) { rr in
+                for r in rr {
+                    var m: Float = 0
+                    for c in 0..<d { m = max(m, abs(w.float(r, c))) }
+                    let scale = m / 127
+                    let row = base + r * (d + 4), V = row.assumingMemoryBound(to: Int8.self)
+                    let s = scale > 0 ? scale : 1
+                    for c in 0..<d { V[c] = Int8(min(127, max(-127, (w.float(r, c) / s).rounded(.toNearestOrEven)))) }
+                    (row + d).storeBytes(of: scale.bitPattern.littleEndian, as: UInt32.self)
                 }
             }
         }
-        return (values, scales)
+        return out
+    }
+
+    /// Rows and scales of an older conversion (I8 [rows, d], F32 [rows]) as
+    /// `int8Rows` writes them; the bytes are moved, not requantised.
+    static func inlineScales(values: UnsafeRawBufferPointer, scales: UnsafeRawBufferPointer, rows: Int, d: Int) -> Data {
+        precondition(values.count == rows * d && scales.count == rows * 4)
+        var out = Data(count: rows * (d + 4))
+        out.withUnsafeMutableBytes { b in
+            let base = b.baseAddress!, v = values.baseAddress!, s = scales.baseAddress!
+            eachRow(rows) { rr in
+                for r in rr {
+                    (base + r * (d + 4)).copyMemory(from: v + r * d, byteCount: d)
+                    (base + r * (d + 4) + d).copyMemory(from: s + r * 4, byteCount: 4)
+                }
+            }
+        }
+        return out
     }
 
     /// MXFP4 rows: `blocks` U8 [out, groups * 16] at `blockOffset` bytes

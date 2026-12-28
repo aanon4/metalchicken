@@ -35,7 +35,7 @@ extension Converter {
         var groups = JSONObject([("group_0", g0)])
         if hasTable {
             groups = groups.setting("group_1", JSONObject([
-                ("format", "int-quantized"), ("input_activations", null), ("output_activations", null),
+                ("format", WeightQuantization.int8InlineFormat), ("input_activations", null), ("output_activations", null),
                 ("targets", [#"re:.*\.ngram_embedding\.shard_\d+$"#]),
                 ("weights", JSONObject([("actorder", null), ("block_structure", null), ("dynamic", false), ("group_size", null),
                                         ("num_bits", 8), ("observer", "minmax"), ("observer_kwargs", JSONObject([])),

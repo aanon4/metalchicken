@@ -17,7 +17,8 @@ import Foundation
 // quantise the plain linears (attention q / k / v / o outside MLA, dense
 // MLP and shared expert, Gated DeltaNet's qkv / z / out projections;
 // hyper-connection weights stay float: int4 there broke Qwen4) and lm_head (a tied head becomes its own, the
-// embedding kept). N-gram tables become int8 rows in `ngram-*` files; MTP
+// embedding kept). N-gram tables become int8 rows, each
+// followed by its scale, in `ngram-*` files; MTP
 // weights go to `mtp-*`, the token embedding to `embed-*`. F16 tensors
 // kept float are written BF16 (the engine reads BF16 / F32). Vision
 // tensors are dropped.
@@ -73,6 +74,8 @@ public final class Converter {
     let quantizeAttention: Bool
     let tied: Bool
     let gptOssLayout: Bool
+    /// Values per n-gram table row (nil: no table).
+    let tableDim: Int?
 
     /// Model types whose fused experts are gpt-oss's transposed,
     /// interleaved layout (the same names as Qwen4's [E, 2I, H] layout).
@@ -99,6 +102,7 @@ public final class Converter {
         let arch = try ModelArchitecture.parse(json: config, recipes: recipes ?? RecipeBook.standard(), instance: instance)
         quantizeAttention = !arch.layers.contains { l in l.mixers.contains { if case .mla = $0.mixer { true } else { false } } }
         tied = arch.tieWordEmbeddings
+        tableDim = arch.ngram?.headDim
         gptOssLayout = modelType.map(Self.interleavedExpertTypes.contains) ?? false
         self.options = options
     }
@@ -147,7 +151,8 @@ public final class Converter {
     ///
     /// A file of a converted folder (one with metalchicken.json: converting
     /// a copy further, e.g. experts-only int4 to --linears --head) is read
-    /// as its source: int4 and int8 tensors pass through, a file of a group
+    /// as its source: int4 and int8 tensors pass through (an older copy's
+    /// n-gram scales move beside their rows), a file of a group
     /// (`embed-...`) keeps its name, and one whose tensors all pass through
     /// unchanged is cloned when its header is exactly what the writer would
     /// write (the same bytes, no extra space). A tensor that would leave its
@@ -313,15 +318,35 @@ public final class Converter {
             stats.copied += 1
             return [copy(name, info, bytes)] + int4("lm_head.", try float2D(info, bytes), &stats)
         }
-        if Self.matches(Self.table, name), info.dtype != .i8 {   // I8: already int8 rows (a converted source)
+        if Self.matches(Self.table, name), info.dtype != .i8 {
             let w = try float2D(info, bytes)
             stats.tableRows += w.rows
-            final class Once: @unchecked Sendable { var v: (values: Data, scales: Data)? }
-            let once = Once()
-            func get() -> (values: Data, scales: Data) { if let v = once.v { return v }; let v = Quantize.int8Rows(w); once.v = v; return v }
-            return [Out(name: name, dtype: .i8, shape: info.shape) { sink in try get().values.withUnsafeBytes { try sink($0) } },
-                    Out(name: String(name.dropLast("weight".count)) + "weight_scale", dtype: .f32, shape: [w.rows]) { sink in
-                        try get().scales.withUnsafeBytes { try sink($0) }; once.v = nil }]
+            return [Out(name: name, dtype: .i8, shape: [w.rows, w.cols + NGramTable.scaleBytes]) { sink in
+                try Quantize.int8Rows(w).withUnsafeBytes { try sink($0) }
+            }]
+        }
+        // A converted source's int8 rows: with their scales already, or
+        // (before 2026-12-28) beside a tensor of scales, merged here.
+        if Self.matches(Self.table, name), info.shape != [info.shape[0], (tableDim ?? 0) + NGramTable.scaleBytes] {
+            let scaleName = name + "_scale"
+            guard let d = tableDim, info.shape == [info.shape[0], d], src.tensors[scaleName] != nil else {
+                throw ConversionError.badTensor(name, "int8 n-gram rows \(info.shape) without their scales in the same file")
+            }
+            let (si, sb) = try view(src, scaleName)
+            guard si.dtype == .f32, si.elementCount == info.shape[0] else {
+                throw ConversionError.badTensor(scaleName, "expected F32 [\(info.shape[0])], found \(si.dtype.rawValue) \(si.shape)")
+            }
+            let rows = info.shape[0]
+            stats.tableRows += rows
+            return [Out(name: name, dtype: .i8, shape: [rows, d + NGramTable.scaleBytes]) { sink in
+                try Quantize.inlineScales(values: bytes, scales: sb, rows: rows, d: d).withUnsafeBytes { try sink($0) }
+            }]
+        }
+        if name.hasSuffix("_scale"), Self.matches(Self.table, String(name.dropLast("_scale".count))) {
+            guard src.tensors[String(name.dropLast("_scale".count))] != nil else {
+                throw ConversionError.badTensor(name, "n-gram scales without their rows in the same file")
+            }
+            return []                                                 // written with the rows
         }
         stats.copied += 1
         return [copy(name, info, bytes)]

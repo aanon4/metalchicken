@@ -100,8 +100,10 @@ public enum WeightQuantization: Sendable, Equatable {
     /// `<p>.weight_shape` (I32 [2]). `ignore` lists the modules left
     /// unquantised (regexes prefixed "re:", or exact names). `int8Rows` are
     /// the targets of int8 per-row groups (symmetric, F32 scale per row:
-    /// `<p>.weight` I8 [rows, d] and `<p>.weight_scale` F32 [rows]); the
-    /// converter uses one for Qwen4's n-gram table, which is read on the CPU.
+    /// `<p>.weight` I8 [rows, d + 4], the scale's bytes after the row's
+    /// values (`int8InlineFormat`), or in older conversions I8 [rows, d]
+    /// and `<p>.weight_scale` F32 [rows]); the converter uses one for
+    /// Qwen4's n-gram table, which is read on the CPU (`NGramTable`).
     /// `fp4`: the 4-bit values are e2m1 floats instead of integers (gpt-oss's
     /// MXFP4 experts as quantize_int4.py rewrites them: the same packing,
     /// code k of a word at bits 4k as OpenAI's blocks store them (low nibble
@@ -133,7 +135,8 @@ public enum WeightQuantization: Sendable, Equatable {
                 groupSize = size
                 fp4 = true
             } else if w.optInt("num_bits") == 8, w.optString("strategy") == "channel",
-                      g.optString("format") == "int-quantized", (w.optString("scale_dtype") ?? "float32") == "float32",
+                      ["int-quantized", Self.int8InlineFormat].contains(g.optString("format")),
+                      (w.optString("scale_dtype") ?? "float32") == "float32",
                       let targets = g.dict["targets"] as? [String] {
                 int8Rows += targets
             } else {
@@ -148,6 +151,9 @@ public enum WeightQuantization: Sendable, Equatable {
     /// The config group format quantize_int4.py writes for rewritten MXFP4
     /// experts (ours: compressed-tensors has no BF16-scaled FP4 format).
     static let fp4Format = "mxfp4-bf16-pack-quantized"
+
+    /// The config group format of int8 rows holding their own scale (ours).
+    static let int8InlineFormat = "int-quantized-inline-scale"
 }
 
 /// FFN activation, named as config.json's `hidden_act`.

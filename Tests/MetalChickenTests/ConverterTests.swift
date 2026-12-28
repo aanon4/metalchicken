@@ -156,6 +156,68 @@ import Testing
         #expect(stats.clonedFiles == (try Self.files(first)).filter { $0.hasSuffix(".safetensors") }.count - 1, "\(stats)")
     }
 
+    /// synthetic-qwen4-int4 as conversions before 2026-12-28 left it: the
+    /// n-gram scales in tensors of their own (the committed old files).
+    static func splitScalesCopy() throws -> URL {
+        let fm = FileManager.default, dir = try tempDir()
+        for (folder, replace) in [("models/synthetic-qwen4-int4", false), ("convert/qwen4-split-scales", true)] {
+            let from = TestPaths.fixtures.appendingPathComponent(folder)
+            for f in try fm.contentsOfDirectory(atPath: from.path) {
+                let to = dir.appendingPathComponent(f)
+                if replace { try fm.removeItem(at: to) }
+                try fm.copyItem(at: from.appendingPathComponent(f), to: to)
+            }
+        }
+        try Data("{}".utf8).write(to: dir.appendingPathComponent(ModelCatalog.convertedInfoFile))
+        return dir
+    }
+
+    /// The engine reads both layouts of the n-gram table to the same bits.
+    @Test func splitScalesReadTheSame() throws {
+        let old = try Self.splitScalesCopy()
+        defer { try? FileManager.default.removeItem(at: old) }
+        let ctx = try MetalContext()
+        let a = try MetalChicken.Model(directory: old, context: ctx)
+        let b = try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4"), context: ctx)
+        let x = try #require(a.ngram?.table), y = try #require(b.ngram?.table)
+        #expect(x.shards.allSatisfy { $0.scales != nil } && y.shards.allSatisfy { $0.scales == nil })
+        #expect(a.arch.quantization == b.arch.quantization && x.totalRows == y.totalRows)
+        func row(_ t: NGramTable, _ r: Int) -> [UInt32] {
+            var out = [Float](repeating: .nan, count: t.spec.headDim)
+            out.withUnsafeMutableBufferPointer { t.copyRow(r, to: $0.baseAddress!) }
+            return out.map(\.bitPattern)
+        }
+        #expect((0..<x.totalRows).allSatisfy { row(x, $0) == row(y, $0) })
+        #expect((0..<x.totalRows).contains { row(x, $0).contains { $0 != 0 } })
+    }
+
+    /// Converting an older copy moves the scales beside their rows (the
+    /// bytes of a new conversion) and clones every other file; rows without
+    /// their scales are refused.
+    @Test func splitScalesMoveBesideTheirRows() throws {
+        let old = try Self.splitScalesCopy(), new = try Self.tempDir()
+        defer { for d in [old, new] { try? FileManager.default.removeItem(at: d) } }
+        let conv = try Converter(config: Data(contentsOf: old.appendingPathComponent("config.json")), options: .init())
+        let stats = try conv.convertAll(source: old, into: new, info: .init(source: "test/model", revision: nil))
+        let want = TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4")
+        #expect(try Self.files(new) == Self.files(want))
+        for f in try Self.files(want) {
+            #expect(try Data(contentsOf: new.appendingPathComponent(f)) == Data(contentsOf: want.appendingPathComponent(f)), "\(f)")
+        }
+        #expect(stats.clonedFiles == (try Self.files(want)).filter { $0.hasSuffix(".safetensors") }.count - 1, "\(stats)")
+
+        let url = old.appendingPathComponent("ngram-model.safetensors")
+        let st = try SafeTensorsFile(url: url)
+        for keepRows in [true, false] {
+            let tensors = try st.tensors.values.filter { $0.name.hasSuffix("_scale") != keepRows }.map { t in
+                SafeTensorsWriter.Tensor(name: t.name, dtype: t.dtype, shape: t.shape, data: Data(try st.bytes(t.name)))
+            }
+            let half = old.appendingPathComponent("ngram-half.safetensors")
+            try SafeTensorsWriter.write(tensors, to: half)
+            #expect(throws: ConversionError.self) { try conv.convert(file: half, into: new) }
+        }
+    }
+
     /// What a converted copy cannot become: int4 tensors the options would
     /// not make, a tied head made from an embedding in another file, and
     /// linears beside rewritten MXFP4 experts. An MXFP4 copy converted again
@@ -204,9 +266,11 @@ import Testing
         #expect(words[1] & 0xF == 15)
         #expect(words[4...].allSatisfy { $0 == 0x8888_8888 })   // an all-zero group: q = 0, stored 8
         let rows: [Float] = [0, 1.27, -2.54, 0.005, 0, 0, 0, 0]
-        let (q, rs) = rows.withUnsafeBytes { Quantize.int8Rows(MatrixView($0, dtype: .f32, rows: 2, cols: 4)) }
-        #expect(Array(q).map { Int8(bitPattern: $0) } == [0, 64, -127, 0, 0, 0, 0, 0])
-        let r = rs.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        // Each row's values, then its scale.
+        let q = Array(rows.withUnsafeBytes { Quantize.int8Rows(MatrixView($0, dtype: .f32, rows: 2, cols: 4)) })
+        #expect(q.count == 16)
+        #expect((q[0..<4] + q[8..<12]).map { Int8(bitPattern: $0) } == [0, 64, -127, 0, 0, 0, 0, 0])
+        let r = [4, 12].map { at in q.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: at, as: Float.self) } }
         #expect(abs(r[0] - 0.02) < 1e-7 && r[1] == 0)
         // BF16 rounding: to nearest, ties to even.
         #expect(Quantize.bf16(Float(bitPattern: 0x3F80_8000)) == 0x3F80 && Quantize.bf16(Float(bitPattern: 0x3F81_8000)) == 0x3F82)

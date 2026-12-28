@@ -98,7 +98,7 @@
         }
       },
       "group_1": {
-        "format": "int-quantized",
+        "format": "int-quantized-inline-scale",
         "input_activations": null,
         "output_activations": null,
         "targets": [

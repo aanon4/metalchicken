@@ -191,7 +191,7 @@ import Testing
         _ = try model.makeSession(maxContext: 64).forward(try ReferenceFixture("synthetic-qwen4-int4").inputIDs)
         #expect(Set(model.weights.gpuFileNames) == ["model.safetensors", "embed-model.safetensors", "mtp-mtp.safetensors"])
         #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("ngram-model.safetensors").path))
-        #expect(model.ngram?.table.shards.allSatisfy { $0.dtype == .i8 } == true)
+        #expect(model.ngram?.table.shards.allSatisfy { $0.dtype == .i8 && $0.scales == nil } == true)
     }
 
     /// Locking wires exactly the GPU files except the token embedding (not

@@ -1292,12 +1292,15 @@ extension Ops {
 
 /// The hashed n-gram table, read on the CPU (it is far too large to make
 /// resident for the GPU): BF16 or F32 `shard_K` tensors concatenated in K
-/// order, or int8 rows with one scale each (`table_int8` shards written by
-/// the converter).
+/// order, or int8 rows with one F32 scale each, as the converter writes
+/// them: the scale right after its row's values (I8 [rows, headDim + 4]),
+/// so a cold row is one SSD read. Copies converted before 2026-12-28 keep
+/// the scales in a tensor of their own (a second read per row).
 public final class NGramTable: @unchecked Sendable {
     public let spec: NGramSpec
     let multipliers, sizes, offsets: [Int64]
-    /// Rows of one table shard: BF16 / F32, or int8 with a F32 scale per row.
+    /// Rows of one table shard: BF16 / F32, or int8 with a F32 scale per
+    /// row, after its values (`scales` nil) or in `scales`.
     struct Shard {
         let firstRow: Int, rows: Int
         let base: UnsafeRawPointer
@@ -1306,6 +1309,8 @@ public final class NGramTable: @unchecked Sendable {
     }
     let shards: [Shard]
     public let totalRows: Int
+    /// Bytes of the F32 scale stored after an int8 row's values.
+    static let scaleBytes = 4
 
     init(store: WeightStore, prefix p: String, spec g: NGramSpec) throws {
         spec = g
@@ -1326,12 +1331,14 @@ public final class NGramTable: @unchecked Sendable {
         for k in 0..<g.tableShards {
             let name = "\(e).ngram_embedding.shard_\(k).weight"
             let info = try store.info(name)
-            guard info.shape.count == 2, info.shape[1] == g.headDim else {
+            let inline = info.dtype == .i8 && info.shape.last == g.headDim + Self.scaleBytes
+            guard info.shape.count == 2, inline || info.shape[1] == g.headDim else {
                 throw EngineError.shapeMismatch(name, expected: [-1, g.headDim], actual: info.shape)
             }
             var scales: UnsafePointer<Float>? = nil
             switch info.dtype {
             case .bf16, .f32: break
+            case .i8 where inline: break
             case .i8:
                 let sName = "\(e).ngram_embedding.shard_\(k).weight_scale"
                 let s = try store.info(sName)
@@ -1379,8 +1386,7 @@ public final class NGramTable: @unchecked Sendable {
 
     /// Writes the [embedDim] embeddings of the tokens at `positions` of
     /// `history` to `out` (one row of embedDim per token). The table is not
-    /// resident (20 GB on Qwen4): a decode token's 16 rows (and their int8
-    /// scales) are cold pages, read from the SSD one fault at a time if
+    /// resident (20 GB on Qwen4): a decode token's 16 rows are cold pages, read from the SSD one fault at a time if
     /// done in order (measured ~9 ms for 2 tokens on M1 Pro), so the rows
     /// are copied concurrently, letting the SSD serve the faults together.
     func embed(history: UnsafePointer<Int32>, positions: Range<Int>, out: UnsafeMutablePointer<Float>) {
@@ -1437,8 +1443,10 @@ public final class NGramTable: @unchecked Sendable {
                 let src = sh.base.assumingMemoryBound(to: UInt16.self) + local * hd
                 for i in 0..<hd { dst[i] = Float(bitPattern: UInt32(src[i]) << 16) }
             case .i8:
-                let src = sh.base.assumingMemoryBound(to: Int8.self) + local * hd
-                let scale = sh.scales![local]
+                let row = sh.base + local * (sh.scales == nil ? hd + Self.scaleBytes : hd)
+                let src = row.assumingMemoryBound(to: Int8.self)
+                // Not aligned: rows start anywhere in the file.
+                let scale = sh.scales?[local] ?? (row + hd).loadUnaligned(as: Float.self)
                 for i in 0..<hd { dst[i] = Float(src[i]) * scale }
             default:
                 let src = sh.base.assumingMemoryBound(to: Float.self) + local * hd

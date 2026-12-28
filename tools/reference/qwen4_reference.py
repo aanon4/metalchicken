@@ -89,7 +89,10 @@ class LazyNGramTable(torch.nn.Module):
         for n in self.names:
             rows = w.handle(n).get_slice(n).get_shape()[0]
             self.starts.append(self.starts[-1] + rows)
-        self.dim = w.handle(self.names[0]).get_slice(self.names[0]).get_shape()[1]
+        # Rows hold their F32 scale after the values; older copies keep
+        # the scales in `shard_K.weight_scale`.
+        self.inline = self.names[0] + "_scale" not in w.map
+        self.dim = w.handle(self.names[0]).get_slice(self.names[0]).get_shape()[1] - (4 if self.inline else 0)
         self.register_buffer("weight", torch.empty(0), persistent=False)   # device probe in transformers' forward
         self.rows_read = 0
 
@@ -103,8 +106,11 @@ class LazyNGramTable(torch.nn.Module):
             n = self.names[k]
             local = r - self.starts[k]
             q = self.w.handle(n).get_slice(n)[local:local + 1]
-            s = self.w.handle(n + "_scale").get_slice(n + "_scale")[local:local + 1]
-            out[i] = q[0].to(torch.float32) * s.to(torch.float32)[0]
+            if self.inline:
+                s = q[0, self.dim:].contiguous().view(torch.float32)
+            else:
+                s = self.w.handle(n + "_scale").get_slice(n + "_scale")[local:local + 1]
+            out[i] = q[0, :self.dim].to(torch.float32) * s.to(torch.float32)[0]
         self.rows_read += len(flat)
         return out.reshape(*ids.shape, self.dim)
 

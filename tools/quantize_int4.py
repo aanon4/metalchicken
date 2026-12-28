@@ -58,8 +58,12 @@ config group of format "mxfp4-bf16-pack-quantized" (weights type "float").
 model).
 
 N-gram table shards `...ngram_embedding.shard_K.weight` [rows, d] become
-  ...shard_K.weight        I8  [rows, d]   q = round(w / scale), |q| <= 127
-  ...shard_K.weight_scale  F32 [rows]      scale = max|w| / 127 over the row
+  ...shard_K.weight  I8 [rows, d + 4]  d values q = round(w / scale), |q| <= 127,
+                                       then the bytes of the row's scale, F32
+                                       little endian: max|w| / 127
+(a lookup reads one place on the SSD; conversions before 2026-12-28 kept the
+scales in ...shard_K.weight_scale F32 [rows] beside I8 [rows, d]: the engine
+reads both, and `chicken convert` rewrites the old layout)
 written to separate `ngram-*.safetensors` files: the engine reads the
 table on the CPU, and a file holding only table rows is never wrapped
 as a GPU buffer. Likewise MTP weights (`mtp.*`) go to `mtp-*` files and the
@@ -112,7 +116,7 @@ COPY_FILES = ["generation_config.json", "tiktoken.model", "tokenizer.json", "tok
 CHAT_TEMPLATES = {"qwen4_moe": "qwen4.jinja", "qwen4_moe_text": "qwen4.jinja"}
 TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "Sources" / "MetalChicken" / "ChatTemplates"
 INT8_ROWS_GROUP = {
-    "format": "int-quantized",
+    "format": "int-quantized-inline-scale",
     "input_activations": None,
     "output_activations": None,
     "targets": ["re:.*\\.ngram_embedding\\.shard_\\d+$"],
@@ -243,6 +247,11 @@ def quantize_rows_int8(w: torch.Tensor):
     return q.contiguous(), scale.contiguous()
 
 
+def inline_scales(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """int8 [rows, d + 4]: each row's values, then its float32 scale's bytes."""
+    return torch.cat([q, scale.unsqueeze(1).view(torch.int8)], dim=1).contiguous()
+
+
 def dequantize_rows_int8(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return q.float() * scale.unsqueeze(1)
 
@@ -272,7 +281,7 @@ def int4_outputs(base: str, w: torch.Tensor, stats):
 
 def file_group(name: str) -> str:
     """Output file prefix for a written tensor ("" = the main files)."""
-    if TABLE.search(name) or TABLE.search(name[: -len("_scale")] if name.endswith("_scale") else ""):
+    if TABLE.search(name):
         return "ngram-"
     if MTP.search(name):
         return "mtp-"
@@ -385,7 +394,7 @@ def transform(name: str, t: torch.Tensor, stats, get=None):
         assert t.ndim == 2, name
         q, scale = quantize_rows_int8(t)
         stats["table_rows"] += t.shape[0]
-        return [], [(name, q), (name[: -len("weight")] + "weight_scale", scale)]
+        return [], [(name, inline_scales(q, scale))]
     stats["copied"] += 1
     if OPTIONS["bf16"] and t.dtype == torch.float16:
         t = t.to(torch.bfloat16)

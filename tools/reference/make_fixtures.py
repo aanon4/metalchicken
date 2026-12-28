@@ -1469,7 +1469,7 @@ def synthetic_qwen4_int4_model(name="synthetic-qwen4-int4", flags=()):
             base = n[: -len("_packed")]
             deq[base] = dequantize_int4(t, tensors[base + "_scale"], tensors[base + "_shape"].tolist(), group)
         elif t.dtype == torch.int8:   # n-gram rows (written independently of the converter)
-            deq[n] = t.to(torch.float32) * tensors[n + "_scale"].to(torch.float32)[:, None]
+            deq[n] = t[:, :-4].to(torch.float32) * t[:, -4:].contiguous().view(torch.float32)
         elif n.endswith((".weight_scale", ".weight_shape")):
             continue
         else:
