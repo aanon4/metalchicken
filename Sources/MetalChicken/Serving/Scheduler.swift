@@ -35,10 +35,9 @@ import Foundation
 ///   (`DraftConfidence`) and the time of a longer step, as measured, make
 ///   the requests faster on balance (`DraftPlanner`); the others are only
 ///   scored. With three or more decoding, while at most
-///   `favouredMaxDecoding` have a better priority than the rest (or, among
-///   equals, are interactive), only those draft, however many are
+///   `favouredMaxDecoding` have a better priority than the rest, only those draft, however many are
 ///   decoding: they run faster, the others about as much slower, and the
-///   total falls (Qwen4, M5 Max, 1 of 8: +45%, -26%, -17%).
+///   total falls (Qwen4, M5 Max, 1 of 8: +51%, -27%, -17%).
 ///
 /// - With `Config.preemption`, requests carry a priority (lower first).
 ///   Waiting requests are admitted best priority first, then longest
@@ -73,7 +72,7 @@ public final class Scheduler: @unchecked Sendable {
         /// for favoured ones (0: never); nil: the device's
         /// `performance.secondDraftMaxDecoding`.
         public var secondDraftMaxDecoding: Int?
-        /// Only the requests with the best priority (interactive ones first)
+        /// Only the requests with the best priority
         /// draft while at most this many have it and others are decoding
         /// (0: nobody is favoured); nil: the device's `performance.favouredMaxDecoding`.
         public var favouredMaxDecoding: Int?
@@ -185,10 +184,6 @@ public final class Scheduler: @unchecked Sendable {
         let constraint: (any TokenConstraint)?
         /// Lower runs first.
         let priority: Int
-        /// Probably read as it is written: counts for drafts only.
-        let interactive: Bool
-        /// Who is favoured with drafts: priority, then interactive ones.
-        var rank: (Int, Int) { (priority, interactive ? 0 : 1) }
         /// When it started waiting (submitted or paused) or running.
         var since: Double
         /// Paused: its state is with the runner.
@@ -252,11 +247,9 @@ public final class Scheduler: @unchecked Sendable {
     /// allows (see `TokenConstraint`); the request ends (.stop) when it
     /// allows nothing. Its tokens are those of the unconstrained request
     /// where the model's own choice was allowed at every step.
-    /// `interactive`: see `GenerationRequest`.
     public func submit(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
                        stopTokens: Set<Int> = [], logprobs: Int? = nil,
-                       constraint: (any TokenConstraint)? = nil, priority: Int = 0,
-                       interactive: Bool = false) throws -> Int {
+                       constraint: (any TokenConstraint)? = nil, priority: Int = 0) throws -> Int {
         precondition(!prompt.isEmpty, "empty prompt")
         precondition((0...TokenLogprobs.maxTop).contains(logprobs ?? 0), "logprobs out of range")
         precondition(maxNewTokens >= 1, "maxNewTokens must be at least 1")
@@ -267,7 +260,7 @@ public final class Scheduler: @unchecked Sendable {
         let id = nextID
         nextID += 1
         waiting.append(Request(id: id, prompt: prompt, maxNewTokens: maxNewTokens, stops: stops, sampling: sampling,
-                               logprobs: logprobs, constraint: constraint, priority: priority, interactive: interactive,
+                               logprobs: logprobs, constraint: constraint, priority: priority,
                                since: now()))
         return id
     }
@@ -275,8 +268,7 @@ public final class Scheduler: @unchecked Sendable {
     /// Queues a request (see the other `submit`).
     public func submit(_ r: GenerationRequest) throws -> Int {
         try submit(prompt: r.prompt, maxNewTokens: r.maxNewTokens, sampling: r.sampling, stopAtEOS: r.stopAtEOS,
-                   stopTokens: r.stopTokens, logprobs: r.logprobs, constraint: r.constraint, priority: r.priority,
-                   interactive: r.interactive)
+                   stopTokens: r.stopTokens, logprobs: r.logprobs, constraint: r.constraint, priority: r.priority)
     }
 
     /// Cancels a request (waiting or running) at the next step boundary;
@@ -467,18 +459,17 @@ public final class Scheduler: @unchecked Sendable {
 
     /// How many drafts each of `requests` (active indices, all decoding)
     /// should have checked in one step, given how many it has (`drafts`).
-    /// Where ranks (priority, then interactive ones first) differ, at least
+    /// Where priorities differ, at least
     /// `favouredFrom` are decoding and at most `favouredUpTo` have the best
-    /// rank, only those draft: the others' plain rows make shorter steps,
+    /// one, only those draft: the others' plain rows make shorter steps,
     /// which speeds the favoured ones up at the others' expense. Otherwise
     /// all may while they are few. The rows leave room for a whole prompt
     /// chunk. `all`: every draft the pool may have, whatever its worth.
     private func draftPlan(_ requests: [Int], all: Bool = false, drafts: (Request) -> Int) -> [Int: Int] {
         guard speculative, speculateUpTo > 0, !requests.isEmpty else { return [:] }
         let n = requests.count, room = stepTokens - chunkTokens
-        let ranks = requests.map { active[$0].rank }
-        let best = ranks.min(by: <)!
-        let top = requests.filter { active[$0].rank == best }
+        let best = requests.map { active[$0].priority }.min()!
+        let top = requests.filter { active[$0].priority == best }
         let favoured = n >= favouredFrom && top.count < n && top.count <= favouredUpTo
         let pool = favoured ? top : n <= speculateUpTo && (2 * n <= room || stepCosts != nil) ? requests : []
         let most = secondDraftsUpTo > 0 && (favoured || n <= secondDraftsUpTo) ? 2 : 1

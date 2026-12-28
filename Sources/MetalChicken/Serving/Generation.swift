@@ -58,16 +58,11 @@ public struct GenerationRequest: @unchecked Sendable {   // constraint: handed o
     public var constraint: (any TokenConstraint)?
     /// Lower runs first (backends that pause requests for better ones).
     public var priority: Int
-    /// Someone is probably reading along: a backend may run it faster at the
-    /// expense of others of its priority, but neither admits it earlier nor
-    /// pauses others for it.
-    public var interactive: Bool
 
     public init(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
                 stopTokens: Set<Int> = [], logprobs: Int? = nil, constraint: (any TokenConstraint)? = nil,
-                priority: Int = 0, interactive: Bool = false) {
+                priority: Int = 0) {
         self.priority = priority
-        self.interactive = interactive
         self.prompt = prompt
         self.maxNewTokens = maxNewTokens
         self.sampling = sampling

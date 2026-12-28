@@ -1980,19 +1980,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Priorities (`performance.favouredMaxDecoding` 2; others 0 = never): with
   `favouredMinDecoding` (3) or more decoding, while at most 2 of them have
   the best priority and others are worse, only those draft (second drafts too), also above
-  `speculativeMaxDecoding`; equal priorities: as above. Measured before the
-  planner: one favoured chat
-  against all equal, two chats each: of 2 sessions +15 / +20% (each other
-  -36 / -38%, total -9%), of 4 +30 / +37 (-29 / -34, total -15%), of 8 +41
-  / +48 (-27 / -26, total -18 / -17%). Tried first: everybody
-  drafting and the favoured one twice: +1 to +9% for it, -7 to -11% for the
-  others.
-  Chats without a priority (`CompletionServer.Config.detectChats`, off for
-  now: Tim's decision): the server marks a streamed chat request with
-  no tools, JSON response_format or priority `interactive`
-  (`GenerationRequest`); among equal priorities interactive requests are
-  favoured with drafts likewise. A guess, so nothing else follows from it:
-  they are not admitted earlier and pause nobody (a priority does both).
+  `speculativeMaxDecoding`; equal priorities: as above. One chat with a
+  better priority against all equal (three chats each): of 3 sessions +28%
+  (each other -34%, total -12%), of 4 +36 (-31, -12), of 5 +49 (-27, -10), of
+  8 +51 (-27, -17). Tried first: everybody drafting and the favoured one
+  twice: +1 to +9% for it, -7 to -11% for the others.
+  Dropped (Tim's decision): favouring likely chats without a priority
+  (streamed, no tools or JSON format) the same way. A chat gets 38 tok/s of 8
+  sessions anyway, faster than anyone reads, and the others pay ~30% for a
+  guess; clients that want it send a priority.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

@@ -261,8 +261,7 @@ import Testing
     }
 
     /// While a few requests have a better priority than the rest, only they
-    /// draft (with second drafts), however many are decoding (three or more);
-    /// among equal priorities interactive requests count as better. Otherwise the
+    /// draft (with second drafts), however many are decoding (three or more). Otherwise the
     /// limits on the number decoding hold. Same tokens; steps stay within
     /// their rows, also with little room beside a chunk.
     @Test(arguments: models, [24, 25, 40])
@@ -271,7 +270,7 @@ import Testing
         let ids = try ReferenceFixture(name).inputIDs
         let prompts = (0..<4).map { SchedulerTests.prompt(ids, $0, 7 + $0) }
         let truth = try prompts.map { try SchedulerTests.solo(model, $0, 14, stopAtEOS: false) }
-        func run(_ priorities: [Int], chats: Set<Int> = [], upTo: Int = 2, seconds: Int = 1, favour: Int = 2) throws -> [(request: Int, drafts: Int, kept: Int)] {
+        func run(_ priorities: [Int], upTo: Int = 2, seconds: Int = 1, favour: Int = 2) throws -> [(request: Int, drafts: Int, kept: Int)] {
             var log = SchedulerTests.Log()
             let sched = try Scheduler(model: model,
                                       config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: stepTokens,
@@ -282,8 +281,7 @@ import Testing
             sched.recordDrafts = true
             sched.draftOverride = { id, out in out.count < truth[id].count ? truth[id][out.count] : 0 }
             for (i, priority) in priorities.enumerated() {
-                _ = try sched.submit(prompt: prompts[i], maxNewTokens: 14, stopAtEOS: false, priority: priority,
-                                     interactive: chats.contains(i))
+                _ = try sched.submit(prompt: prompts[i], maxNewTokens: 14, stopAtEOS: false, priority: priority)
             }
             var steps: [(request: Int, drafts: Int, kept: Int)] = []
             var seen = 0
@@ -315,32 +313,7 @@ import Testing
             // Three decoding are enough to favour one, two are not.
             #expect(Set(try run([1, 0, 1]).map(\.request)) == [1])
             #expect(Set(try run([1, 0]).map(\.request)) == [0, 1])
-            // Chats among equals; a better priority comes before a chat.
-            #expect(Set(try run([0, 0, 0, 0], chats: [2]).map(\.request)) == [2])
-            #expect(Set(try run([0, 0, 0, 0], chats: [0, 3]).map(\.request)) == [0, 3])
-            #expect(try run([0, 0, 0, 0], chats: [0, 1, 3]).isEmpty)
-            #expect(try run([0, 0, 0, 0], chats: [0, 1, 2, 3]).isEmpty)
-            #expect(Set(try run([0, 0, -1, 0], chats: [1]).map(\.request)) == [2])
         }
-    }
-
-    /// A chat is neither admitted before an equal request nor pauses one.
-    @Test func chatsDoNotJumpTheQueue() throws {
-        let name = Self.models[0], model = try Self.load(name)
-        let ids = try ReferenceFixture(name).inputIDs
-        func order(chat: Bool, priority: Int) throws -> [Int] {
-            var log = SchedulerTests.Log(), ended: [Int] = []
-            let s = try PreemptionTests.scheduler(model, log: log)
-            for i in 0..<2 { _ = try s.submit(prompt: SchedulerTests.prompt(ids, i, 9), maxNewTokens: 12, stopAtEOS: false) }
-            for _ in 0..<4 { _ = try s.step() }
-            _ = try s.submit(prompt: SchedulerTests.prompt(ids, 2, 9), maxNewTokens: 4, stopAtEOS: false, priority: priority,
-                             interactive: chat)
-            while try s.step() { for i in log.finished.keys.sorted() where !ended.contains(i) { ended.append(i) } }
-            for i in log.finished.keys.sorted() where !ended.contains(i) { ended.append(i) }
-            return ended
-        }
-        #expect(try order(chat: true, priority: 0) == [0, 1, 2])
-        #expect(try order(chat: false, priority: -1).first == 2)   // a priority does both
     }
 
     @Test func pendingDrafts() {
