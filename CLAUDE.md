@@ -1883,6 +1883,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   still waits). When timing prompts use text not seen before, or evict the
   table (msync MS_INVALIDATE): repeated text is ~0.45 s faster.
   `NGramReadAheadTests`: exactly the later chunks' rows, same tokens.
+- Steps shared by several sessions, by block (2026-12-28;
+  `chicken profile DIR [context] --sessions 1,2,4,8`,
+  `Model.profileSessions`: lean sessions on texts of their own, continued
+  greedily, one token each, no drafts; blocks timed in step order). Qwen4
+  int4-linears, M5 Max, context 32, GPU ms per step at 1 / 2 / 4 / 8
+  sessions: MoE 2.9 / 4.4 / 7.3 / 11.5, DeltaNet 2.3 / 2.5 / 3.3 / 6.3,
+  hyper reads 2.4 / 2.6 / 3.0 / 4.6, attention 1.0 / 1.3 / 1.6 / 2.7, head
+  0.8 / 0.8 / 1.0 / 2.1; step 9.6 / 11.7 / 16.3 / 27.7, wall 10.9 / 13.2 /
+  18.3 / 30.0 (92 / 152 / 218 / 266 tok/s). MoE is 48% of each further
+  session's 2.57 ms: 8 tokens choose ~57 distinct experts of 64 slots, so
+  little is shared. The dense blocks share well up to 4 rows, not from 4
+  to 8 (the head's 8 rows cost two passes of 4): not explained;
+  `linearFastOuts` / `linearSwigluOuts` were chosen for one row there.
+  Through the app (64-token prompts, 128 tokens each, drafts up to 6
+  sessions), total tok/s at 1 / 2 / 3 / 4 / 6 / 8: 122 / 178 / 180 / 198 /
+  197 / 229.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /
