@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v26)],
     products: [
         .library(name: "MetalChicken", targets: ["MetalChicken"]),
-        .executable(name: "chicken", targets: ["chicken"]),
+        .executable(name: "metalchicken", targets: ["MetalChickenCLI"]),
     ],
     targets: [
         .target(
@@ -17,8 +17,11 @@ let package = Package(
             resources: [.copy("Kernels"), .copy("Recipes"), .copy("Instances"), .copy("ChatTemplates"), .copy("Reference")]
         ),
         .executableTarget(
-            name: "chicken",
-            dependencies: ["MetalChicken"]
+            // Not "metalchicken": module names must differ from the library's
+            // by more than case (macOS file names ignore it).
+            name: "MetalChickenCLI",
+            dependencies: ["MetalChicken"],
+            path: "Sources/CLI"
         ),
         .testTarget(
             name: "MetalChickenTests",

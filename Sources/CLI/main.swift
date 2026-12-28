@@ -6,7 +6,7 @@ let args = Array(CommandLine.arguments.dropFirst())
 
 func usage() -> Never {
     print("""
-    usage: chicken <command>
+    usage: metalchicken <command>
 
     commands:
       info                       print the Metal device and its kernel tuning
@@ -46,7 +46,7 @@ func usage() -> Never {
                                  --hide leaves recipes out (comma-separated);
                                  --verbose logs every base's search
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
-      generate <model-dir> TEXT [-n N] [--no-lock] [--no-speculative] [--draft-vocab K]
+      generate <model-dir> [--] TEXT [-n N] [--no-lock] [--no-speculative] [--draft-vocab K]
                [--temperature T] [--top-k K] [--top-p P] [--seed S]
                                  continuation of TEXT (default 64 tokens), greedy
                                  unless T > 0 (then sampled, top-k / top-p off by
@@ -55,7 +55,7 @@ func usage() -> Never {
                                  models with an MTP head draft with it (same
                                  tokens, fewer steps) unless --no-speculative,
                                  from the first K token ids (default 65536,
-                                 0: all)
+                                 0: all); options go before "--", if any
       serve <model> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
             [--name NAME] [--no-lock] [--no-speculative] [--speculate N] [--draft-vocab K]
             [--no-prefix-cache] [--prefix-cache-mb N] [--prefix-cache-disk-mb N]
@@ -117,7 +117,7 @@ func lockInMemory(_ model: Model) {
 /// The catalog name of the last model argument resolved by name.
 nonisolated(unsafe) var catalogName: String?
 
-/// A model argument: a folder, else a copy from the catalog (`chicken
+/// A model argument: a folder, else a copy from the catalog (`metalchicken
 /// models`: "instance:format", or an instance's name).
 func modelDir(_ i: Int) -> URL {
     guard args.count > i else { usage() }
@@ -127,7 +127,7 @@ func modelDir(_ i: Int) -> URL {
     }
     let catalog = ModelCatalog(gpuBudget: gpuBudget())
     guard let e = catalog.resolve(args[i]) else {
-        FileHandle.standardError.write(Data("no model folder or catalog entry '\(args[i])' (see chicken models)\n".utf8))
+        FileHandle.standardError.write(Data("no model folder or catalog entry '\(args[i])' (see metalchicken models)\n".utf8))
         exit(1)
     }
     if let why = e.support.reason {
@@ -140,6 +140,11 @@ func modelDir(_ i: Int) -> URL {
 
 func gpuBudget() -> Int {
     (try? MetalContext()).map { Int($0.device.recommendedMaxWorkingSetSize) } ?? 0
+}
+
+if let command = args.first, let why = CommandOptions.commands[command]?.problem(Array(args.dropFirst())) {
+    FileHandle.standardError.write(Data("metalchicken \(command): \(why)\n".utf8))
+    exit(2)
 }
 
 do {
@@ -169,7 +174,7 @@ do {
                 if let why = c.support.reason { print("      not runnable: \(why)") }
             }
             let missing = e.formats.filter { e.copy(format: $0) == nil }
-            if !missing.isEmpty { print("    get: " + missing.map { "chicken get \(e.id) --format \($0)" }.joined(separator: "; ")) }
+            if !missing.isEmpty { print("    get: " + missing.map { "metalchicken get \(e.id) --format \($0)" }.joined(separator: "; ")) }
         }
     case "info":
         let ctx = try MetalContext()
@@ -206,7 +211,7 @@ do {
         guard args.count > 1 else { usage() }
         let rest = Array(args.dropFirst(2))
         guard let inst = try InstanceBook.standard().instance(named: args[1]) else {
-            print("no instance '\(args[1])' (chicken instances lists them)"); exit(1)
+            print("no instance '\(args[1])' (metalchicken instances lists them)"); exit(1)
         }
         var format = inst.offeredFormats.first ?? inst.formats.keys.sorted().first!
         if let i = rest.firstIndex(of: "--format"), i + 1 < rest.count { format = rest[i + 1] }
@@ -436,7 +441,10 @@ do {
         }
     case "generate":
         let dir = modelDir(1)
-        var rest = Array(args.dropFirst(2))
+        // Words after "--" are text, whatever they look like.
+        let split = args.firstIndex(of: "--") ?? args.count
+        var rest = Array(args[..<split].dropFirst(2))
+        let literal = args.dropFirst(split + 1)
         var maxTokens = 64
         var lockWeights = true
         if let i = rest.firstIndex(of: "--no-lock") {
@@ -473,6 +481,7 @@ do {
             guard let seed = seedText.map({ UInt64($0) }) ?? SamplingParams.randomSeed() else { usage() }
             sampling = SamplingParams(temperature: temperature, topK: topK, topP: topP, seed: seed)
         }
+        rest += literal
         guard !rest.isEmpty else { usage() }
         let text = rest.joined(separator: " ")
         let ctx = try MetalContext()

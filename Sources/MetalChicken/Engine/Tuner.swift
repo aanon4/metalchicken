@@ -2,7 +2,7 @@ import Foundation
 import Metal
 
 /// Measures `KernelTuning.performance` settings on this Mac with a real
-/// model's shapes (`chicken tune`). Only performance settings are tuned:
+/// model's shapes (`metalchicken tune`). Only performance settings are tuned:
 /// each value gives identical results, so any node may tune for itself
 /// without disturbing a cluster's agreement (`numerics` never change here).
 /// A value replaces the starting one only if it is more than `margin`
@@ -255,7 +255,7 @@ public struct Tuner {
 }
 
 extension KernelTuning {
-    /// JSON holding only the `performance` section (what `chicken tune` writes).
+    /// JSON holding only the `performance` section (what `metalchicken tune` writes).
     public var performanceJSON: String {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]

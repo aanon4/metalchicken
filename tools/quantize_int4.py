@@ -63,7 +63,7 @@ N-gram table shards `...ngram_embedding.shard_K.weight` [rows, d] become
                                        little endian: max|w| / 127
 (a lookup reads one place on the SSD; conversions before 2026-12-28 kept the
 scales in ...shard_K.weight_scale F32 [rows] beside I8 [rows, d]: the engine
-reads both, and `chicken convert` rewrites the old layout)
+reads both, and `metalchicken convert` rewrites the old layout)
 written to separate `ngram-*.safetensors` files: the engine reads the
 table on the CPU, and a file holding only table rows is never wrapped
 as a GPU buffer. Likewise MTP weights (`mtp.*`) go to `mtp-*` files and the

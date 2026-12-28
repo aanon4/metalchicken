@@ -3,7 +3,7 @@
   "extends": "llama",
   "family": "Llama",
   "modelTypes": ["smollm3"],
-  "description": "SmolLM3 (transformers' SmolLM3Config): Llama with rope off where no_rope_layers is 0 (by default every no_rope_layer_interval-th layer). Drafted by `chicken draft` and checked against transformers; sliding windows refused (not checked).",
+  "description": "SmolLM3 (transformers' SmolLM3Config): Llama with rope off where no_rope_layers is 0 (by default every no_rope_layer_interval-th layer). Drafted by `metalchicken draft` and checked against transformers; sliding windows refused (not checked).",
   "let": {
     "tieDefault": true,
     "kvHeadsDefault": 4,

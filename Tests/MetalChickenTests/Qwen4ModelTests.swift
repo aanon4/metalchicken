@@ -6,7 +6,7 @@ import Testing
 /// (tools/reference/qwen4_reference.py), each converted copy against its
 /// own reference (transformers on that copy's weights dequantised): `int4`
 /// (int4 experts, int8 n-gram table; Models/qwen4-35b-a3b/reference) and
-/// `int4-linears` (`chicken convert .../int4 .../int4-linears --linears
+/// `int4-linears` (`metalchicken convert .../int4 .../int4-linears --linears
 /// --head`: also attention, shared experts, DeltaNet, hyper reads, MTP and
 /// head int4; reference-linears). Slow and needs ~45 GB of weights, so
 /// opt-in: METALCHICKEN_SLOW_TESTS=1, plus the copies and references.

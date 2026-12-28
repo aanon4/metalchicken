@@ -1,6 +1,6 @@
 import Foundation
 
-/// One served model at a time, for long-running front ends (`chicken
+/// One served model at a time, for long-running front ends (`metalchicken
 /// serve`, the background helper): loads a model with its scheduler and
 /// HTTP server, steps it on a thread of its own, switches or unloads it,
 /// and releases the weights' memory lock after a time without requests
@@ -239,7 +239,7 @@ public final class ModelService: @unchecked Sendable {
     }
 
     /// Blocks until the stepping thread ends (after `unload`, a failed
-    /// step, or forever while serving): `chicken serve`'s main thread.
+    /// step, or forever while serving): `metalchicken serve`'s main thread.
     public func wait() {
         guard let c = lock.withLock({ current }) else { return }
         c.finished.wait()

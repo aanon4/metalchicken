@@ -24,7 +24,7 @@ import Foundation
 //                MXFP4 experts rewritten)}; further int4 conversions are
 //                named "int4-VARIANT" (lower case letters, digits, "-":
 //                Qwen4's "int4-linears"), each with its own options, no
-//                two int4 formats alike: `chicken get` and the menu app
+//                two int4 formats alike: `metalchicken get` and the menu app
 //                download and convert it so (into <instance>/<format>);
 //                every verified format must be one
 //   chatTemplate a bundled chat template (ChatTemplates/NAME.jinja)
@@ -32,7 +32,7 @@ import Foundation
 //   config       values merged over config.json (its text config when
 //                nested) before the recipe reads it: what transformers'
 //                config class derives that the file leaves out (written
-//                by `chicken draft`)
+//                by `metalchicken draft`)
 //   overrides    {"let", "checks", "architecture"} as in a recipe
 //   verified     [{format, against, date, test, logits {prompt: max abs
 //                error}, greedyTokens, tokenizer, notes}]
@@ -100,7 +100,7 @@ public struct ModelInstance: Sendable {
     }
 
     /// The command that downloads and converts it.
-    public var howToGet: String { "chicken get \(name)" + (formats.count > 1 ? " --format \(formats.keys.sorted().joined(separator: "|"))" : "") }
+    public var howToGet: String { "metalchicken get \(name)" + (formats.count > 1 ? " --format \(formats.keys.sorted().joined(separator: "|"))" : "") }
 
     /// The formats offered for download: those with a verified entry.
     public var offeredFormats: [String] { formats.keys.filter { isVerified(format: $0) }.sorted() }

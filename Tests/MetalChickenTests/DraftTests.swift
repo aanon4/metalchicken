@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MetalChicken
 
-/// `chicken draft` (Draft/): the search over the engine's switches and the
+/// `metalchicken draft` (Draft/): the search over the engine's switches and the
 /// recipe and instance it writes, on committed probes of three real
 /// checkpoints (Fixtures/probes, made by Reference/draft_probe.py:
 /// transformers' own class on a tiny random model of the checkpoint's

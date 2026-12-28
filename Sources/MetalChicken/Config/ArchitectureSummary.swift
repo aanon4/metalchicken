@@ -1,7 +1,7 @@
 import Foundation
 
 extension ModelArchitecture {
-    /// Multi-line human-readable summary (used by `chicken inspect`).
+    /// Multi-line human-readable summary (used by `metalchicken inspect`).
     public var summary: String {
         var lines: [String] = []
         let type = wrapperModelType.map { "\(modelType) (in \($0))" } ?? modelType

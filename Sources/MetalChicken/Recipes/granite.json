@@ -3,7 +3,7 @@
   "extends": "llama",
   "family": "Llama",
   "modelTypes": ["granite"],
-  "description": "Granite dense (transformers' GraniteConfig; Granite 3.x, 4.1): Llama with embedding_multiplier, residual_multiplier, attention_multiplier as the softmax scale and logits divided by logits_scaling. Drafted by `chicken draft` and checked against transformers.",
+  "description": "Granite dense (transformers' GraniteConfig; Granite 3.x, 4.1): Llama with embedding_multiplier, residual_multiplier, attention_multiplier as the softmax scale and logits divided by logits_scaling. Drafted by `metalchicken draft` and checked against transformers.",
   "let": {
     "maxPositionsDefault": 2048,
     "softmaxScale": {"$config": "attention_multiplier", "type": "number", "default": 1}

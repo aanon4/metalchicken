@@ -1,6 +1,6 @@
 import Foundation
 
-/// Makes one format of an instance on this Mac (`chicken get`, the menu
+/// Makes one format of an instance on this Mac (`metalchicken get`, the menu
 /// app): the files the engine reads (config, tokenizer, chat template,
 /// weights; never code) at the instance's revision, each checked by its
 /// hash, converted shard by shard where the format asks (each source

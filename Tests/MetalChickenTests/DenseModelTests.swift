@@ -5,7 +5,7 @@ import Testing
 /// A real Llama-family checkpoint (Qwen/Qwen3-1.7B, BF16, revision 70d244cc)
 /// against transformers in float32 (tools/reference/dense_reference.py).
 /// Opt-in: METALCHICKEN_SLOW_TESTS=1, the model's published floats in the
-/// models folder (`chicken get qwen3-1.7b`; every real model here is found
+/// models folder (`metalchicken get qwen3-1.7b`; every real model here is found
 /// by its instance, `TestPaths.checkpoint`) and the reference in
 /// Models/qwen3-1.7b/reference.
 @Suite(.serialized) struct DenseModelTests {
@@ -27,7 +27,7 @@ import Testing
     static var referenceURL: URL { TestPaths.models.appendingPathComponent("qwen3-1.7b/reference/reference.json") }
     static var directory: URL? { TestPaths.checkpoint(id) }
     /// The same model converted with `quantize_int4.py --linears --head`
-    /// into ~/Library/Application Support/MetalChicken/Models/qwen3-1.7b/int4 (chicken get qwen3-1.7b --format int4),
+    /// into ~/Library/Application Support/MetalChicken/Models/qwen3-1.7b/int4 (metalchicken get qwen3-1.7b --format int4),
     /// its reference from `dense_reference.py ... --int4 CONVERTED_DIR`.
     static var int4Directory: URL {
         ModelCatalog.defaultModelsDirectory.appendingPathComponent("qwen3-1.7b/int4")
@@ -59,7 +59,7 @@ import Testing
         #expect(out == ref.generated)
     }
 
-    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B (chicken get) + dense_reference.py"))
+    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B (metalchicken get) + dense_reference.py"))
     func logitsAndGreedyMatchReference() throws {
         // Measured max abs error 7.8e-5, logits up to 26 (2026-12-25, M1 Pro).
         try Self.check(directory: Self.directory!, reference: Self.referenceURL, atol: 5e-4, name: "Qwen3-1.7B")
@@ -73,7 +73,7 @@ import Testing
                        name: "Qwen3-1.7B int4")
     }
 
-    /// TinyLlama-1.1B-Chat (BF16, revision fe8a4ea1, `chicken get`):
+    /// TinyLlama-1.1B-Chat (BF16, revision fe8a4ea1, `metalchicken get`):
     /// a Llama 2 byte-fallback tokenizer read as transformers'
     /// LlamaTokenizer reads it. Reference: dense_reference.py into
     /// Models/tinyllama-1.1b-chat/reference.
@@ -89,7 +89,7 @@ import Testing
             && FileManager.default.fileExists(atPath: tinyLlamaReferenceURL.path)
     }
 
-    @Test(.enabled(if: tinyLlamaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs TinyLlama (chicken get) + dense_reference.py"))
+    @Test(.enabled(if: tinyLlamaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs TinyLlama (metalchicken get) + dense_reference.py"))
     func tinyLlamaMatchesReference() throws {
         try Self.check(directory: Self.tinyLlamaDirectory!, reference: Self.tinyLlamaReferenceURL, atol: 5e-4,
                        name: "TinyLlama-1.1B")
@@ -115,7 +115,7 @@ import Testing
             && FileManager.default.fileExists(atPath: gemmaReferenceURL.path)
     }
 
-    @Test(.enabled(if: gemmaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Gemma 3 1B (chicken get) + dense_reference.py"))
+    @Test(.enabled(if: gemmaEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Gemma 3 1B (metalchicken get) + dense_reference.py"))
     func gemma3MatchesReference() throws {
         try Self.check(directory: Self.gemmaDirectory!, reference: Self.gemmaReferenceURL, atol: 5e-4, name: "Gemma-3-1B")
         let ref = try Self.reference(Self.gemmaReferenceURL)
@@ -178,7 +178,7 @@ import Testing
             && FileManager.default.fileExists(atPath: graniteReferenceURL.path)
     }
 
-    @Test(.enabled(if: graniteEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Granite 4.0-H-1B (chicken get) + dense_reference.py"))
+    @Test(.enabled(if: graniteEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Granite 4.0-H-1B (metalchicken get) + dense_reference.py"))
     func graniteHybridMatchesReference() throws {
         try Self.check(directory: Self.graniteDirectory!, reference: Self.graniteReferenceURL, atol: 5e-4,
                        name: "Granite-4.0-H-1B")
@@ -209,7 +209,7 @@ import Testing
             && FileManager.default.fileExists(atPath: nemotronHReferenceURL.path)
     }
 
-    @Test(.enabled(if: nemotronHEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Nemotron-H-4B-Instruct (chicken get) + dense_reference.py"))
+    @Test(.enabled(if: nemotronHEnabled, "set METALCHICKEN_SLOW_TESTS=1; needs Nemotron-H-4B-Instruct (metalchicken get) + dense_reference.py"))
     func nemotronHMatchesReference() throws {
         let dir = try #require(Self.nemotronHDirectory)
         try Self.check(directory: dir, reference: Self.nemotronHReferenceURL, atol: 5e-4, name: "Nemotron-H-4B")
@@ -241,7 +241,7 @@ import Testing
             && FileManager.default.fileExists(atPath: falconH1ReferenceURL.path)
     }
 
-    @Test(.enabled(if: falconH1Enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Falcon-H1-0.5B-Instruct (chicken get) + dense_reference.py"))
+    @Test(.enabled(if: falconH1Enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Falcon-H1-0.5B-Instruct (metalchicken get) + dense_reference.py"))
     func falconH1MatchesReference() throws {
         let dir = try #require(Self.falconH1Directory)
         try Self.check(directory: dir, reference: Self.falconH1ReferenceURL, atol: 5e-4, name: "Falcon-H1-0.5B")
@@ -359,7 +359,7 @@ import Testing
     }
 
     /// tokenizer.json with its NFC normalizer, as transformers' tokenizer.
-    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B (chicken get) + dense_reference.py"))
+    @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs Qwen3-1.7B (metalchicken get) + dense_reference.py"))
     func tokenizerMatchesReference() throws {
         let ref = try Self.reference()
         let tok = try loadTokenizer(directory: Self.directory!)
@@ -388,7 +388,8 @@ import Testing
 
     /// METALCHICKEN_HUB_CASES: only the cases whose id contains one of its
     /// comma-separated parts, ignoring case (`filterMatchesCases` fails for
-    /// a part that matches none: no cases at all would count as a pass).
+    /// a part that matches none: no cases at all would count as a pass);
+    /// each must have its model and reference here, else it fails.
     static let cases: [Case] = only.map { o in all.filter { c in parts(o).contains { matches(c, $0) } } } ?? all
     static var only: String? { ProcessInfo.processInfo.environment["METALCHICKEN_HUB_CASES"] }
     static func parts(_ filter: String) -> [String] {
@@ -445,7 +446,7 @@ import Testing
         // attention on one stream, SiLU-gated DeltaNet output, dense SwiGLU,
         // tied head; A_log F32 beside a BF16 dt_bias).
         Case(id: "Qwen/Qwen3.5-0.8B@2fc06364715b967f1860aea9cf38778875588b17", referenceDir: "qwen3.5-0.8b"),
-        // SmolLM3 (recipe drafted by `chicken draft`): Llama with rope off on
+        // SmolLM3 (recipe drafted by `metalchicken draft`): Llama with rope off on
         // every fourth layer, tied head.
         Case(id: "HuggingFaceTB/SmolLM3-3B@fcdab600285a1a9288ed2b08a38e2499bb9cca79", referenceDir: "smollm3-3b"),
         // Granite 4.1 dense (drafted): Llama with embedding, residual,
@@ -453,7 +454,7 @@ import Testing
         Case(id: "ibm-granite/granite-4.1-3b@c0650403e44e78ec0262dab1c90914c65b196c4e", referenceDir: "granite-4.1-3b"),
         // Apache-2.0; Muse Glimmer 1.5 (text of an image-text model): weightless
         // embedding and q / k norms, gate_proj output gate, NoPE full layers,
-        // softcapped logits. 59.6 GB BF16, so int4 linears and head (`chicken get
+        // softcapped logits. 59.6 GB BF16, so int4 linears and head (`metalchicken get
         // muse-glimmer-1.5-30b --format int4`); reference layer-wise on that copy.
         Case(id: "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
              referenceDir: "muse-glimmer-1.5-30b", local: "muse-glimmer-1.5-30b/int4"),
@@ -504,7 +505,14 @@ import Testing
 
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1"), arguments: cases)
     func matchesReference(_ c: Case) throws {
-        guard let dir = Self.directory(c), FileManager.default.fileExists(atPath: Self.referenceURL(c).path) else { return }
+        let dir = Self.directory(c), hasReference = FileManager.default.fileExists(atPath: Self.referenceURL(c).path)
+        guard let dir, hasReference else {
+            // Skipped in a run over every case; a case asked for by name must run.
+            if Self.only != nil {
+                Issue.record("\(c) was not checked: no \([dir == nil ? "copy of the model" : nil, hasReference ? nil : "reference (\(Self.referenceURL(c).path))"].compactMap { $0 }.joined(separator: " and no "))")
+            }
+            return
+        }
         try DenseModelTests.check(directory: dir, reference: Self.referenceURL(c), atol: 5e-4, name: c.description)
         let ref = try DenseModelTests.reference(Self.referenceURL(c))
         let tok = try loadTokenizer(directory: dir)

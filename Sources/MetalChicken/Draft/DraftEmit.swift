@@ -1,6 +1,6 @@
 import Foundation
 
-// Writing a draft (`chicken draft`): the changes the search found as
+// Writing a draft (`metalchicken draft`): the changes the search found as
 //   - a recipe extending the base: each change as a let override (which
 //     let, found by trial: the one whose override gives exactly the
 //     change), else an architecture value for model-wide fields; per-layer
@@ -112,7 +112,7 @@ extension Drafter {
             var c: [String: RValue] = ["$config": .str(k)]
             if let d = probe.defaults[k], !d.isNull { c["default"] = d }
             out["draftPin_\(k)"] = .obj(["$if": .obj(["$ne": .list([.obj(c), literal(v)])]),
-                                         "then": .obj(["$unsupported": .str("\(k) other than \(v.canonical) (not checked by chicken draft)")])])
+                                         "then": .obj(["$unsupported": .str("\(k) other than \(v.canonical) (not checked by metalchicken draft)")])])
         }
         let n = probe.resolvedConfig["num_hidden_layers"]?.int ?? -1
         for (k, v) in probe.resolvedConfig.sorted(by: { $0.key < $1.key }) where !reads.contains(k) {
@@ -122,7 +122,7 @@ extension Drafter {
             out["draftPin_\(k)"] = .obj([
                 "$map": .obj(["$config": .str(k), "type": .str("list"), "default": .list([])]), "as": .str("draftV"),
                 "to": .obj(["$if": .obj(["$not": .obj(["$contains": .list([.list(seen.map(literal)), .str("$draftV")])])]),
-                            "then": .obj(["$unsupported": .str("\(k) entries other than \(RValue.list(seen).canonical) (not checked by chicken draft)")])])])
+                            "then": .obj(["$unsupported": .str("\(k) entries other than \(RValue.list(seen).canonical) (not checked by metalchicken draft)")])])])
         }
         return out
     }
@@ -298,7 +298,7 @@ extension Drafter {
             var o: [String: RValue] = [
                 "recipe": .num(1), "extends": .str(base.recipe), "family": .str(family),
                 "modelTypes": .list(claimed ? [] : [.str(probe.modelType)]),
-                "description": .str("Drafted by `chicken draft` from transformers \(probe.transformersVersion)'s "
+                "description": .str("Drafted by `metalchicken draft` from transformers \(probe.transformersVersion)'s "
                     + "\(probe.className) (base \(base.recipe))"
                     + (result.changes.isEmpty ? "." : ": " + result.changes.map(\.description).joined(separator: "; ") + ".")),
             ]
@@ -387,8 +387,8 @@ extension Drafter {
                 // The published floats (F32 checkpoints as stored, others BF16).
                 "formats": .obj([Self.publishedFormat(probe.rawConfig): .obj([:])]),
                 "description": .str(probe.hasReference
-                    ? "Drafted by `chicken draft` (\(probe.className)); not yet checked against transformers on the real weights"
-                    : "UNVERIFIED: drafted by `chicken draft` (\(probe.className)) from config.json and the weights' names and shapes only"),
+                    ? "Drafted by `metalchicken draft` (\(probe.className)); not yet checked against transformers on the real weights"
+                    : "UNVERIFIED: drafted by `metalchicken draft` (\(probe.className)) from config.json and the weights' names and shapes only"),
             ]
             if !cfg.isEmpty { o["config"] = .obj(cfg) }
             if !arch.isEmpty { o["overrides"] = .obj(["architecture": .obj(arch)]) }

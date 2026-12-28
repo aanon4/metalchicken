@@ -1,6 +1,6 @@
 import Foundation
 
-// The search behind `chicken draft`: run candidate descriptions of the
+// The search behind `metalchicken draft`: run candidate descriptions of the
 // probe's tiny model on this engine and compare their logits with
 // transformers' (DraftProbe), layer prefix by layer prefix.
 //

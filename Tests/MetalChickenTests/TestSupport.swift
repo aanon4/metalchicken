@@ -32,7 +32,7 @@ enum TestPaths {
     static var tinyModel: URL { models.appendingPathComponent("tinydeepseekv3-3m/hf") }
 
     /// A real checkpoint "org/name@revision" on this Mac: its instance's
-    /// published-float copy in the models folder (`chicken get NAME`;
+    /// published-float copy in the models folder (`metalchicken get NAME`;
     /// bf16, else f32), else nil (the test skips).
     static func checkpoint(_ id: String) -> URL? {
         let parts = id.split(separator: "@", maxSplits: 1).map(String.init)

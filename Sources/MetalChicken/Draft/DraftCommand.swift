@@ -8,7 +8,7 @@ protocol HubHeaders: Sendable {
 }
 extension HubClient: HubHeaders {}
 
-/// `chicken draft`: a recipe and an instance for a model, from the hub
+/// `metalchicken draft`: a recipe and an instance for a model, from the hub
 /// (ORG/NAME[@REVISION]; its weights are not downloaded, only their
 /// headers), a checkpoint folder, or a probe folder.
 ///
@@ -71,7 +71,7 @@ public struct DraftCommand {
         let files = try hub.files(repo: repo, revision: commit)
         guard let config = files.first(where: { $0.path == "config.json" }), config.size < 64 << 20 else {
             throw DraftError("\(repo) has no config.json" + (files.contains { $0.path == "params.json" }
-                ? ": it is published in Mistral's own format only (params.json), which chicken draft does not read" : ""))
+                ? ": it is published in Mistral's own format only (params.json), which metalchicken draft does not read" : ""))
         }
         let data = try hub.bytes(repo: repo, revision: commit, path: "config.json", offset: 0, count: Int(config.size))
         try data.write(to: work.appendingPathComponent("config.json"))
@@ -121,14 +121,14 @@ public struct DraftCommand {
         if fm.fileExists(atPath: path.appendingPathComponent("config.json").path) { m = try local(path) }
         else if !fm.fileExists(atPath: path.path), let (repo, rev) = Self.parse(source) { m = try fetch(repo: repo, revision: rev, work: work, log: log) }
         else { throw DraftError("\(source): neither a folder with config.json nor a Hugging Face model (ORG/NAME[@REVISION])") }
-        // Formats `chicken convert` rewrites: the tensors are not yet the ones the engine loads.
+        // Formats `metalchicken convert` rewrites: the tensors are not yet the ones the engine loads.
         let quantized = (m.config["text_config"]?.members?["quantization_config"] ?? m.config["quantization_config"])?.members?["quant_method"]?.string
         if let quantized, quantized != "compressed-tensors" {
             m.store = nil
-            m.noStore = "stored as \(quantized), which `chicken convert` rewrites first"
+            m.noStore = "stored as \(quantized), which `metalchicken convert` rewrites first"
         } else if m.store?.tensorNames.contains(where: Self.isFused) == true {
             m.store = nil
-            m.noStore = "its experts are fused, which `chicken convert` splits first"
+            m.noStore = "its experts are fused, which `metalchicken convert` splits first"
         }
         let out = output ?? URL(fileURLWithPath: "draft-\(m.name)")
 
@@ -190,7 +190,7 @@ public struct DraftCommand {
     /// transformers' fused experts, which the engine reads one by one.
     static func isFused(_ name: String) -> Bool { name.contains(".mlp.experts.gate_up_proj") }
 
-    /// The tiny model as `chicken convert` would write it, where its class
+    /// The tiny model as `metalchicken convert` would write it, where its class
     /// saves fused experts (gpt-oss).
     static func splitExperts(in tiny: URL) throws {
         guard try WeightStore(directory: tiny).tensorNames.contains(where: isFused) else { return }
@@ -239,6 +239,6 @@ public struct DraftCommand {
         log("instance       \(instances.path)/\(d.instanceName).json")
         for c in d.checks { log("check          \(c)") }
         for g in d.gaps { log("gap            \(g) (in the instance only)") }
-        log("use            METALCHICKEN_RECIPES=\(recipes.path) METALCHICKEN_INSTANCES=\(instances.path) chicken ...")
+        log("use            METALCHICKEN_RECIPES=\(recipes.path) METALCHICKEN_INSTANCES=\(instances.path) metalchicken ...")
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
 // Converting a Hugging Face checkpoint into the folder the engine reads
-// (`chicken convert`, the downloader): what tools/quantize_int4.py does,
+// (`metalchicken convert`, the downloader): what tools/quantize_int4.py does,
 // in Swift and with its arithmetic (Quantize.swift), so a folder made here
 // holds the tensors the Python tool wrote (ConverterTests compare them on
 // every converted fixture). Shard by shard: `convert(file:into:)` writes
@@ -99,7 +99,7 @@ public final class Converter {
         if mxfp4 && !options.experts {
             throw ConversionError.refused("an MXFP4 checkpoint's experts can only be rewritten, not kept as floats")
         }
-        // Floats alone need no recipe (`chicken draft` splits the experts of
+        // Floats alone need no recipe (`metalchicken draft` splits the experts of
         // models that have none yet).
         let arch: ModelArchitecture?
         do {

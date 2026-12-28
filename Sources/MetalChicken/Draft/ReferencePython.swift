@@ -1,6 +1,6 @@
 import Foundation
 
-/// The Python `chicken draft` checks its drafts with: transformers' own
+/// The Python `metalchicken draft` checks its drafts with: transformers' own
 /// model code is the reference, and that is Python. It is ours alone (in
 /// ~/Library/Application Support/MetalChicken/Python, $METALCHICKEN_PYTHON):
 /// uv, a fixed release checked by its SHA-256, installs a Python and the

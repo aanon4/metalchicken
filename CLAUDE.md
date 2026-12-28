@@ -7,7 +7,7 @@ read it before making structural decisions.
 ## Goals
 
 - **Library first.** All engine logic lives in the `MetalChicken` library target.
-  The `chicken` CLI is a thin front end (arg parsing, streaming output). A GUI
+  The `metalchicken` CLI is a thin front end (arg parsing, streaming output). A GUI
   will be added later as another front end without changing the library.
 - **General, not model-specific.** Started from Kimi K2.6 (DeepSeek-V3-style
   architecture), but the engine must not hard-code any model. Config parsing
@@ -86,12 +86,12 @@ read it before making structural decisions.
   "instance:format". Each copy: disk and GPU bytes (n-gram tables
   excluded), verified, and supported or the reasons (architecture,
   weight scheme, F16, missing weight files, no tokenizer, GPU working set
-  minus a 1 GB session reserve). Reads only small files. `chicken models
+  minus a 1 GB session reserve). Reads only small files. `metalchicken models
   [--all] [--dir D]` (also `instances`: --all lists instances without a
-  copy; missing formats with their `chicken get` lines); model arguments
+  copy; missing formats with their `metalchicken get` lines); model arguments
   take a copy id or an instance name (its first runnable copy) as well
   as a folder. Tests find real checkpoints with `TestPaths.checkpoint`:
-  the instance's published-float copy in the models folder (`chicken
+  the instance's published-float copy in the models folder (`metalchicken
   get NAME`). 2026-12-27: the Hugging Face cache was deleted after every
   model the tests read from it was cloned into the models folder; the
   converted copies under the repo's Models/ (fetch_models.sh,
@@ -99,7 +99,7 @@ read it before making structural decisions.
   Models/<name>/<format> are links to them, so tests and the app share
   one copy.
   `ModelService` (`Serving/ModelService.swift`, 2026-12-25): one served
-  model at a time for long-running front ends (`chicken serve`, the
+  model at a time for long-running front ends (`metalchicken serve`, the
   coming helper): load (by folder; model, locked weights, scheduler and
   HTTP server, stepped on its own thread), switch (the old model is
   freed, open requests failed), unload, status (phase stopped / loading
@@ -110,7 +110,7 @@ read it before making structural decisions.
   locking is idempotent, Darwin counts mlock calls); the next request's
   first step waits for them to be locked again ("warming"; Qwen4 with
   pages still resident ~1.6 s). `freeMemory()` does it now, never while a
-  request runs. `chicken serve --idle-unlock MIN` (0: never); catalog
+  request runs. `metalchicken serve --idle-unlock MIN` (0: never); catalog
   names are served under that name.
   `ModelHost` (`Serving/ModelHost.swift`): what the helper runs: saved
   settings (~/Library/Application Support/MetalChicken/settings.json,
@@ -211,7 +211,7 @@ read it before making structural decisions.
   F16 llama); 8 of 9 mutations caught (the survivor: an int8 clamp that
   cannot trigger). Real: Qwen3-1.7B --linears --head (4 s) and Granite
   4.0-H Tiny (13.9 GB, 23 s) weights byte-identical to the Python
-  conversions. `chicken convert SRC DST [--linears] [--head] [--floats]
+  conversions. `metalchicken convert SRC DST [--linears] [--head] [--floats]
   [--source ORG/NAME@REV] [--chat-template NAME]`.
 - `Sources/MetalChicken/Download/` (2026-12-27): `HubClient` (the
   Hugging Face API's file list at a revision, paged; resumable ranged
@@ -227,7 +227,7 @@ read it before making structural decisions.
   read) and checked instead of downloaded; published floats are copied,
   other formats converted per shard with the source shard deleted at
   once; work in <format>.partial (done.json, .part files) resumes; the
-  destination appears whole. `chicken get NAME [--format F]`.
+  destination appears whole. `metalchicken get NAME [--format F]`.
   `ModelFetcherTests` on a fake hub (converted and plain formats byte
   for byte against the Python outputs, F16, bundled template, cache
   clone with a linked blob and a damaged one, resume, cancel, hash
@@ -254,7 +254,11 @@ read it before making structural decisions.
   (`Grammar.swift`), parse state and token masks (`GrammarMatcher.swift`),
   JSON / JSON schema (`JSONGrammar.swift`), chat responses and tool
   calls (`ChatGrammar.swift`)
-- `Sources/chicken/` — CLI executable
+- `Sources/CLI/` — the `metalchicken` command (called `chicken` until
+  2026-12-28; target `MetalChickenCLI`, as module and folder names must differ
+  from the library's by more than case); `Options.swift` lists each command's
+  options and refuses others, bad values and extra words before it runs (add
+  a new option there too; `generate`: words after "--" are text)
 - `Tests/MetalChickenTests/` — correctness tests against reference outputs
 - Build/test via `swift build`, `swift test`, `xcodebuild`; Xcode is the
   editor/debugger (Metal debugger, Instruments Metal System Trace).
@@ -392,7 +396,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the n-gram table): without it macOS drops pages of a model that barely
   fits and re-reads routed experts from the SSD every token (Qwen4 on
   32 GB: 24 GB read per 48 tokens, 2.2 tok/s; locked 22.8 GB: ~11 tok/s;
-  user wire limit ~27 GB here). `chicken generate` and `profile` lock by
+  user wire limit ~27 GB here). `metalchicken generate` and `profile` lock by
   default (`--no-lock` for generate) and warn about bytes the limit
   refuses; tests do not lock.
 - Absorbed MLA with latent cache rows `[kv_lora | rope]` (fp32 for now);
@@ -553,7 +557,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (float accumulation) gave only +8% prefill on M1 Pro (staging-bound, not
   ALU-bound) for max logit error 1.25 and 2/218 top-1 changes on Moonlight
   (near-tie router flips); float staging matches decode within 1e-4.
-  `chicken profile <dir> [context]` gives the per-block GPU breakdown for a
+  `metalchicken profile <dir> [context]` gives the per-block GPU breakdown for a
   decode step and a 512-token prefill chunk.
 - Overlapping launches (2026-12-28, `Engine/Overlap.swift`,
   `performance.overlappingLaunches`: M5 Max on, off elsewhere (not
@@ -635,7 +639,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   layer at context 8000). Not checked: `token_logprobs` (also one
   threadgroup per row), Mamba2.
   Server chunks (`numerics.serveChunk`, for `Scheduler.Config`,
-  `chicken serve` and the app when none is given: M5 Max 512, others 256;
+  `metalchicken serve` and the app when none is given: M5 Max 512, others 256;
   a chunk saved in the app's settings.json stays). Qwen4 int4-linears, ms at
   chunks 256 / 512 / 1024 / 2048: first token of a 3500-token prompt 2950 /
   2411 / 2287 / 2175 (Moonlight 2003 / 1797 / 1721 / 1682), 300 tokens 300 /
@@ -777,8 +781,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `WholeIndexedAttentionTests`: 16 of 18
   mutations caught (2 equivalent: the sink left out of the maximum, the
   column clamp, which only prevents reads past the edge).
-  `chicken info` prints the device, its resolved tuning and the numerics
-  fingerprint. `chicken tune <model-dir> [--dry-run] [--output FILE]`
+  `metalchicken info` prints the device, its resolved tuning and the numerics
+  fingerprint. `metalchicken tune <model-dir> [--dry-run] [--output FILE]`
   (`Tuner`) sweeps the performance settings with the model's shapes (expert
   tiles, attention shapes over contexts 32-8000, tokens per group, fused
   decode; ~25 s on Moonlight) and writes only the `performance` section to
@@ -809,7 +813,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   malformed configs still throw. `ModelArchitecture.unsupportedFeatures`
   (`Engine/Support.swift`) names the switches the engine cannot run yet:
   `Model` refuses with that list, the catalog shows it ("not supported
-  yet: ...") and `chicken inspect` prints it; a switch leaves the list
+  yet: ...") and `metalchicken inspect` prints it; a switch leaves the list
   only once checked against transformers. The norm offset and the names
   now drive the engine (the (1 + w) norms were hard-coded `offset: 1`).
   Restructure bit-identical on every model and kernel setting (logit
@@ -824,7 +828,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   key and left out when writing; enums with payloads are one-key
   objects; weight names written as differences from
   `WeightNames.standard`; a layer with one unscaled mixer is {"mixer",
-  "ffn"}. `chicken inspect DIR --json`. `ArchitectureJSONTests`: every
+  "ffn"}. `metalchicken inspect DIR --json`. `ArchitectureJSONTests`: every
   architecture here (fixtures, config fixtures, Models/, the hub cache:
   86) round-trips equal and byte-stable.
   Recipes (2026-12-27, `Config/Recipe.swift`, `RecipeEval.swift`,
@@ -875,7 +879,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   binding; a model_type no recipe claims can run through a named one;
   InstanceTests check each bundled instance names the recipe that claims
   its model_type), description, license, gated, formats (2026-12-27,
-  replacing the free-text fetch: what `chicken get` and the app make,
+  replacing the free-text fetch: what `metalchicken get` and the app make,
   {"bf16" | "f32": {}, "int4": {linears, head}, "mxfp4": {}} as
   `ConversionOptions`, plus further int4 conversions "int4-VARIANT"
   (lower case, digits, "-"; no two int4 formats with the same options:
@@ -904,12 +908,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `InstanceTests` (overrides, named recipes, sources, refusals, user
   recipes, local models read the same through their instances; 6
   mutations caught).
-  Drafting (2026-12-27, `chicken draft`, `Draft/`; decision: a recipe
+  Drafting (2026-12-27, `metalchicken draft`, `Draft/`; decision: a recipe
   and an instance drafted from transformers' own classes, checked
   numerically, rather than read from its modelling code).
   One command since 2026-12-28 (Tim's decision: a single tool others can use;
   Python only where transformers itself is needed, set up and run by the
-  tool): `chicken draft ORG/NAME[@REV] | MODEL_DIR | PROBE_DIR [--no-check]
+  tool): `metalchicken draft ORG/NAME[@REV] | MODEL_DIR | PROBE_DIR [--no-check]
   [--output DIR] [--hide RECIPES]` (`DraftCommand`), 1 to 7 s a model:
   (1) `WeightDraft`: config.json and the weight files' headers (ranged
   requests, no weights downloaded) written as sparse files of the full size,
@@ -918,7 +922,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `WeightStore.startRecording`); the recipe that claims the type, else every
   other, else with up to 4 switches changed. F16 headers read as BF16;
   weight_shape values are filled in from weight_packed. Not compared: what
-  `chicken convert` rewrites first (mxfp4, fp8, fused experts).
+  `metalchicken convert` rewrites first (mxfp4, fp8, fused experts).
   (2) `ReferencePython`: a Python of our own in ~/Library/Application
   Support/MetalChicken/Python ($METALCHICKEN_PYTHON; ~20 s the first time, ~1
   GB): uv (fixed release, SHA-256), Reference/requirements.lock (every
@@ -958,7 +962,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   per-layer lists the class derives (periodic rules over int keys,
   checked at several layer counts), the scalar keys that change the
   tiny logits when changed alone, repo and revision (no paths). Fused
-  experts (gpt-oss) are then split as `chicken convert --floats` does.
+  experts (gpt-oss) are then split as `metalchicken convert --floats` does.
   The search (`Drafter`): every
   recipe (and piece, with lets its leaves give) runs the tiny model;
   from each, a search over the engine's switches (`DraftSwitch`: global
@@ -1034,7 +1038,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (transformers float32, 10 s); `DenseModelTests` (opt-in) check
   last-token logits (max abs err 7.8e-5), 16 greedy tokens and tokenizer
   cases. Decode 38.9 tok/s on M1 Pro (unoptimised: no dense-specific
-  fusion); `chicken serve` chats with its own template and reasoning
+  fusion); `metalchicken serve` chats with its own template and reasoning
   split. Qwen4 and MLA models bit-identical through the change.
 - Llama-family MoE members (2026-12-26, `Recipes/mixtral.json`,
   qwen2_moe, qwen3_moe): mixtral (Mistral attention, every layer MoE, softmax
@@ -1565,7 +1569,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   parse. Generate ~79 tok/s on M1 Pro. Larger members (2B, 4B, 35B-A3B)
   need only instance files once checked.
 - SmolLM3 and Granite dense (2026-12-27, `Recipes/smollm3.json`,
-  `granite.json`; family Llama; tidied from `chicken draft`'s output, no
+  `granite.json`; family Llama; tidied from `metalchicken draft`'s output, no
   engine change): smollm3 is llama with rope off where no_rope_layers is
   0 (absent: every no_rope_layer_interval-th layer, default 4), tied,
   32768 positions and 4 KV heads by default (`kvHeadsDefault`, a decoder
@@ -1651,7 +1655,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   order, a forced named call, schema JSON after reasoning.
   Real model meta-models/Muse-Glimmer-1.5-30B (revision 4bc2b405,
   Apache-2.0; 52 layers, hidden 6656, 32 / 2 heads x 128, vocab 202048;
-  59.6 GB BF16): `chicken get muse-glimmer-1.5-30b --format int4` (55.5 GB
+  59.6 GB BF16): `metalchicken get muse-glimmer-1.5-30b --format int4` (55.5 GB
   over the network, converted shard by shard, 11.5 min, 17 GB: linears and
   head int4, embedding BF16); reference `dense_reference.py --layerwise
   --long --bos` on that copy (it now builds image-text classes on text
@@ -1691,7 +1695,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   loads them with `ModelWeights.linear`; quantization_config's ignore then
   names in_proj_a / b only; fixtures `synthetic-qwen4-linears-int4`,
   `synthetic-qwen3_5-int4`). Qwen4-35B-A3B converted from its int4 copy
-  (`chicken convert .../int4 .../int4-linears --linears --head`, 26 s,
+  (`metalchicken convert .../int4 .../int4-linears --linears --head`, 26 s,
   ~4 GB new: the rest cloned): attention, shared experts, DeltaNet, MTP
   and head int4, 258 matrices; decode step 39.5 -> ~25 ms GPU (24.4 ->
   ~38 tok/s: DeltaNet 13.7 -> 5.4 ms, head 6.3 -> 1.7, attention 4.1 ->
@@ -1707,7 +1711,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   logits 2.96e-5 from transformers on its dequantised weights, 16 greedy
   tokens equal; against the int4 copy's reference KL 0.031 nats, same
   greedy text; MTP draft agreement 68.4% (int4 72.6%; bar 0.65 for this
-  copy). `chicken generate` with speculation, 64 tokens: 13.8 -> 25.9
+  copy). `metalchicken generate` with speculation, 64 tokens: 13.8 -> 25.9
   tok/s (the int4 copy now misses 2.5 GB of the wire limit and pages).
   Not yet: int4 embedding, int4 in the MLA kernels. DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
@@ -1716,7 +1720,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   usual fast kernels; router is the reference softmax path; MLA-only fast
   attention does not apply). Matches transformers (logits ~4e-6, greedy
   text, windows 1-3). Single node only; Tuner refuses hybrids.
-  `chicken profile` on a hybrid times each labelled work item of a real
+  `metalchicken profile` on a hybrid times each labelled work item of a real
   step (`Segment.add(label, bytes:)`; replays are harmless: state goes slot
   to slot, caches are positional) and sums by label. Since 2026-12-28 each
   layer is timed once per pass (`Model.passTimes`, the MLA path too; median
@@ -1905,7 +1909,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   "int-quantized-inline-scale"): one SSD read per row instead of two.
   Conversions before that keep `shard_K.weight_scale` F32 [rows] beside I8
   [rows, d]; `NGramTable` reads both (by shape), builds before that refuse
-  the new layout, and converting an older copy again (`chicken convert SRC
+  the new layout, and converting an older copy again (`metalchicken convert SRC
   DST` with the same options) moves the scales without requantising and
   clones the rest. Qwen4 on M5 Max, cold rows, one token's lookup: median
   0.66 -> 0.56 ms (a standalone C test had promised 0.70 -> 0.45; the
@@ -1927,7 +1931,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   table (msync MS_INVALIDATE): repeated text is ~0.45 s faster.
   `NGramReadAheadTests`: exactly the later chunks' rows, same tokens.
 - Steps shared by several sessions, by block (2026-12-28;
-  `chicken profile DIR [context] --sessions 1,2,4,8`,
+  `metalchicken profile DIR [context] --sessions 1,2,4,8`,
   `Model.profileSessions`: lean sessions on texts of their own, continued
   greedily, one token each, no drafts; blocks timed in step order). Qwen4
   int4-linears, M5 Max, context 32, GPU ms per step at 1 / 2 / 4 / 8
@@ -1962,7 +1966,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Benchmark the engine's own source, not a copy of the loop.
 - Drafts at 3 to 10 sessions (2026-12-28; `speculativeMaxDecoding` on M5
   Max 6 -> 12; M1 Pro stays 2). Qwen4 int4-linears,
-  `chicken serve`, the same prompts (prose, code, questions) with drafts
+  `metalchicken serve`, the same prompts (prose, code, questions) with drafts
   always on and always off, 128 greedy tokens each, counted while every
   session generates, total tok/s off / on: 3 183 / 204, 4 217 / 238, 5 208 /
   224, 6 229 / 249, 7 249 / 268, 8 265 / 283, 9 234 / 257, 10 247 / 268: +7
@@ -2076,7 +2080,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (`Session.mtpAcceptance`): its draft for t + 2 equals the main model's
   greedy prediction 78.6% over three prompts (code 90.5%; ungrouped hidden
   norm 75.1%). The head is always loaded (+0.56 GB locked).
-  `generateSpeculative` (default in `chicken generate` for models with an
+  `generateSpeculative` (default in `metalchicken generate` for models with an
   MTP head; `--no-speculative`): each step runs
   [next, draft] (per-row decode kernels: the greedy tokens exactly, tested),
   then the head for both outcomes in the same command buffer; a rejected
@@ -2239,7 +2243,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   arriving every 4 steps, 64 tokens each): 256-token chunks 26.9 s,
   first token median 1.35 s; 64-token chunks 33.2 s, 4.26 s (each mixed
   step reads the weights for the decode and the prompt rows).
-  `chicken serve <model-dir>` (2026-12-25, `CompletionServer`, Network
+  `metalchicken serve <model-dir>` (2026-12-25, `CompletionServer`, Network
   framework, no dependencies): local HTTP on 127.0.0.1:8080, OpenAI-style
   `POST /v1/completions` (text or token-id prompt with BOS as generate,
   `max_tokens` default 16, `stream` as server-sent events ending `data:
@@ -2300,7 +2304,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   SHA-256 of the model files (config.json, weight file names, sizes,
   dates, headers), the numerics fingerprint, chunk size, context and
   speculative layout; written owner-only (they hold prompt tokens).
-  `chicken serve`: on by default, `--prefix-cache-mb`, `--prefix-cache-
+  `metalchicken serve`: on by default, `--prefix-cache-mb`, `--prefix-cache-
   disk-mb` (default 25% of free disk up to 32 GB, 0: none),
   `--prefix-cache-dir` (default ~/Library/Caches/MetalChicken/prefix),
   `--no-prefix-cache`. Qwen4, two-turn chat with a ~2.9k-token system
@@ -2330,7 +2334,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (tested pausing at prompt chunks, decode, verify steps with accepts and
   rejects, sampled, logprobs, on disk; sessions scrubbed; 12 mutations
   caught, one by a hang). Server: `priority` on both endpoints;
-  `chicken serve` on by default (`--no-preemption`, `--time-slice S`,
+  `metalchicken serve` on by default (`--no-preemption`, `--time-slice S`,
   0: priorities only; the store follows the prefix cache options).
   Qwen4, 2 sessions: two 200-token low-priority requests and an urgent
   one arriving at 3 s: its first token 11.8 s -> 3.5 s (0.5 s after
@@ -2394,7 +2398,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `sample_tokens`; decisions: on the GPU, draws keyed by seed and
   position): `SamplingParams` (temperature > 0, topK, topP, seed; nil is
   greedy, still `argmax_sample`, unchanged) on `Session.generate`,
-  `Scheduler.submit`, `chicken generate --temperature/--top-k/--top-p/
+  `Scheduler.submit`, `metalchicken generate --temperature/--top-k/--top-p/
   --seed` (sampling turns speculative decoding off) and the server. As
   transformers' warpers: temperature, top-k, then top-p, ties at a
   cut-off kept. Cut-offs are logit thresholds found 4 bits per pass (16
@@ -2414,7 +2418,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   tokens: sampled with top-p 19.0 tok/s, greedy (not speculative) 18.9.
 - Speculative serving (2026-12-25, decisions: batched verify entries;
   greedy and sampled): the scheduler's sessions are speculative when the
-  model has an MTP head (`Scheduler.Config.speculative`; `chicken serve
+  model has an MTP head (`Scheduler.Config.speculative`; `metalchicken serve
   --no-speculative / --speculate N / --draft-vocab K`). While at most
   `performance.speculativeMaxDecoding` (2) requests are decoding, a
   decoding request's row is a verify entry [next, draft] (both rows

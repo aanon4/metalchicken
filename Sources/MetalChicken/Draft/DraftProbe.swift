@@ -1,6 +1,6 @@
 import Foundation
 
-// Drafting a description for a model family (`chicken draft`): the probe
+// Drafting a description for a model family (`metalchicken draft`): the probe
 // that Reference/draft_probe.py writes from transformers' own
 // classes. A tiny random model of the checkpoint's class (OUT/tiny), the
 // logits of its first K layers for K = 1 ... layers (OUT/probe.safetensors),

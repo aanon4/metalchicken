@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MetalChicken
 
-/// `chicken draft` on a model that is not downloaded (DraftCommand,
+/// `metalchicken draft` on a model that is not downloaded (DraftCommand,
 /// WeightDraft): headers from a stand-in hub, recipes fitted to the tensors,
 /// with and without transformers' probe.
 @Suite(.serialized) struct DraftCommandTests {
@@ -94,7 +94,7 @@ import Testing
     }
 
     /// gpt-oss's class saves fused, transposed experts: split without
-    /// quantising (also `chicken convert --floats`), value for value.
+    /// quantising (also `metalchicken convert --floats`), value for value.
     @Test func fusedExpertsAreSplit() throws {
         let src = TestPaths.fixtures.appendingPathComponent("convert/gpt-oss-float")
         let tiny = try Self.temp().appendingPathComponent("tiny")

@@ -1,6 +1,6 @@
 import Foundation
 
-// Drafting without running anything (`chicken draft`): a checkpoint's
+// Drafting without running anything (`metalchicken draft`): a checkpoint's
 // config.json and the headers of its weight files say which recipe reads
 // it, as the engine's own loader finds every tensor it wants, at the shape
 // it wants, and no other. Nothing here can tell what the numbers and the

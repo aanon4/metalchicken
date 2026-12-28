@@ -77,7 +77,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// Prompt chunk of sessions that do not say (`Model.makeSession`).
         public var prefillChunk = 1024
         /// Prompt chunk of servers that do not say (`Scheduler.Config`,
-        /// `chicken serve`, the menu app): larger reads long prompts faster,
+        /// `metalchicken serve`, the menu app): larger reads long prompts faster,
         /// but other requests' replies wait longer for each chunk.
         public var serveChunk = 256
         public init() {}
@@ -168,7 +168,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
     /// The engine's defaults: measured on Apple M1 Pro (2026-12, perf steps 7-13).
     public static let defaults = KernelTuning()
 
-    /// Measured on Apple M5 Max (32 GPU cores, 2026-12-27, `chicken tune` on
+    /// Measured on Apple M5 Max (32 GPU cores, 2026-12-27, `metalchicken tune` on
     /// Moonlight int4): 512-token prefill 1482 -> 1573 tok/s, decode at
     /// context 2000 91 -> 93 (performance settings: same bits as `defaults`).
     /// Routed experts and prefill linears on TensorOps (numerics settings,
@@ -207,7 +207,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
 
     /// The values measured for a device and the chip they were measured on:
     /// chips without an entry take `defaults`. Entries for other chips go
-    /// here as they are measured on that hardware (`chicken tune`).
+    /// here as they are measured on that hardware (`metalchicken tune`).
     static func measured(for device: DeviceInfo) -> (tuning: KernelTuning, chip: String) {
         switch (device.generation, device.tier) {
         case (5, .max): (m5Max, "Apple M5 Max")
@@ -318,7 +318,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         return (t, source)
     }
 
-    /// Per-machine file written by `chicken tune`:
+    /// Per-machine file written by `metalchicken tune`:
     /// ~/Library/Application Support/MetalChicken/tuning/<device identifier>.json
     public static func defaultFile(for device: DeviceInfo) -> URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?

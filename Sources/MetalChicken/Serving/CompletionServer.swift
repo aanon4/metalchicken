@@ -15,7 +15,7 @@ import Network
 ///   `ignore_eos`, `logprobs` (0-20 alternatives: OpenAI's legacy
 ///   tokens / token_logprobs / top_logprobs / text_offset). `n` or
 ///   `best_of` above 1, `echo` and `suffix` are refused rather than
-///   ignored. Text prompts get the model's BOS token, as `chicken
+///   ignored. Text prompts get the model's BOS token, as `metalchicken
 ///   generate`.
 /// - `POST /v1/chat/completions` (with a chat template: see
 ///   `ChatTemplate`): `messages` (text content: a string or text parts;

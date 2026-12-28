@@ -1,7 +1,7 @@
 import Foundation
 
 // The architecture description as JSON (format `ModelArchitecture.jsonFormat`):
-// what a recipe evaluates to and what `chicken inspect --json` prints.
+// what a recipe evaluates to and what `metalchicken inspect --json` prints.
 // Reading is strict: every key of every object must be one this file
 // knows (a misspelt switch is an error, never a silent default), and a
 // key left out takes the default written next to it here. Enums with

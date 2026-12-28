@@ -24,8 +24,6 @@ measurements) on 2026-12-27. Remove an item when it is done.
       routed experts, linears): BF16 routed experts, then MLA's per-head
       products (`linear_mm_batched`, 0.24 ms per Moonlight layer at 512
       tokens).
-- [ ] `chicken generate` ignores flags it does not know (`--max-tokens`; it
-      takes `-n`): refuse them.
 - [ ] Int4 in the MLA kernels (Moonlight, DeepSeek, Kimi) and for the token
       embedding.
 - [ ] Batched generation: queue steps ahead, as single-sequence decode does.
@@ -61,5 +59,3 @@ measurements) on 2026-12-27. Remove an item when it is done.
 - [ ] Run the slow real-model tests on the M5 Max for the remaining models
       (done: Moonlight, Qwen3.5-0.8B, Gemma 3 1B, gpt-oss-20b, Qwen4 int4);
       each needs its weights downloaded.
-- [ ] `METALCHICKEN_HUB_CASES`: fail when a named model or its reference is
-      missing (now it passes without checking anything).
