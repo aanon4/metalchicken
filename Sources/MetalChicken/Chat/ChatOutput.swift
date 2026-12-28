@@ -8,11 +8,18 @@ public enum ChatOutputFormat: Sendable, Equatable {
     case tagged(reasoning: ReasoningMarkers?, tools: ToolCallFormat?)
     /// OpenAI's harmony messages (gpt-oss).
     case harmony(HarmonyFormat)
+    /// Messages addressed to recipients, calls as `<atem:function_calls>`
+    /// blocks (Muse Glimmer).
+    case recipients(RecipientFormat)
 
     /// The format of `template`'s responses with this tokenizer.
     public init(tokenizer: any Tokenizer, template: ChatTemplate?) {
         if let template, let h = HarmonyFormat(tokenizer: tokenizer, template: template) {
             self = .harmony(h)
+            return
+        }
+        if let template, let f = RecipientFormat(tokenizer: tokenizer, template: template) {
+            self = .recipients(f)
             return
         }
         self = .tagged(reasoning: ReasoningMarkers(tokenizer: tokenizer),
@@ -23,7 +30,7 @@ public enum ChatOutputFormat: Sendable, Equatable {
     public var takesTools: Bool {
         switch self {
         case .tagged(_, let tools): tools != nil
-        case .harmony: true
+        case .harmony, .recipients: true
         }
     }
 
@@ -31,7 +38,7 @@ public enum ChatOutputFormat: Sendable, Equatable {
     public var hasReasoning: Bool {
         switch self {
         case .tagged(let reasoning, _): reasoning != nil
-        case .harmony: true
+        case .harmony, .recipients: true
         }
     }
 
@@ -40,6 +47,7 @@ public enum ChatOutputFormat: Sendable, Equatable {
         switch self {
         case .tagged(let r, let t): Set([r?.open, r?.close, t?.open, t?.close].compactMap { $0 })
         case .harmony(let h): Set([h.start, h.end, h.message, h.channel, h.call, h.ret, h.constrain].compactMap { $0 })
+        case .recipients(let f): [f.start, f.message, f.eom, f.eot]
         }
     }
 
@@ -91,6 +99,83 @@ public struct HarmonyFormat: Sendable, Equatable {
     private static let recipientPattern = try! NSRegularExpression(pattern: #"to=([^\s<]+)"#)
 }
 
+/// Muse Glimmer's messages, as its chat template writes them and the model
+/// answers: `<|start|>assistant to=RECIPIENT<|message|>` + body + `<|eom|>`
+/// (more messages follow) or `<|eot|>` (the turn ends: a stop token).
+/// Recipients: `self` (reasoning), `commentary` (updates shown to the user)
+/// and `user` (the answer) are content; any other is a tool, its body one
+/// call: `<atem:function_calls>\n<atem:invoke name="NAME">\n` + parameters
+/// `<atem:parameter name="KEY">VALUE</atem:parameter>\n` +
+/// `</atem:invoke>\n</atem:function_calls>` (names attribute-escaped;
+/// strings and scalars as written, lists and objects JSON). Parallel calls
+/// are consecutive messages. The prompt ends with `<|start|>assistant`, so
+/// a response starts inside its first header.
+public struct RecipientFormat: Sendable, Equatable {
+    public let start, message, eom, eot: Int
+
+    public init(start: Int, message: Int, eom: Int, eot: Int) {
+        (self.start, self.message, self.eom, self.eot) = (start, message, eom, eot)
+    }
+
+    /// The format, if the tokenizer has its special tokens and the template
+    /// writes recipients and atem calls.
+    public init?(tokenizer: any Tokenizer, template: ChatTemplate) {
+        let src = template.source
+        guard src.contains("<atem:function_calls>"), src.contains("to="),
+              let start = tokenizer.specialID("<|start|>"), let message = tokenizer.specialID("<|message|>"),
+              let eom = tokenizer.specialID("<|eom|>"), let eot = tokenizer.specialID("<|eot|>") else { return nil }
+        self.init(start: start, message: message, eom: eom, eot: eot)
+    }
+
+    /// A header's recipient (header text decoded with its special tokens).
+    static func recipient(_ header: String) -> String? {
+        let ns = header as NSString
+        guard let m = recipientPattern.firstMatch(in: header, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return ns.substring(with: m.range(at: 1))
+    }
+    private static let recipientPattern = try! NSRegularExpression(pattern: #"to=([^\s<]+)"#)
+
+    /// One call message's body, or nil if it is not one atem call. Values
+    /// that parse as JSON are JSON, others strings (as Qwen4's parser).
+    static func parseCall(_ body: String) -> ToolCallFormat.Call? {
+        let ns = body as NSString
+        guard let m = callPattern.firstMatch(in: body, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let name = unescapeAttribute(ns.substring(with: m.range(at: 1)))
+        let inner = ns.substring(with: m.range(at: 2)), innerNS = inner as NSString
+        let rest = parameterPattern.stringByReplacingMatches(in: inner, range: NSRange(location: 0, length: innerNS.length),
+                                                             withTemplate: "")
+        guard rest.allSatisfy(\.isWhitespace) else { return nil }
+        var args = JDict([])
+        for p in parameterPattern.matches(in: inner, range: NSRange(location: 0, length: innerNS.length)) {
+            let key = unescapeAttribute(innerNS.substring(with: p.range(at: 1)))
+            let raw = innerNS.substring(with: p.range(at: 2))
+            let value = (try? JinjaObject.parse(Data(raw.utf8))).map { JValue(any: $0) } ?? .string(raw)
+            args.set(.string(key), value)
+        }
+        guard !name.isEmpty, let json = try? JRenderer.json(.dict(args), indent: nil, level: 0, item: ", ", key: ": ",
+                                                             sortKeys: false, ascii: false) else { return nil }
+        return ToolCallFormat.Call(name: name, arguments: json)
+    }
+    private static let callPattern = try! NSRegularExpression(
+        pattern: #"\A\s*<atem:function_calls>\s*<atem:invoke name="([^"]*)">(.*?)</atem:invoke>\s*</atem:function_calls>\s*\z"#,
+        options: [.dotMatchesLineSeparators])
+    private static let parameterPattern = try! NSRegularExpression(
+        pattern: #"<atem:parameter name="([^"]*)">(.*?)</atem:parameter>"#, options: [.dotMatchesLineSeparators])
+
+    /// The template's esc_attr, undone (and done, for grammars).
+    static func unescapeAttribute(_ s: String) -> String {
+        s.replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+    static func escapeAttribute(_ s: String) -> String {
+        s.replacingOccurrences(of: "<|", with: "< |").replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&#39;")
+            .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+    }
+}
+
 /// Splits one chat response's tokens, as they arrive, into its parts.
 public final class ChatOutputParser {
     public enum Part: Sendable, Equatable {
@@ -111,7 +196,8 @@ public final class ChatOutputParser {
     private var reasoningEnded = false
     private var sawContent = false
     private var inTools = false
-    // Harmony: the current message's header (nil: in a body) and part.
+    // Harmony and recipients: the current message's header (nil: in a
+    // body) and part.
     private var header: [Int]? = []
     private var bodyPart: Part = .content
     private struct HarmonyCall { var name: String; var raw: [Int]; var body: [Int] }
@@ -196,6 +282,40 @@ public final class ChatOutputParser {
                 calls[calls.count - 1].body.append(t)
             }
             return (bodyPart, false)
+        case .recipients(let f):
+            if var hd = header {
+                if t == f.message {
+                    switch RecipientFormat.recipient(tokenizer.decode(hd, skipSpecialTokens: false)) {
+                    case "self"?:
+                        bodyPart = .reasoning
+                        inReasoning = true
+                        enteredReasoning = true
+                    case nil, "user"?, "commentary"?:
+                        bodyPart = .content
+                    case let name?:
+                        bodyPart = .tool
+                        calls.append(HarmonyCall(name: name, raw: hd + [t], body: []))
+                    }
+                    header = nil
+                } else {
+                    if t == f.start { hd = [] }
+                    hd.append(t)
+                    header = hd
+                }
+                return (.hidden, false)
+            }
+            // A message ends at <|eom|> / <|eot|>, or (unended) at a new <|start|>.
+            if t == f.eom || t == f.eot || t == f.start {
+                header = t == f.start ? [t] : []
+                let ended = bodyPart == .reasoning
+                inReasoning = false
+                return (.hidden, ended)
+            }
+            if bodyPart == .tool {
+                calls[calls.count - 1].raw.append(t)
+                calls[calls.count - 1].body.append(t)
+            }
+            return (bodyPart, false)
         }
     }
 
@@ -219,6 +339,18 @@ public final class ChatOutputParser {
                 let text = tokenizer.decode(c.body, skipSpecialTokens: false).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard (try? JinjaObject.parse(Data(text.utf8))) is JinjaObject else { return (nil, raw) }
                 out.append(ToolCallFormat.Call(name: c.name, arguments: text))
+            }
+            return (out, "")
+        case .recipients:
+            guard !calls.isEmpty else { return (nil, "") }
+            let raw = tokenizer.decode(calls.flatMap(\.raw), skipSpecialTokens: false)
+            guard tools else { return (nil, raw) }
+            var out: [ToolCallFormat.Call] = []
+            for c in calls {
+                guard let call = RecipientFormat.parseCall(tokenizer.decode(c.body, skipSpecialTokens: false)) else {
+                    return (nil, raw)
+                }
+                out.append(call)
             }
             return (out, "")
         }

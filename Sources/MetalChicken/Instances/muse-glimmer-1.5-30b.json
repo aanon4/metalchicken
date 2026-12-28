@@ -24,7 +24,7 @@
       },
       "greedyTokens": 16,
       "tokenizer": true,
-      "notes": "Chat template renders as transformers (template_cases.py: 9 conversations, 1 refusal). Replies use Glimmer's own format (recipients, <atem:function_calls>), not parsed by the server yet."
+      "notes": "Chat template renders as transformers (template_cases.py: 9 conversations, 1 refusal). Served: reasoning split and <atem:function_calls> calls parsed (RecipientFormat)."
     }
   ]
 }

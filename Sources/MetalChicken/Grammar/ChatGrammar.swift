@@ -82,6 +82,9 @@ public enum ChatGrammar {
         if case .harmony(let h) = output {
             return try harmony(h, format: format, tools: tools, choice: choice)
         }
+        if case .recipients(let f) = output {
+            return try recipients(f, format: format, tools: tools, choice: choice, parallel: parallel)
+        }
         guard case .tagged(_, let toolFormat) = output else { return nil }
         let b = GrammarBuilder()
         var body: GrammarExpr
@@ -182,6 +185,83 @@ public enum ChatGrammar {
         return try b.build(root: b.rule(.seq([.opt(analysis), answer])))
     }
 
+    /// Muse Glimmer's messages: any number of reasoning messages (to=self,
+    /// free text, <|eom|>), then the answer to=user holding the JSON, or a
+    /// call (to=NAME, one atem block); with parallel required calls, more
+    /// call messages after <|eom|>. <|eot|> (a stop token) ends the turn.
+    static func recipients(_ f: RecipientFormat, format: ResponseFormat?, tools: [Any]?, choice: Choice,
+                           parallel: Bool) throws -> Grammar? {
+        let b = GrammarBuilder()
+        let next = GrammarExpr.seq([.special(f.eom), .special(f.start), .text("assistant")])
+        func calls() throws -> GrammarExpr {
+            guard let tools, !tools.isEmpty else { throw GrammarError.invalid("tool calls need tools") }
+            var alts: [GrammarExpr] = []
+            for t in tools {
+                guard let fn = (t as? JSONObject)?["function"] as? JSONObject, let name = fn["name"] as? String else {
+                    throw GrammarError.invalid("a tool needs a function with a name")
+                }
+                if case .function(let only) = choice, only != name { continue }
+                let members = try parameters(b, name: name, parameters: fn["parameters"],
+                                             open: { "<atem:parameter name=\"\(RecipientFormat.escapeAttribute($0))\">" },
+                                             terminator: "</atem:parameter>", trailing: "\n")
+                let header = name.replacingOccurrences(of: "<|", with: "< |").replacingOccurrences(of: "\r", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                alts.append(.seq([.text(" to=\(header)"), .special(f.message),
+                                  .text("<atem:function_calls>\n<atem:invoke name=\"\(RecipientFormat.escapeAttribute(name))\">\n")]
+                                 + members + [.text("</atem:invoke>\n</atem:function_calls>")]))
+            }
+            if case .function(let only) = choice {
+                guard let one = alts.first else { throw GrammarError.invalid("tool_choice names \(only), which is not in tools") }
+                return one
+            }
+            return .alt(alts)
+        }
+        func many(_ one: GrammarExpr) -> GrammarExpr { parallel ? .seq([one, .star(.seq([next, one]))]) : one }
+        func user(_ j: GrammarExpr) -> GrammarExpr { .seq([.text(" to=user"), .special(f.message), j]) }
+        var answer: GrammarExpr
+        switch choice {
+        case .function: answer = try calls()
+        case .required: answer = many(try calls())
+        case .auto:
+            switch format {
+            case nil: return nil
+            case .jsonObject: answer = user(.ref(JSONGrammar.Compiler(root: true, builder: b).anyObject()))
+            case .jsonSchema(let s): answer = user(try JSONGrammar.Compiler(root: s, builder: b).compile(s))
+            }
+            if let tools, !tools.isEmpty { answer = .alt([answer, many(try calls())]) }
+        }
+        let any = GrammarExpr.alt([.bytes(ByteSet(0x01...0x7F)), GrammarBuilder.utf8Multibyte])
+        let reasoning = GrammarExpr.seq([.text(" to=self"), .special(f.message), .star(any), next])
+        return try b.build(root: b.rule(.seq([.star(reasoning), answer])))
+    }
+
+    /// A call's parameters in schema order (required ones always): `open`
+    /// of the key, then a plain string as raw text up to `terminator` (it
+    /// cannot contain it) or any other value as JSON, then `terminator` and
+    /// `trailing`.
+    static func parameters(_ b: GrammarBuilder, name: String, parameters: Any?, open: (String) -> String,
+                           terminator: String, trailing: String) throws -> [GrammarExpr] {
+        var members: [GrammarExpr] = []
+        guard let p = parameters, !(p is NSNull) else { return members }
+        guard let schema = p as? JSONObject else { throw GrammarError.invalid("parameters of \(name) must be a schema object") }
+        let c = JSONGrammar.Compiler(root: schema, builder: b)
+        if let t = schema["type"], (t as? String) != "object" {
+            throw GrammarError.unsupported("parameters of \(name) that are not an object")
+        }
+        let props = schema["properties"] as? JSONObject ?? JSONObject([])
+        let required = Set((schema["required"] as? [Any] ?? []).compactMap { $0 as? String })
+        for name in required where props[name] == nil {
+            throw GrammarError.invalid("required names a property that is not defined")
+        }
+        for (key, s) in props.pairs {
+            let value: GrammarExpr = isPlainString(s)
+                ? .seq([b.textUntil(terminator), .text(trailing)])
+                : .seq([try c.compile(s), .text(terminator + trailing)])
+            let m = GrammarExpr.seq([.text(open(key)), value])
+            members.append(required.contains(key) ? m : .opt(m))
+        }
+        return members
+    }
 
     /// One call: open, "\n<function=NAME>\n", its parameters in schema
     /// order ("<parameter=K>\nVALUE\n</parameter>\n", required ones
@@ -190,29 +270,8 @@ public enum ChatGrammar {
     /// values, and strings with limits, are JSON.
     static func call(_ b: GrammarBuilder, name: String, parameters: Any?, format: ToolCallFormat) throws -> GrammarExpr {
         if format.style == .hermes { return try hermesCall(b, name: name, parameters: parameters, format: format) }
-        var members: [GrammarExpr] = []
-        if let p = parameters, !(p is NSNull) {
-            guard let schema = p as? JSONObject else { throw GrammarError.invalid("parameters of \(name) must be a schema object") }
-            let c = JSONGrammar.Compiler(root: schema, builder: b)
-            if let t = schema["type"], (t as? String) != "object" {
-                throw GrammarError.unsupported("parameters of \(name) that are not an object")
-            }
-            let props = schema["properties"] as? JSONObject ?? JSONObject([])
-            let required = Set((schema["required"] as? [Any] ?? []).compactMap { $0 as? String })
-            for name in required where props[name] == nil {
-                throw GrammarError.invalid("required names a property that is not defined")
-            }
-            for (key, s) in props.pairs {
-                let value: GrammarExpr
-                if isPlainString(s) {
-                    value = .seq([b.textUntil("\n</parameter>"), .text("\n")])
-                } else {
-                    value = .seq([try c.compile(s), .text("\n</parameter>\n")])
-                }
-                let m = GrammarExpr.seq([.text("<parameter=\(key)>\n"), value])
-                members.append(required.contains(key) ? m : .opt(m))
-            }
-        }
+        let members = try Self.parameters(b, name: name, parameters: parameters, open: { "<parameter=\($0)>\n" },
+                                          terminator: "\n</parameter>", trailing: "\n")
         return .seq([.special(format.open), .text("\n<function=\(name)>\n")] + members
                     + [.text("</function>\n"), .special(format.close)])
     }

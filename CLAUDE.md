@@ -910,7 +910,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   15.3 at ~88 GB/s, head 6.5), 512-token prefill 301 tok/s (MoE 82%).
   Harmony in the server (2026-12-26, `Chat/ChatOutput.swift`):
   `ChatOutputFormat` .tagged (`<think>` markers, Qwen4 calls: the old
-  behaviour) or .harmony (`HarmonyFormat`: the tokenizer has <|start|>
+  behaviour), .recipients (Muse Glimmer, below) or .harmony (`HarmonyFormat`: the tokenizer has <|start|>
   <|end|> <|message|> <|channel|> <|call|> <|return|> and the template
   writes channels); `ChatOutputParser` gives each generated token its part
   (reasoning, content, tool, hidden markup) and parses the calls at the
@@ -1371,10 +1371,32 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   template.json` renders 10 conversations (system, turns, tools, call and
   result, reasoning, efforts, a refused effort, unicode) with transformers
   at a fixed date; `HubFamilyTests` compares ours (`JinjaTemplate.render(
-  now:)` pins strftime_now) for each case that has the file. Glimmer's
-  replies use its own format (harmony-like recipients self / commentary,
-  `<atem:function_calls>` calls): the server renders its prompts but does
-  not yet split reasoning or parse its calls.
+  now:)` pins strftime_now) for each case that has the file.
+  Its chat output (2026-12-27, `ChatOutputFormat.recipients`,
+  `RecipientFormat` in Chat/ChatOutput.swift; found when the template
+  writes `<atem:function_calls>` and the tokenizer has <|start|>
+  <|message|> <|eom|> <|eot|>): messages `<|start|>assistant
+  to=RECIPIENT<|message|>` + body + <|eom|> (more follow) or <|eot|> (a
+  stop token); the prompt ends with `<|start|>assistant`. to=self is
+  reasoning, to=commentary (preambles) and to=user content (joined with
+  nothing between), any other recipient a call whose body is one
+  `<atem:function_calls><atem:invoke name=..>` block of
+  `<atem:parameter name=..>VALUE</atem:parameter>` (names attribute-
+  unescaped; values JSON if they parse, else strings, as Qwen4's);
+  parallel calls are consecutive messages; anything else in a call body,
+  or no tools in the request, returns the calls as text. The template
+  reads reasoning_content itself (no request rewriting). Grammar
+  (`ChatGrammar.recipients`): any number of to=self messages, then
+  to=user with the JSON, or calls (plain strings raw up to
+  `</atem:parameter>`, other values JSON; `ChatGrammar.parameters` is
+  now shared with Qwen4's calls); required + parallel allows more call
+  messages after <|eom|>. `RecipientFormatTests` (parser on byte
+  tokens, Glimmer's own template and tokenizer round trip, scripted
+  server: split and streaming, parallel / required / named calls,
+  history, schema JSON; grammar shapes): 9 of 9 mutations caught. Real
+  model served: reasoning split, a commentary preamble then two
+  parallel get_weather calls, answers from results sent back out of
+  order, a forced named call, schema JSON after reasoning.
   Real model meta-models/Muse-Glimmer-1.5-30B (revision 4bc2b405,
   Apache-2.0; 52 layers, hidden 6656, 32 / 2 heads x 128, vocab 202048;
   59.6 GB BF16): `chicken get muse-glimmer-1.5-30b --format int4` (55.5 GB
