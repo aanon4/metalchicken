@@ -85,6 +85,7 @@ func usage() -> Never {
                                  after MIN minutes without requests (default
                                  5, 0: never) and locked again on the next
       profile <model-dir> [context]   GPU time per block of one decode step
+              [--sessions 1,2,4,8]    instead: of steps shared by that many sessions
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
                                  write them to its tuning file (see info)
@@ -323,9 +324,21 @@ do {
             print("\nwrote \(output.path)")
         }
     case "profile":
+        var rest = Array(args.dropFirst(2)), counts: [Int]? = nil
+        if let i = rest.firstIndex(of: "--sessions") {
+            guard i + 1 < rest.count else { usage() }
+            let c = rest[i + 1].split(separator: ",", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
+            guard c.allSatisfy({ (1...32).contains($0) }), zip(c, c.dropFirst()).allSatisfy({ $0 < $1 }) else { usage() }
+            counts = c
+            rest.removeSubrange(i...(i + 1))
+        }
         let model = try Model(directory: modelDir(1), context: MetalContext())
         lockInMemory(model)
-        let n = args.count > 2 ? Int(args[2]) ?? 32 : 32
+        let n = rest.first.flatMap { Int($0) } ?? 32
+        if let counts {
+            print(try model.profileSessions(counts, context: n))
+            break
+        }
         print(try model.profileDecode(context: n))
     case "serve":
         let dir = modelDir(1)

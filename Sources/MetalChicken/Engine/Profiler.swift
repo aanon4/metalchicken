@@ -244,6 +244,31 @@ extension Model {
         }
     }
 
+    /// GPU time of a step's labelled work items by label (`passTimes`), and
+    /// CPU time of its host actions.
+    func profileItems(_ segs: [Session.Segment], tokens: Int, stepOrder: Bool, reps: Int) throws -> [DecodeProfile.Entry] {
+        var blocks: [TimedBlock] = [], order: [Int] = [], hosts: [() throws -> Void] = []
+        for seg in segs {
+            for w in seg.work {
+                let i = blocks.firstIndex { $0.name == w.label } ?? blocks.count
+                if i == blocks.count { blocks.append(.init(name: w.label)) }
+                blocks[i].runs.append(w.body)
+                blocks[i].bytes += w.bytes
+                order.append(i)
+            }
+            if let host = seg.host { hosts.append(host) }
+        }
+        for host in hosts { try host() }   // the GPU items after it read its output
+        var entries = try passTimes(blocks, order: stepOrder ? order : nil, tokens: tokens, passes: reps)
+        if !hosts.isEmpty {
+            let t0 = Date()
+            for _ in 0..<reps { for host in hosts { try host() } }
+            entries.append(.init(name: "n-gram lookup (CPU)", seconds: Date().timeIntervalSince(t0) / Double(reps * hosts.count),
+                                 count: hosts.count, bytes: 0))
+        }
+        return entries
+    }
+
     /// Profile from the session's own labelled work items (hybrid models):
     /// the items of one real step are timed by label (`passTimes`; replaying
     /// an item is harmless: recurrent state goes slot to slot, caches are
@@ -269,30 +294,11 @@ extension Model {
         func items(_ s: Session, tokens: [Int]) throws -> [DecodeProfile.Entry] {
             s.writeInputs(slot: 0, tokens: tokens, startPosition: s.position)
             let segs = s.buildSegments(tokens: tokens.count, slot: 0, startPosition: s.position, headRows: 1, sample: nil)
-            var blocks: [TimedBlock] = [], order: [Int] = [], hosts: [() throws -> Void] = []
-            for seg in segs {
-                for w in seg.work {
-                    let i = blocks.firstIndex { $0.name == w.label } ?? blocks.count
-                    if i == blocks.count { blocks.append(.init(name: w.label)) }
-                    blocks[i].runs.append(w.body)
-                    blocks[i].bytes += w.bytes
-                    order.append(i)
-                }
-                if let host = seg.host { hosts.append(host) }
-            }
-            for host in hosts { try host() }   // the GPU items after it read its output
             // A chunk's time depends on its data (which experts its tokens
             // choose), so it runs in step order, each layer on its own
             // input. One token's does not, and its items are so short that a
             // command buffer each (~2 us) would show: block after block.
-            var entries = try passTimes(blocks, order: tokens.count > 1 ? order : nil, tokens: tokens.count, passes: reps)
-            if !hosts.isEmpty {
-                let t0 = Date()
-                for _ in 0..<reps { for host in hosts { try host() } }
-                entries.append(.init(name: "n-gram lookup (CPU)", seconds: Date().timeIntervalSince(t0) / Double(reps * hosts.count),
-                                     count: hosts.count, bytes: 0))
-            }
-            return entries
+            return try profileItems(segs, tokens: tokens.count, stepOrder: tokens.count > 1, reps: reps)
         }
         let entries = try items(session, tokens: [1])
 

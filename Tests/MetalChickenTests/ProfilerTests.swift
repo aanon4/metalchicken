@@ -58,4 +58,22 @@ import Testing
             #expect(ran == ["a0", "b0", "a1", "a2", "a0", "b0", "a1", "a2"] && o.map(\.count) == [3, 1])
         }
     }
+
+    /// Steps shared by several sessions: every count is timed, with the
+    /// blocks of a one-session step, in both kinds of model.
+    @Test(arguments: ["synthetic-qwen4-int4", "synthetic-int4", "synthetic-llama"])
+    func profilesSharedSteps(_ name: String) throws {
+        let dir = TestPaths.fixtures.appendingPathComponent("models/\(name)")
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let p = try model.profileSessions([1, 3], context: 9, reps: 2)
+        #expect(p.steps.map(\.sessions) == [1, 3] && p.context == 9)
+        #expect(p.steps[0].entries.map(\.name) == p.steps[1].entries.map(\.name))
+        #expect(p.steps[0].entries.map(\.count) == p.steps[1].entries.map(\.count))
+        #expect(p.steps.allSatisfy { $0.gpuSeconds > 0 && $0.wallSeconds > $0.gpuSeconds * 0.5 && $0.entries.contains { $0.total > 0 } })
+        let s = try model.makeSession(maxContext: 16)
+        _ = try s.forward([Int](repeating: 3, count: 9))
+        let names = Set(s.buildSegments(tokens: 1, slot: 0, startPosition: 9, headRows: 1, sample: nil).flatMap { $0.work.map(\.label) })
+        #expect(names.isSubset(of: p.steps[1].entries.map(\.name)))
+        #expect(p.description.contains("tokens per second"))
+    }
 }
