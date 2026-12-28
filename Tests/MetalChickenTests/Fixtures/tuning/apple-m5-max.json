@@ -1,0 +1,33 @@
+{
+  "numerics" : {
+    "attentionKernels" : "fast",
+    "batchedExpertMinTokens" : 16,
+    "deltaNetChunkFrom" : 16,
+    "deltaNetKernels" : "fast",
+    "expertKernels" : "fast",
+    "kvCacheBF16" : false,
+    "linearKernels" : "fast",
+    "linearWideRatio" : 8,
+    "mamba2ChunkFrom" : 16,
+    "mamba2Kernels" : "fast",
+    "matmulMinRows" : 16,
+    "matmulWideMaxOutputs" : 8
+  },
+  "performance" : {
+    "attentionNarrowFrom" : 63,
+    "attentionNarrowThreads" : 512,
+    "attentionPairedFrom" : 126,
+    "attentionSplitMinThreadgroups" : 32,
+    "attentionSplitSimdgroups" : 16,
+    "attentionTokensPerGroup" : 1,
+    "attentionWideThreads" : 1024,
+    "commandBufferTokenLayers" : 4096,
+    "expertThinBelow" : 24,
+    "expertTileK" : 16,
+    "expertTileRows" : 16,
+    "fusedDecode" : true,
+    "linearLargeTileFrom" : 64,
+    "routerKernels" : "fast",
+    "speculativeMaxDecoding" : 2
+  }
+}

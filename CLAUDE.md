@@ -560,8 +560,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   value in one place. `numerics` settings change results (within
   tolerance) and must match on every cluster node; `performance` settings
   give identical bits for every value (each has a bit-identity test). Values
-  come from `KernelTuning.builtIn(for:)` (only M1 Pro measured so far: add
-  per-chip entries when measured on that hardware), overlaid by a partial
+  come from `KernelTuning.builtIn(for:)` (M1 Pro, the
+  defaults every other chip takes, and M5 Max, 2026-12-27: add per-chip
+  entries in `measured(for:)` when measured on that hardware), overlaid by a partial
   JSON file (METALCHICKEN_TUNING, else ~/Library/Application Support/
   MetalChicken/tuning/<device id>.json); unknown keys and invalid values are
   errors. Tile sizes are compile-time macros of the kernels (EMM_ROWS,
@@ -1613,8 +1614,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   session (Qwen4, context 4096: 512-token chunks 1529 -> 1048 MB, 1024
   2413 -> 1447, 2048 4181 -> 2245; Moonlight 1024: 694 MB).
   `KernelTuningTests.m1ProBuiltInsArePinned` compares the M1 Pro
-  built-ins with `Fixtures/tuning/apple-m1-pro.json`: tuning for another
-  chip adds an entry in `builtIn(for:)` rather than changing them.
+  built-ins with `Fixtures/tuning/apple-m1-pro.json` (`m5MaxBuiltInsArePinned`:
+  `apple-m5-max.json`): tuning for another chip adds an entry in
+  `measured(for:)` rather than changing them.
 - Hybrid state: DeltaNet recurrent + conv state and the n-gram conv state
   live in `maxWindow + 1` slots; chunk k reads slot k and writes k + 1
   (`Session.stateIndex`), so decode steps queued past a stop are dropped

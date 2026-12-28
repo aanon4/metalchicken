@@ -92,6 +92,23 @@ import Testing
         }
     }
 
+    /// The M5 Max built-ins are pinned likewise, and are its alone: chips
+    /// not measured keep the defaults. Its numerics are the defaults'.
+    @Test func m5MaxBuiltInsArePinned() throws {
+        let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m5-max.json")
+        let pinned = try JSONDecoder().decode(KernelTuning.self, from: Data(contentsOf: file))
+        let d = DeviceInfoTests.info("Apple M5 Max", maxThreads: 1024)
+        #expect(KernelTuning.builtIn(for: d) == pinned)
+        #expect(pinned.numerics == KernelTuning.defaults.numerics)
+        try pinned.validate(for: d)
+        #expect(KernelTuning.measured(for: d).chip == "Apple M5 Max")
+        for name in ["Apple M1 Pro", "Apple M4 Max", "Apple M5", "Apple M5 Pro", "Apple M5 Ultra"] {
+            let other = DeviceInfoTests.info(name, maxThreads: 1024)
+            #expect(KernelTuning.builtIn(for: other) == KernelTuning.defaults, "\(name)")
+            #expect(KernelTuning.measured(for: other).chip == "Apple M1 Pro", "\(name)")
+        }
+    }
+
     @Test func builtInRespectsDeviceLimits() throws {
         let small = DeviceInfoTests.info("Apple M9", maxThreads: 384)
         let t = KernelTuning.builtIn(for: small)

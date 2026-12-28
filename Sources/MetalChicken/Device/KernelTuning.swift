@@ -118,11 +118,33 @@ public struct KernelTuning: Sendable, Equatable, Codable {
     /// The engine's defaults: measured on Apple M1 Pro (2026-12, perf steps 7-13).
     public static let defaults = KernelTuning()
 
-    /// Built-in values for a device. Only M1 Pro has been measured, so every
-    /// device starts from `defaults`; entries for other chips go here as
-    /// they are measured on that hardware (or come from `chicken tune` files).
-    public static func builtIn(for device: DeviceInfo) -> KernelTuning {
+    /// Measured on Apple M5 Max (32 GPU cores, 2026-12-27, `chicken tune` on
+    /// Moonlight int4): 512-token prefill 1482 -> 1573 tok/s, decode at
+    /// context 2000 91 -> 93. Performance settings only: same bits as `defaults`.
+    static let m5Max: KernelTuning = {
         var t = defaults
+        t.performance.expertTileRows = 16
+        t.performance.attentionTokensPerGroup = 1
+        t.performance.attentionPairedFrom = 126
+        t.performance.attentionNarrowFrom = 63
+        t.performance.attentionWideThreads = 1024
+        t.performance.attentionNarrowThreads = 512
+        return t
+    }()
+
+    /// The values measured for a device and the chip they were measured on:
+    /// chips without an entry take `defaults`. Entries for other chips go
+    /// here as they are measured on that hardware (`chicken tune`).
+    static func measured(for device: DeviceInfo) -> (tuning: KernelTuning, chip: String) {
+        switch (device.generation, device.tier) {
+        case (5, .max): (m5Max, "Apple M5 Max")
+        default: (defaults, "Apple M1 Pro")
+        }
+    }
+
+    /// Built-in values for a device: the measured ones within its limits.
+    public static func builtIn(for device: DeviceInfo) -> KernelTuning {
+        var t = measured(for: device).tuning
         // Hard limits, not tuning: never ask for more threads than the device has.
         let maxThreads = device.maxThreadsPerThreadgroup / 32 * 32
         t.performance.attentionWideThreads = min(t.performance.attentionWideThreads, maxThreads)
@@ -185,7 +207,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
                                environment: [String: String] = ProcessInfo.processInfo.environment)
         throws -> (tuning: KernelTuning, source: String) {
         var t = builtIn(for: device)
-        var source = "built-in (measured on Apple M1 Pro)"
+        var source = "built-in (measured on \(measured(for: device).chip))"
         let file = environment["METALCHICKEN_TUNING"].map { URL(fileURLWithPath: $0) }
             ?? defaultFile(for: device)
         if let file, environment["METALCHICKEN_TUNING"] != nil || FileManager.default.fileExists(atPath: file.path) {
