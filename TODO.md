@@ -5,9 +5,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Speed
 
-- [ ] Whole-key attention on real models with sliding windows, sinks and key
-      selection (Gemma 3, gpt-oss, Qwen4) on M5 Max: checked on fixtures and
-      random inputs only; needs their weights downloaded here.
+- [ ] Whole-key attention on real models with sinks and key selection
+      (gpt-oss, Qwen4) on M5 Max: checked on fixtures and random inputs
+      only; needs their weights downloaded here. (Sliding windows: Gemma 3
+      1B done.)
 - [ ] Measure `numerics.attentionWholeFrom` on an M1 Pro (off there; no
       neural accelerators needed).
 - [ ] More TensorOps kernels for the M5's GPU neural accelerators (done:

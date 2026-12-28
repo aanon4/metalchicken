@@ -641,7 +641,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   0.98 -> 0.16; at 16 tokens equal or faster. Real model on M5 Max:
   Qwen3.5-0.8B (6 of 24 layers attend) 512-token prefill 10,400 -> 11,000
   tok/s, a 10,154-token prompt + 64 tokens 2.8 -> 1.6 s, same text, errors
-  against transformers unchanged. `WholeIndexedAttentionTests`: 16 of 18
+  against transformers unchanged; Gemma 3 1B (sliding windows; its slow
+  test passes, the 776-token prompt included) 7,880 -> 8,720 tok/s, a
+  10,459-token prompt + 64 tokens 2.55 -> 1.7 s, same text.
+  `WholeIndexedAttentionTests`: 16 of 18
   mutations caught (2 equivalent: the sink left out of the maximum, the
   column clamp, which only prevents reads past the edge).
   `chicken info` prints the device, its resolved tuning and the numerics
