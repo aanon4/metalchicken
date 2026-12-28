@@ -67,44 +67,55 @@ extension Ops {
                           out: BufferSlice, rows: Int, scratch s: SwiGLUScratch,
                           intermediate range: Range<Int>? = nil, activation: Activation = .silu,
                           gateScale: Float? = nil, outputScale: Float? = nil) throws {
+        for step in swiGLUSteps(enc, weights: w, x: x, out: out, rows: rows, scratch: s, intermediate: range,
+                                activation: activation, gateScale: gateScale, outputScale: outputScale) { try step() }
+    }
+
+    /// `swiGLUMLP` as a lane: its launches in order, one per step.
+    func swiGLUSteps(_ enc: MTLComputeCommandEncoder, weights w: SwiGLUWeights, x: BufferSlice,
+                     out: BufferSlice, rows: Int, scratch s: SwiGLUScratch,
+                     intermediate range: Range<Int>? = nil, activation: Activation = .silu,
+                     gateScale: Float? = nil, outputScale: Float? = nil) -> [LaunchStep] {
         let r = range ?? 0..<w.intermediate
         precondition(r.lowerBound >= 0 && r.upperBound <= w.intermediate, "intermediate range out of bounds")
         precondition(rows <= s.maxTokens && r.count <= s.intermediate, "MLP scratch too small")
         guard !r.isEmpty else {
-            try zero(enc, out: out, count: rows * w.down.shape[0])
-            return
+            return [{ try self.zero(enc, out: out, count: rows * w.down.shape[0]) }]
         }
         // Biases: the down bias belongs to the whole sum, so only unsplit MLPs have them.
         precondition(!w.hasBias || r == 0..<w.intermediate, "MLP biases with a partial intermediate range")
-        func bias(_ b: GPUTensor?, _ y: BufferSlice) throws {
-            if let b { try addBias(enc, x: y, bias: b, rows: rows) }
+        var steps: [LaunchStep] = []
+        func bias(_ b: GPUTensor?, _ y: BufferSlice) {
+            if let b { steps.append { try self.addBias(enc, x: y, bias: b, rows: rows) } }
         }
-        guard let fullGate = w.gate else {   // ungated: down(act(up x))
-            try linear(enc, x: x, weight: w.up.rows(r), out: BufferSlice(s.act), rows: rows)
-            try bias(w.upBias, BufferSlice(s.act))
-            try activate(enc, BufferSlice(s.act), count: rows * r.count, activation: activation)
-            try linear(enc, x: BufferSlice(s.act), weight: w.down.columns(r), out: out, rows: rows)
-            try bias(w.downBias, out)
-            if let o = outputScale { try scale(enc, x: out, by: o, count: rows * w.down.shape[0]) }
-            return
+        func project(_ x: BufferSlice, _ w: GPUTensor, _ y: BufferSlice) {
+            steps.append { try self.linear(enc, x: x, weight: w, out: y, rows: rows) }
         }
-        let gate = fullGate.rows(r), up = w.up.rows(r)
-        if gateScale == nil && !w.hasBias && fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
-            && !usesWideLinear(gate)
-            && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize {
-            try linearSwiGLU(enc, x: x, gate: gate, up: up, out: BufferSlice(s.act), rows: rows, activation: activation)
-        } else {
-            try linear(enc, x: x, weight: gate, out: BufferSlice(s.gate), rows: rows)
-            try bias(w.gateBias, BufferSlice(s.gate))
-            if let g = gateScale { try scale(enc, x: BufferSlice(s.gate), by: g, count: rows * r.count) }
-            try linear(enc, x: x, weight: up, out: BufferSlice(s.up), rows: rows)
-            try bias(w.upBias, BufferSlice(s.up))
-            try swiglu(enc, gate: BufferSlice(s.gate), up: BufferSlice(s.up), out: BufferSlice(s.act),
-                       count: rows * r.count, activation: activation)
+        let act = BufferSlice(s.act)
+        if let fullGate = w.gate {
+            let gate = fullGate.rows(r), up = w.up.rows(r)
+            if gateScale == nil && !w.hasBias && fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
+                && !usesWideLinear(gate)
+                && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize {
+                steps.append { try self.linearSwiGLU(enc, x: x, gate: gate, up: up, out: act, rows: rows, activation: activation) }
+            } else {
+                let g = BufferSlice(s.gate), u = BufferSlice(s.up)
+                project(x, gate, g)
+                bias(w.gateBias, g)
+                if let f = gateScale { steps.append { try self.scale(enc, x: g, by: f, count: rows * r.count) } }
+                project(x, up, u)
+                bias(w.upBias, u)
+                steps.append { try self.swiglu(enc, gate: g, up: u, out: act, count: rows * r.count, activation: activation) }
+            }
+        } else {   // ungated: down(act(up x))
+            project(x, w.up.rows(r), act)
+            bias(w.upBias, act)
+            steps.append { try self.activate(enc, act, count: rows * r.count, activation: activation) }
         }
-        try linear(enc, x: BufferSlice(s.act), weight: w.down.columns(r), out: out, rows: rows)
-        try bias(w.downBias, out)
-        if let o = outputScale { try scale(enc, x: out, by: o, count: rows * w.down.shape[0]) }
+        project(act, w.down.columns(r), out)
+        bias(w.downBias, out)
+        if let o = outputScale { steps.append { try self.scale(enc, x: out, by: o, count: rows * w.down.shape[0]) } }
+        return steps
     }
 }
 
@@ -536,18 +547,22 @@ public final class MoEFFN: @unchecked Sendable {
     public func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MoEWeights, x: BufferSlice,
                        out: BufferSlice, tokens: Int, scratch s: MoEScratch) throws {
         precondition(tokens <= s.maxTokens, "MoE scratch too small")
-        try ops.linear(enc, x: x, weight: w.router, out: BufferSlice(s.logits), rows: tokens)
-        if let b = w.routerBias { try ops.addBias(enc, x: BufferSlice(s.logits), bias: b, rows: tokens) }
-        try encodeSelect(enc, ops: ops, logits: BufferSlice(s.logits), bias: w.bias,
-                         indices: BufferSlice(s.indices), weights: BufferSlice(s.weights), tokens: tokens)
+        // Three independent lanes: router and routed experts, the shared
+        // expert, its gate. They only read x and meet in the combine; aligned
+        // at their ends, so the shared expert runs beside the routed ones.
+        var routedLane: [LaunchStep] = [], sharedLane: [LaunchStep] = [], gateLane: [LaunchStep] = []
+        routedLane.append { try ops.linear(enc, x: x, weight: w.router, out: BufferSlice(s.logits), rows: tokens) }
+        if let b = w.routerBias { routedLane.append { try ops.addBias(enc, x: BufferSlice(s.logits), bias: b, rows: tokens) } }
+        routedLane.append { [self] in
+            try encodeSelect(enc, ops: ops, logits: BufferSlice(s.logits), bias: w.bias,
+                             indices: BufferSlice(s.indices), weights: BufferSlice(s.weights), tokens: tokens)
+        }
 
         // LatentMoE: the experts read fc1(x) and work in the latent width.
         let ed = spec.expertDim(hidden: hidden)
-        let original = x
-        var x = x
-        if let fc1 = w.latentIn, let lx = s.latentX {
-            try ops.linear(enc, x: x, weight: fc1, out: BufferSlice(lx), rows: tokens)
-            x = BufferSlice(lx)
+        let expertX = w.latentIn != nil && s.latentX != nil ? BufferSlice(s.latentX!) : x
+        if let fc1 = w.latentIn, s.latentX != nil {
+            routedLane.append { try ops.linear(enc, x: x, weight: fc1, out: expertX, rows: tokens) }
         }
         let ep = ExpertParams(tokens: UInt32(tokens), topK: UInt32(spec.topK), hidden: UInt32(hidden),
                               inter: UInt32(w.localExpertIntermediate), group: 0)
@@ -578,96 +593,111 @@ public final class MoEFFN: @unchecked Sendable {
             let gateUpOuts = tensor ? Self.tensorOuts
                 : thin ? (ungated ? Self.thinDownOuts : Self.thinGateUpOuts) : Self.batchOuts
             let downOuts = tensor ? Self.tensorOuts : thin ? Self.thinDownOuts : Self.batchOuts
-            let pw = try ops.pipeline("moe_worklist")
-            enc.setComputePipelineState(pw)
-            ops.bind(enc, BufferSlice(s.indices), 0)
-            ops.bind(enc, BufferSlice(s.slotList), 1)
-            ops.bind(enc, BufferSlice(s.tiles), 2)
-            ops.bind(enc, BufferSlice(s.dispatchArgs), 3)
-            ops.set(enc, WorklistParams(slots: UInt32(tokens * spec.topK), experts: UInt32(spec.numRoutedExperts),
-                                        gateUpTilesX: UInt32((w.localExpertIntermediate + gateUpOuts - 1) / gateUpOuts),
-                                        downTilesX: UInt32((ed + downOuts - 1) / downOuts),
-                                        tileRows: UInt32(rows)), index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
-                                                                    height: 1, depth: 1))
+            routedLane.append { [self] in
+                let pw = try ops.pipeline("moe_worklist")
+                enc.setComputePipelineState(pw)
+                ops.bind(enc, BufferSlice(s.indices), 0)
+                ops.bind(enc, BufferSlice(s.slotList), 1)
+                ops.bind(enc, BufferSlice(s.tiles), 2)
+                ops.bind(enc, BufferSlice(s.dispatchArgs), 3)
+                ops.set(enc, WorklistParams(slots: UInt32(tokens * spec.topK), experts: UInt32(spec.numRoutedExperts),
+                                            gateUpTilesX: UInt32((w.localExpertIntermediate + gateUpOuts - 1) / gateUpOuts),
+                                            downTilesX: UInt32((ed + downOuts - 1) / downOuts),
+                                            tileRows: UInt32(rows)), index: 4)
+                enc.launchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
+                                                                      height: 1, depth: 1))
+            }
             // kXTSimdgroups x 32 (rows / 16 x 2 simdgroups) and kEMMThreads are both 4 per row; kETThreads
             let tg = MTLSize(width: thin ? Self.thinThreads : 4 * rows, height: 1, depth: 1)
             let kind = tensor ? "tensor_r\(rows)_" : !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
-            for (name, input, output, argOffset) in [(gateUp + kind, x, BufferSlice(s.h), 0),
+            for (name, input, output, argOffset) in [(gateUp + kind, expertX, BufferSlice(s.h), 0),
                                                       ("moe_down_" + kind, BufferSlice(s.h), BufferSlice(s.y), 12)] {
                 if tensor {   // each input row's power of two: x per token, h per slot
-                    let slots = argOffset != 0
-                    let ps = try ops.pipeline("moe_row_scale")
-                    enc.setComputePipelineState(ps)
-                    ops.bind(enc, input, 0)
-                    ops.bind(enc, BufferSlice(s.rowScale), 1)
-                    ops.set(enc, UInt32(slots ? w.localExpertIntermediate : ed), index: 2)
-                    enc.dispatchThreadgroups(MTLSize(width: slots ? tokens * spec.topK : tokens, height: 1, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-                    ops.bind(enc, BufferSlice(s.rowScale), 6)
+                    routedLane.append { [self] in
+                        let slots = argOffset != 0
+                        let ps = try ops.pipeline("moe_row_scale")
+                        enc.setComputePipelineState(ps)
+                        ops.bind(enc, input, 0)
+                        ops.bind(enc, BufferSlice(s.rowScale), 1)
+                        ops.set(enc, UInt32(slots ? w.localExpertIntermediate : ed), index: 2)
+                        enc.launchThreadgroups(MTLSize(width: slots ? tokens * spec.topK : tokens, height: 1, depth: 1),
+                                               threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                    }
                 }
-                let pm = try ops.pipeline(name + suffix)
-                enc.setComputePipelineState(pm)
-                ops.bind(enc, input, 0)
-                enc.setBuffer(w.expertTable, offset: 0, index: 1)
-                ops.bind(enc, BufferSlice(s.slotList), 2)
-                ops.bind(enc, BufferSlice(s.tiles), 3)
-                ops.bind(enc, output, 4)
-                ops.set(enc, groupParams, index: 5)
-                enc.dispatchThreadgroups(indirectBuffer: s.dispatchArgs, indirectBufferOffset: argOffset,
-                                         threadsPerThreadgroup: tg)
+                routedLane.append { [self] in
+                    let pm = try ops.pipeline(name + suffix)
+                    enc.setComputePipelineState(pm)
+                    if tensor { ops.bind(enc, BufferSlice(s.rowScale), 6) }
+                    ops.bind(enc, input, 0)
+                    enc.setBuffer(w.expertTable, offset: 0, index: 1)
+                    ops.bind(enc, BufferSlice(s.slotList), 2)
+                    ops.bind(enc, BufferSlice(s.tiles), 3)
+                    ops.bind(enc, output, 4)
+                    ops.set(enc, groupParams, index: 5)
+                    enc.launchThreadgroups(indirectBuffer: s.dispatchArgs, indirectBufferOffset: argOffset,
+                                           threadsPerThreadgroup: tg)
+                }
             }
         } else if fast {
             let rows = 4   // kRowsPerGroup in include/moe_fast.h
             let tg = MTLSize(width: 32 * rows, height: 1, depth: 1)
-            let pg = try ops.pipeline(gateUp + "fast_" + suffix)
-            enc.setComputePipelineState(pg)
-            ops.bind(enc, x, 0)
-            enc.setBuffer(w.expertTable, offset: 0, index: 1)
-            ops.bind(enc, BufferSlice(s.indices), 2)
-            ops.bind(enc, BufferSlice(s.h), 3)
-            ops.set(enc, groupParams, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: (max(w.localExpertIntermediate, 1) + rows - 1) / rows,
-                                             height: spec.topK, depth: tokens), threadsPerThreadgroup: tg)
-            let pd = try ops.pipeline("moe_down_fast_" + suffix)
-            enc.setComputePipelineState(pd)
-            ops.bind(enc, BufferSlice(s.h), 0)
-            enc.setBuffer(w.expertTable, offset: 0, index: 1)
-            ops.bind(enc, BufferSlice(s.indices), 2)
-            ops.bind(enc, BufferSlice(s.y), 3)
-            ops.set(enc, groupParams, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: (ed + rows - 1) / rows, height: spec.topK, depth: tokens),
-                                     threadsPerThreadgroup: tg)
+            routedLane.append { [self] in
+                let pg = try ops.pipeline(gateUp + "fast_" + suffix)
+                enc.setComputePipelineState(pg)
+                ops.bind(enc, expertX, 0)
+                enc.setBuffer(w.expertTable, offset: 0, index: 1)
+                ops.bind(enc, BufferSlice(s.indices), 2)
+                ops.bind(enc, BufferSlice(s.h), 3)
+                ops.set(enc, groupParams, index: 4)
+                enc.launchThreadgroups(MTLSize(width: (max(w.localExpertIntermediate, 1) + rows - 1) / rows,
+                                               height: spec.topK, depth: tokens), threadsPerThreadgroup: tg)
+            }
+            routedLane.append { [self] in
+                let pd = try ops.pipeline("moe_down_fast_" + suffix)
+                enc.setComputePipelineState(pd)
+                ops.bind(enc, BufferSlice(s.h), 0)
+                enc.setBuffer(w.expertTable, offset: 0, index: 1)
+                ops.bind(enc, BufferSlice(s.indices), 2)
+                ops.bind(enc, BufferSlice(s.y), 3)
+                ops.set(enc, groupParams, index: 4)
+                enc.launchThreadgroups(MTLSize(width: (ed + rows - 1) / rows, height: spec.topK, depth: tokens),
+                                       threadsPerThreadgroup: tg)
+            }
         } else {
-            let pg = try ops.pipeline(gateUp + suffix)
-            enc.setComputePipelineState(pg)
-            ops.bind(enc, x, 0)
-            enc.setBuffer(w.expertTable, offset: 0, index: 1)
-            ops.bind(enc, BufferSlice(s.indices), 2)
-            ops.bind(enc, BufferSlice(s.h), 3)
-            ops.set(enc, groupParams, index: 4)
-            dispatch3D(enc, pg, max(w.localExpertIntermediate, 1), spec.topK, tokens)
-
-            let pd = try ops.pipeline("moe_down_" + suffix)
-            enc.setComputePipelineState(pd)
-            ops.bind(enc, BufferSlice(s.h), 0)
-            enc.setBuffer(w.expertTable, offset: 0, index: 1)
-            ops.bind(enc, BufferSlice(s.indices), 2)
-            ops.bind(enc, BufferSlice(s.y), 3)
-            ops.set(enc, groupParams, index: 4)
-            dispatch3D(enc, pd, ed, spec.topK, tokens)
+            routedLane.append { [self] in
+                let pg = try ops.pipeline(gateUp + suffix)
+                enc.setComputePipelineState(pg)
+                ops.bind(enc, expertX, 0)
+                enc.setBuffer(w.expertTable, offset: 0, index: 1)
+                ops.bind(enc, BufferSlice(s.indices), 2)
+                ops.bind(enc, BufferSlice(s.h), 3)
+                ops.set(enc, groupParams, index: 4)
+                dispatch3D(enc, pg, max(w.localExpertIntermediate, 1), spec.topK, tokens)
+            }
+            routedLane.append { [self] in
+                let pd = try ops.pipeline("moe_down_" + suffix)
+                enc.setComputePipelineState(pd)
+                ops.bind(enc, BufferSlice(s.h), 0)
+                enc.setBuffer(w.expertTable, offset: 0, index: 1)
+                ops.bind(enc, BufferSlice(s.indices), 2)
+                ops.bind(enc, BufferSlice(s.y), 3)
+                ops.set(enc, groupParams, index: 4)
+                dispatch3D(enc, pd, ed, spec.topK, tokens)
+            }
         }
-        x = original
 
         if let shared = w.shared, let ss = s.shared {
-            try ops.swiGLUMLP(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss,
-                              intermediate: w.sharedIntermediate,
-                              activation: spec.gatedExperts ? .silu : .relu2)
+            sharedLane = ops.swiGLUSteps(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss,
+                                         intermediate: w.sharedIntermediate,
+                                         activation: spec.gatedExperts ? .silu : .relu2)
         }
         if let g = w.sharedGate {
-            try ops.linear(enc, x: x, weight: g, out: BufferSlice(s.sharedGate), rows: tokens)
+            gateLane.append { try ops.linear(enc, x: x, weight: g, out: BufferSlice(s.sharedGate), rows: tokens) }
         }
+        // The short ones first: behind the routed experts, which fill the
+        // GPU, they would start late and end last.
+        try enc.launchLanes(gateLane, sharedLane, routedLane)
         // LatentMoE: out = fc2(sum of the routed experts) + shared (transformers' order).
         if let fc2 = w.latentOut, let sum = s.latentSum {
             var lp = ep
@@ -712,7 +742,8 @@ public final class MoEFFN: @unchecked Sendable {
         case .reference: fast = false
         case .fast, .tensor: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts
         }
-        let name = fast ? "router_select_fast_" : "router_select_"
+        // Every group chosen: no groups to rank.
+        let name = !fast ? "router_select_" : r.topKGroups >= r.numGroups ? "router_select_flat_" : "router_select_fast_"
         let p: MTLComputePipelineState
         if let bias {
             switch bias.dtype {
@@ -736,8 +767,8 @@ public final class MoEFFN: @unchecked Sendable {
                                   softmax: r.scoring == .softmax ? 1 : 0,
                                   groupMax: r.groupScore == .max ? 1 : 0), index: 4)
         if fast {
-            enc.dispatchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         } else {
             dispatch3D(enc, p, tokens, 1, 1)
         }
@@ -746,7 +777,7 @@ public final class MoEFFN: @unchecked Sendable {
     func dispatch3D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ x: Int, _ y: Int, _ z: Int) {
         let w = min(p.threadExecutionWidth, max(x, 1))
         let hh = max(1, min(p.maxTotalThreadsPerThreadgroup / w, y))
-        enc.dispatchThreads(MTLSize(width: x, height: y, depth: z),
-                            threadsPerThreadgroup: MTLSize(width: w, height: hh, depth: 1))
+        enc.launchThreads(MTLSize(width: x, height: y, depth: z),
+                          threadsPerThreadgroup: MTLSize(width: w, height: hh, depth: 1))
     }
 }

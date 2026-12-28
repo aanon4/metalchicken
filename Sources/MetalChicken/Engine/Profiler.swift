@@ -226,7 +226,7 @@ extension Model {
         for pass in 0...max(passes, 1) {
             var seconds = [Double](repeating: 0, count: blocks.count)
             for g in groups {
-                guard let cmd = context.queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
+                guard let cmd = context.queue.makeCommandBuffer(), let enc = stepEncoder(cmd, tokens: tokens) else {
                     throw MetalChickenError.commandBufferFailed("profile")
                 }
                 do { for run in blocks[g.block].runs[g.runs] { try run(enc) } } catch { enc.endEncoding(); throw error }

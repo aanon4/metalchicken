@@ -103,8 +103,8 @@ extension Ops {
         while start < table.count {
             let part = Array(table[start..<min(table.count, start + perDispatch)])
             part.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
-            enc.dispatchThreadgroups(MTLSize(width: part.count, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: n, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: part.count, height: 1, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: n, height: 1, depth: 1))
             start += part.count
         }
     }
@@ -199,8 +199,8 @@ extension Ops {
         while start < table.count {
             let part = Array(table[start..<min(table.count, start + perDispatch)])
             part.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
-            enc.dispatchThreadgroups(MTLSize(width: part.count, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: n, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: part.count, height: 1, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: n, height: 1, depth: 1))
             start += part.count
         }
     }

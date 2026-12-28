@@ -202,13 +202,13 @@ public final class Ops: @unchecked Sendable {
     private func dispatch2D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, width: Int, height: Int) {
         let w = min(p.threadExecutionWidth, max(width, 1))
         let h = max(1, min(p.maxTotalThreadsPerThreadgroup / w, height))
-        enc.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+        enc.launchThreads(MTLSize(width: width, height: height, depth: 1),
+                          threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
     }
 
     private func dispatch1D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, count: Int) {
-        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: min(256, p.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        enc.launchThreads(MTLSize(width: count, height: 1, depth: 1),
+                          threadsPerThreadgroup: MTLSize(width: min(256, p.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
     }
 
     /// out[t, :] = table[ids[t], :]; ids are Int32. Out-of-range ids give zeros.
@@ -234,8 +234,8 @@ public final class Ops: @unchecked Sendable {
         bind(enc, out, 2)
         set(enc, RMSNormParams(rows: UInt32(rows), dim: UInt32(dim), inStride: UInt32(inStride ?? dim),
                                outStride: UInt32(outStride ?? dim), eps: eps, offset: offset), index: 3)
-        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
     }
 
     /// Residual add then RMSNorm in one dispatch: x += d (in place), then
@@ -251,8 +251,8 @@ public final class Ops: @unchecked Sendable {
         bind(enc, out, 3)
         set(enc, RMSNormParams(rows: UInt32(rows), dim: UInt32(dim), inStride: UInt32(dim),
                                outStride: UInt32(dim), eps: eps, offset: offset), index: 4)
-        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
     }
 
     /// x += delta (if any), then out = rmsNorm(x): `addRMSNorm` when
@@ -273,8 +273,8 @@ public final class Ops: @unchecked Sendable {
         let b = bias ?? w
         enc.setBuffer(b.buffer, offset: b.offset, index: 4)
         set(enc, UInt32(bias == nil ? 0 : 1), index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
     }
 
     /// x += delta (if any), then out = norm(x): RMSNorm, or LayerNorm when
@@ -373,9 +373,9 @@ public final class Ops: @unchecked Sendable {
                         xBatch: UInt32(b.xBatch), yRow: UInt32(b.yRow), yBatch: UInt32(b.yBatch),
                         wBatch: UInt32(b.wBatch), wOut: UInt32(b.wOut), wK: UInt32(b.wK)), index: 3)
         let tile = 32   // kMMRows = kMMOuts
-        enc.dispatchThreadgroups(MTLSize(width: (b.outDim + tile - 1) / tile, height: (b.rows + tile - 1) / tile,
-                                         depth: b.batches),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: (b.outDim + tile - 1) / tile, height: (b.rows + tile - 1) / tile,
+                                       depth: b.batches),
+                               threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
     }
 
     /// y = x @ w^T with w of shape [outDim, inDim].
@@ -402,26 +402,26 @@ public final class Ops: @unchecked Sendable {
                               wStride: UInt32(w.rowStride), groupShift: shift), index: 3)
         if tensor {
             let tileRows = 32, tileOuts = 128   // kXLRows, kXLOuts in core/linear_tensor.metal
-            enc.dispatchThreadgroups(MTLSize(width: (outDim + tileOuts - 1) / tileOuts,
-                                             height: (rows + tileRows - 1) / tileRows, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: (outDim + tileOuts - 1) / tileOuts,
+                                           height: (rows + tileRows - 1) / tileRows, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else if large {
             let tile = 64   // kMM64 in core/linear_mm.metal
-            enc.dispatchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else if mm {
             let tile = 32   // kMMRows = kMMOuts in core/linear_mm.metal
-            enc.dispatchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else if wide {
             let rowsPer = 8   // kLinRows in include/linear.h
-            enc.dispatchThreadgroups(MTLSize(width: outDim, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: outDim, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else if fast {
             let simdgroups = 4, outs = simdgroups * 4   // kLinOutsPerGroup, x kLinFastOuts in include/linear.h
-            enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs,
-                                             height: (rows + fastRows - 1) / fastRows, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs,
+                                           height: (rows + fastRows - 1) / fastRows, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
         } else {
             dispatch2D(enc, p, width: outDim, height: rows)
         }
@@ -490,8 +490,8 @@ public final class Ops: @unchecked Sendable {
         enc.setBytes(&params, length: params.count * MemoryLayout<LinearParams>.stride, index: 10)
         if parts.count == 2 { starts[2] = UInt32(width) }
         enc.setBytes(&starts, length: 12, index: 11)
-        enc.dispatchThreadgroups(MTLSize(width: width, height: (rows + r - 1) / r, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: width, height: (rows + r - 1) / r, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
     }
 
     /// out = silu(x @ gate^T) * (x @ up^T) in one dispatch (decode rows):
@@ -516,8 +516,8 @@ public final class Ops: @unchecked Sendable {
                               outStride: UInt32(outDim), wStride: UInt32(gate.rowStride), groupShift: shift,
                               activation: activation.kernelCode), index: 4)
         let simdgroups = 4, outs = simdgroups * 4   // kLinOutsPerGroup, x kLinFastOuts in include/linear.h
-        enc.dispatchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + r - 1) / r, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + r - 1) / r, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
     }
 
     /// out = act(gate) * up (SiLU unless given), element-wise over `count` floats.
@@ -554,8 +554,8 @@ public final class Ops: @unchecked Sendable {
         set(enc, ArgmaxParams(vocab: UInt32(vocab), outIndex: UInt32(outIndex), masked: mask == nil ? 0 : 1), index: 3)
         // The pipeline limit can be below 1024 (e.g. under shader validation).
         let threads = max(32, min(1024, p.maxTotalThreadsPerThreadgroup) / 32 * 32)
-        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
     }
 
     /// out = 0 over `count` floats.

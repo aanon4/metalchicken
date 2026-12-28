@@ -132,7 +132,7 @@ extension Batch {
             }
             cmd.label = label
             if let w = waitFor { cmd.encodeWaitForEvent(event, value: w) }
-            guard let enc = cmd.makeComputeCommandEncoder() else {
+            guard let enc = model.stepEncoder(cmd, tokens: es.map(\.tokens).max()!) else {
                 throw MetalChickenError.commandBufferFailed("could not create encoder")
             }
             return (cmd, enc)

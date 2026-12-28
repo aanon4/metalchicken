@@ -66,13 +66,13 @@ extension Ops {
     func grid(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ width: Int, _ height: Int = 1) {
         let w = min(p.threadExecutionWidth, max(width, 1))
         let h = max(1, min(p.maxTotalThreadsPerThreadgroup / w, height))
-        enc.dispatchThreads(MTLSize(width: max(width, 1), height: max(height, 1), depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+        enc.launchThreads(MTLSize(width: max(width, 1), height: max(height, 1), depth: 1),
+                          threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
     }
 
     func simdgroups(_ enc: MTLComputeCommandEncoder, _ width: Int, _ height: Int) {
-        enc.dispatchThreadgroups(MTLSize(width: width, height: height, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: width, height: height, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
     /// RMSNorm of `dim`-wide rows times (offset + w); the weight may hold
@@ -92,8 +92,8 @@ extension Ops {
                                 inStride: UInt32(inStride ?? dim), outStride: UInt32(outStride ?? dim),
                                 eps: eps, offset: offset), index: 3)
         if let (g, stride) = gate { bind(enc, g, 4); set(enc, UInt32(stride), index: 5); set(enc, UInt32(silu ? 1 : 0), index: 6) }
-        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
     public func scaleSiLU(_ enc: MTLComputeCommandEncoder, x: BufferSlice, scale: Float, count: Int) throws {
@@ -148,8 +148,8 @@ extension Ops {
                             outHeadStride: UInt32(headStride), interleaved: interleaved ? 1 : 0,
                             attnFactor: attnFactor, longFrom: longFrom.map { UInt32($0) } ?? .max), index: 4)
         let tw = min(p.threadExecutionWidth, max(dim / 2, 1))
-        enc.dispatchThreads(MTLSize(width: dim / 2, height: heads, depth: rows),
-                            threadsPerThreadgroup: MTLSize(width: tw, height: 1, depth: 1))
+        enc.launchThreads(MTLSize(width: dim / 2, height: heads, depth: rows),
+                          threadsPerThreadgroup: MTLSize(width: tw, height: 1, depth: 1))
     }
 
     struct HeadNormRopeParams {
@@ -194,8 +194,8 @@ extension Ops {
                                     headDim: UInt32(headDim), qInStride: UInt32(qInStride), kInStride: UInt32(headDim),
                                     qNorm: qNorm == nil ? 0 : 1, kNorm: kNorm == nil ? 0 : 1, eps: eps, offset: offset,
                                     rope: rope), index: 8)
-        enc.dispatchThreadgroups(MTLSize(width: qHeads + kHeads, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: qHeads + kHeads, height: rows, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
     }
 
     /// Causal depthwise conv + SiLU over `tokens` rows with `state` holding
@@ -279,8 +279,8 @@ extension Ops {
             set(enc, LinearParams(rows: UInt32(tokens), inDim: UInt32(width), outDim: UInt32(rank), inStride: UInt32(width),
                                   outStride: UInt32(rank), wStride: UInt32(w.down.rowStride), groupShift: downShift), index: 5)
             set(enc, UInt32(injectOuts), index: 6); set(enc, 1 / Float(n), index: 7)
-            enc.dispatchThreadgroups(MTLSize(width: rank + injectOuts, height: (tokens + rowsPer - 1) / rowsPer, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: rank + injectOuts, height: (tokens + rowsPer - 1) / rowsPer, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             let upRows = Ops.linearFastBlockRows(tokens)
             let pu = try weightPipeline("hc_up_mix_r\(upRows)", w.up)
             enc.setComputePipelineState(pu)
@@ -292,8 +292,8 @@ extension Ops {
                                   outStride: UInt32(width), wStride: UInt32(w.up.rowStride), groupShift: upShift), index: 4)
             set(enc, hyperParams(tokens, hidden, n), index: 5)
             let simdgroups = 4, outs = simdgroups * 1   // kLinOutsPerGroup, x kHcUpOuts in hyper/hyper.metal
-            enc.dispatchThreadgroups(MTLSize(width: (hidden + outs - 1) / outs, height: (tokens + upRows - 1) / upRows, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: (hidden + outs - 1) / outs, height: (tokens + upRows - 1) / upRows, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
             return
         }
         try linear(enc, x: BufferSlice(s.xn), weight: w.down, out: BufferSlice(s.down), rows: tokens)
@@ -462,8 +462,8 @@ extension Ops {
                                   inStride: UInt32(inDim), outStride: UInt32(d.numValueHeads),
                                   wStride: UInt32(w.b.rowStride)), index: 7)
             let rowsPer = 8   // kLinRows in include/linear.h
-            enc.dispatchThreadgroups(MTLSize(width: d.numValueHeads, height: (n + rowsPer - 1) / rowsPer, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: d.numValueHeads, height: (n + rowsPer - 1) / rowsPer, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else {
             try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n)
             try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n)
@@ -552,16 +552,16 @@ extension Ops {
             enc.setComputePipelineState(pp)
             for (i, b) in [qn, kn, conv, beta, decay, BufferSlice(scratch)].enumerated() { bind(enc, b, i) }
             set(enc, dp, index: 6)
-            enc.dispatchThreadgroups(MTLSize(width: groups, height: Int(dp.vHeads), depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: groups, height: Int(dp.vHeads), depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             let ps = try hybridPipeline("deltanet_chunk_state")
             enc.setComputePipelineState(ps)
             for (i, b) in [BufferSlice(scratch), BufferSlice(stateIn), BufferSlice(stateOut), core].enumerated() {
                 bind(enc, b, i)
             }
             set(enc, dp, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: Int(dp.vDim) / Self.deltaNetChunkCols, height: Int(dp.vHeads), depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: Int(dp.vDim) / Self.deltaNetChunkCols, height: Int(dp.vHeads), depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             return
         }
         let fastRecurrent: Bool = switch deltaNetKernels {
@@ -581,8 +581,8 @@ extension Ops {
         set(enc, stateMid == nil ? UInt32.max : UInt32(midToken), index: 10)
         if fastRecurrent {
             let cols = Self.deltaNetColumnsPerGroup
-            enc.dispatchThreadgroups(MTLSize(width: (Int(dp.vDim) + cols - 1) / cols, height: Int(dp.vHeads), depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32 * cols, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: (Int(dp.vDim) + cols - 1) / cols, height: Int(dp.vHeads), depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 32 * cols, height: 1, depth: 1))
         } else {
             grid(enc, pr, Int(dp.vDim), Int(dp.vHeads))
         }
@@ -1023,8 +1023,8 @@ extension Ops {
                     enc.setBuffer(invFreq, offset: 0, index: 2); bind(enc, BufferSlice(keys), 3)
                     set(enc, CompressParams(firstGroup: UInt32(first), groups: UInt32(groups - first), ratio: UInt32(ratio),
                                             dim: UInt32(d), ropeDim: UInt32(ropeDim), eps: norm.eps, offset: norm.weightOffset), index: 4)
-                    enc.dispatchThreadgroups(MTLSize(width: groups - first, height: 1, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    enc.launchThreadgroups(MTLSize(width: groups - first, height: 1, depth: 1),
+                                           threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 }
                 if groups > 0 {
                     precondition(groups <= s.maxGroups, "indexer scratch too small")
@@ -1130,29 +1130,29 @@ extension Ops {
                 set(enc, params, index: 6)
                 if matrix {
                     let tt = AttentionScratch.mmTokens
-                    enc.dispatchThreadgroups(MTLSize(width: kvh, height: blocks, depth: (g + tt - 1) / tt),
-                                             threadsPerThreadgroup: MTLSize(width: 32 * tt, height: 1, depth: 1))
+                    enc.launchThreadgroups(MTLSize(width: kvh, height: blocks, depth: (g + tt - 1) / tt),
+                                           threadsPerThreadgroup: MTLSize(width: 32 * tt, height: 1, depth: 1))
                 } else if decode {
                     params.headGroups = UInt32(shape.headGroups)
                     set(enc, params, index: 6)
-                    enc.dispatchThreadgroups(MTLSize(width: kvh * shape.headGroups, height: blocks, depth: g),
-                                             threadsPerThreadgroup: MTLSize(width: AttentionScratch.decodeThreads,
-                                                                            height: 1, depth: 1))
+                    enc.launchThreadgroups(MTLSize(width: kvh * shape.headGroups, height: blocks, depth: g),
+                                           threadsPerThreadgroup: MTLSize(width: AttentionScratch.decodeThreads,
+                                                                          height: 1, depth: 1))
                 } else {
                     let hg = s.headGroups(heads / kvh, threadgroups: kvh * blocks * g)
                     params.headGroups = UInt32(hg)
                     set(enc, params, index: 6)
-                    enc.dispatchThreadgroups(MTLSize(width: kvh * hg, height: blocks, depth: g),
-                                             threadsPerThreadgroup: MTLSize(width: s.splitThreads(ps), height: 1, depth: 1))
+                    enc.launchThreadgroups(MTLSize(width: kvh * hg, height: blocks, depth: g),
+                                           threadsPerThreadgroup: MTLSize(width: s.splitThreads(ps), height: 1, depth: 1))
                 }
                 enc.setComputePipelineState(pm)
                 bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1)
                 bind(enc, BufferSlice(out, offset: outBase + t0 * heads * hd * 4), 2)
                 set(enc, params, index: 3)
                 enc.setBuffer(sinks ?? partML, offset: 0, index: 4)
-                enc.dispatchThreadgroups(MTLSize(width: heads, height: g, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: AttentionScratch.mergeThreads(blocks, headDim: hd),
-                                                                        height: 1, depth: 1))
+                enc.launchThreadgroups(MTLSize(width: heads, height: g, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: AttentionScratch.mergeThreads(blocks, headDim: hd),
+                                                                      height: 1, depth: 1))
                 t0 += g
             }
         } else {
@@ -1237,16 +1237,16 @@ extension Ops {
             enc.setComputePipelineState(ps)
             params.headGroups = UInt32(shape.headGroups)
             set(enc, params, index: 6)
-            enc.dispatchThreadgroups(MTLSize(width: kvh * shape.headGroups, height: blocks, depth: n),
-                                     threadsPerThreadgroup: MTLSize(width: AttentionScratch.decodeThreads, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: kvh * shape.headGroups, height: blocks, depth: n),
+                                   threadsPerThreadgroup: MTLSize(width: AttentionScratch.decodeThreads, height: 1, depth: 1))
         } else {
             let ps = try hybridPipeline("qsa_attention_split_multi_r\(r)_\(fmt)")
             enc.setComputePipelineState(ps)
             let hg = s.headGroups(heads / kvh, threadgroups: kvh * blocks * n)
             params.headGroups = UInt32(hg)
             set(enc, params, index: 6)
-            enc.dispatchThreadgroups(MTLSize(width: kvh * hg, height: blocks, depth: n),
-                                     threadsPerThreadgroup: MTLSize(width: s.splitThreads(ps), height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: kvh * hg, height: blocks, depth: n),
+                                   threadsPerThreadgroup: MTLSize(width: s.splitThreads(ps), height: 1, depth: 1))
         }
         let pm = try hybridPipeline("qsa_attention_merge_multi")
         enc.setComputePipelineState(pm)
@@ -1255,9 +1255,9 @@ extension Ops {
         enc.setBytes(&table, length: table.count * MemoryLayout<QSASequence>.stride, index: 4)
         enc.setBytes(&count, length: 4, index: 5)
         enc.setBuffer(sinks ?? partML, offset: 0, index: 6)
-        enc.dispatchThreadgroups(MTLSize(width: heads, height: n, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: AttentionScratch.mergeThreads(blocks, headDim: hd),
-                                                                height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: heads, height: n, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: AttentionScratch.mergeThreads(blocks, headDim: hd),
+                                                              height: 1, depth: 1))
     }
 }
 

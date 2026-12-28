@@ -555,6 +555,36 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (near-tie router flips); float staging matches decode within 1e-4.
   `chicken profile <dir> [context]` gives the per-block GPU breakdown for a
   decode step and a 512-token prefill chunk.
+- Overlapping launches (2026-12-28, `Engine/Overlap.swift`,
+  `performance.overlappingLaunches`: M5 Max on, off elsewhere (not
+  measured)): decode steps (`Model.stepEncoder`: every session below
+  matmulMinRows and batchMinTokens) use a concurrent encoder; chunks stay
+  serial. Engine code launches only through `launchThreadgroups` /
+  `launchThreads` (a barrier before every launch; OverlapTests refuses raw
+  dispatches), and `launchLanes` runs independent chains side by side,
+  aligned at their ends, one launch per step (a second one traps). MoE:
+  router + routed experts, shared expert (`Ops.swiGLUSteps`), its gate;
+  the short lanes are encoded first, or they start behind the routed
+  experts and end last. Same bits (`OverlapTests.sameBits`: every
+  end-to-end fixture and kernel setting).
+  `router_select_flat` (routers without groups, every chip; bit-identical;
+  not timed on M1 Pro): only the picked expert's lane rescans, and the
+  softmax total loads 32 values at a time: added one by one in index
+  order, each add waited for its load (selection alone 22.7 us per layer
+  on Qwen4, 17 after the rescan change only).
+  Qwen4 int4-linears, M5 Max: MoE 4.1 -> 2.9 ms per token, step 11.5 ->
+  10.5 ms GPU, 80 -> 85 tok/s, generate 76 (92 with drafts), same text.
+  Overlap alone (no kernel change, shared expert beside the router
+  product) gained nothing: most launches depend on the one before.
+  A step is 985 launches; a dependent one costs ~1.4 us (barrier or serial
+  encoder alike). Running them with no waits at all (6.4 ms) is not a
+  bound: kernels then run before their inputs exist. This Mac (32 GPU
+  cores) reads at most 442 GB/s, not the 40-core chip's 614.
+  How to find slow spots: run the first k launches of every layer and
+  take differences (costs in context add up to the block). Per layer, us:
+  MoE routed gate + up 28, down 14 (~340 GB/s); DeltaNet qkv 30, z 16
+  (~300 GB/s), out 23 (~200), recurrence 13; hyper read 3.7 + 13 + 11.5.
+  Wall minus GPU time went from ~1.0 to ~1.3 ms per token (not explained).
 - Device and tuning (`Device/`): `DeviceInfo` (chip name and generation /
   tier, GPU architecture, IORegistry core count, families, limits) and
   `KernelTuning`, owned by `MetalContext`: every kernel choice and tuning

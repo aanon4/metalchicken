@@ -60,19 +60,19 @@ extension Ops {
             bind(enc, q.advanced(byBytes: t0 * heads * hd * 4), 0)
             bind(enc, BufferSlice(keys), 1); bind(enc, BufferSlice(S), 2)
             set(enc, p, index: 3)
-            enc.dispatchThreadgroups(MTLSize(width: k.count / cols, height: tiles, depth: heads), threadsPerThreadgroup: simd)
+            enc.launchThreadgroups(MTLSize(width: k.count / cols, height: tiles, depth: heads), threadsPerThreadgroup: simd)
             enc.setComputePipelineState(pm)
             bind(enc, selected?.advanced(byBytes: t0 * max(groups, 1)) ?? q, 0)
             bind(enc, BufferSlice(S), 1)
             set(enc, p, index: 2)
             enc.setBuffer(sinks ?? S, offset: 0, index: 3)
-            enc.dispatchThreadgroups(MTLSize(width: g, height: heads, depth: 1), threadsPerThreadgroup: simd)
+            enc.launchThreadgroups(MTLSize(width: g, height: heads, depth: 1), threadsPerThreadgroup: simd)
             enc.setComputePipelineState(po)
             bind(enc, BufferSlice(S), 0); bind(enc, BufferSlice(values), 1)
             bind(enc, out.advanced(byBytes: t0 * heads * hd * 4), 2)
             set(enc, p, index: 3)
-            enc.dispatchThreadgroups(MTLSize(width: (hd + cols - 1) / cols, height: tiles, depth: heads),
-                                     threadsPerThreadgroup: simd)
+            enc.launchThreadgroups(MTLSize(width: (hd + cols - 1) / cols, height: tiles, depth: heads),
+                                   threadsPerThreadgroup: simd)
         }
     }
 }

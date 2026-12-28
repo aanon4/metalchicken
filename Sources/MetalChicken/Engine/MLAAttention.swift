@@ -291,8 +291,8 @@ public final class MLAAttention: @unchecked Sendable {
             ops.bind(enc, BufferSlice(scratch.qAbs), 2)
             ops.set(enc, absorb, index: 3)
             let cols = 256   // kAbsorbCols
-            enc.dispatchThreadgroups(MTLSize(width: (m.kvLoraRank + cols - 1) / cols, height: h, depth: t),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: (m.kvLoraRank + cols - 1) / cols, height: h, depth: t),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else {
             let pq = try ops.weightPipeline("mla_absorb_q", kvB)
             enc.setComputePipelineState(pq)
@@ -359,10 +359,10 @@ public final class MLAAttention: @unchecked Sendable {
                 ops.bind(enc, BufferSlice(scratch.partML), 5)
                 ops.set(enc, params, index: 6)
                 if headBatched {
-                    enc.dispatchThreadgroups(MTLSize(width: blocks, height: (g + perGroup - 1) / perGroup, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: hbThreads, height: 1, depth: 1))
+                    enc.launchThreadgroups(MTLSize(width: blocks, height: (g + perGroup - 1) / perGroup, depth: 1),
+                                           threadsPerThreadgroup: MTLSize(width: hbThreads, height: 1, depth: 1))
                 } else {
-                    enc.dispatchThreadgroups(MTLSize(width: h, height: blocks, depth: g), threadsPerThreadgroup: tg)
+                    enc.launchThreadgroups(MTLSize(width: h, height: blocks, depth: g), threadsPerThreadgroup: tg)
                 }
                 enc.setComputePipelineState(pm)
                 ops.bind(enc, BufferSlice(scratch.partO), 0)
@@ -370,9 +370,9 @@ public final class MLAAttention: @unchecked Sendable {
                 ops.bind(enc, pos, 2)
                 ops.bind(enc, BufferSlice(scratch.outLatent, offset: latentBase + g0 * h * m.kvLoraRank * 4), 3)
                 ops.set(enc, params, index: 4)
-                enc.dispatchThreadgroups(MTLSize(width: h, height: g,
-                                                 depth: (m.kvLoraRank + Self.mergeThreads - 1) / Self.mergeThreads),
-                                         threadsPerThreadgroup: MTLSize(width: Self.mergeThreads, height: 1, depth: 1))
+                enc.launchThreadgroups(MTLSize(width: h, height: g,
+                                               depth: (m.kvLoraRank + Self.mergeThreads - 1) / Self.mergeThreads),
+                                       threadsPerThreadgroup: MTLSize(width: Self.mergeThreads, height: 1, depth: 1))
                 g0 += g
             }
         } else {
@@ -388,8 +388,8 @@ public final class MLAAttention: @unchecked Sendable {
                                     rope: UInt32(m.qkRopeHeadDim), entryWidth: UInt32(width), qkHead: UInt32(m.qkHeadDim),
                                     nope: UInt32(m.qkNopeHeadDim), maxContext: UInt32(scratch.maxContext),
                                     scale: m.softmaxScale), index: 6)
-            enc.dispatchThreadgroups(MTLSize(width: h, height: t, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: h, height: t, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
         }
         }
@@ -412,8 +412,8 @@ public final class MLAAttention: @unchecked Sendable {
         ops.set(enc, absorb, index: 3)
         if fastExpand {
             let rows = 4   // kExpandRows
-            enc.dispatchThreadgroups(MTLSize(width: (m.vHeadDim + rows - 1) / rows, height: h, depth: t),
-                                     threadsPerThreadgroup: MTLSize(width: 32 * rows, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: (m.vHeadDim + rows - 1) / rows, height: h, depth: t),
+                                   threadsPerThreadgroup: MTLSize(width: 32 * rows, height: 1, depth: 1))
         } else {
             dispatch3D(enc, pv, m.vHeadDim, h, t)
         }
@@ -456,9 +456,9 @@ public final class MLAAttention: @unchecked Sendable {
         ops.bind(enc, BufferSlice(scratch.partML), 5)
         ops.set(enc, params, index: 6)
         enc.setBytes(&count, length: 4, index: 7)
-        enc.dispatchThreadgroups(MTLSize(width: blocks, height: t, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: min(shape.threads, ps.maxTotalThreadsPerThreadgroup / 32 * 32),
-                                                                height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: blocks, height: t, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: min(shape.threads, ps.maxTotalThreadsPerThreadgroup / 32 * 32),
+                                                              height: 1, depth: 1))
         let pm = try ops.pipeline("mla_attention_merge")
         enc.setComputePipelineState(pm)
         ops.bind(enc, BufferSlice(scratch.partO), 0)
@@ -466,8 +466,8 @@ public final class MLAAttention: @unchecked Sendable {
         ops.bind(enc, positions, 2)
         ops.bind(enc, BufferSlice(scratch.outLatent), 3)
         ops.set(enc, params, index: 4)
-        enc.dispatchThreadgroups(MTLSize(width: h, height: t, depth: (m.kvLoraRank + Self.mergeThreads - 1) / Self.mergeThreads),
-                                 threadsPerThreadgroup: MTLSize(width: Self.mergeThreads, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: h, height: t, depth: (m.kvLoraRank + Self.mergeThreads - 1) / Self.mergeThreads),
+                               threadsPerThreadgroup: MTLSize(width: Self.mergeThreads, height: 1, depth: 1))
     }
 
     struct PrepParams {
@@ -494,8 +494,8 @@ public final class MLAAttention: @unchecked Sendable {
                                 qkHead: UInt32(m.qkHeadDim), nope: UInt32(m.qkNopeHeadDim),
                                 interleaved: rope.interleaved ? 1 : 0, attnFactor: Float(rope.attentionFactor), eps: eps),
                 index: 6)
-        enc.dispatchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: Ops.normThreads, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: Ops.normThreads, height: 1, depth: 1))
     }
 
     func encodeRope(_ enc: MTLComputeCommandEncoder, ops: Ops, in: BufferSlice, out: BufferSlice,
@@ -516,7 +516,7 @@ public final class MLAAttention: @unchecked Sendable {
     func dispatch3D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ x: Int, _ y: Int, _ z: Int) {
         let w = min(p.threadExecutionWidth, max(x, 1))
         let hh = max(1, min(p.maxTotalThreadsPerThreadgroup / w, y))
-        enc.dispatchThreads(MTLSize(width: x, height: y, depth: z),
-                            threadsPerThreadgroup: MTLSize(width: w, height: hh, depth: 1))
+        enc.launchThreads(MTLSize(width: x, height: y, depth: z),
+                          threadsPerThreadgroup: MTLSize(width: w, height: hh, depth: 1))
     }
 }

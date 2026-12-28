@@ -77,6 +77,9 @@ public final class Model: @unchecked Sendable {
     public let mla: MLASpec!
     public let context: MetalContext
     public let ops: Ops
+    /// `performance.overlappingLaunches`; settable to compare (same bits).
+    /// Not while steps are being encoded.
+    public var overlappingLaunches: Bool
     public let weights: ModelWeights
     public let embedding: GPUTensor
     public let layers: [Layer]
@@ -121,6 +124,7 @@ public final class Model: @unchecked Sendable {
         self.plan = plan
         self.context = context
         self.ops = Ops(context: context)
+        overlappingLaunches = context.tuning.performance.overlappingLaunches
         let w = ModelWeights(store: store, device: context.device)
         self.weights = w
         let h = arch.hiddenSize

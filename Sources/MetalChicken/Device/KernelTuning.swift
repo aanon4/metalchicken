@@ -115,6 +115,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// tokens are the same either way; a verify row costs about what a
         /// decode row does, so it pays only while steps are bandwidth-bound.
         public var speculativeMaxDecoding = 2
+        /// Decode steps run independent kernels side by side (`Overlap`)
+        /// instead of draining the GPU after each (off where not measured).
+        public var overlappingLaunches = false
         public init() {}
     }
 
@@ -146,6 +149,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.attentionNarrowFrom = 63
         t.performance.attentionWideThreads = 1024
         t.performance.attentionNarrowThreads = 512
+        t.performance.overlappingLaunches = true
         return t
     }()
 

@@ -99,19 +99,19 @@ extension Ops {
             let pc = try hybridPipeline("mamba2_chunk_cb")
             enc.setComputePipelineState(pc)
             bind(enc, conv, 0); bind(enc, BufferSlice(scratch), 1); set(enc, qp, index: 2)
-            enc.dispatchThreadgroups(MTLSize(width: chunks, height: m.groups, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: chunks, height: m.groups, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             let pd = try hybridPipeline("mamba2_chunk_decay")
             enc.setComputePipelineState(pd)
             bind(enc, dt, 0); bind(enc, headParams, 1); bind(enc, BufferSlice(scratch), 2); set(enc, qp, index: 3)
-            enc.dispatchThreadgroups(MTLSize(width: chunks, height: m.numHeads, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: chunks, height: m.numHeads, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             let ps = try hybridPipeline("mamba2_chunk_state_s\(m.stateSize / 8)")
             enc.setComputePipelineState(ps)
             bind(enc, conv, 0); bind(enc, stateIn, 1); bind(enc, stateOut, 2); bind(enc, y, 3)
             set(enc, qp, index: 4); bind(enc, BufferSlice(scratch), 5)
-            enc.dispatchThreadgroups(MTLSize(width: m.headDim / 8, height: m.numHeads, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: m.headDim / 8, height: m.numHeads, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             return
         }
         let fast = mamba2FastScan(m)
@@ -124,8 +124,8 @@ extension Ops {
         set(enc, UInt32(stateMid == nil ? UInt32.max : 0), index: 9)
         if fast != nil {
             let rows = Self.mamba2RowsPerGroup
-            enc.dispatchThreadgroups(MTLSize(width: (m.headDim + rows - 1) / rows, height: m.numHeads, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32 * rows, height: 1, depth: 1))
+            enc.launchThreadgroups(MTLSize(width: (m.headDim + rows - 1) / rows, height: m.numHeads, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 32 * rows, height: 1, depth: 1))
         } else {
             grid(enc, ps, m.headDim, m.numHeads)
         }
@@ -205,8 +205,8 @@ extension Ops {
         bind(enc, BufferSlice(s.y), 0); bind(enc, BufferSlice(s.z), 1)
         if let nw = w.norm { enc.setBuffer(nw.buffer, offset: nw.offset, index: 2) } else { bind(enc, BufferSlice(s.z), 2) }
         bind(enc, BufferSlice(s.normed), 3); set(enc, mp, index: 4)
-        enc.dispatchThreadgroups(MTLSize(width: m.groups, height: n, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.launchThreadgroups(MTLSize(width: m.groups, height: n, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
     }
 }

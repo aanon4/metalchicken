@@ -30,6 +30,7 @@
     "expertTileRows" : 16,
     "fusedDecode" : true,
     "linearLargeTileFrom" : 64,
+    "overlappingLaunches" : true,
     "routerKernels" : "fast",
     "speculativeMaxDecoding" : 2
   }

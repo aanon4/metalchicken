@@ -49,21 +49,21 @@ extension MLAAttention {
             ops.bind(enc, pos, 3)
             ops.bind(enc, S, 4)
             ops.set(enc, p, index: 5)
-            enc.dispatchThreadgroups(MTLSize(width: keys / Self.wholeTileCols, height: rowTiles, depth: 1),
-                                     threadsPerThreadgroup: simd)
+            enc.launchThreadgroups(MTLSize(width: keys / Self.wholeTileCols, height: rowTiles, depth: 1),
+                                   threadsPerThreadgroup: simd)
             enc.setComputePipelineState(softmax)
             ops.bind(enc, pos, 0)
             ops.bind(enc, S, 1)
             ops.set(enc, p, index: 2)
-            enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: simd)
+            enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: simd)
             enc.setComputePipelineState(output)
             ops.bind(enc, S, 0)
             enc.setBuffer(cache, offset: 0, index: 1)
             ops.bind(enc, pos, 2)
             ops.bind(enc, out.advanced(byBytes: t0 * h * m.kvLoraRank * 4), 3)
             ops.set(enc, p, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: (m.kvLoraRank + Self.wholeTileCols - 1) / Self.wholeTileCols,
-                                             height: rowTiles, depth: 1), threadsPerThreadgroup: simd)
+            enc.launchThreadgroups(MTLSize(width: (m.kvLoraRank + Self.wholeTileCols - 1) / Self.wholeTileCols,
+                                           height: rowTiles, depth: 1), threadsPerThreadgroup: simd)
         }
     }
 }
