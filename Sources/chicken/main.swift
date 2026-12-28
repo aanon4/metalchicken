@@ -61,7 +61,7 @@ func usage() -> Never {
                                  on 127.0.0.1:8080 by default; requests share
                                  batched steps; up to N tokens per request
                                  (default 4096), prompts in N-token chunks
-                                 (default 256); sessions as fit in memory
+                                 (default 256; 512 on M5 Max); sessions as fit in memory
                                  unless --sessions; models with an MTP head
                                  draft with it while at most N requests are
                                  decoding (default: this Mac's tuning, see
@@ -344,7 +344,7 @@ do {
         let host = option("--host") ?? "127.0.0.1"
         let port = number("--port") ?? 8080
         let context = number("--context") ?? 4096
-        let chunk = number("--chunk") ?? 256
+        let chunk = number("--chunk")
         let sessions = number("--sessions")
         let speculateUpTo = number("--speculate")
         let draftVocab = number("--draft-vocab") ?? Session.defaultDraftVocabulary
@@ -380,7 +380,7 @@ do {
             rest.remove(at: i)
         }
         let idleMinutes = option("--idle-unlock").map { Double($0) ?? -1 } ?? 5
-        guard rest.isEmpty, port <= Int(UInt16.max), context >= 1, chunk >= 1, (sessions ?? 1) >= 1,
+        guard rest.isEmpty, port <= Int(UInt16.max), context >= 1, (chunk ?? 1) >= 1, (sessions ?? 1) >= 1,
               idleMinutes >= 0 else { usage() }
         let service = ModelService(config: .init(
             host: host, port: UInt16(port),
@@ -428,7 +428,7 @@ do {
             }
         }
         FileHandle.standardError.write(Data(("serving \(name) on http://\(host):\(server.port)/v1 "
-            + "(context \(context), chunks of \(chunk), sessions: \(limit)"
+            + "(context \(context), chunks of \(scheduler.chunkTokens), sessions: \(limit)"
             + (scheduler.speculative
                ? ", speculative up to \(speculateUpTo ?? model.context.tuning.performance.speculativeMaxDecoding) decoding"
                : "")

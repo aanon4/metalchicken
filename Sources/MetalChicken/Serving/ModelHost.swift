@@ -12,7 +12,8 @@ public final class ModelHost: @unchecked Sendable {
         /// 0: any free port.
         public var port: UInt16 = 8080
         public var context: Int = 4096
-        public var chunk: Int = 256
+        /// Prompt chunk (tokens); nil: the chip's (`numerics.serveChunk`).
+        public var chunk: Int?
         /// nil: as many as fit in memory.
         public var sessions: Int?
         public var lockWeights = true
@@ -33,7 +34,7 @@ public final class ModelHost: @unchecked Sendable {
             let d = Settings()
             port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? d.port
             context = try c.decodeIfPresent(Int.self, forKey: .context) ?? d.context
-            chunk = try c.decodeIfPresent(Int.self, forKey: .chunk) ?? d.chunk
+            chunk = try c.decodeIfPresent(Int.self, forKey: .chunk)
             sessions = try c.decodeIfPresent(Int.self, forKey: .sessions)
             lockWeights = try c.decodeIfPresent(Bool.self, forKey: .lockWeights) ?? d.lockWeights
             idleUnlockMinutes = try c.decodeIfPresent(Double.self, forKey: .idleUnlockMinutes) ?? d.idleUnlockMinutes
@@ -48,7 +49,7 @@ public final class ModelHost: @unchecked Sendable {
         public var problems: [String] {
             var p: [String] = []
             if context < 16 { p.append("context must be at least 16 tokens") }
-            if chunk < 1 || chunk > context { p.append("chunk must be 1 to the context") }
+            if let chunk, chunk < 1 || chunk > context { p.append("chunk must be 1 to the context") }
             if let s = sessions, s < 1 { p.append("sessions must be at least 1") }
             if idleUnlockMinutes < 0 { p.append("idle unlock minutes must not be negative") }
             return p
@@ -56,7 +57,7 @@ public final class ModelHost: @unchecked Sendable {
 
         /// Settings that need the model reloaded when they change.
         func servingKey() -> [String] {
-            ["\(port)", "\(context)", "\(chunk)", "\(sessions ?? 0)", "\(lockWeights)", "\(idleUnlockMinutes)",
+            ["\(port)", "\(context)", "\(chunk ?? 0)", "\(sessions ?? 0)", "\(lockWeights)", "\(idleUnlockMinutes)",
              "\(speculative)", "\(prefixCache)", "\(preemption)"]
         }
 

@@ -79,7 +79,7 @@ import Testing
         #expect(invalid { $0.performance.attentionWideThreads = 1024 })   // above this device's limit
         #expect(invalid { $0.numerics.matmulMinRows = 0 })
         #expect(invalid { $0.numerics.normThreads = 384 } && invalid { $0.numerics.normThreads = 1024 })   // 512 threads here
-        #expect(invalid { $0.numerics.prefillChunk = 0 } && invalid { $0.performance.sampleSplitFrom = -1 })
+        #expect(invalid { $0.numerics.serveChunk = 0 } && invalid { $0.numerics.prefillChunk = 0 } && invalid { $0.performance.sampleSplitFrom = -1 })
         #expect(!invalid { $0.performance.expertTileRows = 64 })
     }
 
@@ -132,6 +132,7 @@ import Testing
         numerics.tensorLinearMinRows = 80
         numerics.normThreads = 512
         numerics.prefillChunk = 2048
+        numerics.serveChunk = 512
         #expect(pinned.numerics == numerics)
         try pinned.validate(for: d)
         #expect(KernelTuning.measured(for: d).chip == "Apple M5 Max")

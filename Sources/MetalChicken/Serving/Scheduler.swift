@@ -48,8 +48,9 @@ public final class Scheduler: @unchecked Sendable {
     public struct Config: Sendable {
         /// Longest sequence of a request: prompt plus generated tokens fed back.
         public var maxContext: Int
-        /// Prompt chunk boundaries (tokens).
-        public var chunkTokens: Int
+        /// Prompt chunk boundaries (tokens); nil: the chip's
+        /// `numerics.serveChunk` (at most maxContext).
+        public var chunkTokens: Int?
         /// Rows per step, at most; nil: chunkTokens + 32.
         public var stepTokens: Int?
         /// Sessions (requests running at once), at most; nil: as many as
@@ -82,7 +83,7 @@ public final class Scheduler: @unchecked Sendable {
             }
         }
 
-        public init(maxContext: Int, chunkTokens: Int = 512, stepTokens: Int? = nil, maxSessions: Int? = nil,
+        public init(maxContext: Int, chunkTokens: Int? = nil, stepTokens: Int? = nil, maxSessions: Int? = nil,
                     speculative: Bool = true, speculativeMaxDecoding: Int? = nil,
                     draftVocabulary: Int? = Session.defaultDraftVocabulary, prefixCache: PrefixCache.Config? = nil,
                     preemption: Preemption? = nil) {
@@ -118,6 +119,8 @@ public final class Scheduler: @unchecked Sendable {
     var recordDrafts = false
 
     public let config: Config
+    /// Prompt chunk boundaries (`Config.chunkTokens`, resolved).
+    public let chunkTokens: Int
     public let stepTokens: Int
     /// Requests running at once, at most (sessions also stop at the GPU's
     /// working set when `maxSessions` is nil).
@@ -165,20 +168,21 @@ public final class Scheduler: @unchecked Sendable {
     private var steps = 0
 
     public init(model: Model, config: Config, onEvent: @escaping (Event) -> Void) throws {
-        precondition(config.chunkTokens >= 1, "chunkTokens must be at least 1")
+        chunkTokens = config.chunkTokens ?? min(model.context.tuning.numerics.serveChunk, max(config.maxContext, 1))
+        precondition(chunkTokens >= 1, "chunkTokens must be at least 1")
         precondition(config.maxContext >= 1, "maxContext must be at least 1")
-        let rows = config.stepTokens ?? config.chunkTokens + 32
-        precondition(rows > config.chunkTokens, "stepTokens must exceed chunkTokens")
+        let rows = config.stepTokens ?? chunkTokens + 32
+        precondition(rows > chunkTokens, "stepTokens must exceed chunkTokens")
         precondition((config.maxSessions ?? 1) >= 1, "maxSessions must be at least 1")
         self.config = config
         self.onEvent = onEvent
         stepTokens = rows
-        sessionLimit = min(config.maxSessions ?? Int.max, rows - config.chunkTokens)
+        sessionLimit = min(config.maxSessions ?? Int.max, rows - chunkTokens)
         runner = try StepRunner(model: model, config: .init(maxContext: config.maxContext, maxRows: rows,
                                                             maxSessions: config.maxSessions,
                                                             speculative: config.speculative,
                                                             draftVocabulary: config.draftVocabulary,
-                                                            prefixCache: config.prefixCache, chunkTokens: config.chunkTokens,
+                                                            prefixCache: config.prefixCache, chunkTokens: chunkTokens,
                                                             pauseStore: config.preemption?.store))
         speculative = runner.speculative
         speculateUpTo = config.speculativeMaxDecoding ?? runner.defaultSpeculativeMaxDecoding
@@ -252,7 +256,7 @@ public final class Scheduler: @unchecked Sendable {
         // prompt's end.
         let decoding = active.indices.filter { active[$0].fed == active[$0].prompt.count }
         let speculating = speculative && decoding.count <= speculateUpTo
-            && 2 * decoding.count <= stepTokens - config.chunkTokens
+            && 2 * decoding.count <= stepTokens - chunkTokens
         // A draft is verified only if keeping it cannot end the request
         // (the runner keeps a matching draft unconditionally): not a stop
         // token, two or more tokens to go, and its constraint still allows
@@ -282,7 +286,7 @@ public final class Scheduler: @unchecked Sendable {
             .sorted { (active[$0].priority, $0) < (active[$1].priority, $1) }
         for i in prompting {
             let r = active[i]
-            let n = min(config.chunkTokens - r.fed % config.chunkTokens, r.prompt.count - r.fed)
+            let n = min(chunkTokens - r.fed % chunkTokens, r.prompt.count - r.fed)
             guard rows + n <= stepTokens else { break }
             take[i] = n
             rows += n
@@ -307,7 +311,7 @@ public final class Scheduler: @unchecked Sendable {
             let next = prompting && !last ? r.prompt[r.fed + take[i]] : nil
             // Save the prompt's state at its last chunk boundary.
             let snapshot = prefixCaching && next != nil
-                && r.fed + take[i] == (r.prompt.count - 1) / config.chunkTokens * config.chunkTokens
+                && r.fed + take[i] == (r.prompt.count - 1) / chunkTokens * chunkTokens
             entries.append(StepManifest.Entry(requestID: r.id, tokens: tokens, startPosition: r.position,
                                               logits: last ? .last : .none, sample: sample, verify: verify,
                                               draft: draft, next: next, snapshot: snapshot))

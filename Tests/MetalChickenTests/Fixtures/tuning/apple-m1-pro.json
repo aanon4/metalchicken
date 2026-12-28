@@ -15,6 +15,7 @@
     "matmulWideMaxOutputs" : 8,
     "normThreads" : 256,
     "prefillChunk" : 1024,
+    "serveChunk" : 256,
     "tensorLinearMinOutputs" : 512,
     "tensorLinearMinRows" : 128
   },

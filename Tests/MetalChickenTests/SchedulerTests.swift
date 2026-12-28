@@ -187,4 +187,15 @@ import Testing
         }
         _ = try sched.submit(prompt: [Int](repeating: 1, count: 60), maxNewTokens: 5)
     }
+
+    /// Without a chunk size the chip's applies, never past the context.
+    @Test func chunkDefaultsToTheChips() throws {
+        var t = KernelTuning.defaults
+        t.numerics.serveChunk = 24
+        let model = try MetalChicken.Model(directory: TestPaths.syntheticModel, context: MetalContext(tuning: t))
+        func chunk(_ n: Int?, context: Int) throws -> Int {
+            try Scheduler(model: model, config: .init(maxContext: context, chunkTokens: n, maxSessions: 1)) { _ in }.chunkTokens
+        }
+        #expect(try chunk(nil, context: 64) == 24 && chunk(nil, context: 16) == 16 && chunk(8, context: 64) == 8)
+    }
 }

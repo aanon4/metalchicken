@@ -15,8 +15,7 @@ measurements) on 2026-12-27. Remove an item when it is done.
       lanes for the attention indexer (~9 us per layer, independent of
       q / k / v), hyper reads (2.4 ms), ~1.3 ms per token outside the GPU.
 - [ ] M5 Max, one-core or M1 choices not checked yet: `token_logprobs` (one
-      threadgroup per row, as the sampler was), `chicken serve`'s 256-token
-      chunks, the Mamba2 kernels.
+      threadgroup per row, as the sampler was), the Mamba2 kernels.
 - [ ] Measure `performance.overlappingLaunches` and `router_select_flat` on
       the M1 Pro.
 - [ ] Measure `numerics.attentionWholeFrom` on an M1 Pro (off there; no

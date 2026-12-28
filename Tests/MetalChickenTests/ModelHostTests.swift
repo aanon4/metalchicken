@@ -322,6 +322,11 @@ import Testing
         var expected = ModelHost.Settings()
         expected.port = 9000
         #expect(s == expected)
+        // A saved chunk stays; none means the chip's.
+        #expect(s.chunk == nil && s.serviceConfig().scheduler.chunkTokens == nil)
+        let saved = try JSONDecoder().decode(ModelHost.Settings.self, from: Data(#"{"chunk": 256}"#.utf8))
+        #expect(saved.chunk == 256 && saved.serviceConfig().scheduler.chunkTokens == 256)
+        #expect(try JSONDecoder().decode(ModelHost.Settings.self, from: JSONEncoder().encode(s)) == s)
     }
 }
 

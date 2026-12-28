@@ -633,7 +633,16 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   matmulWideMaxOutputs, tensorLinearMinOutputs, DeltaNet chunk columns,
   command buffer size; a BF16 KV cache (0.254 -> 0.240 ms per attention
   layer at context 8000). Not checked: `token_logprobs` (also one
-  threadgroup per row), `chicken serve`'s 256-token chunks, Mamba2.
+  threadgroup per row), Mamba2.
+  Server chunks (`numerics.serveChunk`, for `Scheduler.Config`,
+  `chicken serve` and the app when none is given: M5 Max 512, others 256;
+  a chunk saved in the app's settings.json stays). Qwen4 int4-linears, ms at
+  chunks 256 / 512 / 1024 / 2048: first token of a 3500-token prompt 2950 /
+  2411 / 2287 / 2175 (Moonlight 2003 / 1797 / 1721 / 1682), 300 tokens 300 /
+  225 / 225 / 225; longest stall of another reply meanwhile 272 / 412 / 703 /
+  1246; next chat turn after 1500 tokens 404 / 568 / 443 / 1017 (the prefix
+  cache saves chunk boundaries only); memory with 6 sessions 3.2 / 3.4 /
+  3.8 / 4.7 GB.
   Tests of kernels picked by row count must set the counts themselves,
   not take this Mac's.
 - Device and tuning (`Device/`): `DeviceInfo` (chip name and generation /
@@ -2052,7 +2061,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (up to 16) are matched on the decoded text (Unicode scalars), cut from
   it, and cancel the scheduler's request; streams hold back an ending
   that may start one. n / best_of > 1, echo and suffix are
-  refused (400), not ignored. Defaults: context 4096, 256-token chunks, sessions as fit.
+  refused (400), not ignored. Defaults: context 4096, chunks of
+  `numerics.serveChunk`, sessions as fit.
   Streamed text holds back a trailing partial character (U+FFFD); the
   deltas join to the whole body's text (tested; mutations caught). Tests
   use a byte tokenizer on the fixture models. Qwen4, 8 requests at once

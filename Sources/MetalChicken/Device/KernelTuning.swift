@@ -76,6 +76,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var normThreads = 256
         /// Prompt chunk of sessions that do not say (`Model.makeSession`).
         public var prefillChunk = 1024
+        /// Prompt chunk of servers that do not say (`Scheduler.Config`,
+        /// `chicken serve`, the menu app): larger reads long prompts faster,
+        /// but other requests' replies wait longer for each chunk.
+        public var serveChunk = 256
         public init() {}
     }
 
@@ -174,6 +178,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.tensorLinearMinRows = 80
         t.numerics.normThreads = 512
         t.numerics.prefillChunk = 2048
+        t.numerics.serveChunk = 512
         t.performance.speculativeMaxDecoding = 6
         t.performance.sampleSplitFrom = 16384
         return t
@@ -263,7 +268,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         }
         try require(n.normThreads >= 32 && n.normThreads & (n.normThreads - 1) == 0 && n.normThreads <= device.maxThreadsPerThreadgroup,
                     "normThreads \(n.normThreads): a power of two from 32 to \(device.maxThreadsPerThreadgroup)")
-        try require(n.prefillChunk >= 1, "prefillChunk must be >= 1")
+        try require(n.prefillChunk >= 1 && n.serveChunk >= 1, "prefillChunk and serveChunk must be >= 1")
         try require(p.sampleSplitFrom >= 0, "sampleSplitFrom must be >= 0")
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
         try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
