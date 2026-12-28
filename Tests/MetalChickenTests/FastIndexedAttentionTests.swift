@@ -29,7 +29,7 @@ import Testing
 
     /// Attention output for `positions` tokens, run in `chunks`.
     /// `matrixRows`: the smallest chunk computed on the matrix kernel
-    /// (default `Ops.matmulMinRows`; .max: split kernel only).
+    /// (default 16; .max: split kernel only).
     /// `cache`: the caches' format; `.roundedF32` holds the BF16-rounded
     /// values in float32 (what a BF16 cache's loads give).
     enum CacheFormat { case f32, bf16, roundedF32 }
@@ -38,7 +38,7 @@ import Testing
                     simdgroups: Int? = nil, minThreadgroups: Int? = nil, matrixRows: Int? = nil,
                     cache: CacheFormat = .f32, whole: Int = 0, wholeTokens: Int? = nil) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
-        if let m = matrixRows { ops.matmulMinRows = m }
+        ops.matmulMinRows = matrixRows ?? 16   // whatever this chip's tuning says
         ops.attentionWholeFrom = whole
         let spec = AttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
                                         softmaxScale: 1 / Float(sh.headDim).squareRoot(), outputGate: false,

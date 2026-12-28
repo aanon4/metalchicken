@@ -206,7 +206,7 @@ extension Ops {
         if let nw = w.norm { enc.setBuffer(nw.buffer, offset: nw.offset, index: 2) } else { bind(enc, BufferSlice(s.z), 2) }
         bind(enc, BufferSlice(s.normed), 3); set(enc, mp, index: 4)
         enc.launchThreadgroups(MTLSize(width: m.groups, height: n, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                               threadsPerThreadgroup: MTLSize(width: normThreads, height: 1, depth: 1))
         try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
     }
 }

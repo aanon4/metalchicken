@@ -188,7 +188,7 @@ public final class Ops: @unchecked Sendable {
         return 0
     }
 
-    static let normThreads = 256
+    var normThreads: Int { context.tuning.numerics.normThreads }
 
     func set<T: BitwiseCopyable>(_ enc: MTLComputeCommandEncoder, _ value: T, index: Int) {
         var v = value
@@ -206,7 +206,7 @@ public final class Ops: @unchecked Sendable {
                           threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
     }
 
-    private func dispatch1D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, count: Int) {
+    func dispatch1D(_ enc: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, count: Int) {
         enc.launchThreads(MTLSize(width: count, height: 1, depth: 1),
                           threadsPerThreadgroup: MTLSize(width: min(256, p.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
     }
@@ -235,7 +235,7 @@ public final class Ops: @unchecked Sendable {
         set(enc, RMSNormParams(rows: UInt32(rows), dim: UInt32(dim), inStride: UInt32(inStride ?? dim),
                                outStride: UInt32(outStride ?? dim), eps: eps, offset: offset), index: 3)
         enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+                               threadsPerThreadgroup: MTLSize(width: normThreads, height: 1, depth: 1))
     }
 
     /// Residual add then RMSNorm in one dispatch: x += d (in place), then
@@ -252,7 +252,7 @@ public final class Ops: @unchecked Sendable {
         set(enc, RMSNormParams(rows: UInt32(rows), dim: UInt32(dim), inStride: UInt32(dim),
                                outStride: UInt32(dim), eps: eps, offset: offset), index: 4)
         enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+                               threadsPerThreadgroup: MTLSize(width: normThreads, height: 1, depth: 1))
     }
 
     /// x += delta (if any), then out = rmsNorm(x): `addRMSNorm` when
@@ -274,7 +274,7 @@ public final class Ops: @unchecked Sendable {
         enc.setBuffer(b.buffer, offset: b.offset, index: 4)
         set(enc, UInt32(bias == nil ? 0 : 1), index: 5)
         enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+                               threadsPerThreadgroup: MTLSize(width: normThreads, height: 1, depth: 1))
     }
 
     /// x += delta (if any), then out = norm(x): RMSNorm, or LayerNorm when

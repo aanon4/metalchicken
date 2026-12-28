@@ -23,7 +23,7 @@ read it before making structural decisions.
 - `Sources/MetalChicken/` — library (Swift) + `Kernels/` (Metal sources,
   compiled at runtime) as resources: `core/` (embedding, norms, per-row
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
-  element-wise, `sample` (samplers), `logprobs`), `attention/` (the
+  element-wise, `sample` (samplers), `sample_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
   (Qwen4's group scores and selection), `attention_ref`, `split`
   (split-key decode + merges), `matrix` and `whole` (prefill)), `mla/`, `moe/`
@@ -604,6 +604,38 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   2.9 -> 2.7, step 10.5 -> 9.7 ms GPU, 85 -> 91 tok/s, same text (int4 copy
   16.4 -> 15.7 since before overlap). Generate runs vary by 15-30%: compare
   with the profiler.
+- M1 choices rechecked on M5 Max (2026-12-28; all in the M5 Max entry of
+  `KernelTuning`, every other chip keeps its values: pinned by tests, and 45
+  fixture models under the M1 settings gave the same bits before and
+  after). Row counts (numerics): per-row kernels up to `matmulMinRows` 40
+  (was 16), experts batched from 24 (16), TensorOps linears from 80 (128).
+  Qwen4 int4-linears, ms per prompt of 16 / 32 / 90 tokens: 81 / 91 / 130 ->
+  42 / 78 / 118; Moonlight 41.6 / 46.9 / 72.5 -> 30.4 / 49.5 / 63.2; gpt-oss
+  56 / 63 / 86 -> 54 / 59 / 80. The best switch differs by model (all per-row
+  against all matrix: Qwen4 ~40, Moonlight ~24, gpt-oss ~16): these are a
+  compromise. `numerics.normThreads` 512 (256; ROW_THREADS, all row-wise
+  norms): 0.1-0.2 ms per token. `numerics.prefillChunk` 2048 (1024;
+  `makeSession` without maxChunk): 1-2% on 8192 tokens, more scratch.
+  `speculativeMaxDecoding` 6 (2): 4 requests 199 -> 207 tok/s, 6 206 -> 210.
+  Sampler over all cores (`core/sample_split.metal`,
+  `performance.sampleSplitFrom` vocabulary size, 0 = never; M5 Max 16384):
+  `sample_tokens` runs a row in one threadgroup, so on one core. Here each
+  of its 32 lane groups is a threadgroup and each scan a launch (largest,
+  8 passes per cut-off, draw, pick), state in two alternating slots; same
+  lanes and order, so the same tokens (`SamplingTests.
+  splitGivesTheSameTokens`). Loading 4 logits at a time per lane mattered
+  as much as the cores (top-p 2.47 ms one core, 1.12 split, 0.44 with it; 8
+  or 16 ahead slower). Vocabulary 248k, ms: top-k 1.41 -> 0.43, top-p 2.47 ->
+  0.44, both 1.76 -> 0.78; generation with top-p +6-7% on three models.
+  No gain (Qwen4, in a real step): simdgroups per threadgroup of the fast
+  expert, hyper up and DeltaNet recurrence kernels (1/4 to 4 times), threads
+  of the wide linears (64-512), linearWideRatio, linearLargeTileFrom,
+  matmulWideMaxOutputs, tensorLinearMinOutputs, DeltaNet chunk columns,
+  command buffer size; a BF16 KV cache (0.254 -> 0.240 ms per attention
+  layer at context 8000). Not checked: `token_logprobs` (also one
+  threadgroup per row), `chicken serve`'s 256-token chunks, Mamba2.
+  Tests of kernels picked by row count must set the counts themselves,
+  not take this Mac's.
 - Device and tuning (`Device/`): `DeviceInfo` (chip name and generation /
   tier, GPU architecture, IORegistry core count, families, limits) and
   `KernelTuning`, owned by `MetalContext`: every kernel choice and tuning

@@ -71,6 +71,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var expertKernels: KernelFamily = .fast
         /// Tokens from which routed experts run batched by expert.
         public var batchedExpertMinTokens = 16
+        /// Threads per row of the norm kernels (ROW_THREADS): it fixes the
+        /// order of their sums.
+        public var normThreads = 256
+        /// Prompt chunk of sessions that do not say (`Model.makeSession`).
+        public var prefillChunk = 1024
         public init() {}
     }
 
@@ -124,6 +129,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// threadgroups, but x is read more often.
         public var linearFastOuts = 4
         public var linearSwigluOuts = 4
+        /// Vocabulary size from which `sample` spreads each row over the
+        /// GPU's cores (core/sample_split) instead of one threadgroup per
+        /// row. 0: never.
+        public var sampleSplitFrom = 0
         public init() {}
     }
 
@@ -158,6 +167,15 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.overlappingLaunches = true
         t.performance.linearFastOuts = 2
         t.performance.linearSwigluOuts = 1
+        // 2026-12-28 (Qwen4 int4-linears, Moonlight, gpt-oss-20b): the
+        // per-row kernels win up to ~40 tokens, per-token experts up to ~24.
+        t.numerics.matmulMinRows = 40
+        t.numerics.batchedExpertMinTokens = 24
+        t.numerics.tensorLinearMinRows = 80
+        t.numerics.normThreads = 512
+        t.numerics.prefillChunk = 2048
+        t.performance.speculativeMaxDecoding = 6
+        t.performance.sampleSplitFrom = 16384
         return t
     }()
 
@@ -186,7 +204,8 @@ public struct KernelTuning: Sendable, Equatable, Codable {
 
     /// Preprocessor macros for the kernel sources.
     public var kernelMacros: [String: NSObject] {
-        ["EMM_ROWS": "\(performance.expertTileRows)u" as NSString,
+        ["ROW_THREADS": "\(numerics.normThreads)u" as NSString,
+         "EMM_ROWS": "\(performance.expertTileRows)u" as NSString,
          "EMM_K": "\(performance.expertTileK)u" as NSString,
          "LIN_FAST_OUTS": "\(performance.linearFastOuts)u" as NSString,
          "LIN_GLU_OUTS": "\(performance.linearSwigluOuts)u" as NSString]
@@ -242,6 +261,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         for (name, outs) in [("linearFastOuts", p.linearFastOuts), ("linearSwigluOuts", p.linearSwigluOuts)] {
             try require([1, 2, 4].contains(outs), "\(name) \(outs): 1, 2 or 4")
         }
+        try require(n.normThreads >= 32 && n.normThreads & (n.normThreads - 1) == 0 && n.normThreads <= device.maxThreadsPerThreadgroup,
+                    "normThreads \(n.normThreads): a power of two from 32 to \(device.maxThreadsPerThreadgroup)")
+        try require(n.prefillChunk >= 1, "prefillChunk must be >= 1")
+        try require(p.sampleSplitFrom >= 0, "sampleSplitFrom must be >= 0")
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
         try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
         try require(p.speculativeMaxDecoding >= 0, "speculativeMaxDecoding must be >= 0")

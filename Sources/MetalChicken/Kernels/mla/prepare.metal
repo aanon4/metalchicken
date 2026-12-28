@@ -1,4 +1,4 @@
-#include "../include/load.h"
+#include "../include/rows.h"
 
 // ---- fused KV/query preparation --------------------------------------------
 //
@@ -8,7 +8,7 @@
 // uses the same arithmetic as the kernel it replaces, so results are
 // bit-identical. One threadgroup of kNormThreads per token.
 
-constant uint kPrepThreads = 256;   // = kNormThreads in core/norm.metal (fixes the norm's reduction order)
+constant uint kPrepThreads = kRowThreads;   // = kNormThreads in core/norm.metal (fixes the norm's reduction order)
 
 struct PrepParams {
     uint tokens;

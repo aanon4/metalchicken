@@ -252,4 +252,39 @@ import Testing
         #expect(throws: ManifestError.self) { try run([.init(requestID: 2, tokens: [1], startPosition: 0)], [other]) }
         #expect(s.allSatisfy { $0.position == 0 })
     }
+
+    /// With thresholds apart (as the M5 Max's: experts batched from 24 tokens,
+    /// matrix linears from 40), chunks on either side of each, beside
+    /// decode rows, give each session its solo bits.
+    @Test(arguments: ReferenceHarnessTests.endToEndModels)
+    func separateThresholdsKeepSoloBits(_ m: ReferenceHarnessTests.Model) throws {
+        try #require(m.available, "model weights not downloaded")
+        var t = KernelTuning.defaults
+        t.numerics.batchedExpertMinTokens = 24
+        t.numerics.matmulMinRows = 40
+        t.numerics.normThreads = 512
+        t.performance.overlappingLaunches = true
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t))
+        let ids = try ReferenceFixture(m.name).inputIDs
+        let sizes = [1, 23, 24, 39, 40, 2]
+        let batch = try model.makeBatch(maxContext: 160)
+        let shared = try sizes.indices.map {
+            try model.makeSession(maxContext: 160, requestID: $0, maxWindow: 1, speculative: false, batch: batch)
+        }
+        func tokens(_ i: Int, _ n: Int, from: Int) -> [Int] { (0..<n).map { ids[(from + $0 * (i + 1)) % ids.count] } }
+        // Two steps, so the second starts from the first's state.
+        var together: [[[Float]]] = []
+        for step in 0..<2 {
+            let entries = sizes.enumerated().map { i, n in
+                StepManifest.Entry(requestID: i, tokens: tokens(i, n, from: step), startPosition: step * n, logits: .all)
+            }
+            together.append(try batch.run(StepManifest(step: step, entries: entries), sessions: shared))
+        }
+        for (i, n) in sizes.enumerated() {
+            let solo = try model.makeSession(maxContext: 160)
+            for step in 0..<2 {
+                #expect(try solo.forward(tokens(i, n, from: step), logits: .all) == together[step][i], "\(n) tokens, step \(step)")
+            }
+        }
+    }
 }

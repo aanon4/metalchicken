@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Testing
 @testable import MetalChicken
 
@@ -193,5 +194,46 @@ import Testing
         q.seed = 2025
         #expect(try run(q, window: 2) != base)
         #expect(try run(.init(temperature: 3, topK: 1, seed: 5), window: 2) == (try run(nil, window: 2)))
+    }
+
+    /// Rows spread over the GPU's cores (`performance.sampleSplitFrom`) give
+    /// exactly the one-threadgroup sampler's tokens: every setting alone and
+    /// together in one dispatch, masks, a padded row stride, rows of NaNs.
+    @Test(arguments: [40, 1000, 1025, 151_936]) func splitGivesTheSameTokens(vocab: Int) throws {
+        let stride = vocab + 24
+        let rows = (0..<3).map { Self.logits(vocab, seed: UInt64(vocab + $0)) } + [[Float](repeating: .nan, count: vocab)]
+        let flat = rows.flatMap { $0 + [Float](repeating: 1e9, count: stride - vocab) }
+        let mask = MaskedSamplingTests.mask(vocab) { $0 % 3 == 1 }
+        var draws: [(row: Int, params: SamplingParams, position: Int, masked: Bool)] = []
+        for (k, p) in (Self.settings + [.init(temperature: 1, topK: vocab, topP: 0.7, seed: 8)]).enumerated() {
+            for pos in 0..<8 { draws.append(((pos + k) % 4, p, pos * 11, pos % 3 == 0)) }
+        }
+        func run(_ from: Int, _ groups: [[Int]]) throws -> [Int32] {
+            var t = KernelTuning.defaults
+            t.performance.sampleSplitFrom = from
+            let ctx = try MetalContext(tuning: t), ops = Ops(context: ctx)
+            let l = try ctx.floatBuffer(flat), m = try ctx.int32Buffer(mask.map { Int32(bitPattern: $0) })
+            let next = try ctx.int32Buffer([Int32](repeating: -1, count: draws.count))
+            let gen = try ctx.int32Buffer([Int32](repeating: -1, count: draws.count))
+            try ctx.run { enc in
+                for g in groups {
+                    try ops.sample(enc, logits: BufferSlice(l), vocab: vocab, stride: stride, rows: g.map { k in
+                        let d = draws[k]
+                        return SampleRow(logitsRow: d.row, params: d.params, position: d.position,
+                                         nextID: BufferSlice(next, offset: k * 4), generated: BufferSlice(gen), outIndex: k,
+                                         mask: d.masked ? BufferSlice(m) : nil)
+                    })
+                }
+            }
+            func ints(_ b: any MTLBuffer) -> [Int32] { (0..<draws.count).map { b.contents().load(fromByteOffset: $0 * 4, as: Int32.self) } }
+            #expect(ints(next) == ints(gen))
+            return ints(gen)
+        }
+        let all = [Array(draws.indices)], alone = draws.indices.map { [$0] }
+        let expected = try run(0, all)
+        #expect(Set(expected).count > 5)
+        #expect(try run(1, all) == expected)
+        #expect(try run(1, alone) == expected)
+        #expect(try run(vocab + 1, all) == expected)
     }
 }

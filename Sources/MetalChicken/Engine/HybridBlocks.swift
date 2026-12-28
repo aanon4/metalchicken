@@ -93,7 +93,7 @@ extension Ops {
                                 eps: eps, offset: offset), index: 3)
         if let (g, stride) = gate { bind(enc, g, 4); set(enc, UInt32(stride), index: 5); set(enc, UInt32(silu ? 1 : 0), index: 6) }
         enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                               threadsPerThreadgroup: MTLSize(width: normThreads, height: 1, depth: 1))
     }
 
     public func scaleSiLU(_ enc: MTLComputeCommandEncoder, x: BufferSlice, scale: Float, count: Int) throws {
@@ -195,7 +195,7 @@ extension Ops {
                                     qNorm: qNorm == nil ? 0 : 1, kNorm: kNorm == nil ? 0 : 1, eps: eps, offset: offset,
                                     rope: rope), index: 8)
         enc.launchThreadgroups(MTLSize(width: qHeads + kHeads, height: rows, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: Self.normThreads, height: 1, depth: 1))
+                               threadsPerThreadgroup: MTLSize(width: normThreads, height: 1, depth: 1))
     }
 
     /// Causal depthwise conv + SiLU over `tokens` rows with `state` holding
@@ -1051,7 +1051,7 @@ extension Ops {
                     set(enc, CompressParams(firstGroup: UInt32(first), groups: UInt32(groups - first), ratio: UInt32(ratio),
                                             dim: UInt32(d), ropeDim: UInt32(ropeDim), eps: norm.eps, offset: norm.weightOffset), index: 4)
                     enc.launchThreadgroups(MTLSize(width: groups - first, height: 1, depth: 1),
-                                           threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                           threadsPerThreadgroup: MTLSize(width: normThreads, height: 1, depth: 1))
                 }
                 if groups > 0 {
                     precondition(groups <= s.maxGroups, "indexer scratch too small")

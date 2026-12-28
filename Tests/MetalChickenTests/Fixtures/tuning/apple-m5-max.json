@@ -2,7 +2,7 @@
   "numerics" : {
     "attentionKernels" : "fast",
     "attentionWholeFrom" : 16,
-    "batchedExpertMinTokens" : 16,
+    "batchedExpertMinTokens" : 24,
     "deltaNetChunkFrom" : 16,
     "deltaNetKernels" : "fast",
     "expertKernels" : "tensor",
@@ -11,10 +11,12 @@
     "linearWideRatio" : 8,
     "mamba2ChunkFrom" : 16,
     "mamba2Kernels" : "fast",
-    "matmulMinRows" : 16,
+    "matmulMinRows" : 40,
     "matmulWideMaxOutputs" : 8,
+    "normThreads" : 512,
+    "prefillChunk" : 2048,
     "tensorLinearMinOutputs" : 512,
-    "tensorLinearMinRows" : 128
+    "tensorLinearMinRows" : 80
   },
   "performance" : {
     "attentionNarrowFrom" : 63,
@@ -34,6 +36,7 @@
     "linearSwigluOuts" : 1,
     "overlappingLaunches" : true,
     "routerKernels" : "fast",
-    "speculativeMaxDecoding" : 2
+    "sampleSplitFrom" : 16384,
+    "speculativeMaxDecoding" : 6
   }
 }

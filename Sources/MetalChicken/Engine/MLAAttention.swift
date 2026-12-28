@@ -495,7 +495,7 @@ public final class MLAAttention: @unchecked Sendable {
                                 interleaved: rope.interleaved ? 1 : 0, attnFactor: Float(rope.attentionFactor), eps: eps),
                 index: 6)
         enc.launchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: Ops.normThreads, height: 1, depth: 1))
+                               threadsPerThreadgroup: MTLSize(width: ops.normThreads, height: 1, depth: 1))
     }
 
     func encodeRope(_ enc: MTLComputeCommandEncoder, ops: Ops, in: BufferSlice, out: BufferSlice,

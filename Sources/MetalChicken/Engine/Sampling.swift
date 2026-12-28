@@ -76,7 +76,10 @@ extension Ops {
             var seedLo, seedHi, position: UInt32
         }
         guard !rows.isEmpty else { return }
-        let p = try pipeline("sample_tokens")
+        // Bit-identical either way.
+        let from = context.tuning.performance.sampleSplitFrom
+        let split = threads == nil && from > 0 && vocab >= from
+        let p = try pipeline(split ? "sample_split_stage" : "sample_tokens")
         var n = 32
         while n * 2 <= min(1024, p.maxTotalThreadsPerThreadgroup, threads ?? 1024) { n *= 2 }
         enc.setComputePipelineState(p)
@@ -102,11 +105,52 @@ extension Ops {
         var start = 0
         while start < table.count {
             let part = Array(table[start..<min(table.count, start + perDispatch)])
+            defer { start += part.count }
+            if split {
+                try part.withUnsafeBytes {
+                    try sampleSplit(enc, stage: p, logits: logits, vocab: vocab, stride: stride ?? vocab, rows: part.count, table: $0,
+                                    topK: part.contains { $0.topK > 0 && $0.topK < vocab }, topP: part.contains { $0.topP < 1 })
+                }
+                continue
+            }
             part.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
             enc.launchThreadgroups(MTLSize(width: part.count, height: 1, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: n, height: 1, depth: 1))
-            start += part.count
         }
+    }
+
+    /// `sample` with each row spread over the GPU's cores (core/sample_split):
+    /// one launch per scan of the logits, the cut-offs' only if a row has them.
+    private func sampleSplit(_ enc: MTLComputeCommandEncoder, stage p: MTLComputePipelineState, logits: BufferSlice, vocab: Int,
+                             stride: Int, rows: Int, table: UnsafeRawBufferPointer, topK: Bool, topP: Bool) throws {
+        struct Stage { var kind, shift, prevKind, prevShift, vocab, stride: UInt32 }
+        // SplitState: 4 words and 16 per lane group. The command buffer keeps the scratch alive.
+        let bytes = rows * (4 + 32 * 16) * 4
+        guard let scratch = context.device.makeBuffer(length: 2 * bytes, options: .storageModePrivate) else {
+            throw EngineError.bufferCreationFailed("sampler scratch")
+        }
+        let shifts = (0..<8).map { UInt32(28 - 4 * $0) }
+        var stages: [(kind: UInt32, shift: UInt32)] = [(0, 0)]
+        if topK { stages += shifts.map { (1, $0) } }
+        if topP { stages += shifts.map { (2, $0) } }
+        stages.append((3, 0))
+        for (i, s) in stages.enumerated() {
+            let prev = i > 0 ? stages[i - 1] : (kind: 0, shift: 0)
+            enc.setComputePipelineState(p)
+            bind(enc, logits, 0)
+            enc.setBytes(table.baseAddress!, length: table.count, index: 1)
+            set(enc, Stage(kind: s.kind, shift: s.shift, prevKind: prev.kind, prevShift: prev.shift,
+                           vocab: UInt32(vocab), stride: UInt32(stride)), index: 2)
+            enc.setBuffer(scratch, offset: (1 - i % 2) * bytes, index: 3)
+            enc.setBuffer(scratch, offset: i % 2 * bytes, index: 4)
+            enc.launchThreadgroups(MTLSize(width: 32, height: rows, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        }
+        let pick = try pipeline("sample_split_pick")
+        enc.setComputePipelineState(pick)
+        enc.setBytes(table.baseAddress!, length: table.count, index: 0)
+        enc.setBuffer(scratch, offset: (stages.count - 1) % 2 * bytes, index: 1)
+        dispatch1D(enc, pick, count: rows)
     }
 }
 

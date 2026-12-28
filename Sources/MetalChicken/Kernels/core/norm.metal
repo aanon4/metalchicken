@@ -16,8 +16,7 @@ struct RMSNormParams {
 // -0 weight stays -0).
 static inline float norm_weight(float w, constant RMSNormParams &p) { return p.offset == 0.0f ? w : p.offset + w; }
 
-constant uint kNormThreads = 256;
-static_assert(kNormThreads == kRowThreads, "layer_norm sums with row_sum");
+constant uint kNormThreads = kRowThreads;   // layer_norm sums with row_sum
 
 // out = (offset + w) * x / sqrt(mean(x^2) + eps), per row. One threadgroup of
 // kNormThreads per row; reduction order is fixed (deterministic).

@@ -78,6 +78,8 @@ import Testing
         #expect(invalid { $0.performance.attentionWideThreads = 500 })
         #expect(invalid { $0.performance.attentionWideThreads = 1024 })   // above this device's limit
         #expect(invalid { $0.numerics.matmulMinRows = 0 })
+        #expect(invalid { $0.numerics.normThreads = 384 } && invalid { $0.numerics.normThreads = 1024 })   // 512 threads here
+        #expect(invalid { $0.numerics.prefillChunk = 0 } && invalid { $0.performance.sampleSplitFrom = -1 })
         #expect(!invalid { $0.performance.expertTileRows = 64 })
     }
 
@@ -114,7 +116,8 @@ import Testing
 
     /// The M5 Max built-ins are pinned likewise, and are its alone: chips
     /// not measured keep the defaults. Its numerics are the defaults' but for
-    /// the routed experts and prefill linears (TensorOps) and prefill attention (whole keys).
+    /// the routed experts and prefill linears (TensorOps), prefill attention
+    /// (whole keys), the row counts these start at, norm threads and chunk size.
     @Test func m5MaxBuiltInsArePinned() throws {
         let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m5-max.json")
         let pinned = try JSONDecoder().decode(KernelTuning.self, from: Data(contentsOf: file))
@@ -124,6 +127,11 @@ import Testing
         numerics.expertKernels = .tensor
         numerics.linearKernels = .tensor
         numerics.attentionWholeFrom = 16
+        numerics.matmulMinRows = 40
+        numerics.batchedExpertMinTokens = 24
+        numerics.tensorLinearMinRows = 80
+        numerics.normThreads = 512
+        numerics.prefillChunk = 2048
         #expect(pinned.numerics == numerics)
         try pinned.validate(for: d)
         #expect(KernelTuning.measured(for: d).chip == "Apple M5 Max")

@@ -292,7 +292,8 @@ public final class Model: @unchecked Sendable {
     }
 
     /// Chunks of at most `maxChunk` tokens (capped at the context; at least
-    /// 2 for speculative steps). 1024 (2026-12-24, M1 Pro prefill of 2048
+    /// 2 for speculative steps); nil: the chip's `numerics.prefillChunk`.
+    /// 1024 by default (2026-12-24, M1 Pro prefill of 2048
     /// tokens): Moonlight 274 -> 290 tok/s and Qwen4 256 -> 264 vs 512; 2048
     /// adds 2-3% more for +0.5-0.8 GB of scratch.
     /// With `batch`, the session runs its steps through that batch (shared
@@ -304,11 +305,11 @@ public final class Model: @unchecked Sendable {
     /// need only 1. `speculative: false` leaves out the rollback copies and
     /// the MTP cache (`generateSpeculative` and `mtpAcceptance` then throw).
     /// On Qwen4 a copy of the DeltaNet state is 60 MB.
-    public func makeSession(maxContext: Int, maxChunk: Int = 1024, requestID: Int = 0, maxWindow: Int? = nil,
+    public func makeSession(maxContext: Int, maxChunk: Int? = nil, requestID: Int = 0, maxWindow: Int? = nil,
                             speculative: Bool = true, collective: Collective? = nil,
                             batch: Batch? = nil) throws -> Session {
-        try Session(model: self, maxContext: maxContext, maxChunk: maxChunk, requestID: requestID,
-                    collective: collective, maxWindow: maxWindow, speculative: speculative, batch: batch)
+        try Session(model: self, maxContext: maxContext, maxChunk: maxChunk ?? context.tuning.numerics.prefillChunk,
+                    requestID: requestID, collective: collective, maxWindow: maxWindow, speculative: speculative, batch: batch)
     }
 }
 
