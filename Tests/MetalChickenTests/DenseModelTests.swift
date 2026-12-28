@@ -386,10 +386,25 @@ import Testing
         var description: String { id.components(separatedBy: "@")[0] }
     }
 
-    static let cases: [Case] = Self.only.map { o in all.filter { c in o.split(separator: ",").contains { c.id.contains($0) } } } ?? all
     /// METALCHICKEN_HUB_CASES: only the cases whose id contains one of its
-    /// comma-separated parts.
+    /// comma-separated parts, ignoring case (`filterMatchesCases` fails for
+    /// a part that matches none: no cases at all would count as a pass).
+    static let cases: [Case] = only.map { o in all.filter { c in parts(o).contains { matches(c, $0) } } } ?? all
     static var only: String? { ProcessInfo.processInfo.environment["METALCHICKEN_HUB_CASES"] }
+    static func parts(_ filter: String) -> [String] {
+        filter.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+    static func matches(_ c: Case, _ part: String) -> Bool { c.id.range(of: part, options: .caseInsensitive) != nil }
+
+    @Test(.enabled(if: enabled && only != nil, "METALCHICKEN_HUB_CASES not set"))
+    func filterMatchesCases() {
+        let parts = Self.parts(Self.only ?? "")
+        #expect(!parts.isEmpty, "METALCHICKEN_HUB_CASES names no case")
+        for p in parts {
+            #expect(Self.all.contains { Self.matches($0, p) }, "METALCHICKEN_HUB_CASES: no case matches '\(p)'")
+        }
+    }
+
     static let all: [Case] = [
         // Apache-2.0; 16 layers, post norms, whole-projection q/k norms.
         Case(id: "allenai/OLMo-2-0425-1B-Instruct@48d788eca847d4d7548f375ad03d3c9312f6139e", referenceDir: "olmo2-1b"),
