@@ -12,10 +12,11 @@ import Testing
     static let chunk = SchedulerTests.chunk, context = SchedulerTests.context
 
     static func scheduler(_ model: MetalChicken.Model, store: PrefixCache.Config = .init(memoryBytes: 1 << 30, directory: nil),
-                          slice: Double? = nil, log: SchedulerTests.Log) throws -> Scheduler {
+                          slice: Double? = nil, secondDrafts: Int? = nil, log: SchedulerTests.Log) throws -> Scheduler {
         try Scheduler(model: model,
                       config: .init(maxContext: context, chunkTokens: chunk, maxSessions: 1,
-                                    preemption: .init(timeSlice: slice, store: store)),
+                                    preemption: .init(timeSlice: slice, store: store),
+                                    secondDraftMaxDecoding: secondDrafts, decodeStepCosts: []),
                       onEvent: { log.record($0) }).scrubbing()
     }
 
@@ -73,8 +74,8 @@ import Testing
 
     /// Speculative sessions paused around verify steps: same tokens, and
     /// the head's drafts after resuming are solo's (logits hashes).
-    @Test(arguments: SchedulerSpeculativeTests.models)
-    func speculativePauses(_ name: String) throws {
+    @Test(arguments: SchedulerSpeculativeTests.models, [0, 1])
+    func speculativePauses(_ name: String, secondDrafts: Int) throws {
         let model = try PrefixCacheTests.load(name)
         let ids = try ReferenceFixture(name).inputIDs
         let long = SchedulerTests.prompt(ids, 0, 25), short = SchedulerTests.prompt(ids, 3, 6)
@@ -82,11 +83,11 @@ import Testing
         var plainDrafts: [Int: DraftRecord] = [:]
         for k in [0, 3, 4, 5, 6] {
             let log = SchedulerTests.Log()
-            let s = try Self.scheduler(model, log: log)
+            let s = try Self.scheduler(model, secondDrafts: secondDrafts, log: log)
             #expect(s.speculative)
             s.recordDrafts = true
             // Right drafts half the time (accepts and rejects both happen).
-            s.draftOverride = { id, out in id == 0 && out.count % 3 != 0 && out.count < truth.count ? truth[out.count] : 1 }
+            s.draftOverride = { id, out in id == 0 && out.count % (3 + secondDrafts) != 0 && out.count < truth.count ? truth[out.count] : 1 }
             let a = try s.submit(prompt: long, maxNewTokens: 14, stopAtEOS: false, priority: 5)
             if k > 0 {
                 for _ in 0..<k { try s.step() }
@@ -95,7 +96,8 @@ import Testing
             try s.runUntilIdle()
             #expect(log.tokens[a] == truth, "\(name) k \(k)")
             #expect(s.pauses == (k > 0 ? 1 : 0))
-            #expect(s.speculativeStats.accepted > 0 && s.speculativeStats.accepted < s.speculativeStats.cycles)
+            #expect(s.speculativeStats.accepted > 0 && s.speculativeStats.accepted < s.speculativeStats.drafted)
+            #expect(s.verifyLog.contains { $0.drafts == 2 } == (secondDrafts > 0))
             let drafts = s.draftLog[a] ?? [:]
             if k == 0 { plainDrafts = drafts } else {
                 // Drafts made after the resume match the unpaused run's.

@@ -36,12 +36,16 @@ public struct StepManifest: Sendable, Equatable, Codable {
         public let logits: Logits
         /// Sample a token after the last row (`StepRunner`): nil: none.
         public var sample: Sample?
-        /// tokens = [last, draft]: both rows sampled; the engine keeps the
-        /// draft if the first sample equals it (then the second sample
-        /// follows), else rolls the request back to after `last`.
+        /// tokens = [last, draft] or [last, draft, second draft]: every row
+        /// sampled; the engine keeps each draft while the sample before it
+        /// equals it (then the next sample follows), and rolls the request
+        /// back to after the last token kept.
         public var verify: Bool
         /// Return the MTP head's draft of the token after the last one kept.
         public var draft: Bool
+        /// With `draft` or `verify`: also a draft of the token after that
+        /// one.
+        public var secondDraft: Bool
         /// The token after `tokens`, when the caller knows it (a prompt's
         /// next chunk): the MTP head's input for the last row.
         public var next: Int?
@@ -52,7 +56,8 @@ public struct StepManifest: Sendable, Equatable, Codable {
 
         public init(requestID: Int, tokens: [Int], startPosition: Int, logits: Logits = .last,
                     sample: Sample? = nil, verify: Bool = false, draft: Bool = false, next: Int? = nil,
-                    snapshot: Bool = false) {
+                    snapshot: Bool = false, secondDraft: Bool = false) {
+            self.secondDraft = secondDraft
             self.requestID = requestID
             self.tokens = tokens
             self.startPosition = startPosition
@@ -66,7 +71,7 @@ public struct StepManifest: Sendable, Equatable, Codable {
 
         public var positions: Range<Int> { startPosition..<(startPosition + tokens.count) }
 
-        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next, snapshot }
+        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next, snapshot, secondDraft }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -79,6 +84,7 @@ public struct StepManifest: Sendable, Equatable, Codable {
             draft = try c.decodeIfPresent(Bool.self, forKey: .draft) ?? false
             next = try c.decodeIfPresent(Int.self, forKey: .next)
             snapshot = try c.decodeIfPresent(Bool.self, forKey: .snapshot) ?? false
+            secondDraft = try c.decodeIfPresent(Bool.self, forKey: .secondDraft) ?? false
         }
     }
 

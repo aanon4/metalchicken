@@ -83,7 +83,7 @@ import Testing
         var log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: SchedulerTests.context, chunkTokens: SchedulerTests.chunk,
-                                                maxSessions: 3, speculativeMaxDecoding: 3),
+                                                maxSessions: 3, speculativeMaxDecoding: 3, secondDraftMaxDecoding: 3, decodeStepCosts: []),
                                   onEvent: { log.record($0) })
         // Right drafts (where the model speculates): verify steps keep both tokens.
         sched.draftOverride = { id, out in out.count < truth[id].count ? truth[id][out.count] : 0 }
@@ -92,7 +92,7 @@ import Testing
                                  logprobs: tops[i])
         }
         try sched.runUntilIdle()
-        if sched.speculative { #expect(sched.speculativeStats.accepted > 0) }
+        sched.speculative ? #expect(sched.speculativeStats.accepted > sched.speculativeStats.cycles) : ()
         let v = model.arch.vocabSize
         for i in prompts.indices {
             #expect(log.tokens[i] == truth[i])

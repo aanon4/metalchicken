@@ -74,11 +74,11 @@ import Testing
         func rnd(_ c: Int, _ f: (Float) -> Float = { $0 }) throws -> MTLBuffer {
             try ctx.floatBuffer((0..<c).map { _ in f(Float(rng.normal())) })
         }
-        let qn = try rnd(2 * kH * kD) { $0 / 6 }, kn = try rnd(2 * kH * kD) { $0 / 6 }, conv = try rnd(2 * convDim)
-        let beta = try rnd(2 * vH) { 1 / (1 + exp(-$0)) }, decay = try rnd(2 * vH) { exp(-0.3 * abs($0)) }
+        let qn = try rnd(3 * kH * kD) { $0 / 6 }, kn = try rnd(3 * kH * kD) { $0 / 6 }, conv = try rnd(3 * convDim)
+        let beta = try rnd(3 * vH) { 1 / (1 + exp(-$0)) }, decay = try rnd(3 * vH) { exp(-0.3 * abs($0)) }
         let count = vH * kD * vD
         let s0 = try rnd(count), one = try ctx.floatBuffer(count: count), two = try ctx.floatBuffer(count: count)
-        let mid = try ctx.floatBuffer(count: count), core = try ctx.floatBuffer(count: 2 * vH * vD)
+        let mid = try ctx.floatBuffer(count: count), core = try ctx.floatBuffer(count: 3 * vH * vD)
         func params(_ t: Int) -> Ops.DeltaParams {
             Ops.DeltaParams(tokens: UInt32(t), kHeads: UInt32(kH), vHeads: UInt32(vH), kDim: UInt32(kD), vDim: UInt32(vD),
                             convDim: UInt32(convDim))
@@ -89,9 +89,19 @@ import Testing
         }
         try ctx.run { enc in
             try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: beta, decay: decay, stateIn: s0,
-                                       stateOut: two, core: core, params: params(2), stateMid: mid, midToken: 0)
+                                       stateOut: two, core: core, params: params(2), stateMid: mid)
         }
         #expect(mid.floats(count: count) == one.floats(count: count))
         #expect(two.floats(count: count) != one.floats(count: count))
+        // Three tokens: the states after the first and the second.
+        let mid1 = try ctx.floatBuffer(count: count), mid2 = try ctx.floatBuffer(count: count)
+        let three = try ctx.floatBuffer(count: count)
+        try ctx.run { enc in
+            try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: beta, decay: decay, stateIn: s0,
+                                       stateOut: three, core: core, params: params(3), stateMid: mid1, stateMid2: mid2)
+        }
+        #expect(mid1.floats(count: count) == one.floats(count: count))
+        #expect(mid2.floats(count: count) == two.floats(count: count))
+        #expect(three.floats(count: count) != two.floats(count: count))
     }
 }

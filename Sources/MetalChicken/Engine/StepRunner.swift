@@ -52,18 +52,22 @@ public final class StepRunner {
     /// What one manifest entry produced.
     public struct EntryResult: Sendable, Equatable {
         public let requestID: Int
-        /// Tokens kept, in order: none (no sample), one, or two (a verify
-        /// entry whose draft was kept: the draft, then the second sample).
+        /// Tokens kept, in order: none (no sample), one, or more (a verify
+        /// entry: the drafts kept, then the sample after them).
         public var tokens: [Int] = []
         /// Their log-probabilities, if the entry asked.
         public var logprobs: [TokenLogprobs] = []
-        /// Verify entries: whether the draft was kept.
-        public var accepted: Bool? = nil
+        /// Verify entries: how many of the drafts were kept.
+        public var accepted: Int? = nil
         /// The head's draft of the token after the last kept (entries with
         /// `draft` or `verify`).
         public var draft: Int? = nil
-        /// Tests (`recordDraftLogits`): a hash of the draft's logits row.
+        /// The head's draft of the token after `draft` (entries with
+        /// `secondDraft`).
+        public var secondDraft: Int? = nil
+        /// Tests (`recordDraftLogits`): hashes of the drafts' logits rows.
         public var draftLogits: Int? = nil
+        public var secondDraftLogits: Int? = nil
     }
 
     public let model: Model
@@ -85,13 +89,15 @@ public final class StepRunner {
 
     let batch: Batch
     private let draftVocabulary: Int
+    /// Longest verify entry (`Model.maxVerifyTokens`).
+    public let maxVerifyTokens: Int
     private var pool: [Session] = []
     private var sessions: [Int: Session] = [:]
     private var reserved = 0
     private var sessionCount = 0
     private var perSessionBytes: Int? = nil
     private struct Track {
-        var generated = 0, verifies = 0
+        var generated = 0
         /// The sequence's tokens while it is fed unsampled entries (the
         /// prompt), for snapshot keys.
         var tokens: [Int] = []
@@ -110,6 +116,7 @@ public final class StepRunner {
         self.config = config
         speculative = config.speculative && model.mtp != nil
         let v = model.arch.vocabSize
+        maxVerifyTokens = model.maxVerifyTokens
         draftVocabulary = min(config.draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
         batch = try model.makeBatch(maxRows: config.maxRows, maxContext: config.maxContext, maxWindow: 1)
         if let pc = config.prefixCache ?? config.pauseStore {
@@ -154,6 +161,18 @@ public final class StepRunner {
     /// The device's default for how many decoding requests may speculate.
     public var defaultSpeculativeMaxDecoding: Int { model.context.tuning.performance.speculativeMaxDecoding }
 
+    /// The device's default for how many requests priority may favour.
+    public var defaultFavouredMaxDecoding: Int { model.context.tuning.performance.favouredMaxDecoding }
+    /// The device's defaults: whether to measure step times, and how often to
+    /// make drafts that will not be checked.
+    var defaultMeasuresStepTimes: Bool { model.context.tuning.performance.measuresStepTimes }
+    var defaultDraftProbeEvery: Int { model.context.tuning.performance.draftProbeEvery }
+    /// ... and from how many decoding.
+    var favouredMinDecoding: Int { model.context.tuning.performance.favouredMinDecoding }
+
+    /// The device's default for how many requests may get second drafts.
+    public var defaultSecondDraftMaxDecoding: Int { model.context.tuning.performance.secondDraftMaxDecoding }
+
     /// Makes room for one more request (a manifest's `starts` then binds
     /// it): false if none fits (`maxSessions`, or GPU memory: measured on
     /// the first session).
@@ -175,6 +194,32 @@ public final class StepRunner {
         pool.append(s)
         reserved += 1
         return true
+    }
+
+    /// Milliseconds of steps of 1, 2, ... rows (up to `most`, fewer where
+    /// prompt kernels would take over), with no request running: the best of
+    /// two after a warm-up, in one session, which stays in the pool.
+    func measureStepTimes(upTo most: Int) throws -> [Double] {
+        precondition(sessions.isEmpty, "step times are measured before requests run")
+        let most = min(most, config.maxRows, config.maxContext, model.ops.matmulMinRows - 1,
+                       model.context.tuning.numerics.batchedExpertMinTokens - 1)
+        guard most >= 1 else { return [] }
+        let id = Int.min, v = model.arch.vocabSize
+        let tokens = (0..<most).map { ($0 * 7919 + 1009) % v }
+        func time(_ rows: Int) throws -> Double {
+            guard try reserve() else { throw ManifestError.unsupported("no session to measure step times in") }
+            let start = DispatchTime.now().uptimeNanoseconds
+            _ = try run(StepManifest(step: 0, entries: [.init(requestID: id, tokens: Array(tokens.prefix(rows)), startPosition: 0,
+                                                              logits: .last, sample: .init(), draft: speculative)],
+                                     starts: [.init(requestID: id)]))
+            let end = DispatchTime.now().uptimeNanoseconds
+            _ = try run(StepManifest(step: 0, entries: [], releases: [id]))
+            return Double(end - start) / 1e6
+        }
+        _ = try time(most)
+        var best = [Double](repeating: .infinity, count: most)
+        for _ in 0..<2 { for r in 1...most { best[r - 1] = min(best[r - 1], try time(r)) } }
+        return best
     }
 
     /// Requests holding a session.
@@ -296,14 +341,17 @@ public final class StepRunner {
                 throw ManifestError.unsupported("StepRunner samples; it does not return logits")
             }
             if e.verify {
-                guard e.tokens.count == 2, e.sample != nil, speculative else {
-                    throw ManifestError.unsupported("a verify entry is [last, draft], sampled, in a speculative session")
+                guard (2...max(2, maxVerifyTokens)).contains(e.tokens.count), e.sample != nil, speculative else {
+                    throw ManifestError.unsupported("a verify entry is [last, draft] or [last, draft, second draft], sampled, in a speculative session")
                 }
             }
             if e.draft && (!speculative || e.sample == nil) {
                 throw ManifestError.unsupported("drafts need a sampled entry in a speculative session")
             }
-            if let s = e.sample, !s.masks.isEmpty, s.masks.count != (e.verify ? 2 : 1) {
+            if e.secondDraft && !(e.draft || e.verify) {
+                throw ManifestError.unsupported("a second draft needs a first")
+            }
+            if let s = e.sample, !s.masks.isEmpty, s.masks.count != (e.verify ? e.tokens.count : 1) {
                 throw ManifestError.unsupported("one mask (or nil) per sampled row")
             }
             let words = (model.arch.vocabSize + 31) / 32
@@ -328,9 +376,9 @@ public final class StepRunner {
         let ss = es.map { sessions[$0.requestID]! }
 
         // The MTP head's rows (speculative sessions: every entry): drafting
-        // entries first (verify entries draft both outcomes), then the
+        // entries first (verify entries draft every outcome), then the
         // rest, which only fill its cache.
-        func drafts(_ e: StepManifest.Entry) -> Int { e.verify ? 2 : e.draft ? 1 : 0 }
+        func drafts(_ e: StepManifest.Entry) -> Int { e.verify ? e.tokens.count : e.draft ? 1 : 0 }
         let idx = Array(es.indices)
         let mtpOrder = speculative ? idx.filter { drafts(es[$0]) > 0 } + idx.filter { drafts(es[$0]) == 0 } : []
         var mtpRow: [Int: Int] = [:], draftIndex: [Int: Int] = [:]
@@ -349,7 +397,7 @@ public final class StepRunner {
         for (k, e) in es.enumerated() {
             let s = ss[k], track = tracks[e.requestID]!
             let n = e.tokens.count
-            let sampleRows = e.sample == nil ? 0 : e.verify ? 2 : 1
+            let sampleRows = e.sample == nil ? 0 : e.verify ? n : 1
             s.writeInputs(slot: slot, row: row, tokens: e.tokens, startPosition: s.position)
             var target: Session.SampleTarget? = nil
             if let sm = e.sample {
@@ -368,8 +416,8 @@ public final class StepRunner {
                 headByIndex[k] = Batch.MTPEntry(session: s, row: row, tokens: n, start: s.position, headRows: drafts(e),
                                                 draftIndex: draftIndex[k] ?? 0, sampling: e.sample?.params)
             }
-            let mid = e.verify ? s.hybrid!.midSlots[track.verifies % 2] : nil
-            let be = s.stepEntry(row: row, tokens: n, headRows: sampleRows, logitRow: logitRow, sample: target, mid: mid)
+            let be = s.stepEntry(row: row, tokens: n, headRows: sampleRows, logitRow: logitRow, sample: target,
+                                 rollback: e.verify)
             logitRow += be.headRows
             entries.append(be)
             row += n
@@ -387,6 +435,7 @@ public final class StepRunner {
         }
 
         var results: [EntryResult] = []
+        var again: [(result: Int, head: Batch.MTPEntry, draft: Int)] = []
         for (k, e) in es.enumerated() {
             var r = EntryResult(requestID: e.requestID)
             guard let sm = e.sample else { results.append(r); continue }
@@ -405,17 +454,34 @@ public final class StepRunner {
             }
             keep(0)
             if e.verify {
-                track.verifies += 1
-                let accepted = r.tokens[0] == e.tokens[1]
-                r.accepted = accepted
-                if accepted { keep(1) } else { s.rollBack(from: be.from, to: be.to, mid: be.mid!) }
-                headDraft(draftIndex[k]! + (accepted ? 1 : 0))
+                let n = e.tokens.count
+                var kept = 0
+                while kept < n - 1, r.tokens[kept] == e.tokens[kept + 1] { kept += 1; keep(kept) }
+                r.accepted = kept
+                if kept < n - 1 {
+                    s.rollBack(from: be.from, to: be.to, mid: kept == 0 ? be.mid! : be.mid2!, tokens: n, keep: kept + 1)
+                }
+                headDraft(draftIndex[k]! + kept)
             } else if e.draft {
                 headDraft(draftIndex[k]!)
+            }
+            // The head's row of that draft, run once more on its own output
+            // (its position, the next step's first, must be in the caches).
+            if e.secondDraft, maxVerifyTokens >= 3, s.position < config.maxContext {
+                let last = mtpRow[k]! + (e.verify ? r.accepted! : e.tokens.count - 1)
+                again.append((results.count, Batch.MTPEntry(session: s, row: last, tokens: 1, start: s.position, headRows: 1,
+                                                            draftIndex: again.count, sampling: sm.params), r.draft!))
             }
             track.generated += r.tokens.count
             tracks[e.requestID] = track
             results.append(r)
+        }
+        if !again.isEmpty {
+            try batch.draftAgain(again.map(\.head), drafts: again.map(\.draft), vocabulary: config.draftVocabulary)
+            for (i, a) in again.enumerated() {
+                results[a.result].secondDraft = batch.draft(i)
+                if recordDraftLogits { results[a.result].secondDraftLogits = batch.logitsHash(row: i, count: draftVocabulary) }
+            }
         }
         return results
     }

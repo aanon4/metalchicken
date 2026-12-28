@@ -1933,6 +1933,57 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Found and fixed there: `Model.makeBatch` cut the scheduler's step rows
   (chunk + 32) to maxContext, so with a shorter context enough prompts
   arriving together trapped (`SchedulerTests.stepsLongerThanTheContext`).
+- Second drafts and priorities (2026-12-28; M5 Max only, same tokens): a
+  verify entry may be [last, draft, second draft]. The second draft is the
+  MTP head run once more on its own output row and first draft, in a small
+  command buffer after the step (`Batch.draftAgain`; the cache row it writes
+  is written again by the next step). `Entry.secondDraft` asks
+  for one. No more memory:
+  a 3-token step uses exactly the 4 recurrent-state copies a drafting
+  session has (from, to, after tokens 1 and 2: `Session.stepEntry(
+  rollback:)`, `rollBack(tokens:keep:)`, DeltaNet `stateMid2`;
+  `Model.maxVerifyTokens`: convolution histories must hold the step's
+  tokens; no Mamba2). Constrained requests take one draft; solo
+  `generateSpeculative` too.
+  Second guess right given the first: code 90%, chat 77, prose 54, French
+  55. Which drafts to check (`Serving/DraftPlanner.swift`, the scheduler's
+  choice): per request running averages of first drafts right and second
+  given first (`DraftHistory`, from 0.7, 0.1 per draft), scored against the
+  tokens that come, so drafts made but not checked count too and a request
+  can earn checking back; `DraftPlanner` takes the drafts that make the sum
+  of the logs of the requests' expected speeds largest (Tim's decision:
+  fairer; the most total tokens per time took prose's only draft to give
+  code a second one: prose -37% at 2 sessions for +3% in total). Drafts not
+  wanted are made every `draftProbeEvery` (4) steps (each step: 0-6% slower).
+  Step times by rows are measured, not built in (`StepRunner.
+  measureStepTimes`, `Scheduler.prepare`, by ModelService before serving, or
+  the first step; `performance.measuresStepTimes`, on for M5 Max, elsewhere
+  every draft is checked as before): 1-23 rows in one session, best of two
+  (~2 s for Qwen4), then corrected by each decode step (`StepCosts`; that
+  part is checked by unit tests only). The log has them. Qwen4 int4-linears,
+  M5 Max, ms: 11.6 13.1 14.8 16.3 | 20.6 21.8 23.3 24.9 | 31.4 ... 43.1 (16)
+  | 50.5: rows go in blocks of 4 and 8 (the dips at 5 and 9 sessions).
+  Total tok/s, mixed texts, no drafts / one each / this: 1 session 88 / 128 /
+  132, 2 146 / 195 / 198, 3 182 / 202 / 218, 4 216 / 234 / 229, 5 207 / 218 /
+  240, 6 229 / 238 / 255, 8 260 / 268 / 265, 10 246 / 255 / 279; same text.
+  Against one each: code +2 to +26%, prose -2 to -17, French -2 to -16. A
+  reply going from French to code went from 1.0-1.2 to 2.9 tokens per step.
+  Priorities (`performance.favouredMaxDecoding` 2; others 0 = never): with
+  `favouredMinDecoding` (3) or more decoding, while at most 2 of them have
+  the best priority and others are worse, only those draft (second drafts too), also above
+  `speculativeMaxDecoding`; equal priorities: as above. Measured before the
+  planner: one favoured chat
+  against all equal, two chats each: of 2 sessions +15 / +20% (each other
+  -36 / -38%, total -9%), of 4 +30 / +37 (-29 / -34, total -15%), of 8 +41
+  / +48 (-27 / -26, total -18 / -17%). Tried first: everybody
+  drafting and the favoured one twice: +1 to +9% for it, -7 to -11% for the
+  others.
+  Chats without a priority (`CompletionServer.Config.detectChats`, off for
+  now: Tim's decision): the server marks a streamed chat request with
+  no tools, JSON response_format or priority `interactive`
+  (`GenerationRequest`); among equal priorities interactive requests are
+  favoured with drafts likewise. A guess, so nothing else follows from it:
+  they are not admitted earlier and pause nobody (a priority does both).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Testing
 @testable import MetalChicken
 
@@ -69,7 +70,7 @@ import Testing
         var log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40,
-                                                maxSessions: 4, speculativeMaxDecoding: 100),
+                                                maxSessions: 4, speculativeMaxDecoding: 100, secondDraftMaxDecoding: 0, decodeStepCosts: []),
                                   onEvent: { log.record($0) })
         sched.recordDrafts = true
         #expect(sched.speculative)
@@ -84,6 +85,7 @@ import Testing
             #expect(n == sched.draftLog[id]?.count && n >= alone.drafts.count - 1, "\(name) request \(i)")
             total.cycles += alone.stats.cycles
             total.accepted += alone.stats.accepted
+            total.drafted += alone.stats.drafted
         }
         #expect(sched.speculativeStats == total && total.cycles > 0, "\(sched.speculativeStats) vs \(total)")
     }
@@ -102,7 +104,7 @@ import Testing
         var log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 24,
-                                                maxSessions: 3, speculativeMaxDecoding: 2),
+                                                maxSessions: 3, speculativeMaxDecoding: 2, secondDraftMaxDecoding: 0, decodeStepCosts: []),
                                   onEvent: { log.record($0) })
         sched.recordDrafts = true
         let (_, index) = try Self.run(sched, prompts, maxNew: maxNew, arrivals: [0, 0, 2, 2, 5, 9], stopAtEOS: false)
@@ -127,10 +129,18 @@ import Testing
     @Test(arguments: models, Guesser.allCases)
     func guessesMatchSolo(_ name: String, guesser: Guesser) throws {
         let model = try Self.load(name)
-        for sampled in [false, true] { try guessesMatchSolo(model, name, guesser, sampled) }
+        var kept = Set<Int>()   // of two drafts
+        for sampled in [false, true] {
+            #expect(try guessesMatchSolo(model, name, guesser, sampled, two: false).isEmpty)
+            kept.formUnion(try guessesMatchSolo(model, name, guesser, sampled, two: true))
+        }
+        #expect(kept == (guesser == .right ? [2] : guesser == .wrong ? [0] : [0, 1, 2]), "\(name) \(guesser)")
     }
 
-    func guessesMatchSolo(_ model: MetalChicken.Model, _ name: String, _ guesser: Guesser, _ sampled: Bool) throws {
+    /// `two`: second drafts always. Returns how many drafts the steps that
+    /// checked two kept.
+    func guessesMatchSolo(_ model: MetalChicken.Model, _ name: String, _ guesser: Guesser, _ sampled: Bool,
+                          two: Bool) throws -> Set<Int> {
         let ids = try ReferenceFixture(name).inputIDs
         let lengths = [45, 7, 30, 12, 21, 3], maxNew = [6, 13, 4, 10, 8, 12]
         let arrivals = [0, 0, 2, 2, 5, 9]
@@ -142,15 +152,21 @@ import Testing
         var log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 24,
-                                                maxSessions: 3, speculativeMaxDecoding: 2),
+                                                maxSessions: 3, speculativeMaxDecoding: 2, secondDraftMaxDecoding: two ? 2 : 0,
+                                                decodeStepCosts: []),
                                   onEvent: { log.record($0) })
-        var index: [Int: Int] = [:]
+        var index: [Int: Int] = [:], turn = 0
         sched.draftOverride = { id, out in
             let t = truth[index[id]!], right = out.count < t.count ? t[out.count] : 0
             switch guesser {
             case .right: return right
             case .wrong: return (right + 1) % v
-            case .mixed: return out.count % 3 == 0 ? (right + 1) % v : right
+            case .mixed:
+                guard two else { return out.count % 3 == 0 ? (right + 1) % v : right }
+                // Steps in turn keep both, one or none of two drafts.
+                let second = out.count > log.tokens[id]!.count
+                if !second { turn += 1 }
+                return turn % 3 == (second ? 1 : 2) ? (right + 1) % v : right
             }
         }
         sched.recordDrafts = true
@@ -176,10 +192,262 @@ import Testing
         let st = sched.speculativeStats
         #expect(st.cycles > 0, "\(st)")
         switch guesser {
-        case .right: #expect(st.accepted == st.cycles, "\(st)")
+        case .right: #expect(st.accepted == st.drafted && st.drafted >= st.cycles, "\(st)")
         case .wrong: #expect(st.accepted == 0, "\(st)")
-        case .mixed: #expect(st.accepted > 0 && st.accepted < st.cycles, "\(st)")
+        case .mixed: #expect(st.accepted > 0 && st.accepted < st.drafted, "\(st)")
         }
+        #expect(sched.verifyLog.reduce(0) { $0 + $1.drafts } == st.drafted && sched.verifyLog.count == st.cycles)
+        return Set(sched.verifyLog.filter { $0.drafts == 2 }.map(\.kept))
+    }
+
+    /// The head's second drafts (token and logits bits), made in steps shared
+    /// with other requests, are those of the head run alone, one token at a
+    /// time: on the main model's streams, then on its own output and draft.
+    @Test(arguments: models)
+    func secondDraftsMatchTheHeadAlone(_ name: String) throws {
+        let model = try Self.load(name)
+        let ids = try ReferenceFixture(name).inputIDs
+        let lengths = [25, 7, 12], maxNew = [12, 14, 10]
+        let prompts = lengths.indices.map { SchedulerTests.prompt(ids, $0, lengths[$0]) }
+        let truth = try prompts.indices.map { try SchedulerTests.solo(model, prompts[$0], maxNew[$0], stopAtEOS: false) }
+        let sched = try Scheduler(model: model,
+                                  config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40, maxSessions: 3,
+                                                speculativeMaxDecoding: 3, secondDraftMaxDecoding: 3, decodeStepCosts: []),
+                                  onEvent: { _ in })
+        sched.recordDrafts = true
+        // Rejects and accepts: every row's output is drafted from.
+        sched.draftOverride = { id, out in
+            let right = out.count < truth[id].count ? truth[id][out.count] : 0
+            return (out.count + id) % 4 == 0 ? (right + 1) % model.arch.vocabSize : right
+        }
+        _ = try Self.run(sched, prompts, maxNew: maxNew, arrivals: [0, 0, 1], stopAtEOS: false)
+        #expect(Set(sched.verifyLog.filter { $0.drafts == 2 }.map(\.kept)) == [0, 1, 2])
+        let v = min(Session.defaultDraftVocabulary!, model.arch.vocabSize)
+        for (i, p) in prompts.enumerated() {
+            let s = try model.makeSession(maxContext: Self.context, maxChunk: Self.chunk), seq = p + truth[i]
+            func head(_ next: [Int], _ hidden: MTLBuffer, start: Int) throws -> DraftRecord {
+                s.writeInputs(slot: 1, tokens: next, startPosition: start)
+                let seg = try s.buildMTPWork(tokens: next.count, hidden: BufferSlice(hidden), slot: 1, start: start, headRows: 1,
+                                             vocabulary: v)
+                try model.context.run { enc in for w in seg.work { try w.body(enc) } }
+                let q = s.logits.contents().bindMemory(to: Float.self, capacity: v)
+                return DraftRecord(token: (0..<v).max { (q[$0], -$0) < (q[$1], -$1) }!, logits: s.batch.logitsHash(row: 0, count: v))
+            }
+            var at = 0, compared = 0
+            while at < seq.count - 1 {
+                let n = at < p.count ? min(Self.chunk, p.count - at) : 1
+                _ = try s.forward(Array(seq[at..<(at + n)]))
+                let first = try head(Array(seq[(at + 1)..<(at + n + 1)]), s.hybrid!.streams, start: at)
+                at += n
+                guard at >= p.count else { continue }
+                // The head's row at - 1 drafted token at + 1 of the sequence, out index at + 1 - p.count.
+                let k = at + 1 - p.count
+                if let d = sched.draftLog[i]?[k] { #expect(d == first, "\(name) request \(i) draft \(k)") }
+                guard let second = sched.secondDraftLog[i]?[k + 1] else { continue }
+                // Its output is the last of the n rows.
+                let row = model.arch.residual.streams * model.arch.hiddenSize * 4
+                let b = s.hybrid!.mtp!.b.contents()
+                if n > 1 { b.copyMemory(from: b + (n - 1) * row, byteCount: row) }
+                #expect(try head([first.token], s.hybrid!.mtp!.b, start: at) == second, "\(name) request \(i) second draft \(k + 1)")
+                compared += 1
+            }
+            #expect(compared >= 4, "\(name) request \(i): \(compared)")
+        }
+    }
+
+    /// While a few requests have a better priority than the rest, only they
+    /// draft (with second drafts), however many are decoding (three or more);
+    /// among equal priorities interactive requests count as better. Otherwise the
+    /// limits on the number decoding hold. Same tokens; steps stay within
+    /// their rows, also with little room beside a chunk.
+    @Test(arguments: models, [24, 25, 40])
+    func priorityGetsTheDrafts(_ name: String, stepTokens: Int) throws {
+        let model = try Self.load(name)
+        let ids = try ReferenceFixture(name).inputIDs
+        let prompts = (0..<4).map { SchedulerTests.prompt(ids, $0, 7 + $0) }
+        let truth = try prompts.map { try SchedulerTests.solo(model, $0, 14, stopAtEOS: false) }
+        func run(_ priorities: [Int], chats: Set<Int> = [], upTo: Int = 2, seconds: Int = 1, favour: Int = 2) throws -> [(request: Int, drafts: Int, kept: Int)] {
+            var log = SchedulerTests.Log()
+            let sched = try Scheduler(model: model,
+                                      config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: stepTokens,
+                                                    maxSessions: 4, speculativeMaxDecoding: upTo,
+                                                    secondDraftMaxDecoding: seconds, decodeStepCosts: [],
+                                                    favouredMaxDecoding: favour),
+                                      onEvent: { log.record($0) })
+            sched.recordDrafts = true
+            sched.draftOverride = { id, out in out.count < truth[id].count ? truth[id][out.count] : 0 }
+            for (i, priority) in priorities.enumerated() {
+                _ = try sched.submit(prompt: prompts[i], maxNewTokens: 14, stopAtEOS: false, priority: priority,
+                                     interactive: chats.contains(i))
+            }
+            var steps: [(request: Int, drafts: Int, kept: Int)] = []
+            var seen = 0
+            while try sched.step() {
+                #expect(sched.lastStep.reduce(0) { $0 + $1.tokens } <= stepTokens)
+                // Steps in which all were decoding (prompts have 7+ tokens).
+                if sched.lastStep.count == priorities.count, sched.lastStep.allSatisfy({ $0.tokens <= 3 }) { steps += sched.verifyLog[seen...] }
+                seen = sched.verifyLog.count
+            }
+            for i in priorities.indices { #expect(log.tokens[i] == truth[i], "\(name) request \(i)") }
+            return steps
+        }
+        let room = stepTokens - Self.chunk
+        let favoured = try run([1, 0, 1, 1])
+        #expect(favoured.allSatisfy { $0.request == 1 } && favoured.isEmpty == (room < 5))
+        if room >= 6 { #expect(favoured.contains { $0.drafts == 2 }) }
+        #expect(try run([0, 0, 0, 0]).isEmpty)
+        #expect(try run([1, 0, 1, 1], upTo: 0).isEmpty, "0: never")
+        #expect(try run([1, 0, 1, 1], favour: 0).isEmpty)
+        if room >= 8 {
+            let once = try run([1, 0, 1, 1], seconds: 0)
+            #expect(!once.isEmpty && once.allSatisfy { $0.request == 1 && $0.drafts == 1 })
+            #expect(Set(try run([1, 0, 0, 2]).map(\.request)) == [1, 2])
+            // Three share the best priority: nobody is favoured.
+            #expect(try run([0, 0, 0, 1]).isEmpty)
+            #expect(Set(try run([0, 0, 0, 1], upTo: 4).map(\.request)) == [0, 1, 2, 3])
+            // Favoured: the others do not draft though all four could.
+            #expect(Set(try run([1, 0, 1, 1], upTo: 4).map(\.request)) == [1])
+            // Three decoding are enough to favour one, two are not.
+            #expect(Set(try run([1, 0, 1]).map(\.request)) == [1])
+            #expect(Set(try run([1, 0]).map(\.request)) == [0, 1])
+            // Chats among equals; a better priority comes before a chat.
+            #expect(Set(try run([0, 0, 0, 0], chats: [2]).map(\.request)) == [2])
+            #expect(Set(try run([0, 0, 0, 0], chats: [0, 3]).map(\.request)) == [0, 3])
+            #expect(try run([0, 0, 0, 0], chats: [0, 1, 3]).isEmpty)
+            #expect(try run([0, 0, 0, 0], chats: [0, 1, 2, 3]).isEmpty)
+            #expect(Set(try run([0, 0, -1, 0], chats: [1]).map(\.request)) == [2])
+        }
+    }
+
+    /// A chat is neither admitted before an equal request nor pauses one.
+    @Test func chatsDoNotJumpTheQueue() throws {
+        let name = Self.models[0], model = try Self.load(name)
+        let ids = try ReferenceFixture(name).inputIDs
+        func order(chat: Bool, priority: Int) throws -> [Int] {
+            var log = SchedulerTests.Log(), ended: [Int] = []
+            let s = try PreemptionTests.scheduler(model, log: log)
+            for i in 0..<2 { _ = try s.submit(prompt: SchedulerTests.prompt(ids, i, 9), maxNewTokens: 12, stopAtEOS: false) }
+            for _ in 0..<4 { _ = try s.step() }
+            _ = try s.submit(prompt: SchedulerTests.prompt(ids, 2, 9), maxNewTokens: 4, stopAtEOS: false, priority: priority,
+                             interactive: chat)
+            while try s.step() { for i in log.finished.keys.sorted() where !ended.contains(i) { ended.append(i) } }
+            for i in log.finished.keys.sorted() where !ended.contains(i) { ended.append(i) }
+            return ended
+        }
+        #expect(try order(chat: true, priority: 0) == [0, 1, 2])
+        #expect(try order(chat: false, priority: -1).first == 2)   // a priority does both
+    }
+
+    @Test func draftHistory() {
+        var h = DraftHistory()
+        func near(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 1e-9 }
+        h.made([5, 6], after: 1)
+        h.score([1])                              // not there yet
+        #expect(h.first == 0.7 && h.second == 0.7)
+        h.score([1, 5])                           // the first one was right
+        #expect(near(h.first, 0.73) && h.second == 0.7)
+        h.score([1, 5, 7])                        // the second wrong
+        #expect(near(h.first, 0.73) && near(h.second, 0.63))
+        h.made([8, 9], after: 3)
+        h.score([1, 5, 7, 0, 9])                  // a second after a wrong first does not count
+        #expect(near(h.first, 0.657) && near(h.second, 0.63))
+        let before = h
+        h.score([1, 5, 7, 0, 9])                  // scored once
+        #expect(h.first == before.first && h.second == before.second)
+    }
+
+    @Test func draftPlanner() {
+        // Rows in blocks of 4: 1 more row costs little up to 4 and much after.
+        let costs: [Double] = [10, 12, 14, 16, 22, 24, 26, 28]
+        func k(_ gains: [Double], _ rows: Int, _ requests: Int? = nil) -> Int {
+            DraftPlanner.count(gains.sorted(by: >), rows: rows, requests: requests ?? rows, costs: costs)
+        }
+        func g(_ first: Double, _ second: Double) -> [Double] { DraftPlanner.gains(first: first, second: second) }
+        func one(_ p: Double) -> Double { g(p, 0)[0] }
+        #expect(k(g(0.9, 0.8), 1) == 2 && k(g(0.9, 0.1), 1) == 1 && k(g(0.1, 0.5), 1) == 0)
+        #expect(k([one(0.8), one(0.8), one(0.8)], 3) == 1)        // fills the block
+        #expect(k(Array(repeating: one(0.8), count: 4), 4) == 4 && k(Array(repeating: one(0.4), count: 4), 4) == 0)
+        #expect(k([one(0.9)], 4) == 0)                            // not worth a new block
+        #expect(k([one(0.9)], 4, 1) == 1)                         // unless only its request counts
+        #expect(k([one(0.9), one(0.9)], 8) == 0 && k([], 2) == 0) // past the table
+        #expect(DraftPlanner.count([0.1, 0.1], rows: 3, requests: 3, costs: []) == 2)
+        // Room for two: code's second draft is likelier right than prose's
+        // first (0.85 to 0.68), yet both keep one.
+        let code = g(0.94, 0.9), prose = g(0.68, 0.54)
+        #expect(0.94 * 0.9 > 0.68 && prose[0] > code[1])
+        #expect(k(code + prose, 2) == 2)
+    }
+
+    @Test func stepCosts() {
+        func near(_ a: [Double], _ b: [Double]) -> Bool { zip(a, b).allSatisfy { abs($0 - $1) < 1e-9 } }
+        var c = StepCosts([10, 20, 40])
+        #expect(c.values == [10, 20, 40])
+        c.observe(rows: 2, time: 30)                 // 1.5 times as long: a tenth of the way
+        #expect(near(c.values, [10.5, 21, 42]))      // the others follow
+        c.observe(rows: 2, time: 1000)               // a stall
+        c.observe(rows: 4, time: 40); c.observe(rows: 0, time: 40)
+        #expect(near(c.values, [10.5, 21, 42]))
+        for _ in 0..<200 { c.observe(rows: 1, time: 20); c.observe(rows: 2, time: 20) }
+        #expect(abs(c.values[0] - 20) < 0.1 && abs(c.values[1] - 20) < 0.1)   // each its own
+    }
+
+    /// Step times are measured here, before the first request, in a session
+    /// that requests then use; tokens are the solo ones.
+    @Test(arguments: models)
+    func stepTimesAreMeasured(_ name: String) throws {
+        var t = try MetalContext().tuning
+        t.performance.measuresStepTimes = true
+        let model = try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"),
+                                           context: MetalContext(tuning: t))
+        let ids = try ReferenceFixture(name).inputIDs
+        let prompts = (0..<3).map { SchedulerTests.prompt(ids, $0, 9 + $0) }
+        let truth = try prompts.map { try SchedulerTests.solo(model, $0, 20, stopAtEOS: false) }
+        var log = SchedulerTests.Log()
+        let s = try Scheduler(model: model, config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40, maxSessions: 3,
+                                                          speculativeMaxDecoding: 3, secondDraftMaxDecoding: 3),
+                              onEvent: { log.record($0) })
+        #expect(s.stepTimes.isEmpty)
+        try s.prepare()
+        let times = s.stepTimes
+        #expect(times.count == min(6, model.ops.matmulMinRows - 1) && times.allSatisfy { $0 > 0 && $0.isFinite })
+        try s.prepare()
+        #expect(s.stepTimes == times)                    // once
+        for p in prompts { _ = try s.submit(prompt: p, maxNewTokens: 20, stopAtEOS: false) }
+        try s.runUntilIdle()
+        for i in prompts.indices { #expect(log.tokens[i] == truth[i], "\(name) request \(i)") }
+        #expect(s.stepTimes != times)                    // corrected by the steps
+    }
+
+    /// Requests whose drafts go wrong stop having them checked, and get both
+    /// back once drafts made on the side are right again. Same tokens.
+    @Test(arguments: models, [1, 3])
+    func draftsAreEarnedBack(_ name: String, every: Int) throws {
+        let model = try Self.load(name)
+        let ids = try ReferenceFixture(name).inputIDs
+        let prompt = SchedulerTests.prompt(ids, 0, 6), maxNew = Self.context - 6
+        let truth = try SchedulerTests.solo(model, prompt, maxNew, stopAtEOS: false)
+        var log = SchedulerTests.Log()
+        let sched = try Scheduler(model: model,
+                                  config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40, maxSessions: 1,
+                                                speculativeMaxDecoding: 1, secondDraftMaxDecoding: 1,
+                                                decodeStepCosts: [1, 1.6, 2.2], draftProbeEvery: every),
+                                  onEvent: { log.record($0) })
+        sched.recordDrafts = true
+        let wrong = 4..<14
+        sched.draftOverride = { _, out in
+            let right = out.count < truth.count ? truth[out.count] : 0
+            return wrong.contains(out.count) ? (right + 1) % model.arch.vocabSize : right
+        }
+        _ = try sched.submit(prompt: prompt, maxNewTokens: maxNew, stopAtEOS: false)
+        var checked: [(at: Int, drafts: Int)] = [], seen = 0
+        while try sched.step() {
+            for v in sched.verifyLog[seen...] { checked.append((log.tokens[0]?.count ?? 0, v.drafts)) }
+            seen = sched.verifyLog.count
+        }
+        #expect(log.tokens[0] == truth)
+        #expect(checked.contains { $0.at < wrong.lowerBound + 2 })
+        #expect(!checked.contains { (wrong.lowerBound + 5...wrong.upperBound).contains($0.at) }, "\(checked)")
+        #expect(checked.contains { $0.at > wrong.upperBound && $0.drafts == 2 }, "\(checked)")
     }
 
     /// A right draft that is a stop token: not verified (the runner keeps
@@ -200,7 +468,7 @@ import Testing
             var log = SchedulerTests.Log()
             let sched = try Scheduler(model: model,
                                       config: .init(maxContext: Self.context, chunkTokens: Self.chunk, maxSessions: 1,
-                                                    speculativeMaxDecoding: 1),
+                                                    speculativeMaxDecoding: 1, secondDraftMaxDecoding: 0, decodeStepCosts: []),
                                       onEvent: { log.record($0) })
             sched.draftOverride = { _, out in out.count < free.count ? free[out.count] : 0 }
             let id = try sched.submit(prompt: prompt, maxNewTokens: 16, sampling: params, stopAtEOS: false,

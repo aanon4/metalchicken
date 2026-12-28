@@ -50,9 +50,33 @@ extension Batch {
         Int(mtp!.drafts.contents().load(fromByteOffset: i * 4, as: Int32.self))
     }
 
+    /// Second drafts, after a finished step whose drafts have been read:
+    /// the head runs on its own output, one row per entry. `es`: `row` is the
+    /// head row of the last step whose draft was used, `start` the position
+    /// after that row's; `drafts`: that draft. Results as `draft(i)`. The
+    /// rows it leaves in the sessions' MTP caches, at positions not run yet,
+    /// are written again by their next step.
+    func draftAgain(_ es: [MTPEntry], drafts: [Int], vocabulary: Int?) throws {
+        precondition(es.count == drafts.count && es.allSatisfy { $0.tokens == 1 && $0.headRows == 1 }, "one row per second draft")
+        let ids = mtp!.ids.contents().bindMemory(to: Int32.self, capacity: es.count)
+        for (i, d) in drafts.enumerated() { ids[i] = Int32(d) }
+        try ensureLogitRows(es.count)
+        let work = try buildMTPWork(es, firstLogitRow: 0, vocabulary: vocabulary, chained: true)
+        guard let cmd = model.context.queue.makeCommandBuffer(), let enc = model.stepEncoder(cmd, tokens: 1) else {
+            throw MetalChickenError.commandBufferFailed("could not create command buffer")
+        }
+        cmd.label = "second draft"
+        do { for w in work { try w.body(enc) } } catch { enc.endEncoding(); throw error }
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        if let e = cmd.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
+    }
+
     /// The head's work over `es`, logits from row `firstLogitRow`. Empty when
-    /// `es` is.
-    func buildMTPWork(_ es: [MTPEntry], firstLogitRow: Int, vocabulary: Int?) throws -> [Session.Work] {
+    /// `es` is. `chained`: the entries' rows are the head's own output rows
+    /// (its streams of the last run) instead of the main step's.
+    func buildMTPWork(_ es: [MTPEntry], firstLogitRow: Int, vocabulary: Int?, chained: Bool = false) throws -> [Session.Work] {
         guard !es.isEmpty else { return [] }
         let m = model, a = m.arch, h = a.hiddenSize, sN = a.residual.streams, norm = a.norm
         guard let head = m.mtp, let r = hybrid, let mb = mtp else { throw ConfigError.unsupported("model without MTP head") }
@@ -92,8 +116,9 @@ extension Batch {
         var seg = Session.Segment(label: "mtp")
         seg.add("mtp input", bytes: (head.fcHidden.byteCount + head.fcEmbedding.byteCount) * all.count) { enc in
             // Hidden part, per stream: B = fc_hidden(norm(H)), H from the main step's rows.
+            // (All rows go to A before B, which chained rows read, is written.)
             for (e, d) in zip(mains, es) {
-                try ops.normRows(enc, x: streamRows(BufferSlice(r.streams), d.row), weight: head.normHidden,
+                try ops.normRows(enc, x: streamRows(chained ? B : BufferSlice(r.streams), d.row), weight: head.normHidden,
                                  out: streamRows(A, e.row), rows: e.tokens * sN, dim: h, eps: norm.eps, offset: norm.weightOffset)
             }
             for run in wide {

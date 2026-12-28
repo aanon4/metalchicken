@@ -30,7 +30,14 @@ import Foundation
 ///   draft the next ones; a rejected draft rolls its session back. The
 ///   tokens are the same as without it (each row's logits and draws are
 ///   its solo ones). Sessions then hold the rollback copies and the head's
-///   cache, so fewer fit.
+///   cache, so fewer fit. The head may draft a second token (3-token
+///   entries). Drafts are checked where the recent record of each request
+///   (`DraftHistory`) and the time of a longer step, as measured, make
+///   the requests faster on balance (`DraftPlanner`); the others are made and scored only. With three or more decoding, while at most
+///   `favouredMaxDecoding` have a better priority than the rest (or, among
+///   equals, are interactive), only those draft, however many are
+///   decoding: they run faster, the others about as much slower, and the
+///   total falls (Qwen4, M5 Max, 1 of 8: +45%, -26%, -17%).
 ///
 /// - With `Config.preemption`, requests carry a priority (lower first).
 ///   Waiting requests are admitted best priority first, then longest
@@ -61,6 +68,21 @@ public final class Scheduler: @unchecked Sendable {
         /// Speculate while at most this many requests are decoding; nil:
         /// the device's `performance.speculativeMaxDecoding`.
         public var speculativeMaxDecoding: Int?
+        /// Second drafts while at most this many requests are decoding, and
+        /// for favoured ones (0: never); nil: the device's
+        /// `performance.secondDraftMaxDecoding`.
+        public var secondDraftMaxDecoding: Int?
+        /// Only the requests with the best priority (interactive ones first)
+        /// draft while at most this many have it and others are decoding
+        /// (0: nobody is favoured); nil: the device's `performance.favouredMaxDecoding`.
+        public var favouredMaxDecoding: Int?
+        /// Step times by rows, to choose the drafts worth checking (empty:
+        /// all are); nil: measured (`prepare`) where the device's
+        /// `performance.measuresStepTimes` says so.
+        public var decodeStepCosts: [Double]?
+        /// Drafts not worth checking are still made every this many steps;
+        /// nil: the device's `performance.draftProbeEvery`.
+        public var draftProbeEvery: Int?
         /// The head drafts from the first this many token ids (nil or 0: all).
         public var draftVocabulary: Int?
 
@@ -86,7 +108,12 @@ public final class Scheduler: @unchecked Sendable {
         public init(maxContext: Int, chunkTokens: Int? = nil, stepTokens: Int? = nil, maxSessions: Int? = nil,
                     speculative: Bool = true, speculativeMaxDecoding: Int? = nil,
                     draftVocabulary: Int? = Session.defaultDraftVocabulary, prefixCache: PrefixCache.Config? = nil,
-                    preemption: Preemption? = nil) {
+                    preemption: Preemption? = nil, secondDraftMaxDecoding: Int? = nil, decodeStepCosts: [Double]? = nil,
+                    draftProbeEvery: Int? = nil, favouredMaxDecoding: Int? = nil) {
+            self.favouredMaxDecoding = favouredMaxDecoding
+            self.secondDraftMaxDecoding = secondDraftMaxDecoding
+            self.decodeStepCosts = decodeStepCosts
+            self.draftProbeEvery = draftProbeEvery
             self.prefixCache = prefixCache
             self.preemption = preemption
             self.maxContext = maxContext
@@ -110,12 +137,25 @@ public final class Scheduler: @unchecked Sendable {
     /// `Config.speculative`).
     public let speculative: Bool
     private let speculateUpTo: Int
+    private let secondDraftsUpTo: Int
+    /// Step times by rows (nil: check every draft).
+    private var stepCosts: StepCosts?
+    private var measuresStepTimes: Bool
+    /// The step times in use, ms (empty: none).
+    var stepTimes: [Double] { stepCosts?.values ?? [] }
+    private let probeEvery: Int
+    private let favouredUpTo: Int, favouredFrom: Int
+    /// Tests: each verify step's request, drafts checked and drafts kept.
+    private(set) var verifyLog: [(request: Int, drafts: Int, kept: Int)] = []
     /// Tests: replaces the head's drafts (given the request id and its
-    /// tokens so far, the guess for the next one; the head still runs).
+    /// tokens so far, the guess for the next one; the head still runs; asked
+    /// again with that guess added where the head made a second draft).
     var draftOverride: ((Int, [Int]) -> Int)? = nil
     /// Tests: each request's drafts from the head (before `draftOverride`),
     /// by the index of the token drafted (as `Session.lastSpeculativeDrafts`).
     private(set) var draftLog: [Int: [Int: DraftRecord]] = [:]
+    /// Tests: likewise the head's second drafts.
+    private(set) var secondDraftLog: [Int: [Int: DraftRecord]] = [:]
     var recordDrafts = false
 
     public let config: Config
@@ -144,14 +184,20 @@ public final class Scheduler: @unchecked Sendable {
         let constraint: (any TokenConstraint)?
         /// Lower runs first.
         let priority: Int
+        /// Probably read as it is written: counts for drafts only.
+        let interactive: Bool
+        /// Who is favoured with drafts: priority, then interactive ones.
+        var rank: (Int, Int) { (priority, interactive ? 0 : 1) }
         /// When it started waiting (submitted or paused) or running.
         var since: Double
         /// Paused: its state is with the runner.
         var paused = false
         var fed = 0                    // prompt tokens run
         var out: [Int] = []
-        /// The head's draft of the token after out.last (speculative only).
-        var guess: Int? = nil
+        /// The head's drafts of the tokens after out.last (speculative
+        /// only): none, one or two.
+        var guesses: [Int] = []
+        var history = DraftHistory()
         /// Tokens in the request's session.
         var position: Int { fed < prompt.count ? fed : prompt.count + out.count - 1 }
     }
@@ -178,13 +224,19 @@ public final class Scheduler: @unchecked Sendable {
         self.onEvent = onEvent
         stepTokens = rows
         sessionLimit = min(config.maxSessions ?? Int.max, rows - chunkTokens)
-        runner = try StepRunner(model: model, config: .init(maxContext: config.maxContext, maxRows: rows,
-                                                            maxSessions: config.maxSessions,
-                                                            speculative: config.speculative,
-                                                            draftVocabulary: config.draftVocabulary,
-                                                            prefixCache: config.prefixCache, chunkTokens: chunkTokens,
-                                                            pauseStore: config.preemption?.store))
+        let rc = StepRunner.Config(maxContext: config.maxContext, maxRows: rows, maxSessions: config.maxSessions,
+                                   speculative: config.speculative, draftVocabulary: config.draftVocabulary,
+                                   prefixCache: config.prefixCache, chunkTokens: chunkTokens,
+                                   pauseStore: config.preemption?.store)
+        runner = try StepRunner(model: model, config: rc)
         speculative = runner.speculative
+        secondDraftsUpTo = runner.maxVerifyTokens < 3 ? 0
+            : config.secondDraftMaxDecoding ?? runner.defaultSecondDraftMaxDecoding
+        stepCosts = config.decodeStepCosts.flatMap { $0.isEmpty ? nil : StepCosts($0) }
+        measuresStepTimes = config.decodeStepCosts == nil && runner.defaultMeasuresStepTimes
+        probeEvery = max(1, config.draftProbeEvery ?? runner.defaultDraftProbeEvery)
+        favouredUpTo = config.favouredMaxDecoding ?? runner.defaultFavouredMaxDecoding
+        favouredFrom = runner.favouredMinDecoding
         speculateUpTo = config.speculativeMaxDecoding ?? runner.defaultSpeculativeMaxDecoding
         eos = model.arch.eosTokenIDs
     }
@@ -197,9 +249,11 @@ public final class Scheduler: @unchecked Sendable {
     /// allows (see `TokenConstraint`); the request ends (.stop) when it
     /// allows nothing. Its tokens are those of the unconstrained request
     /// where the model's own choice was allowed at every step.
+    /// `interactive`: see `GenerationRequest`.
     public func submit(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
                        stopTokens: Set<Int> = [], logprobs: Int? = nil,
-                       constraint: (any TokenConstraint)? = nil, priority: Int = 0) throws -> Int {
+                       constraint: (any TokenConstraint)? = nil, priority: Int = 0,
+                       interactive: Bool = false) throws -> Int {
         precondition(!prompt.isEmpty, "empty prompt")
         precondition((0...TokenLogprobs.maxTop).contains(logprobs ?? 0), "logprobs out of range")
         precondition(maxNewTokens >= 1, "maxNewTokens must be at least 1")
@@ -210,14 +264,16 @@ public final class Scheduler: @unchecked Sendable {
         let id = nextID
         nextID += 1
         waiting.append(Request(id: id, prompt: prompt, maxNewTokens: maxNewTokens, stops: stops, sampling: sampling,
-                               logprobs: logprobs, constraint: constraint, priority: priority, since: now()))
+                               logprobs: logprobs, constraint: constraint, priority: priority, interactive: interactive,
+                               since: now()))
         return id
     }
 
     /// Queues a request (see the other `submit`).
     public func submit(_ r: GenerationRequest) throws -> Int {
         try submit(prompt: r.prompt, maxNewTokens: r.maxNewTokens, sampling: r.sampling, stopAtEOS: r.stopAtEOS,
-                   stopTokens: r.stopTokens, logprobs: r.logprobs, constraint: r.constraint, priority: r.priority)
+                   stopTokens: r.stopTokens, logprobs: r.logprobs, constraint: r.constraint, priority: r.priority,
+                   interactive: r.interactive)
     }
 
     /// Cancels a request (waiting or running) at the next step boundary;
@@ -238,11 +294,22 @@ public final class Scheduler: @unchecked Sendable {
         while try step() {}
     }
 
+    /// Measures the model's step times on this machine, if drafts depend on
+    /// them (~2 s for Qwen4 on M5 Max). The first `step` does it otherwise.
+    public func prepare() throws {
+        guard measuresStepTimes, active.isEmpty else { return }
+        measuresStepTimes = false
+        guard speculative, speculateUpTo > 0 else { return }
+        let t = try runner.measureStepTimes(upTo: min(24, 2 * speculateUpTo, stepTokens - chunkTokens))
+        if !t.isEmpty { stepCosts = StepCosts(t) }
+    }
+
     /// Admits waiting requests and runs one step. Returns false (and runs
     /// nothing) when there is no work. A thrown error leaves the running
     /// requests as they were before the step.
     @discardableResult
     public func step() throws -> Bool {
+        try prepare()
         let cancelling = takeCancellations()
         for i in active.indices.reversed() where cancelling.contains(active[i].id) {
             finish(i, .cancelled)
@@ -250,35 +317,38 @@ public final class Scheduler: @unchecked Sendable {
         try admit()
         guard !active.isEmpty else { return false }
 
-        // Decode rows first (every decoding request; verify rows of 2 while
-        // speculating), then prompt chunks in arrival order while they fit;
+        // Decode rows first (every decoding request; verify rows of 2 or 3
+        // where it speculates), then prompt chunks in arrival order while they fit;
         // each chunk ends at the next multiple of chunkTokens or the
         // prompt's end.
         let decoding = active.indices.filter { active[$0].fed == active[$0].prompt.count }
-        let speculating = speculative && decoding.count <= speculateUpTo
-            && 2 * decoding.count <= stepTokens - chunkTokens
         // A draft is verified only if keeping it cannot end the request
         // (the runner keeps a matching draft unconditionally): not a stop
-        // token, two or more tokens to go, and its constraint still allows
-        // something after it.
-        func mayVerify(_ r: Request) -> Bool {
-            guard speculating, let g = r.guess, !r.stops.contains(g), r.maxNewTokens - r.out.count >= 2 else { return false }
-            return r.constraint?.allows(g) ?? true
+        // token, two or more tokens to go (three for a second draft), and its
+        // constraint still allows something after it (constrained requests
+        // take one draft).
+        func verifiable(_ r: Request) -> [Int] {
+            guard let g = r.guesses.first, !r.stops.contains(g),
+                  r.maxNewTokens - r.out.count >= 2, r.constraint?.allows(g) ?? true else { return [] }
+            guard r.guesses.count == 2, r.constraint == nil,
+                  !r.stops.contains(r.guesses[1]), r.maxNewTokens - r.out.count >= 3 else { return [g] }
+            return r.guesses
         }
+        let checks = draftPlan(decoding) { verifiable($0).count }
         // Masks of decoding constrained requests (and after their drafts):
         // requests concurrently, one request's in turn.
-        var decodeMasks = computeMasks(decoding.filter { active[$0].constraint != nil }) { r, c in
-            [c.mask()] + (mayVerify(r) ? [c.mask(after: r.guess!)] : [])
+        var decodeMasks = computeMasks(decoding.filter { active[$0].constraint != nil }) { i, r, c in
+            [c.mask()] + verifiable(r).prefix(checks[i] ?? 0).map { c.mask(after: $0) }
         }
         var take = [Int](repeating: 0, count: active.count)
         var rows = 0
         for i in decoding {
-            var verify = mayVerify(active[i])
-            if verify, let m = decodeMasks[i], m.count == 2, !(m[1]?.contains { $0 != 0 } ?? false) {
-                verify = false                     // nothing allowed after the draft
+            var drafts = checks[i] ?? 0
+            if drafts > 0, let m = decodeMasks[i], m.count == 2, !(m[1]?.contains { $0 != 0 } ?? false) {
+                drafts = 0                         // nothing allowed after the draft
                 decodeMasks[i] = [m[0]]
             }
-            take[i] = verify ? 2 : 1
+            take[i] = 1 + drafts
             rows += take[i]
         }
         // Better priorities first, then arrival.
@@ -293,28 +363,37 @@ public final class Scheduler: @unchecked Sendable {
         }
         let order = active.indices.filter { take[$0] > 0 }
         func isLast(_ i: Int) -> Bool { active[i].fed + take[i] >= active[i].prompt.count }
-        func isVerify(_ i: Int) -> Bool { take[i] == 2 && active[i].fed == active[i].prompt.count }
+        func isVerify(_ i: Int) -> Bool { take[i] > 1 && active[i].fed == active[i].prompt.count }
         let promptMasks = computeMasks(order.filter { active[$0].constraint != nil && active[$0].fed < active[$0].prompt.count
-                                                      && isLast($0) }) { _, c in [c.mask()] }
+                                                      && isLast($0) }) { _, _, c in [c.mask()] }
+        // Drafts to make: those the next step would check, and now and then
+        // the others, to see how they do.
+        let probe = steps % probeEvery == 0
+        let wanted = draftPlan(order.filter(isLast)) { $0.constraint == nil ? 2 : 1 }
+
 
         var entries: [StepManifest.Entry] = []
         for i in order {
             let r = active[i]
             let prompting = r.fed < r.prompt.count
             let tokens = prompting ? Array(r.prompt[r.fed..<(r.fed + take[i])])
-                : take[i] == 2 ? [r.out.last!, r.guess!] : [r.out.last!]
+                : [r.out.last!] + r.guesses.prefix(take[i] - 1)
             let last = isLast(i), verify = isVerify(i)
             let sample = last ? StepManifest.Entry.Sample(params: r.sampling, logprobs: r.logprobs,
                                                          masks: (decodeMasks[i] ?? promptMasks[i]) ?? []) : nil
             // A draft for a verify row next step: 2 or more tokens to go after this one.
-            let draft = speculative && !verify && speculating && last && r.maxNewTokens - r.out.count >= 3
+            let make = wanted[i].map { probe ? 2 : $0 } ?? 0
+            let draft = !verify && make >= 1 && r.maxNewTokens - r.out.count >= 3
+            // A second one: 3 or more to go after this step.
+            let second = (verify || draft) && make >= 2 && secondDraftsUpTo > 0 && r.constraint == nil
+                && r.maxNewTokens - r.out.count >= 4
             let next = prompting && !last ? r.prompt[r.fed + take[i]] : nil
             // Save the prompt's state at its last chunk boundary.
             let snapshot = prefixCaching && next != nil
                 && r.fed + take[i] == (r.prompt.count - 1) / chunkTokens * chunkTokens
             entries.append(StepManifest.Entry(requestID: r.id, tokens: tokens, startPosition: r.position,
                                               logits: last ? .last : .none, sample: sample, verify: verify,
-                                              draft: draft, next: next, snapshot: snapshot))
+                                              draft: draft, next: next, snapshot: snapshot, secondDraft: second))
         }
         // The prompt chunk that comes after this step.
         if let i = prompting.first(where: { active[$0].fed + take[$0] < active[$0].prompt.count }) {
@@ -322,7 +401,11 @@ public final class Scheduler: @unchecked Sendable {
             runner.readAhead(prompt: r.prompt, range: from..<min(from + chunkTokens - from % chunkTokens, r.prompt.count))
         }
         runner.recordDraftLogits = recordDrafts
+        let start = DispatchTime.now().uptimeNanoseconds
         let results = try runner.run(StepManifest(step: steps, entries: entries))
+        if config.decodeStepCosts == nil, order.count == decoding.count {
+            stepCosts?.observe(rows: rows, time: Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+        }
         steps += 1
         lastStep = entries.map { ($0.requestID, $0.tokens.count) }
 
@@ -346,28 +429,72 @@ public final class Scheduler: @unchecked Sendable {
             }
             if let accepted = res.accepted {
                 speculativeStats.cycles += 1
-                if accepted { speculativeStats.accepted += 1 }
+                speculativeStats.drafted += take[i] - 1
+                speculativeStats.accepted += accepted
+                if recordDrafts { verifyLog.append((r.id, take[i] - 1, accepted)) }
             }
-            active[i].guess = reason == nil ? res.draft : nil
+            active[i].guesses = reason == nil ? [res.draft, res.secondDraft].compactMap { $0 } : []
             if let t = res.draft, recordDrafts, let h = res.draftLogits {
                 draftLog[r.id, default: [:]][active[i].out.count] = DraftRecord(token: t, logits: h)
             }
-            if active[i].guess != nil, let o = draftOverride { active[i].guess = o(r.id, active[i].out) }
+            if let t = res.secondDraft, recordDrafts, let h = res.secondDraftLogits {
+                secondDraftLog[r.id, default: [:]][active[i].out.count + 1] = DraftRecord(token: t, logits: h)
+            }
+            if let o = draftOverride {
+                for j in active[i].guesses.indices {
+                    active[i].guesses[j] = o(r.id, active[i].out + active[i].guesses[..<j])
+                }
+            }
+            active[i].history.score(active[i].out)
+            active[i].history.made(active[i].guesses, after: active[i].out.count)
             if let reason { ended.append((i, reason)) }
         }
         for (i, reason) in ended.sorted(by: { $0.0 > $1.0 }) { finish(i, reason) }
         return true
     }
 
+    /// How many drafts each of `requests` (active indices, all decoding)
+    /// should have checked in one step, given how many it has (`drafts`).
+    /// Where ranks (priority, then interactive ones first) differ, at least
+    /// `favouredFrom` are decoding and at most `favouredUpTo` have the best
+    /// rank, only those draft: the others' plain rows make shorter steps,
+    /// which speeds the favoured ones up at the others' expense. Otherwise
+    /// all may while they are few. The rows leave room for a whole prompt
+    /// chunk.
+    private func draftPlan(_ requests: [Int], drafts: (Request) -> Int) -> [Int: Int] {
+        guard speculative, speculateUpTo > 0, !requests.isEmpty else { return [:] }
+        let n = requests.count, room = stepTokens - chunkTokens
+        let ranks = requests.map { active[$0].rank }
+        let best = ranks.min(by: <)!
+        let top = requests.filter { active[$0].rank == best }
+        let favoured = n >= favouredFrom && top.count < n && top.count <= favouredUpTo
+        let pool = favoured ? top : n <= speculateUpTo && (2 * n <= room || stepCosts != nil) ? requests : []
+        let most = secondDraftsUpTo > 0 && (favoured || n <= secondDraftsUpTo) ? 2 : 1
+        var gains: [(request: Int, gain: Double)] = []
+        for i in pool {
+            let h = active[i].history
+            for g in DraftPlanner.gains(first: h.first, second: h.second).prefix(min(most, drafts(active[i]))) {
+                gains.append((i, g))
+            }
+        }
+        // Largest first; a second draft adds less than its first, so it comes after it.
+        gains = gains.enumerated().sorted { ($1.element.gain, $0.offset) < ($0.element.gain, $1.offset) }.map(\.element)
+        gains = Array(gains.prefix(max(0, room - n)))
+        let k = DraftPlanner.count(gains.map(\.gain), rows: n, requests: favoured ? top.count : n, costs: stepTimes)
+        var plan = Dictionary(uniqueKeysWithValues: pool.map { ($0, 0) })
+        for c in gains.prefix(k) { plan[c.request]! += 1 }
+        return plan
+    }
+
     /// Masks for requests `idx` (by active index): requests concurrently
     /// (constraints are independent), one request's masks in turn (a
     /// constraint is never used concurrently with itself).
-    private func computeMasks(_ idx: [Int], _ f: (Request, any TokenConstraint) -> [[UInt32]?]) -> [Int: [[UInt32]?]] {
+    private func computeMasks(_ idx: [Int], _ f: (Int, Request, any TokenConstraint) -> [[UInt32]?]) -> [Int: [[UInt32]?]] {
         var out = [[[UInt32]?]](repeating: [], count: idx.count)
         let rs = active
         withoutActuallyEscaping(f) { f in
             out.withUnsafeMutableBufferPointer { o in
-                DispatchQueue.concurrentPerform(iterations: idx.count) { k in o[k] = f(rs[idx[k]], rs[idx[k]].constraint!) }
+                DispatchQueue.concurrentPerform(iterations: idx.count) { k in o[k] = f(idx[k], rs[idx[k]], rs[idx[k]].constraint!) }
             }
         }
         var m: [Int: [[UInt32]?]] = [:]

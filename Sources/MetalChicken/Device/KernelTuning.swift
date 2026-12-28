@@ -124,6 +124,23 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// tokens are the same either way; a verify row costs about what a
         /// decode row does, so it pays only while steps are bandwidth-bound.
         public var speculativeMaxDecoding = 2
+        /// Second drafts (3-token verify steps, the head run again on its own
+        /// output) while at most this many requests are decoding, and for
+        /// requests favoured by priority (0: never). Same tokens.
+        public var secondDraftMaxDecoding = 0
+        /// Measure the model's step times by rows on this machine when serving
+        /// starts, and check only drafts worth their time (`DraftPlanner`).
+        /// Off: all are checked.
+        public var measuresStepTimes = false
+        /// Requests whose drafts are not being checked still make them every
+        /// this many steps, to be scored against the tokens that follow.
+        public var draftProbeEvery = 4
+        /// Only the best-priority requests draft while at most this many have
+        /// that priority and others are decoding (0: priorities do not
+        /// matter for drafting). Same tokens.
+        public var favouredMaxDecoding = 0
+        /// ... and at least this many requests are decoding.
+        public var favouredMinDecoding = 3
         /// Decode steps run independent kernels side by side (`Overlap`)
         /// instead of draining the GPU after each, on models that gain
         /// (`Model.overlappingLaunches`). Off where not measured.
@@ -184,6 +201,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.prefillChunk = 2048
         t.numerics.serveChunk = 512
         t.performance.speculativeMaxDecoding = 12   // +5% at 12, a loss from 14
+        t.performance.secondDraftMaxDecoding = 12
+        t.performance.measuresStepTimes = true
+        t.performance.favouredMaxDecoding = 2
         t.performance.sampleSplitFrom = 16384
         return t
     }()
@@ -278,6 +298,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
         try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
         try require(p.speculativeMaxDecoding >= 0, "speculativeMaxDecoding must be >= 0")
+        try require(p.secondDraftMaxDecoding >= 0, "secondDraftMaxDecoding must be >= 0")
+        try require(p.favouredMaxDecoding >= 0, "favouredMaxDecoding must be >= 0")
+        try require(p.favouredMinDecoding >= 2, "favouredMinDecoding must be at least 2")
+        try require(p.draftProbeEvery >= 1, "draftProbeEvery must be >= 1")
     }
 
     /// Built-in values, overlaid with a JSON file if one applies: the file

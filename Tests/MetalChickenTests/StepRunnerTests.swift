@@ -83,13 +83,18 @@ import Testing
                 .init(requestID: 5, tokens: [out.last!, draft], startPosition: prompt.count + out.count - 1,
                       sample: .init(), verify: true)]))
             let x = res[0]
-            #expect(x.accepted == (draft == right))
+            #expect(x.accepted == (draft == right ? 1 : 0))
             #expect(x.tokens.count == (draft == right ? 2 : 1) && x.draft != nil)
-            if x.accepted! { accepted += 1 } else { rejected += 1 }
+            if x.accepted! > 0 { accepted += 1 } else { rejected += 1 }
             out += x.tokens
             step += 1
         }
         #expect(Array(out.prefix(11)) == Array(truth.prefix(11)), "\(name)")
+        for (tokens, draft, fragment) in [([1, 2, 3, 4], false, "verify"), ([1], true, "needs a first")] {
+            #expect { _ = try r.run(StepManifest(step: step, entries: [
+                .init(requestID: 5, tokens: tokens, startPosition: prompt.count + out.count - 1, sample: .init(),
+                      verify: !draft, secondDraft: draft)])) } throws: { "\($0)".contains(fragment) }
+        }
         #expect(accepted > 0 && rejected > 0)
     }
 
@@ -140,7 +145,7 @@ import Testing
         let m = StepManifest(step: 3, entries: [
             .init(requestID: 1, tokens: [5, 6], startPosition: 10, logits: .last,
                   sample: .init(params: SamplingParams(temperature: 0.7, topK: 5, topP: 0.9, seed: 99), logprobs: 3,
-                                masks: [[1, 2], nil]), verify: true, draft: false),
+                                masks: [[1, 2], nil]), verify: true, draft: false, secondDraft: true),
             .init(requestID: 2, tokens: [7, 8, 9], startPosition: 0, logits: .none, next: 11),
         ], starts: [2], releases: [4])
         let back = try JSONDecoder().decode(StepManifest.self, from: JSONEncoder().encode(m))
@@ -148,6 +153,6 @@ import Testing
         // Older manifests (no new fields) still decode.
         let old = #"{"step": 1, "entries": [{"requestID": 1, "tokens": [2], "startPosition": 0, "logits": "last"}]}"#
         let o = try JSONDecoder().decode(StepManifest.self, from: Data(old.utf8))
-        #expect(o.entries[0].sample == nil && !o.entries[0].verify && o.starts.isEmpty)
+        #expect(o.entries[0].sample == nil && !o.entries[0].verify && !o.entries[0].secondDraft && o.starts.isEmpty)
     }
 }

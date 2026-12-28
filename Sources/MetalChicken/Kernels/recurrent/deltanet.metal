@@ -57,8 +57,8 @@ kernel void deltanet_qk_norm(device const float *conv     [[buffer(0)]],
 // one column: it copies the column from stateIn to stateOut and updates it
 // there:  S *= decay;  delta = (v - S^T k) * beta;  S += k delta^T;
 // out = S^T q. Value head h reads key head h / (vHeads / kHeads).
-// If midToken < tokens, the state after token midToken is also written to
-// stateMid (speculative decoding rolls back to it; it may be stateIn).
+// The states after tokens midTokens.x and .y (if < tokens) are also written to
+// stateMid and stateMid2 (speculative decoding rolls back to them).
 // Grid: (vDim, vHeads).
 kernel void deltanet_recurrent(device const float *qn       [[buffer(0)]],
                                device const float *kn       [[buffer(1)]],
@@ -70,7 +70,8 @@ kernel void deltanet_recurrent(device const float *qn       [[buffer(0)]],
                                device float *core           [[buffer(7)]],
                                constant DeltaParams &p      [[buffer(8)]],
                                device float *stateMid       [[buffer(9)]],
-                               constant uint &midToken      [[buffer(10)]],
+                               constant uint2 &midTokens    [[buffer(10)]],
+                               device float *stateMid2      [[buffer(11)]],
                                uint2 gid [[thread_position_in_grid]])
 {
     uint j = gid.x, h = gid.y;
@@ -99,7 +100,9 @@ kernel void deltanet_recurrent(device const float *qn       [[buffer(0)]],
             o += s * q[i];
         }
         core[(t * p.vHeads + h) * p.vDim + j] = o;
-        if (t == midToken)
-            for (uint i = 0; i < p.kDim; ++i) stateMid[base + j * p.kDim + i] = S[i];
+        if (any(t == midTokens)) {
+            device float *mid = t == midTokens.x ? stateMid : stateMid2;
+            for (uint i = 0; i < p.kDim; ++i) mid[base + j * p.kDim + i] = S[i];
+        }
     }
 }

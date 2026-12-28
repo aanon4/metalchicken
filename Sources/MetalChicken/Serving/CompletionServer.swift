@@ -27,7 +27,9 @@ import Network
 ///   `top_logprobs` (0-20; `logprobs.content`: the content's tokens).
 ///   Reasoning (from `<think>` to `</think>`, or from a prompt ending in
 ///   `<think>`) comes back as `reasoning_content`, streamed as its own
-///   deltas.
+///   deltas. A streamed chat without tools, a JSON response_format or a
+///   priority counts as interactive (`GenerationRequest.interactive`) with
+///   `Config.detectChats`.
 /// - Log-probabilities are the raw model's (log softmax of the logits:
 ///   no temperature or filters), for the tokens whose text the response
 ///   holds (not reasoning, tool calls or a final stop token); -inf is
@@ -46,6 +48,9 @@ public final class CompletionServer: @unchecked Sendable {
         public var port: UInt16
         /// The model's name in responses.
         public var modelName: String
+        /// Favour requests that look like a chat being read with drafts
+        /// (`GenerationRequest.interactive`). Off for now.
+        public var detectChats = false
 
         public init(host: String = "127.0.0.1", port: UInt16 = 8080, modelName: String) {
             self.host = host
@@ -214,6 +219,9 @@ public final class CompletionServer: @unchecked Sendable {
         var grammar: Grammar? = nil
         /// Lower runs first (a backend may pause worse requests for it).
         var priority = 0
+        var givesPriority = false
+        /// Probably a chat someone is reading (`parseChat`).
+        var interactive = false
     }
 
     public static let maxStopStrings = 16
@@ -313,7 +321,7 @@ public final class CompletionServer: @unchecked Sendable {
             : SamplingParams(temperature: Float(temperature), topK: topK, topP: Float(topP), seed: seed)
         return .success(CompletionRequest(prompt: prompt, maxTokens: maxTokens, stream: (o["stream"] as? Bool) ?? false,
                                           ignoreEOS: (o["ignore_eos"] as? Bool) ?? false, sampling: sampling,
-                                          stops: stops, priority: priority))
+                                          stops: stops, priority: priority, givesPriority: !absent("priority")))
     }
 
     /// Validates a /v1/chat/completions body and renders its prompt.
@@ -514,6 +522,9 @@ public final class CompletionServer: @unchecked Sendable {
             r.logprobs = logprobs
             r.startsInReasoning = startsInReasoning
             r.grammar = grammar
+            // A guess: streamed, and not a program's request (tools, JSON
+            // answers). A given priority says it better.
+            r.interactive = config.detectChats && r.stream && tools == nil && format == nil && !r.givesPriority
             return r
         }
     }
@@ -536,7 +547,8 @@ public final class CompletionServer: @unchecked Sendable {
         }
         let id = try backend.submit(GenerationRequest(prompt: r.prompt, maxNewTokens: r.maxTokens, sampling: r.sampling,
                                                       stopAtEOS: !r.ignoreEOS, logprobs: r.logprobs,
-                                                      constraint: constraint, priority: r.priority))
+                                                      constraint: constraint, priority: r.priority,
+                                                      interactive: r.interactive))
         c.requestID = id
         router.handlers[id] = c
         defer { wake() }

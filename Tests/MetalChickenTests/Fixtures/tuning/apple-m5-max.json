@@ -28,17 +28,22 @@
     "attentionTokensPerGroup" : 1,
     "attentionWideThreads" : 1024,
     "commandBufferTokenLayers" : 4096,
+    "draftProbeEvery" : 4,
     "expertThinBelow" : 24,
     "expertTileK" : 16,
     "expertTileRows" : 16,
+    "favouredMaxDecoding" : 2,
+    "favouredMinDecoding" : 3,
     "fusedDecode" : true,
     "linearFastOuts" : 2,
     "linearLargeTileFrom" : 64,
     "linearRowsInside" : true,
     "linearSwigluOuts" : 1,
+    "measuresStepTimes" : true,
     "overlappingLaunches" : true,
     "routerKernels" : "fast",
     "sampleSplitFrom" : 16384,
+    "secondDraftMaxDecoding" : 12,
     "speculativeMaxDecoding" : 12
   }
 }

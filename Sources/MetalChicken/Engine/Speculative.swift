@@ -4,8 +4,9 @@ import Metal
 /// Speculative decoding counts (`Session.lastSpeculativeStats`,
 /// `Scheduler.speculativeStats`).
 public struct SpeculativeStats: Sendable, Equatable {
-    /// Two-token verify steps run, and drafts accepted among them.
-    public var cycles = 0, accepted = 0
+    /// Verify steps run, the drafts they checked (one or two each) and
+    /// those kept.
+    public var cycles = 0, drafted = 0, accepted = 0
 }
 
 extension Session {
@@ -152,6 +153,7 @@ extension Session {
             }
             try finish(try encodeStep(tokens: 2, slot: 0, headRows: 2, sample: nil, mid: mid, extra: extra))
             stats.cycles += 1
+            stats.drafted += 1
             let g0 = result(0), g1 = result(1)
             emit(g0)
             var keepSecond = g0 == guess
@@ -177,19 +179,21 @@ extension Session {
         return out
     }
 
-    /// Undoes the second token of the 2-token step that read state slot
-    /// `from` and wrote `to`: the state after its first token goes to `mid`
+    /// Undoes all but the first `k` tokens of the step of `n` tokens that read
+    /// state slot `from` and wrote `to`: the state after token k goes to `mid`
     /// (the DeltaNet and Mamba2 kernels wrote the recurrent part there; convolution
-    /// histories are the last R inputs, so mid = from[1...] + to[R - 2]) and
-    /// the next step reads it. The step must have finished.
-    func rollBack(from: Int, to: Int, mid: Int) {
+    /// histories are the last R >= n inputs, so mid = from[k...] + the step's
+    /// first k inputs, to[R - n ..< R - n + k]) and the next step reads it.
+    /// The step must have finished.
+    func rollBack(from: Int, to: Int, mid: Int, tokens n: Int = 2, keep k: Int = 1) {
         guard let r = hybrid else { return }
+        precondition(k >= 1 && k < n, "a rollback keeps some of the step's tokens")
         func shift(_ f: MTLBuffer, _ t: MTLBuffer, _ m: MTLBuffer, rows: Int) {
             let row = f.length / rows
-            precondition(rows >= 2 && row * rows == f.length, "convolution history layout")
+            precondition(rows >= n && row * rows == f.length, "convolution history layout")
             let fp = f.contents(), tp = t.contents(), mp = m.contents()
-            mp.copyMemory(from: fp + row, byteCount: (rows - 1) * row)
-            (mp + (rows - 1) * row).copyMemory(from: tp + (rows - 2) * row, byteCount: row)
+            mp.copyMemory(from: fp + k * row, byteCount: (rows - k) * row)
+            (mp + (rows - k) * row).copyMemory(from: tp + (rows - n) * row, byteCount: k * row)
         }
         for (index, s) in r.deltaStates {
             for b in model.layers.first(where: { $0.index == index })?.mixers ?? [] {
@@ -203,7 +207,25 @@ extension Session {
         if let g = model.ngram, !r.ngramConv.isEmpty {
             shift(r.ngramConv[from], r.ngramConv[to], r.ngramConv[mid], rows: (g.spec.convKernel - 1) * g.spec.convDilation)
         }
-        position -= 1
+        position -= n - k
         stateFromOverride = mid
+    }
+}
+
+extension Model {
+    /// Tokens a verify step may have: [last, draft] or [last, draft, second
+    /// draft] where every convolution history holds that many inputs
+    /// (`Session.rollBack`) and the layers can keep both middle states.
+    var maxVerifyTokens: Int {
+        var most = 3
+        for l in layers { for b in l.mixers {
+            switch b.mixer {
+            case .gatedDeltaNet(let w): most = min(most, w.spec.convKernel - 1)
+            case .mamba2: most = min(most, 2)
+            default: break
+            }
+        } }
+        if let g = ngram { most = min(most, (g.spec.convKernel - 1) * g.spec.convDilation) }
+        return most
     }
 }

@@ -108,7 +108,8 @@ public final class ModelService: @unchecked Sendable {
     /// (a thread's closure lives until the thread exits).
     private final class ServerBox: @unchecked Sendable {
         var server: CompletionServer?
-        init(_ s: CompletionServer) { server = s }
+        var scheduler: Scheduler?
+        init(_ s: CompletionServer, _ b: Scheduler) { (server, scheduler) = (s, b) }
     }
 
     private let lock = NSLock()
@@ -169,10 +170,19 @@ public final class ModelService: @unchecked Sendable {
             try server.start()
             let loaded = Loaded(model: model, scheduler: scheduler, server: server, chatTemplate: chat)
             let finished = DispatchSemaphore(value: 0)
-            let box = ServerBox(server)
+            let box = ServerBox(server, scheduler)
+            let serviceLog = log
             let thread = Thread { [weak self] in
                 var failure: Error?
-                do { try box.server?.run() } catch { failure = error }
+                do {
+                    try box.scheduler?.prepare()
+                    if let t = box.scheduler?.stepTimes, !t.isEmpty {
+                        serviceLog?("step times by rows, ms: " + t.map { String(format: "%.1f", $0) }.joined(separator: " "))
+                    }
+                    box.scheduler = nil
+                    try box.server?.run()
+                } catch { failure = error }
+                box.scheduler = nil
                 if let ended = box.server {
                     box.server = nil
                     self?.runEnded(server: ended, error: failure)

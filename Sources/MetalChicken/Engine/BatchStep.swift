@@ -20,16 +20,17 @@ extension Batch {
         let headRows: Int
         let logitRow: Int
         let sample: Session.SampleTarget?
-        /// Recurrent state slots (hybrid models), and the mid-state slot
-        /// after the first token (speculative steps).
+        /// Recurrent state slots (hybrid models), and the mid-state slots
+        /// after the first and second tokens (speculative steps).
         let from: Int
         let to: Int
         let mid: Int?
+        var mid2: Int? = nil
 
         /// The same entry with its rows counted from `row0`.
         func rebased(by row0: Int) -> Entry {
             Entry(session: session, row: row - row0, tokens: tokens, start: start, headRows: headRows,
-                  logitRow: logitRow, sample: sample, from: from, to: to, mid: mid)
+                  logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2)
         }
     }
 

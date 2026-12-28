@@ -74,8 +74,9 @@ final class HybridScratch: @unchecked Sendable {
 /// writes slot (k + 1) % slots, so decode steps queued past a stop can be
 /// dropped without corrupting it), and the token history. Two more copies
 /// (`midSlots`, only for speculative sessions) hold the state after the
-/// first token of a speculative 2-token step, for rolling back a rejected
-/// draft; those sessions also get the MTP head's cache. The batch's scratch is
+/// first token(s) of a speculative step, for rolling back rejected drafts
+/// (a 3-token step uses all four copies: `Session.stepEntry(rollback:)`);
+/// those sessions also get the MTP head's cache. The batch's scratch is
 /// reached through it under the same names.
 final class HybridResources: @unchecked Sendable {
     let scratch: HybridScratch
@@ -269,7 +270,7 @@ extension Batch {
                             let sequences = run.entries.map {
                                 Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
                                                      state: $0.session.hybrid!.deltaStates[layer.index]!,
-                                                     from: $0.from, to: $0.to, mid: $0.mid)
+                                                     from: $0.from, to: $0.to, mid: $0.mid, mid2: $0.mid2)
                             }
                             try run.ops.deltaNet(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0), tokens: run.tokens,
                                                  sequences: sequences, eps: eps, scratch: r.delta!)
@@ -281,7 +282,7 @@ extension Batch {
                             let sequences = run.entries.map {
                                 Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
                                                      state: $0.session.hybrid!.deltaStates[layer.index]!,
-                                                     from: $0.from, to: $0.to, mid: $0.mid)
+                                                     from: $0.from, to: $0.to, mid: $0.mid, mid2: $0.mid2)
                             }
                             try run.ops.mamba2(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0), tokens: run.tokens,
                                                sequences: sequences, scratch: r.mamba!)

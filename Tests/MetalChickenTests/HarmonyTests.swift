@@ -127,6 +127,7 @@ import Testing
         private var live: [Int: (request: GenerationRequest, emitted: Int, cancelled: Bool)] = [:]
         private var nextID = 0
         private(set) var prompts: [[Int]] = []
+        private(set) var interactive: [Bool] = []
         private(set) var rejected: [Int] = []   // scripted tokens a constraint refused
         init(script: [Int], onEvent: @escaping (GenerationEvent) -> Void) {
             self.script = script
@@ -140,6 +141,7 @@ import Testing
             nextID += 1
             live[nextID] = (r, 0, false)
             prompts.append(r.prompt)
+            interactive.append(r.interactive)
             return nextID
         }
         func cancel(_ id: Int) { lock.lock(); live[id]?.cancelled = true; lock.unlock() }
@@ -188,14 +190,16 @@ import Testing
         var backend: ScriptedBackend!
         let finished = DispatchSemaphore(value: 0)
         init(_ script: String, tokenizer: Server.ByteTokenizer = HarmonyTests.tok,
-             template: ChatTemplate = HarmonyTests.template) throws {
+             template: ChatTemplate = HarmonyTests.template, detectChats: Bool = false) throws {
             var made: ScriptedBackend?
+            var config = CompletionServer.Config(port: 0, modelName: "scripted")
+            config.detectChats = detectChats
             let ids = try tokenizer.encode(script, addBOS: false, allowSpecial: true)
             server = try CompletionServer(backend: { e in
                 let b = ScriptedBackend(script: ids, onEvent: e)
                 made = b
                 return b
-            }, tokenizer: tokenizer, chatTemplate: template, config: .init(port: 0, modelName: "scripted"))
+            }, tokenizer: tokenizer, chatTemplate: template, config: config)
             backend = made
             try server.start()
             Thread { [self] in
@@ -230,6 +234,30 @@ import Testing
         let firstContent = try #require(deltas.firstIndex { ($0["content"] as? String)?.isEmpty == false })
         #expect(deltas[firstContent...].allSatisfy { $0["reasoning_content"] == nil })
         #expect(String(decoding: r.server.prompt(r.backend, 0), as: UTF8.self) == "<|start|>user<|message|>hi<|end|><|start|>assistant")
+    }
+
+    /// Streamed chats without tools, JSON answers or a priority count as
+    /// interactive.
+    @Test func serverSpotsChats() async throws {
+        let r = try RunningScript("<|channel|>final<|message|>{}<|return|>", detectChats: true)
+        defer { r.stop() }
+        let stream: [String: Any] = ["stream": true, "max_tokens": 20]
+        let cases: [([String: Any], Bool)] = [
+            ([:], true), (["priority": NSNull()], true), (["tools": [Any]()], true),
+            (["response_format": ["type": "text"]], true), (["tools": [Self.weatherTool], "tool_choice": "none"], true),
+            (["stream": false], false), (["priority": 0], false), (["priority": 3], false),
+            (["tools": [Self.weatherTool]], false), (["response_format": ["type": "json_object"]], false)]
+        for (extra, _) in cases {
+            let body = stream.merging(["messages": [["role": "user", "content": "hi"]]]) { $1 }.merging(extra) { $1 }
+            #expect(try await Server.post(r.base, body, path: "/v1/chat/completions").0 == 200)
+        }
+        #expect(try await Server.post(r.base, stream.merging(["prompt": "hi"]) { $1 }, path: "/v1/completions").0 == 200)
+        #expect(r.backend.interactive == cases.map(\.1) + [false])
+        let off = try RunningScript("<|channel|>final<|message|>{}<|return|>")   // the default
+        defer { off.stop() }
+        _ = try await Server.post(off.base, stream.merging(["messages": [["role": "user", "content": "hi"]]]) { $1 },
+                                  path: "/v1/chat/completions")
+        #expect(off.backend.interactive == [false])
     }
 
     @Test func serverReturnsCalls() async throws {
