@@ -5,10 +5,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Speed
 
-- [ ] More TensorOps kernels for the M5's GPU neural accelerators (experts are
-      done: `moe/experts_tensor.metal`). Next on M5 Max, by share of
-      Moonlight's 512-token prefill: attention, shared experts (the
-      `linear_mm` tiles), dense MLP.
+- [ ] More TensorOps kernels for the M5's GPU neural accelerators (done:
+      routed experts, linears). Next on M5 Max: attention, ~32% of Moonlight's
+      512-token prefill (its batched products `linear_mm_batched` and the
+      attention itself), then BF16 routed experts.
 - [ ] Int4 in the MLA kernels (Moonlight, DeepSeek, Kimi) and for the token
       embedding.
 - [ ] Batched generation: queue steps ahead, as single-sequence decode does.

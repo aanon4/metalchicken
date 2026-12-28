@@ -81,15 +81,18 @@ import Testing
         #expect(!invalid { $0.performance.expertTileRows = 64 })
     }
 
-    /// TensorOps kernels: only for routed experts, only on GPUs with neural accelerators.
+    /// TensorOps kernels: only for routed experts and linears, only on GPUs with neural accelerators.
     @Test func tensorKernelsAreGated() throws {
         var t = KernelTuning.defaults
-        t.numerics.expertKernels = .tensor
-        #expect(throws: (any Error).self) { try t.validate(for: DeviceInfoTests.info("Apple M1 Pro")) }
         let m5 = DeviceInfoTests.info("Apple M5 Max", maxThreads: 1024)
-        try t.validate(for: m5)
+        for path in [\KernelTuning.numerics.expertKernels, \.numerics.linearKernels] {
+            t = .defaults
+            t[keyPath: path] = .tensor
+            #expect(throws: (any Error).self) { try t.validate(for: DeviceInfoTests.info("Apple M1 Pro")) }
+            try t.validate(for: m5)
+        }
         let others: [WritableKeyPath<KernelTuning, KernelFamily>] = [
-            \.numerics.linearKernels, \.numerics.attentionKernels, \.numerics.deltaNetKernels,
+            \.numerics.attentionKernels, \.numerics.deltaNetKernels,
             \.numerics.mamba2Kernels, \.performance.routerKernels]
         for path in others {
             var o = KernelTuning.defaults
@@ -111,7 +114,7 @@ import Testing
 
     /// The M5 Max built-ins are pinned likewise, and are its alone: chips
     /// not measured keep the defaults. Its numerics are the defaults' but for
-    /// the routed experts, which run on TensorOps.
+    /// the routed experts and the prefill linears, which run on TensorOps.
     @Test func m5MaxBuiltInsArePinned() throws {
         let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m5-max.json")
         let pinned = try JSONDecoder().decode(KernelTuning.self, from: Data(contentsOf: file))
@@ -119,6 +122,7 @@ import Testing
         #expect(KernelTuning.builtIn(for: d) == pinned)
         var numerics = KernelTuning.defaults.numerics
         numerics.expertKernels = .tensor
+        numerics.linearKernels = .tensor
         #expect(pinned.numerics == numerics)
         try pinned.validate(for: d)
         #expect(KernelTuning.measured(for: d).chip == "Apple M5 Max")

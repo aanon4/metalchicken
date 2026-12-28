@@ -585,11 +585,31 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   nothing overflows half (`TensorExpertTests.extremeMagnitudes`: x rows
   1e-4 to 1e5, weight rows 2^-24 to 2^14). Bits do not depend on tile
   height, chunk or batch mates. 48-row tiles were no faster, 16 and
-  64-wide k steps slower. Moonlight, M5 Max: routed experts 7.09 -> 3.70
+  64-wide k steps slower. Moonlight, M5 Max: routed experts 7.09 -> 3.80
   ms per layer, 512-token prefill 1573 -> 2157 tok/s; whole-model chunk
   vs stepwise error unchanged (1.2e-4), same text. Its library takes
   0.2-0.35 s to compile (once per process): `Model.prepareKernels` starts
-  it in the background before the weights are locked.
+  it in the background before the weights are locked (one lock per
+  library: other kernels do not wait).
+  TensorOps linears (2026-12-27, `core/linear_tensor.metal`,
+  `numerics.linearKernels` `.tensor`, M5 Max only; number format, scaling
+  and staging shared with the experts in `include/tensor.h`): every
+  general linear (shared experts, dense MLP, attention, DeltaNet and
+  Mamba2 projections) of BF16 or int4 weights; F32 weights and the
+  batched MLA products keep `linear_mm`. BF16 weights are read by the
+  accelerators straight from the weight buffer as bfloat (exact, no
+  scaling): 19 TFLOPS alone against 14 staged and linear_mm64's 11; edge
+  tiles and a partial last k step are staged (same bits). Int4 is staged
+  as half. Tiles 32 x 128, one 16 x 32 product per simdgroup. A call
+  costs 60-100 us however small (2048 inputs), so it runs from
+  `numerics.tensorLinearMinRows` (128) rows and `tensorLinearMinOutputs`
+  (512) outputs. Rows of several sessions share a dispatch, so
+  `Ops.linearClass(rows:)` (per-row / matrix / TensorOps) is chosen by
+  each session's tokens and `Batch.runs` splits steps by it
+  (`TensorLinearTests.batchedChunksKeepSoloBits`). 512-token prefill, M5
+  Max: Moonlight 2160 -> 2380 tok/s (shared experts 1.66 -> 1.20 ms per
+  layer, dense MLP 6.6 -> 4.7), Qwen3.5-0.8B 7915 -> 10400; same text,
+  errors against transformers unchanged.
   `chicken info` prints the device, its resolved tuning and the numerics
   fingerprint. `chicken tune <model-dir> [--dry-run] [--output FILE]`
   (`Tuner`) sweeps the performance settings with the model's shapes (expert
@@ -1740,7 +1760,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   in runs of consecutive entries of one kind (`Batch.runs`: tokens below
   matmulMinRows or not, and below batchedExpertMinTokens or not); each
   run's row-wise blocks run on its own rows, a decode-sized run of 16+
-  rows with `Ops.perRowView()` (same settings and pipeline cache, per-row
+  rows with `Ops.view(linears: .perRow, ...)` (same settings and pipeline cache, per-row
   linears and per-token experts for any row count), and the head in runs
   by head rows. The matrix kernels give a row the same bits whatever rows
   share its tile. Hybrid hyper reads keep each run's inject logits at its

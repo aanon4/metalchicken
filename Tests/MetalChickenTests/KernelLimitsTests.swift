@@ -37,10 +37,14 @@ extension KernelLimitsTests {
         }
     }
 
-    /// TensorOps expert tiles: every row count allows its 4 threads per row.
+    /// TensorOps tiles allow the threads they are dispatched with (experts: 4 per row).
     @Test func tensorTilesAllowTheirThreadgroups() throws {
         let ctx = try MetalContext()
         guard ctx.info.supports("apple10") else { return }
+        for d in ["bf16", "int4"] {
+            let p = try ctx.pipeline(file: "core/linear_tensor", function: "linear_tensor_\(d)")
+            #expect(p.maxTotalThreadsPerThreadgroup >= 256 && p.threadExecutionWidth == 32)
+        }
         for rows in MoEFFN.tensorRowChoices {
             for base in ["moe_gate_up", "moe_up", "moe_down"] {
                 for d in ["int4", "fp4"] {

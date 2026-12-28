@@ -3,7 +3,7 @@ import Metal
 import Testing
 @testable import MetalChicken
 
-private let hasNeuralAccelerators = (try? MetalContext().info.supports("apple10")) ?? false
+let hasNeuralAccelerators = (try? MetalContext().info.supports("apple10")) ?? false
 
 /// Routed experts on TensorOps (`KernelFamily.tensor`, moe/experts_tensor.metal)
 /// against the reference kernels. GPUs without neural accelerators skip the

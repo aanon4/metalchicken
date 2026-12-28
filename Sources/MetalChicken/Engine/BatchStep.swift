@@ -41,17 +41,19 @@ extension Batch {
         let ops: Ops
     }
 
-    /// A step's entries in runs of the same kind: decode-sized (fewer tokens
-    /// than matmulMinRows: per-row linears) or not, and likewise for the MoE
-    /// expert kernels (batchedExpertMinTokens). Each run's rows are encoded
-    /// with the kernels its entries would get alone (a decode-sized run of
-    /// many rows gets a per-row view of the Ops), so every entry gets its
+    /// A step's entries in runs of the same kind: the class of linears their
+    /// tokens select (`Ops.linearClass`: per-row, matrix, TensorOps) and
+    /// batched MoE experts (batchedExpertMinTokens) or not. Each run's rows
+    /// are encoded with the kernels its entries would get alone (a run whose
+    /// rows add up to more gets a limited view of the Ops), so every entry gets its
     /// solo bits whatever the step holds. One run: the step's own encoding.
     /// `scale`: linear rows per token (the MTP head's per-stream fc_hidden
     /// runs on tokens x streams rows); the expert kernels go by tokens.
     func runs(_ es: [Entry], scale: Int = 1) -> [Run] {
         let ops = model.ops, expertsFrom = model.moe?.batchMinTokens ?? Int.max
-        func kind(_ e: Entry) -> (Bool, Bool) { (e.tokens * scale >= ops.matmulMinRows, e.tokens >= expertsFrom) }
+        func kind(_ e: Entry) -> (Ops.LinearClass, Bool) {
+            (ops.linearClass(rows: e.tokens * scale), e.tokens >= expertsFrom)
+        }
         var out: [Run] = []
         var i = 0
         while i < es.count {
@@ -59,8 +61,8 @@ extension Batch {
             var j = i + 1
             while j < es.count && kind(es[j]) == k { j += 1 }
             let row0 = es[i].row, tokens = es[i..<j].reduce(0) { $0 + $1.tokens }
-            let linears = !k.0 && tokens * scale >= ops.matmulMinRows, experts = !k.1 && tokens >= expertsFrom
-            let v = linears || experts ? ops.perRowView(linears: linears, experts: experts) : ops
+            let linears = k.0 < ops.linearClass(rows: tokens * scale), experts = !k.1 && tokens >= expertsFrom
+            let v = linears || experts ? ops.view(linears: k.0, perTokenExperts: experts) : ops
             out.append(Run(entries: es[i..<j].map { $0.rebased(by: row0) }, row0: row0, tokens: tokens, ops: v))
             i = j
         }
@@ -68,8 +70,8 @@ extension Batch {
     }
 
     /// The head projection of the entries' rows of `normed` (gathered at
-    /// their logit rows) into logits, in runs as `runs`: entries with fewer
-    /// head rows than matmulMinRows take the per-row kernels.
+    /// their logit rows) into logits, in runs as `runs`: each entry's
+    /// head rows select its class of linears.
     /// `weight`: the head's rows to compute (default all of it), into rows
     /// of the full vocabulary's stride from logits row `firstLogitRow`.
     func encodeHead(_ enc: MTLComputeCommandEncoder, _ es: [Entry], weight: GPUTensor? = nil,
@@ -78,11 +80,11 @@ extension Batch {
         let heads = es.filter { $0.headRows > 0 }
         var i = 0
         while i < heads.count {
-            let matrix = heads[i].headRows >= ops.matmulMinRows
+            let kind = ops.linearClass(rows: heads[i].headRows)
             var j = i + 1
-            while j < heads.count && (heads[j].headRows >= ops.matmulMinRows) == matrix { j += 1 }
+            while j < heads.count && ops.linearClass(rows: heads[j].headRows) == kind { j += 1 }
             let rows = heads[i..<j].reduce(0) { $0 + $1.headRows }, first = heads[i].logitRow
-            let o = !matrix && rows >= ops.matmulMinRows ? ops.perRowView(experts: false) : ops
+            let o = kind < ops.linearClass(rows: rows) ? ops.view(linears: kind, perTokenExperts: false) : ops
             try o.linear(enc, x: BufferSlice(normed, offset: first * h * 4), weight: w,
                          out: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), rows: rows,
                          outStride: w.shape[0] == v ? nil : v)

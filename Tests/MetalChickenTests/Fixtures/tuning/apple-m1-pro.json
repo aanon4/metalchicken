@@ -11,7 +11,9 @@
     "mamba2ChunkFrom" : 16,
     "mamba2Kernels" : "fast",
     "matmulMinRows" : 16,
-    "matmulWideMaxOutputs" : 8
+    "matmulWideMaxOutputs" : 8,
+    "tensorLinearMinOutputs" : 512,
+    "tensorLinearMinRows" : 128
   },
   "performance" : {
     "attentionNarrowFrom" : 64,

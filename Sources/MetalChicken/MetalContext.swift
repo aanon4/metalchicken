@@ -37,6 +37,7 @@ public final class MetalContext: @unchecked Sendable {
     public let tuningSource: String
 
     private var libraries: [String: MTLLibrary] = [:]
+    private var libraryLocks: [String: NSLock] = [:]
     private let lock = NSLock()
 
     /// `tuning` nil: `KernelTuning.resolve` (built-in values for this device,
@@ -89,13 +90,19 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Compiles (once, then caches) the library for a bundled kernel file.
     public func library(_ name: String) throws -> MTLLibrary {
-        lock.lock(); defer { lock.unlock() }
-        if let lib = libraries[name] { return lib }
+        // One lock per file: compiling one (in the background,
+        // `Model.prepareKernels`) does not hold up the others.
+        lock.lock()
+        let fileLock = libraryLocks[name] ?? NSLock()
+        libraryLocks[name] = fileLock
+        lock.unlock()
+        fileLock.lock(); defer { fileLock.unlock() }
+        if let lib = lock.withLock({ libraries[name] }) { return lib }
         let options = MTLCompileOptions()
         options.mathMode = .safe
         options.preprocessorMacros = tuning.kernelMacros
         let lib = try device.makeLibrary(source: try Self.kernelSource(name), options: options)
-        libraries[name] = lib
+        lock.withLock { libraries[name] = lib }
         return lib
     }
 
@@ -129,7 +136,7 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Files using Metal 4 TensorOps: compiled only for `KernelFamily.tensor`,
     /// which `KernelTuning.validate(for:)` allows on GPUs with neural accelerators.
-    static let tensorKernelFiles: Set<String> = ["moe/experts_tensor"]
+    static let tensorKernelFiles: Set<String> = ["core/linear_tensor", "moe/experts_tensor"]
 
     /// The engine kernel files this device can use.
     static func kernelFiles(for device: DeviceInfo) -> [String] {
