@@ -34,6 +34,7 @@
     "fusedDecode" : true,
     "linearFastOuts" : 2,
     "linearLargeTileFrom" : 64,
+    "linearRowsInside" : true,
     "linearSwigluOuts" : 1,
     "overlappingLaunches" : true,
     "routerKernels" : "fast",

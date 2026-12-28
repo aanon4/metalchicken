@@ -1894,11 +1894,29 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   18.3 / 30.0 (92 / 152 / 218 / 266 tok/s). MoE is 48% of each further
   session's 2.57 ms: 8 tokens choose ~57 distinct experts of 64 slots, so
   little is shared. The dense blocks share well up to 4 rows, not from 4
-  to 8 (the head's 8 rows cost two passes of 4): not explained;
-  `linearFastOuts` / `linearSwigluOuts` were chosen for one row there.
+  to 8 (the head's 8 rows cost two passes of 4): arithmetic, see the next
+  entry.
   Through the app (64-token prompts, 128 tokens each, drafts up to 6
   sessions), total tok/s at 1 / 2 / 3 / 4 / 6 / 8: 122 / 178 / 180 / 198 /
   197 / 229.
+- Rows innermost in the decode linears (2026-12-28;
+  `performance.linearRowsInside`, macro LIN_ROWS_INSIDE; M5 Max on, off
+  elsewhere, not measured there; same bits): linear_fast(_multi) with 2
+  outputs per simdgroup and row blocks of 4 or 8 loads every row's x word
+  first, then steps through its elements with the rows inside. 8 int4 rows
+  ran at 4.4 TFLOPS whatever the outputs per simdgroup or simdgroups per
+  threadgroup, and as two blocks of 4: not memory, not x loads. Alone, int4,
+  ms at 4 / 8 rows: head 0.91 / 1.97 -> 0.74 / 1.40, 8192 x 2048 0.037 /
+  0.071 -> 0.030 / 0.058, 2048 x 4096 0.021 / 0.040 -> 0.017 / 0.029; BF16
+  1-23% faster; 1 and 2 rows the same. Only this form gains: x words as
+  float xv[R][8] instead of two float4 per row are 3 times slower (step at 8
+  sessions 44 ms; spills, presumably), 4 outputs or outputs outside the rows
+  slower. The final hyper read before the head now runs once over
+  consecutive entries (~0.07 ms at 8). Qwen4 int4-linears at 8 sessions:
+  head 2.10 -> 1.47 ms, DeltaNet 6.3 -> 5.6, attention 2.7 -> 2.4, MoE 11.5
+  -> 11.8 (not explained), step 27.7 -> 26.0 ms GPU, 270 -> 287 tok/s; at 4
+  225 -> 232. Hyper reads have loops of their own (not tried).
+  Benchmark the engine's own source, not a copy of the loop.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

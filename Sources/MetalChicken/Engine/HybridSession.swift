@@ -372,15 +372,26 @@ extension Batch {
             cur.add("head", bytes: m.head.byteCount + (m.finalMixer?.byteCount ?? 0)) { enc in
                 // Each entry's head rows, reduced (hyper-connections) or added
                 // and normed (one stream) into consecutive rows of normed.
+                // Entries whose rows follow each other (decode) go together,
+                // as long as their rows add up to the same kind of kernels.
+                var spans: [(first: Int, logitRow: Int, rows: Int, kind: Ops.LinearClass)] = []
                 for e in es where e.headRows > 0 {
-                    let first = e.row + e.tokens - e.headRows
-                    let out = rows(BufferSlice(self.normed), e.logitRow)
+                    let first = e.row + e.tokens - e.headRows, kind = ops.linearClass(rows: e.headRows)
+                    if let s = spans.last, s.first + s.rows == first, s.kind == kind,
+                       ops.linearClass(rows: s.rows + e.headRows) == kind {
+                        spans[spans.count - 1].rows += e.headRows
+                    } else {
+                        spans.append((first, e.logitRow, e.headRows, kind))
+                    }
+                }
+                for (first, logitRow, headRows, _) in spans {
+                    let out = rows(BufferSlice(self.normed), logitRow)
                     if let mixer = m.finalMixer {
-                        try ops.hyperRead(enc, w: mixer, streams: streamRows(first), mixed: out, tokens: e.headRows,
+                        try ops.hyperRead(enc, w: mixer, streams: streamRows(first), mixed: out, tokens: headRows,
                                           hidden: h, count: sN, norm: norm, scratch: r.hyper!)
                     } else {
                         try ops.residualNorm(enc, x: rows(x, first), delta: delta.map { rows($0, first) },
-                                             weight: m.finalNorm, out: out, rows: e.headRows, eps: eps,
+                                             weight: m.finalNorm, out: out, rows: headRows, eps: eps,
                                              offset: norm.finalOffset, layerNorm: layerNorm, bias: m.finalNormBias)
                     }
                 }

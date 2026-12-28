@@ -133,6 +133,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// threadgroups, but x is read more often.
         public var linearFastOuts = 4
         public var linearSwigluOuts = 4
+        /// linear_fast with 2 outputs per simdgroup, steps of 3 to 8 rows:
+        /// the loop over the rows innermost (LIN_ROWS_INSIDE).
+        public var linearRowsInside = false
         /// Vocabulary size from which `sample` spreads each row over the
         /// GPU's cores (core/sample_split) instead of one threadgroup per
         /// row. 0: never.
@@ -171,6 +174,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.overlappingLaunches = true
         t.performance.linearFastOuts = 2
         t.performance.linearSwigluOuts = 1
+        t.performance.linearRowsInside = true
         // 2026-12-28 (Qwen4 int4-linears, Moonlight, gpt-oss-20b): the
         // per-row kernels win up to ~40 tokens, per-token experts up to ~24.
         t.numerics.matmulMinRows = 40
@@ -213,7 +217,8 @@ public struct KernelTuning: Sendable, Equatable, Codable {
          "EMM_ROWS": "\(performance.expertTileRows)u" as NSString,
          "EMM_K": "\(performance.expertTileK)u" as NSString,
          "LIN_FAST_OUTS": "\(performance.linearFastOuts)u" as NSString,
-         "LIN_GLU_OUTS": "\(performance.linearSwigluOuts)u" as NSString]
+         "LIN_GLU_OUTS": "\(performance.linearSwigluOuts)u" as NSString,
+         "LIN_ROWS_INSIDE": (performance.linearRowsInside ? "1" : "0") as NSString]
     }
 
     public enum TuningError: Error, CustomStringConvertible, Equatable {

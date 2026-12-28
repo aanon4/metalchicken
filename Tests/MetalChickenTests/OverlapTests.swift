@@ -84,15 +84,17 @@ import Testing
         #expect(serial.map { $0.map(\.bitPattern) } == overlapped.map { $0.map(\.bitPattern) })
     }
 
-    /// Outputs per simdgroup of the decode linears change no bit: whole
+    /// Outputs per simdgroup of the decode linears, and the order of their
+    /// loops, change no bit: whole
     /// models over steps of 1 to 8 rows (every row block).
     @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func linearOutsKeepTheBits(_ m: ReferenceHarnessTests.Model) throws {
         try #require(m.available, "model weights not downloaded")
-        func logits(_ fast: Int, _ glu: Int) throws -> [[UInt32]] {
+        func logits(_ fast: Int, _ glu: Int, inside: Bool = false) throws -> [[UInt32]] {
             var t = KernelTuning.defaults
             t.performance.linearFastOuts = fast
             t.performance.linearSwigluOuts = glu
+            t.performance.linearRowsInside = inside
             let s = try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t)).makeSession(maxContext: 64)
             return try [[3, 5, 7, 11, 13, 17, 19, 23], [2], [4, 6], [8, 9, 10], [12, 14, 15, 16]].map {
                 try s.forward($0, logits: .all).map(\.bitPattern)
@@ -100,27 +102,30 @@ import Testing
         }
         let expected = try logits(4, 4)
         for (fast, glu) in [(2, 1), (1, 2)] { #expect(try logits(fast, glu) == expected, "outs \(fast), \(glu)") }
+        #expect(try logits(2, 1, inside: true) == expected, "rows inside")
     }
 
     /// Row counts that do not fill the last simdgroup or threadgroup.
     @Test(arguments: [1, 2, 5, 37, 130]) func partialOutputGroups(_ outDim: Int) throws {
-        func run(_ outs: Int) throws -> [UInt32] {
+        func run(_ outs: Int, rows: Int = 3, inside: Bool = false) throws -> [UInt32] {
             var t = KernelTuning.defaults
             t.performance.linearFastOuts = outs
+            t.performance.linearRowsInside = inside
             let ctx = try MetalContext(tuning: t), ops = Ops(context: ctx), inDim = 72
             ops.linearWideRatio = 0
             var rng = SplitMix(seed: 5)
             let w = try ctx.floatBuffer((0..<(outDim * inDim)).map { _ in Float(rng.normal()) })
-            let x = try ctx.floatBuffer((0..<(3 * inDim)).map { _ in Float(rng.normal()) })
-            let y = try ctx.floatBuffer([Float](repeating: -7, count: 3 * outDim + 64))
+            let x = try ctx.floatBuffer((0..<(rows * inDim)).map { _ in Float(rng.normal()) })
+            let y = try ctx.floatBuffer([Float](repeating: -7, count: rows * outDim + 64))
             let tensor = GPUTensor(name: "w", dtype: .f32, shape: [outDim, inDim], slice: BufferSlice(w))
-            #expect(ops.usesFastLinear(tensor, rows: 3))
-            try ctx.run { enc in try ops.linear(enc, x: BufferSlice(x), weight: tensor, out: BufferSlice(y), rows: 3) }
-            return y.floats(count: 3 * outDim + 64).map(\.bitPattern)
+            #expect(ops.usesFastLinear(tensor, rows: rows))
+            try ctx.run { enc in try ops.linear(enc, x: BufferSlice(x), weight: tensor, out: BufferSlice(y), rows: rows) }
+            return y.floats(count: rows * outDim + 64).map(\.bitPattern)
         }
         let expected = try run(4)
         #expect(expected.suffix(64).allSatisfy { $0 == Float(-7).bitPattern } && !expected.prefix(3 * outDim).contains(Float(-7).bitPattern))
         for outs in [1, 2] { #expect(try run(outs) == expected, "outs \(outs)") }
+        for rows in 1...15 { #expect(try run(2, rows: rows, inside: true) == run(4, rows: rows), "\(rows) rows, inside") }
     }
 
     /// On only where asked for and where the model gains (DeltaNet layers).

@@ -15,6 +15,12 @@ constant uint kLinOutsPerGroup = 4;         // linear_fast: simdgroups per threa
 #ifndef LIN_GLU_OUTS
 #define LIN_GLU_OUTS 4u
 #endif
+// lin_partials_outs for 2 outputs and 4 or 8 rows: load every row's x word,
+// then step through its elements with the rows inside. Same fma sequence per
+// (output, row), so the same bits.
+#ifndef LIN_ROWS_INSIDE
+#define LIN_ROWS_INSIDE 0
+#endif
 constant uint kLinFastOuts = LIN_FAST_OUTS;
 constant uint kLinGluOuts = LIN_GLU_OUTS;
 constant uint kLinWideThreads = 256;        // linear_wide: threads per output
@@ -58,6 +64,22 @@ static inline void lin_partials_outs(device const float *x, device const typenam
     for (uint k = lane; k < words; k += 32) {
         float wv[OUTS][8];
         for (uint c = 0; c < OUTS; ++c) L::load8(w, s, (o0 + min(c, outs - 1)) * wStride + 8 * k, gs, wv[c]);
+        if (LIN_ROWS_INSIDE && OUTS == 2 && R >= 4) {
+            // Vectors: as float xv[R][8] the words spill (3 times slower).
+            float4 xa[R], xb[R];
+            for (uint r = 0; r < R; ++r) {
+                device const packed_float4 *xr = (device const packed_float4 *)(x + (r0 + min(r, nr - 1)) * inStride + 8 * k);
+                xa[r] = xr[0];
+                xb[r] = xr[1];
+            }
+            for (uint j = 0; j < 4; ++j)
+                for (uint r = 0; r < R; ++r)
+                    for (uint c = 0; c < OUTS; ++c) acc[c][r] = fma(wv[c][j], xa[r][j], acc[c][r]);
+            for (uint j = 0; j < 4; ++j)
+                for (uint r = 0; r < R; ++r)
+                    for (uint c = 0; c < OUTS; ++c) acc[c][r] = fma(wv[c][j + 4], xb[r][j], acc[c][r]);
+            continue;
+        }
         for (uint r = 0; r < R; ++r) {
             device const float *xr = x + (r0 + min(r, nr - 1)) * inStride + 8 * k;
             float xv[8];

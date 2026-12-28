@@ -22,6 +22,7 @@ import Testing
             t.performance.overlappingLaunches = true
             t.performance.linearFastOuts = 2
             t.performance.linearSwigluOuts = 1
+            t.performance.linearRowsInside = true
         case .reference:
             t.numerics.attentionKernels = .reference
             t.numerics.deltaNetKernels = .reference
