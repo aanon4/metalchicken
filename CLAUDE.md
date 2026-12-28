@@ -2121,8 +2121,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (T 0.6, top-p 0.95, top-k 20): parallel calls with and without
   thinking, required and named, answers from results, schema JSON after
   thinking. Greedy thinking loops on Qwen3 (as its card warns).
-- Not yet: steps queued ahead in batched generation, int4 in the MLA /
-  DeltaNet / hyper kernels and the embedding, `language_model.` name prefix (K2.6).
+- Not yet: steps queued ahead in batched generation, int4 in the MLA
+  kernels and the embedding, `language_model.` name prefix (K2.6). (Int4
+  DeltaNet is done; int4 hyper-connections work but broke Qwen4's output,
+  so the converter leaves them float.) All open work is listed in `TODO.md`.
 
 ## Cluster-readiness rules (apply from day one)
 
