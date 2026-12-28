@@ -10,7 +10,7 @@ import Testing
 @Suite struct BatchTests {
     /// Kernel settings whose per-sequence code paths differ (bf16Cache:
     /// the fast kernels over BF16 attention caches).
-    enum Kernels: String, CaseIterable, Sendable { case fast, unfused, reference, bf16Cache }
+    enum Kernels: String, CaseIterable, Sendable { case fast, unfused, reference, bf16Cache, overlap }
 
     static func load(_ m: ReferenceHarnessTests.Model, _ k: Kernels) throws -> MetalChicken.Model {
         var t = KernelTuning.defaults
@@ -18,12 +18,18 @@ import Testing
         case .fast: break
         case .bf16Cache: t.numerics.kvCacheBF16 = true
         case .unfused: t.performance.fusedDecode = false
+        case .overlap:   // as the M5 Max runs decode steps
+            t.performance.overlappingLaunches = true
+            t.performance.linearFastOuts = 2
+            t.performance.linearSwigluOuts = 1
         case .reference:
             t.numerics.attentionKernels = .reference
             t.numerics.deltaNetKernels = .reference
             t.numerics.mamba2Kernels = .reference
         }
-        return try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t))
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t))
+        model.overlappingLaunches = k == .overlap   // for every model, not only those that gain
+        return model
     }
 
     static func prompts(_ m: ReferenceHarnessTests.Model) throws -> [[Int]] {

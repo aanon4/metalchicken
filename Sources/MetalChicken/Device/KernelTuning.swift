@@ -116,8 +116,14 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// decode row does, so it pays only while steps are bandwidth-bound.
         public var speculativeMaxDecoding = 2
         /// Decode steps run independent kernels side by side (`Overlap`)
-        /// instead of draining the GPU after each (off where not measured).
+        /// instead of draining the GPU after each, on models that gain
+        /// (`Model.overlappingLaunches`). Off where not measured.
         public var overlappingLaunches = false
+        /// Decode linears: outputs per simdgroup of linear_fast (LIN_FAST_OUTS)
+        /// and linear_swiglu_fast (LIN_GLU_OUTS). Fewer: more, shorter
+        /// threadgroups, but x is read more often.
+        public var linearFastOuts = 4
+        public var linearSwigluOuts = 4
         public init() {}
     }
 
@@ -150,6 +156,8 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.attentionWideThreads = 1024
         t.performance.attentionNarrowThreads = 512
         t.performance.overlappingLaunches = true
+        t.performance.linearFastOuts = 2
+        t.performance.linearSwigluOuts = 1
         return t
     }()
 
@@ -179,7 +187,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
     /// Preprocessor macros for the kernel sources.
     public var kernelMacros: [String: NSObject] {
         ["EMM_ROWS": "\(performance.expertTileRows)u" as NSString,
-         "EMM_K": "\(performance.expertTileK)u" as NSString]
+         "EMM_K": "\(performance.expertTileK)u" as NSString,
+         "LIN_FAST_OUTS": "\(performance.linearFastOuts)u" as NSString,
+         "LIN_GLU_OUTS": "\(performance.linearSwigluOuts)u" as NSString]
     }
 
     public enum TuningError: Error, CustomStringConvertible, Equatable {
@@ -229,6 +239,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require([16, 32, 64].contains(p.expertTileRows), "expertTileRows \(p.expertTileRows): 16, 32 or 64")
         try require([8, 16, 32].contains(p.expertTileK), "expertTileK \(p.expertTileK): 8, 16 or 32")
         try require(p.expertThinBelow >= 0, "expertThinBelow must be >= 0")
+        for (name, outs) in [("linearFastOuts", p.linearFastOuts), ("linearSwigluOuts", p.linearSwigluOuts)] {
+            try require([1, 2, 4].contains(outs), "\(name) \(outs): 1, 2 or 4")
+        }
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
         try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
         try require(p.speculativeMaxDecoding >= 0, "speculativeMaxDecoding must be >= 0")

@@ -117,7 +117,8 @@ kernel void linear_fast_multi(device const float *x                    [[buffer(
 // SwiGLU input half in one dispatch: y[r, o] = act(gate[o] . x[r]) * (up[o] . x[r]) (act: glu_act, SiLU or GELU-tanh),
 // each dot product computed exactly as linear_fast does, and silu as `swiglu`,
 // so the result is bit-identical to linear_fast (gate), linear_fast (up),
-// swiglu. Gate and up share wStride. Grid as linear_fast (R rows per block).
+// swiglu. Gate and up share wStride. Grid as linear_fast (R rows per block), with
+// kLinGluOuts outputs per simdgroup.
 template <typename L, uint R>
 kernel void linear_swiglu_fast(device const float *x                   [[buffer(0)]],
                                device const typename L::storage *wg    [[buffer(1)]],
@@ -130,16 +131,16 @@ kernel void linear_swiglu_fast(device const float *x                   [[buffer(
                                uint sg    [[simdgroup_index_in_threadgroup]],
                                uint lane  [[thread_index_in_simdgroup]])
 {
-    uint o0 = (tg.x * kLinOutsPerGroup + sg) * kLinFastOuts;
+    uint o0 = (tg.x * kLinOutsPerGroup + sg) * kLinGluOuts;
     if (o0 >= p.outDim) return;
-    uint outs = min(kLinFastOuts, p.outDim - o0);
+    uint outs = min(kLinGluOuts, p.outDim - o0);
     uint r0 = tg.y * R;
     uint nr = min(R, p.rows - r0);
     uint words = p.inDim / 8;
-    float accG[kLinFastOuts][R], accU[kLinFastOuts][R];
-    lin_partials_outs<L, kLinFastOuts, R>(x, wg, sg_, p.groupShift, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accG);
-    lin_partials_outs<L, kLinFastOuts, R>(x, wu, su, p.groupShift, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accU);
-    for (uint c = 0; c < kLinFastOuts; ++c) {
+    float accG[kLinGluOuts][R], accU[kLinGluOuts][R];
+    lin_partials_outs<L, kLinGluOuts, R>(x, wg, sg_, p.groupShift, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accG);
+    lin_partials_outs<L, kLinGluOuts, R>(x, wu, su, p.groupShift, o0, outs, p.wStride, words, p.inStride, r0, nr, lane, accU);
+    for (uint c = 0; c < kLinGluOuts; ++c) {
         for (uint r = 0; r < R; ++r) {
             float g = simd_sum(accG[c][r]), u = simd_sum(accU[c][r]);
             if (lane == 0 && c < outs && r < nr) y[(r0 + r) * p.outStride + o0 + c] = glu_act(g, p.activation) * u;

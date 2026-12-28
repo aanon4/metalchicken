@@ -585,6 +585,25 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   MoE routed gate + up 28, down 14 (~340 GB/s); DeltaNet qkv 30, z 16
   (~300 GB/s), out 23 (~200), recurrence 13; hyper read 3.7 + 13 + 11.5.
   Wall minus GPU time went from ~1.0 to ~1.3 ms per token (not explained).
+  DeltaNet (2026-12-28, one-token steps with the fused kernels): after qkv,
+  z and the gates run beside each sequence's convolution, then the
+  recurrence. Per layer 89 us without lanes, 80 so; z beside the recurrence
+  83, beside qkv 81, one `linear_fast_multi` for qkv and z 82. Only models
+  with DeltaNet layers overlap (`Model.overlappingLaunches`): gpt-oss and
+  Moonlight lost 1-2% to the barriers with little to run side by side.
+  Outputs per simdgroup of the decode linears (`performance.linearFastOuts`
+  for linear_fast(_multi), `linearSwigluOuts` for linear_swiglu_fast;
+  macros LIN_FAST_OUTS / LIN_GLU_OUTS; 1, 2 or 4, same bits:
+  `OverlapTests.linearOutsKeepTheBits`, `partialOutputGroups`): 4 was
+  chosen on M1 Pro and stays there; M5 Max 2 and 1. Alone, int4, one row,
+  us at 4 / 2 / 1 outputs: 2048 x 4096 (DeltaNet out) 23.0 / 16.9 / 19.0,
+  attention o 21.6 / 15.2 / 14.5, 8192 x 2048 43.5 / 41.1 / 45.4, 512 x 2048
+  8.9 / 5.3 / 3.5; 8 outputs twice as slow; simdgroups per threadgroup
+  (1-8) matter little.
+  Qwen4 int4-linears, both changes: DeltaNet 2.9 -> 2.4 ms per token, MoE
+  2.9 -> 2.7, step 10.5 -> 9.7 ms GPU, 85 -> 91 tok/s, same text (int4 copy
+  16.4 -> 15.7 since before overlap). Generate runs vary by 15-30%: compare
+  with the profiler.
 - Device and tuning (`Device/`): `DeviceInfo` (chip name and generation /
   tier, GPU architecture, IORegistry core count, families, limits) and
   `KernelTuning`, owned by `MetalContext`: every kernel choice and tuning

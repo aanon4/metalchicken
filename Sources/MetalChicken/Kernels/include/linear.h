@@ -7,7 +7,16 @@
 
 constant uint kLinRows = 8;                 // rows per block
 constant uint kLinOutsPerGroup = 4;         // linear_fast: simdgroups per threadgroup
-constant uint kLinFastOuts = 4;             // linear_fast: outputs per simdgroup
+// Outputs per simdgroup of linear_fast(_multi) and linear_swiglu_fast: from
+// the tuning (KernelTuning.kernelMacros), the same bits for every value.
+#ifndef LIN_FAST_OUTS
+#define LIN_FAST_OUTS 4u
+#endif
+#ifndef LIN_GLU_OUTS
+#define LIN_GLU_OUTS 4u
+#endif
+constant uint kLinFastOuts = LIN_FAST_OUTS;
+constant uint kLinGluOuts = LIN_GLU_OUTS;
 constant uint kLinWideThreads = 256;        // linear_wide: threads per output
 constant uint kLinWideSimdgroups = kLinWideThreads / 32;
 

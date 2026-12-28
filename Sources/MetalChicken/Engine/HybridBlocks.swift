@@ -448,40 +448,46 @@ extension Ops {
         let dp = DeltaParams(tokens: UInt32(n), kHeads: UInt32(d.numKeyHeads), vHeads: UInt32(d.numValueHeads),
                              kDim: UInt32(d.keyHeadDim), vDim: UInt32(d.valueHeadDim), convDim: UInt32(d.convDim))
         try linear(enc, x: x, weight: w.qkv, out: BufferSlice(s.qkv), rows: n)
-        try linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n)
+        // Independent after qkv: z, the gates (needed by the recurrences) and
+        // each sequence's convolution and recurrence.
+        let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n) }
         // The fused kernels below are bit-identical to the dispatches they replace.
-        if canFuseDeltaNetGates(w, tokens: n) {
-            func suffix(_ t: GPUTensor) -> String { t.dtype == .bf16 ? "bf16" : "f32" }
-            let pg = try pipeline("deltanet_ba_gates_\(suffix(w.b))_\(suffix(w.aLog))")
-            enc.setComputePipelineState(pg)
-            bind(enc, x, 0)
-            for (i, t) in [w.b, w.a, w.aLog, w.dtBias].enumerated() { enc.setBuffer(t.buffer, offset: t.offset, index: 1 + i) }
-            bind(enc, BufferSlice(s.beta), 5); bind(enc, BufferSlice(s.decay), 6)
-            let inDim = w.b.shape[1]
-            set(enc, LinearParams(rows: UInt32(n), inDim: UInt32(inDim), outDim: UInt32(d.numValueHeads),
-                                  inStride: UInt32(inDim), outStride: UInt32(d.numValueHeads),
-                                  wStride: UInt32(w.b.rowStride)), index: 7)
-            let rowsPer = 8   // kLinRows in include/linear.h
-            enc.launchThreadgroups(MTLSize(width: d.numValueHeads, height: (n + rowsPer - 1) / rowsPer, depth: 1),
-                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        } else {
-            try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n)
-            try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n)
-            let pg = try weightPipeline("deltanet_gates", w.aLog)
-            enc.setComputePipelineState(pg)
-            bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
-            enc.setBuffer(w.aLog.buffer, offset: w.aLog.offset, index: 2)
-            enc.setBuffer(w.dtBias.buffer, offset: w.dtBias.offset, index: 3)
-            bind(enc, BufferSlice(s.beta), 4); bind(enc, BufferSlice(s.decay), 5); set(enc, dp, index: 6)
-            grid(enc, pg, d.numValueHeads, n)
+        let fusedGates = canFuseDeltaNetGates(w, tokens: n)
+        func gates() throws {
+            if fusedGates {
+                func suffix(_ t: GPUTensor) -> String { t.dtype == .bf16 ? "bf16" : "f32" }
+                let pg = try pipeline("deltanet_ba_gates_\(suffix(w.b))_\(suffix(w.aLog))")
+                enc.setComputePipelineState(pg)
+                bind(enc, x, 0)
+                for (i, t) in [w.b, w.a, w.aLog, w.dtBias].enumerated() { enc.setBuffer(t.buffer, offset: t.offset, index: 1 + i) }
+                bind(enc, BufferSlice(s.beta), 5); bind(enc, BufferSlice(s.decay), 6)
+                let inDim = w.b.shape[1]
+                set(enc, LinearParams(rows: UInt32(n), inDim: UInt32(inDim), outDim: UInt32(d.numValueHeads),
+                                      inStride: UInt32(inDim), outStride: UInt32(d.numValueHeads),
+                                      wStride: UInt32(w.b.rowStride)), index: 7)
+                let rowsPer = 8   // kLinRows in include/linear.h
+                enc.launchThreadgroups(MTLSize(width: d.numValueHeads, height: (n + rowsPer - 1) / rowsPer, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            } else {
+                try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n)
+                try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n)
+                let pg = try weightPipeline("deltanet_gates", w.aLog)
+                enc.setComputePipelineState(pg)
+                bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
+                enc.setBuffer(w.aLog.buffer, offset: w.aLog.offset, index: 2)
+                enc.setBuffer(w.dtBias.buffer, offset: w.dtBias.offset, index: 3)
+                bind(enc, BufferSlice(s.beta), 4); bind(enc, BufferSlice(s.decay), 5); set(enc, dp, index: 6)
+                grid(enc, pg, d.numValueHeads, n)
+            }
         }
-        for q in sequences {
+        func fusedConv(_ q: DeltaNetSequence) -> Bool { fusedDecode && q.tokens < matmulMinRows }
+        func convolve(_ q: DeltaNetSequence) throws {
             var qp = dp
             qp.tokens = UInt32(q.tokens)
             let state = q.state, from = q.from, to = q.to
             let qkv = BufferSlice(s.qkv, offset: q.row * d.convDim * 4), conv = BufferSlice(s.conv, offset: q.row * d.convDim * 4)
             let qn = BufferSlice(s.qn, offset: q.row * d.keyDim * 4), kn = BufferSlice(s.kn, offset: q.row * d.keyDim * 4)
-            if fusedDecode && q.tokens < matmulMinRows {
+            if fusedConv(q) {
                 let cp = ConvParams(tokens: UInt32(q.tokens), channels: UInt32(d.convDim), taps: UInt32(d.convKernel),
                                     dilation: 1, stateRows: UInt32(d.convKernel - 1))
                 let pc = try weightPipeline("deltanet_conv_norm", w.conv)
@@ -502,10 +508,31 @@ extension Ops {
                 set(enc, qp, index: 3)
                 simdgroups(enc, d.numKeyHeads, q.tokens)
             }
+        }
+        func recur(_ q: DeltaNetSequence) throws {
+            var qp = dp
+            qp.tokens = UInt32(q.tokens)
+            let state = q.state
             try deltaNetRecurrence(enc, qn: s.qn, kn: s.kn, conv: s.conv, beta: s.beta, decay: s.decay,
-                                   stateIn: state.recurrent[from], stateOut: state.recurrent[to], core: s.core,
+                                   stateIn: state.recurrent[q.from], stateOut: state.recurrent[q.to], core: s.core,
                                    params: qp, chunkScratch: s.chunk, stateMid: q.mid.map { state.recurrent[$0] },
                                    midToken: 0, row: q.row)
+        }
+        // Decode: every part is one launch, on buffers of its own (chunked
+        // recurrences are two, and share their scratch). z runs beside the
+        // convolutions (M5 Max, Qwen4: 80 us per layer; beside the
+        // recurrence 83, beside qkv 81, no lanes 89).
+        func chunked(_ q: DeltaNetSequence) -> Bool {
+            var qp = dp
+            qp.tokens = UInt32(q.tokens)
+            return usesChunkedDeltaNet(qp)
+        }
+        if fusedGates && sequences.allSatisfy({ fusedConv($0) && !chunked($0) }) {
+            try enc.launchLanes([[z, {}], [gates, {}]] + sequences.map { q in [{ try convolve(q) }, { try recur(q) }] })
+        } else {
+            try z()
+            try gates()
+            for q in sequences { try convolve(q); try recur(q) }
         }
         if fusedDecode {
             try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),

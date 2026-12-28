@@ -418,7 +418,7 @@ public final class Ops: @unchecked Sendable {
             enc.launchThreadgroups(MTLSize(width: outDim, height: (rows + rowsPer - 1) / rowsPer, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else if fast {
-            let simdgroups = 4, outs = simdgroups * 4   // kLinOutsPerGroup, x kLinFastOuts in include/linear.h
+            let simdgroups = 4, outs = simdgroups * context.tuning.performance.linearFastOuts   // kLinOutsPerGroup, x kLinFastOuts
             enc.launchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs,
                                            height: (rows + fastRows - 1) / fastRows, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
@@ -472,7 +472,7 @@ public final class Ops: @unchecked Sendable {
         let p = try weightPipeline("linear_fast_multi_r\(r)", w0)
         enc.setComputePipelineState(p)
         bind(enc, x, 0)
-        let outsPerGroup = 16   // kLinOutsPerGroup x kLinFastOuts in include/linear.h
+        let outsPerGroup = 4 * context.tuning.performance.linearFastOuts   // kLinOutsPerGroup x kLinFastOuts
         var params: [LinearParams] = []
         var starts: [UInt32] = [], width = 0
         for i in 0..<3 {
@@ -515,7 +515,7 @@ public final class Ops: @unchecked Sendable {
         set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim), inStride: UInt32(inDim),
                               outStride: UInt32(outDim), wStride: UInt32(gate.rowStride), groupShift: shift,
                               activation: activation.kernelCode), index: 4)
-        let simdgroups = 4, outs = simdgroups * 4   // kLinOutsPerGroup, x kLinFastOuts in include/linear.h
+        let simdgroups = 4, outs = simdgroups * context.tuning.performance.linearSwigluOuts   // kLinOutsPerGroup, x kLinGluOuts
         enc.launchThreadgroups(MTLSize(width: (outDim + outs - 1) / outs, height: (rows + r - 1) / r, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: 32 * simdgroups, height: 1, depth: 1))
     }

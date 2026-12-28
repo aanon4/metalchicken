@@ -59,7 +59,9 @@ extension MTLComputeCommandEncoder {
     /// one before it their second to last, ... and each stage waits for the
     /// one before.
     /// The same launches as lane after lane, so the same bits.
-    func launchLanes(_ lanes: [LaunchStep]...) throws {
+    func launchLanes(_ lanes: [LaunchStep]...) throws { try launchLanes(lanes) }
+
+    func launchLanes(_ lanes: [[LaunchStep]]) throws {
         precondition(Overlap.stage == nil, "nested lanes")
         let stages = lanes.map(\.count).max() ?? 0
         for i in 0..<stages {

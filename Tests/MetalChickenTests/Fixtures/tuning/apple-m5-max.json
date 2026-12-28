@@ -29,7 +29,9 @@
     "expertTileK" : 16,
     "expertTileRows" : 16,
     "fusedDecode" : true,
+    "linearFastOuts" : 2,
     "linearLargeTileFrom" : 64,
+    "linearSwigluOuts" : 1,
     "overlappingLaunches" : true,
     "routerKernels" : "fast",
     "speculativeMaxDecoding" : 2

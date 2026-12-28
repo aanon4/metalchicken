@@ -77,7 +77,9 @@ public final class Model: @unchecked Sendable {
     public let mla: MLASpec!
     public let context: MetalContext
     public let ops: Ops
-    /// `performance.overlappingLaunches`; settable to compare (same bits).
+    /// `performance.overlappingLaunches`, for models with DeltaNet layers:
+    /// others have little to run side by side and lose 1-2% to the barriers
+    /// (gpt-oss, Moonlight on M5 Max). Settable to compare (same bits).
     /// Not while steps are being encoded.
     public var overlappingLaunches: Bool
     public let weights: ModelWeights
@@ -124,7 +126,9 @@ public final class Model: @unchecked Sendable {
         self.plan = plan
         self.context = context
         self.ops = Ops(context: context)
-        overlappingLaunches = context.tuning.performance.overlappingLaunches
+        overlappingLaunches = context.tuning.performance.overlappingLaunches && arch.layers.contains {
+            $0.mixers.contains { if case .gatedDeltaNet = $0.mixer { true } else { false } }
+        }
         let w = ModelWeights(store: store, device: context.device)
         self.weights = w
         let h = arch.hiddenSize

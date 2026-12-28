@@ -11,9 +11,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       gpt-oss's expert products 2.37 -> 1.64 ms, Moonlight's 1.33 -> 1.11, not
       Qwen4's (16 rows per expert). Int4 weights are stored q + 8, int4b wants
       q: try uint4b with a correction by the activations' sums.
-- [ ] Qwen4 decode on M5 Max after MoE: DeltaNet's out projection (~200
-      GB/s against ~315 for qkv), lanes for DeltaNet and the attention
-      indexer, the ~1.3 ms per token outside the GPU.
+- [ ] Qwen4 decode on M5 Max after MoE and DeltaNet (step 9.7 ms GPU):
+      lanes for the attention indexer (~9 us per layer, independent of
+      q / k / v), hyper reads (2.4 ms), ~1.3 ms per token outside the GPU.
 - [ ] Measure `performance.overlappingLaunches` and `router_select_flat` on
       the M1 Pro.
 - [ ] Measure `numerics.attentionWholeFrom` on an M1 Pro (off there; no
