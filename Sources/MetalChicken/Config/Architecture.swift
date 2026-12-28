@@ -243,7 +243,7 @@ public struct WeightNames: Sendable, Equatable {
     public var attnOutNorm: String? = nil
     public var ffnOutNorm: String? = nil
     public var finalNorm: String
-    /// Full name (outside the root).
+    /// Name outside the root (`head(root:)` gives the full one).
     public var head: String
     /// The MoE block of a layer (Mixtral: "block_sparse_moe"; else `mlp`).
     public var moe: String? = nil
@@ -273,9 +273,10 @@ public struct WeightNames: Sendable, Equatable {
     public var moeBlock: String { moe ?? mlp }
 
     /// Hugging Face's usual decoder names (Llama, DeepSeek, Qwen); a
-    /// multimodal checkpoint's decoder under model.language_model.
+    /// multimodal checkpoint's decoder under model.language_model. or
+    /// language_model.model. (Kimi K2.6, Mistral Small 4).
     public static let standard = WeightNames(
-        roots: ["model.", "model.language_model."], embed: "embed_tokens", layers: "layers", attention: "self_attn",
+        roots: ["model.", "model.language_model.", "language_model.model."], embed: "embed_tokens", layers: "layers", attention: "self_attn",
         linearAttention: "linear_attn", mlp: "mlp", inputNorm: "input_layernorm",
         ffnNorm: "post_attention_layernorm", finalNorm: "norm", head: "lm_head")
 
@@ -300,6 +301,9 @@ public struct WeightNames: Sendable, Equatable {
     public func root(_ contains: (String) -> Bool) -> String {
         roots.first { contains("\($0)\(embed).weight") } ?? roots[0]
     }
+    /// The output head: a wrapped causal model ("language_model.model.")
+    /// has it inside the wrapper too ("language_model.lm_head").
+    public func head(root: String) -> String { (root.hasPrefix("language_model.") ? "language_model." : "") + head }
     public func layer(_ root: String, _ index: Int) -> String { "\(root)\(layers).\(index)" }
 }
 

@@ -99,10 +99,15 @@ public final class Converter {
         if mxfp4 && !options.experts {
             throw ConversionError.refused("an MXFP4 checkpoint's experts can only be rewritten, not kept as floats")
         }
-        let arch = try ModelArchitecture.parse(json: config, recipes: recipes ?? RecipeBook.standard(), instance: instance)
-        quantizeAttention = !arch.layers.contains { l in l.mixers.contains { if case .mla = $0.mixer { true } else { false } } }
-        tied = arch.tieWordEmbeddings
-        tableDim = arch.ngram?.headDim
+        // Floats alone need no recipe (`chicken draft` splits the experts of
+        // models that have none yet).
+        let arch: ModelArchitecture?
+        do {
+            arch = try ModelArchitecture.parse(json: config, recipes: recipes ?? RecipeBook.standard(), instance: instance)
+        } catch where !options.experts && !options.linears && !options.head { arch = nil }
+        quantizeAttention = arch?.layers.contains { l in l.mixers.contains { if case .mla = $0.mixer { true } else { false } } } == false
+        tied = arch?.tieWordEmbeddings ?? false
+        tableDim = arch?.ngram?.headDim
         gptOssLayout = modelType.map(Self.interleavedExpertTypes.contains) ?? false
         self.options = options
     }
@@ -116,7 +121,8 @@ public final class Converter {
     static let gptOss = rx(#"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)(_bias|_blocks|_scales)?$"#)
     static let table = rx(#"\.ngram_embedding\.shard_\d+\.weight$"#)
     /// Vision encoders (text only): Qwen's visual., Muse Glimmer's tower and adapter.
-    static let vision = rx(#"(^|\.)(visual|vision_tower|vision_adapter|vision_projection)\."#)
+    static let vision = rx(#"(^|\.)(visual|vision_tower|vision_adapter|vision_projection|multi_modal_projector|mm_projector)\."#)
+    static let head = rx(#"^(language_model\.)?lm_head\.weight$"#)
     static let mtp = rx(#"^mtp\."#)
     static let embed = rx(#"(^|\.)embed_tokens\.weight$"#)
     /// q / k / v / o, and an output gate's own projection (Muse Glimmer).
@@ -252,6 +258,14 @@ public final class Converter {
         return Out(name: outName ?? name, dtype: info.dtype, shape: info.shape) { sink in try sink(b) }
     }
 
+    /// One expert's matrix out of a fused tensor, not quantised.
+    func floats(_ base: String, _ v: MatrixView, _ stats: inout Stats) -> Out {
+        stats.copied += 1
+        return Out(name: base + "weight", dtype: v.dtype == .f16 ? .bf16 : v.dtype, shape: [v.rows, v.cols]) { sink in
+            try v.gathered(toBF16: true).1.withUnsafeBytes { try sink($0) }
+        }
+    }
+
     static let anyExpert = rx(#"(^|\.)experts\.\d+\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$"#)
 
     /// Whether these options make float matrix `name` int4 (or rewrite it
@@ -260,7 +274,7 @@ public final class Converter {
         if options.experts, Self.matches(Self.anyExpert, name) { return true }
         if options.linears, (quantizeAttention && Self.matches(Self.attention, name)) || Self.matches(Self.mlp, name)
             || Self.matches(Self.deltaNet, name) { return true }
-        return options.head && name == "lm_head.weight"
+        return options.head && Self.matches(Self.head, name)
     }
 
     /// The tensors to write for source tensor `name`.
@@ -278,7 +292,7 @@ public final class Converter {
             return int4(String(name.dropLast("weight".count)), try float2D(info, bytes), &stats)
         }
         let fm = Self.groups(Self.fused, name), gm = Self.groups(Self.graniteFused, name)
-        if options.experts, fm != nil || gm != nil {
+        if fm != nil || gm != nil && options.experts {
             guard info.shape.count == 3, [.f32, .bf16, .f16].contains(info.dtype) else {
                 throw ConversionError.badTensor(name, "expected [experts, out, in] floats, found \(info.shape)")
             }
@@ -292,14 +306,18 @@ public final class Converter {
             }
             let (e, rows, cols) = (info.shape[0], info.shape[1], info.shape[2])
             var out: [Out] = []
+            // Kept float (Granite's stay fused: the engine reads them so).
+            func expert(_ base: String, _ v: MatrixView) -> [Out] {
+                options.experts ? int4(base, v, &stats) : [floats(base, v, &stats)]
+            }
             for x in 0..<e {
                 let at = x * rows * cols
                 if gateUp {
                     let inter = rows / 2
-                    out += int4("\(prefix)\(x).gate_proj.", MatrixView(bytes, dtype: info.dtype, offset: at, rows: inter, cols: cols), &stats)
-                    out += int4("\(prefix)\(x).up_proj.", MatrixView(bytes, dtype: info.dtype, offset: at + inter * cols, rows: inter, cols: cols), &stats)
+                    out += expert("\(prefix)\(x).gate_proj.", MatrixView(bytes, dtype: info.dtype, offset: at, rows: inter, cols: cols))
+                    out += expert("\(prefix)\(x).up_proj.", MatrixView(bytes, dtype: info.dtype, offset: at + inter * cols, rows: inter, cols: cols))
                 } else {
-                    out += int4("\(prefix)\(x).down_proj.", MatrixView(bytes, dtype: info.dtype, offset: at, rows: rows, cols: cols), &stats)
+                    out += expert("\(prefix)\(x).down_proj.", MatrixView(bytes, dtype: info.dtype, offset: at, rows: rows, cols: cols))
                 }
             }
             return out
@@ -308,15 +326,15 @@ public final class Converter {
             || Self.matches(Self.deltaNet, name) {
             return int4(String(name.dropLast("weight".count)), try float2D(info, bytes), &stats)
         }
-        if options.head, name == "lm_head.weight" {
+        if options.head, Self.matches(Self.head, name) {
             // A tied checkpoint's stored copy: the int4 head is made from
             // the embedding (transformers ignores this copy too).
             if tied { stats.dropped += 1; return [] }
-            return int4("lm_head.", try float2D(info, bytes), &stats)
+            return int4(String(name.dropLast("weight".count)), try float2D(info, bytes), &stats)
         }
         if options.head, tied, Self.matches(Self.embed, name), !name.hasPrefix("mtp.") {
             stats.copied += 1
-            return [copy(name, info, bytes)] + int4("lm_head.", try float2D(info, bytes), &stats)
+            return [copy(name, info, bytes)] + int4((name.hasPrefix("language_model.") ? "language_model." : "") + "lm_head.", try float2D(info, bytes), &stats)
         }
         if Self.matches(Self.table, name), info.dtype != .i8 {
             let w = try float2D(info, bytes)
@@ -410,12 +428,7 @@ public final class Converter {
         default:                                                      // float [E, H, 2I] / [E, I, H]
             // One matrix per expert in any case: the engine reads no fused ones here.
             func expert(_ base: String, _ v: MatrixView) -> [Out] {
-                if options.experts { return int4(base, v, &stats) }
-                stats.copied += 1
-                let type: DType = v.dtype == .f16 ? .bf16 : v.dtype
-                return [Out(name: base + "weight", dtype: type, shape: [v.rows, v.cols]) { sink in
-                    try v.gathered(toBF16: true).1.withUnsafeBytes { try sink($0) }
-                }]
+                options.experts ? int4(base, v, &stats) : [floats(base, v, &stats)]
             }
             let (h, w) = (info.shape[1], info.shape[2])
             for x in 0..<e {

@@ -1,10 +1,13 @@
 {
   "recipe": 1,
-  "description": "Fields every Hugging Face causal LM config has (other recipes extend this one).",
+  "description": "Fields every Hugging Face causal LM config has (other recipes extend this one). With llama_4_scaling_beta (Mistral 4: queries grow with the position, by 1 + beta ln(1 + floor(pos / original_max_position_embeddings))) the context stops at original_max_position_embeddings, up to which that factor is 1: the engine does not have it.",
   "let": {
     "hidden": {"$config": "hidden_size", "type": "int", "required": true},
     "numLayers": {"$config": "num_hidden_layers", "type": "int", "required": true},
     "maxPositionsDefault": 4096,
+    "maxPositions": {"$config": "max_position_embeddings", "type": "int", "default": "$maxPositionsDefault"},
+    "positionScale": {"$config": ["rope_parameters.llama_4_scaling_beta", "rope_scaling.llama_4_scaling_beta"], "type": "number", "default": 0},
+    "unscaledPositions": {"$config": ["rope_parameters.original_max_position_embeddings", "rope_scaling.original_max_position_embeddings"], "type": "int", "required": true},
     "tieDefault": false,
     "activationKey": "hidden_act",
     "activationDefault": "silu",
@@ -15,7 +18,7 @@
   "architecture": {
     "vocabSize": {"$config": "vocab_size", "type": "int", "required": true},
     "hiddenSize": "$hidden",
-    "maxPositionEmbeddings": {"$config": "max_position_embeddings", "type": "int", "default": "$maxPositionsDefault"},
+    "maxPositionEmbeddings": {"$if": {"$eq": ["$positionScale", 0]}, "then": "$maxPositions", "else": {"$min": ["$maxPositions", "$unscaledPositions"]}},
     "tieWordEmbeddings": {"$config": "tie_word_embeddings", "type": "bool", "default": "$tieDefault"},
     "activation": "$activation",
     "bosTokenID": {"$config": "bos_token_id", "type": "int"},

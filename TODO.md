@@ -34,7 +34,8 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Models
 
-- [ ] The `language_model.` prefix of weight names (Kimi K2.6, Mistral Small 4).
+- [ ] Mistral Small 4: FP8 weights in the converter, and queries scaled by
+      position past 8192 tokens (llama_4_scaling_beta; the context stops there now).
 - [ ] Mistral 5 Nano (NemoChonk 95B-A7B): Mistral's params.json, no transformers
       class yet; new maths (three residual streams, shortcut experts, its own
       DeltaNet and shared indexer), FP8 weights, 63 GB.

@@ -242,7 +242,7 @@ public final class Model: @unchecked Sendable {
                 ngram = nil
             }
             head = arch.tieWordEmbeddings ? embedding
-                : try w.linear(names.head, out: arch.vocabSize, in: h, quantization: arch.quantization)
+                : try w.linear(names.head(root: root), out: arch.vocabSize, in: h, quantization: arch.quantization)
             moe = try arch.layers.lazy.compactMap { l -> MoESpec? in
                 if case .moe(let s) = l.ffn { return s } else { return nil }
             }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
@@ -292,7 +292,7 @@ public final class Model: @unchecked Sendable {
         }
         finalNorm = try w.tensor("\(root)\(names.finalNorm).weight", shape: [h])
         head = arch.tieWordEmbeddings ? embedding
-            : try w.linear(names.head, out: arch.vocabSize, in: h, quantization: arch.quantization)
+            : try w.linear(names.head(root: root), out: arch.vocabSize, in: h, quantization: arch.quantization)
         attention = try MLAAttention(context: context, spec: mla, rope: arch.rope, eps: arch.rmsNormEps)
         // All MoE layers share one spec in this architecture description.
         moe = try arch.layers.lazy.compactMap { l -> MoESpec? in

@@ -116,6 +116,71 @@ import Testing
         #expect(fit.fits, "\(fit)")
     }
 
+    /// A causal model wrapped whole ("language_model.model.",
+    /// "language_model.lm_head": Kimi K2.6, Mistral Small 4) runs as the
+    /// same weights without the wrapper, converted with an int4 head too.
+    @Test func wrappedDecoderNames() throws {
+        let plain = Self.models.appendingPathComponent("synthetic-mla")
+        let wrapped = try Self.copy("synthetic-mla") { _ in }
+        for f in try FileManager.default.contentsOfDirectory(atPath: wrapped.path) where f.hasSuffix(".safetensors") {
+            let u = wrapped.appendingPathComponent(f), d = try Data(contentsOf: u)
+            let n = Int(d.prefix(8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) })
+            var h = String(decoding: d[8..<8 + n], as: UTF8.self)
+            h = h.replacingOccurrences(of: "\"model.", with: "\"language_model.model.")
+                .replacingOccurrences(of: "\"lm_head", with: "\"language_model.lm_head")
+            while h.utf8.count % 8 != 0 { h += " " }
+            var size = UInt64(h.utf8.count)
+            try (Data(bytes: &size, count: 8) + Data(h.utf8) + d[(8 + n)...]).write(to: u)
+        }
+        #expect(try WeightStore(directory: wrapped).tensorNames.contains("language_model.lm_head.weight"))
+        let ctx = try MetalContext(), prompt = [1, 7, 42, 9, 100, 3]
+        func text(_ dir: URL) throws -> [Int] {
+            let m = try Model(directory: dir, context: ctx)
+            return try m.makeSession(maxContext: 64).generateGreedy(prompt: prompt, maxNewTokens: 20, stopAtEOS: false)
+        }
+        #expect(try text(wrapped) == text(plain))
+        func int4(_ src: URL) throws -> URL {
+            let to = try Self.temp().appendingPathComponent("int4")
+            let c = try Converter(config: Data(contentsOf: src.appendingPathComponent("config.json")), options: .init(head: true))
+            _ = try c.convertAll(source: src, into: to, info: .init(), chatTemplate: nil) { _, _, _ in }
+            return to
+        }
+        let q = try int4(wrapped)
+        #expect(try WeightStore(directory: q).tensorNames.contains("language_model.lm_head.weight_packed"))
+        #expect(try text(q) == text(int4(plain)))
+    }
+
+    /// Layers whose routers differ are refused, not run as the first one.
+    @Test func differingExpertBlocksAreRefused() throws {
+        let a = try ModelArchitecture.load(directory: Self.models.appendingPathComponent("synthetic-mla"))
+        #expect(a.unsupportedFeatures.isEmpty)
+        var layers = try a.jsonValue.layerList
+        let i = try #require(layers.lastIndex { !$0.at(["ffn", "moe"]).isNull })
+        let path = ["ffn", "moe", "router", "routedScalingFactor"]
+        #expect(layers[i].at(path) != .num(7))
+        layers[i] = layers[i].setting(path, .num(7))
+        let b = try ModelArchitecture.fromJSON(Data(try a.jsonValue.settingLayers(layers).canonical.utf8))
+        #expect(b.unsupportedFeatures == ["expert blocks that differ between layers"])
+    }
+
+    /// Mistral 4's growing queries: the context ends where they start.
+    @Test func positionScaleLimitsTheContext() throws {
+        func positions(_ beta: Double?, original: Int) throws -> Int {
+            let dir = try Self.copy("synthetic-mla") { c in
+                var r: [String: Any] = ["rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0, "original_max_position_embeddings": original]
+                r["llama_4_scaling_beta"] = beta
+                c["rope_scaling"] = nil
+                c["rope_parameters"] = r
+                c["max_position_embeddings"] = 256
+            }
+            return try ModelArchitecture.load(directory: dir).maxPositionEmbeddings
+        }
+        #expect(try positions(0.1, original: 64) == 64)
+        #expect(try positions(0.1, original: 512) == 256)
+        #expect(try positions(0, original: 64) == 256)
+        #expect(try positions(nil, original: 64) == 256)
+    }
+
     /// Weights nothing reads, and weights that are missing, are named.
     @Test func misfitsAreNamed() throws {
         let ctx = try MetalContext()

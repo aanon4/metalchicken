@@ -91,7 +91,7 @@ FUSED = re.compile(r"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)$")
 GRANITE_FUSED = re.compile(r"(^|\.)block_sparse_moe\.(input_linear|output_linear)\.weight$")
 TABLE = re.compile(r"\.ngram_embedding\.shard_\d+\.weight$")
 # Vision encoders (text only): Qwen's visual., Muse Glimmer's tower and adapter.
-VISION = re.compile(r"(^|\.)(visual|vision_tower|vision_adapter|vision_projection)\.")
+VISION = re.compile(r"(^|\.)(visual|vision_tower|vision_adapter|vision_projection|multi_modal_projector|mm_projector)\.")
 MTP = re.compile(r"^mtp\.")
 EMBED = re.compile(r"(^|\.)embed_tokens\.weight$")
 # q / k / v / o, and an output gate's own projection (Muse Glimmer).
@@ -99,7 +99,7 @@ ATTENTION = re.compile(r"(^|\.)self_attn\.(q|k|v|o|gate)_proj\.weight$")
 MLP = re.compile(r"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$")
 # Gated DeltaNet's large projections (its b / a projections stay float).
 DELTANET = re.compile(r"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$")
-HEAD = re.compile(r"^lm_head\.weight$")
+HEAD = re.compile(r"^(language_model\.)?lm_head\.weight$")
 DELTANET_PACKED = re.compile(r"(^|\.)linear_attn\.[a-z_]+\.weight_packed$")
 DELTANET_FLOAT = "re:.*linear_attn\\.in_proj_(a|b)$"   # ignored when the rest of DeltaNet is int4
 MLA_TYPES = {"deepseek_v3", "kimi_k2", "kimi_k25", "deepseek_v2"}
@@ -385,11 +385,11 @@ def transform(name: str, t: torch.Tensor, stats, get=None):
             # the int4 head is made from the embedding below.
             stats["dropped"] += 1
             return [], []
-        return int4_outputs("lm_head.", t, stats), []
+        return int4_outputs(name[: -len("weight")], t, stats), []
     if OPTIONS["head"] and OPTIONS["tied"] and EMBED.search(name) and not name.startswith("mtp."):
         # A tied head becomes its own int4 lm_head; the embedding stays.
         stats["copied"] += 1
-        return [(name, t.contiguous())] + int4_outputs("lm_head.", t, stats), []
+        return [(name, t.contiguous())] + int4_outputs(("language_model." if name.startswith("language_model.") else "") + "lm_head.", t, stats), []
     if TABLE.search(name):
         assert t.ndim == 2, name
         q, scale = quantize_rows_int8(t)

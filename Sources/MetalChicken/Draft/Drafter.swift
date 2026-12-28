@@ -580,9 +580,22 @@ public final class Drafter {
             if o.failing == nil, o.changes.isEmpty { break }
         }
         let o = search(from: best!.base, verbose: true)
-        let unread = probe.tinyConfig.keys.filter { !o.base.reads.contains($0) }.sorted()
+        let unread = probe.tinyConfig.keys.filter { !o.base.reads.contains($0) }.sorted() + Self.unreadRope(probe)
         return Result(base: o.base, architecture: o.architecture, changes: o.changes, failingLayers: o.failing,
                       unread: unread, notes: o.notes)
+    }
+
+    /// Rope settings `parseRope` does not know: they may act only on
+    /// positions past the probe's few tokens.
+    static func unreadRope(_ p: DraftProbe) -> [String] {
+        let known: Set<String> = ["rope_type", "type", "rope_theta", "factor", "beta_fast", "beta_slow", "mscale", "mscale_all_dim",
+                                  "original_max_position_embeddings", "attention_factor", "truncate", "low_freq_factor",
+                                  "high_freq_factor", "short_factor", "long_factor", "partial_rotary_factor", "mrope_interleaved",
+                                  "mrope_section", "llama_4_scaling_beta"]
+        return ["rope_parameters", "rope_scaling"].flatMap { k in
+            (p.tinyConfig[k]?.members ?? [:]).filter { !known.contains($0.key) && $0.value.members == nil && !$0.value.isNull }
+                .keys.sorted().map { "\(k).\($0)" }
+        }
     }
 
     // MARK: consolidation

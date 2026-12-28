@@ -929,6 +929,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the weights too. Unknown to transformers, or --no-check: the draft of (1)
   is written, marked UNVERIFIED, with the unread config keys and the other
   recipes that fit.
+  Wrapped causal models (`language_model.model.` + `language_model.lm_head`:
+  Kimi K2.6, Mistral Small 4) are a standard root; `WeightNames.head(root:)`
+  names the head. The probe has 24 tokens, so it cannot see what starts at a
+  later position: rope settings our parser does not know are listed as unread
+  keys, and Mistral 4's `llama_4_scaling_beta` (queries times 1 + beta ln(1 +
+  floor(pos / 8192))) ends the context at original_max_position_embeddings
+  (common.json) until the engine has it. Expert blocks that differ between
+  layers are refused (the first layer's ran for all, silently).
   Why not without Python (measured on Qwen3.5-0.8B, Gemma 3 1B, gpt-oss-20b,
   one mistake at a time, 3000 tokens of text): how well the real weights
   predict text catches gross mistakes, not small numbers or single layers,
@@ -936,8 +944,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   swiglu alpha 1 -1.0, no YaRN -0.6).
   Checked so on Qwen3.5 and SmolLM3 (recipes hidden), Granite 4 Tiny, Muse
   Glimmer, gpt-oss, DeepSeek-V2-Lite, Gemma 3, Nemotron 3 Nano, Qwen4 and
-  TinyLlama. Not: Mistral Small 4 (weights under `language_model.model.`),
-  NemoChonk / Mistral 5 Nano (params.json only, no transformers class).
+  TinyLlama; Mistral Small 4 (DeepSeek-V2's recipe with renormalized top-k;
+  its fp8 weights cannot be converted yet). Kimi K2.6's real weight list fits
+  deepseek_v3 (--no-check). Not: NemoChonk / Mistral 5 Nano (params.json only, no transformers class).
   `Reference/draft_probe.py MODEL_DIR OUT` (no remote code; quantization
   left out; refuses a "tiny" model over 50 M parameters, a size its
   shrink_rules do not know) builds

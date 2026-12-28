@@ -48,6 +48,8 @@ extension ModelArchitecture {
         }
         let hasMoE = layers.contains { if case .moe = $0.ffn { true } else { false } }
         let moes = layers.compactMap { if case .moe(let m) = $0.ffn { m } else { nil } }
+        // `Model.moe` is one block for every layer (its spec was the first layer's, silently).
+        if let m = moes.first, moes.contains(where: { $0 != m }) { add("expert blocks that differ between layers") }
         // Experts run their own activation (`expertActivation`); SiLU ones would ignore the model's.
         if activation != .silu && (mtp != nil || moes.contains { $0.expertActivation == .silu }) {
             add("activation \(activation.rawValue) in experts")
