@@ -643,7 +643,10 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   tok/s, a 10,154-token prompt + 64 tokens 2.8 -> 1.6 s, same text, errors
   against transformers unchanged; Gemma 3 1B (sliding windows; its slow
   test passes, the 776-token prompt included) 7,880 -> 8,720 tok/s, a
-  10,459-token prompt + 64 tokens 2.55 -> 1.7 s, same text.
+  10,459-token prompt + 64 tokens 2.55 -> 1.7 s, same text; gpt-oss-20b
+  (sinks and windows; slow test passes, with the TensorOps experts on its
+  MXFP4 weights too) 2135 -> 2195 tok/s, a 9,424-token prompt + 64 tokens
+  8.3 -> 7.8 s, same text (experts are 74% of its prefill).
   `WholeIndexedAttentionTests`: 16 of 18
   mutations caught (2 equivalent: the sink left out of the maximum, the
   column clamp, which only prevents reads past the edge).
