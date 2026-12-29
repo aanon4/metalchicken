@@ -33,7 +33,7 @@ func usage() -> Never {
       inspect <model-dir> [--json]  parse config.json and summarise the weights
                                  (--json: the architecture description as JSON)
       draft <org/name[@rev] | model-dir | probe-dir> [--no-check] [--output DIR]
-            [--hide RECIPES] [--verbose]
+            [--hide RECIPES] [--verbose] [--thinking-only]
                                  draft a recipe and an instance for a model,
                                  without downloading its weights: fits the
                                  recipes to the weights' names and shapes, then
@@ -44,7 +44,10 @@ func usage() -> Never {
                                  marked unverified; writes Recipes/ and
                                  Instances/ to DIR (default draft-NAME);
                                  --hide leaves recipes out (comma-separated);
-                                 --verbose logs every base's search
+                                 --verbose logs every base's search. The
+                                 instance always gets the thinking modes its
+                                 chat template offers; --thinking-only prints
+                                 those and does nothing else
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
       generate <model-dir> [--] TEXT [-n N] [--no-lock] [--no-speculative] [--draft-vocab K]
                [--temperature T] [--top-k K] [--top-p P] [--seed S] [--loops N]
@@ -215,7 +218,8 @@ do {
         draft.check = !rest.contains("--no-check")
         draft.verbose = rest.contains("--verbose")
         setvbuf(stdout, nil, _IOLBF, 0)     // in order with errors when piped
-        if try draft.run(log: { print($0) }) == .failed { exit(1) }
+        let done = try rest.contains("--thinking-only") ? draft.thinking(log: { print($0) }) : draft.run(log: { print($0) })
+        if done == .failed { exit(1) }
     case "get":
         guard args.count > 1 else { usage() }
         let rest = Array(args.dropFirst(2))

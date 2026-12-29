@@ -18,6 +18,9 @@ extension HubClient: HubHeaders {}
 ///    must fit the weights too. Where transformers does not know the model,
 ///    or with `check` false, the draft of step 1 is written, marked
 ///    unverified.
+///
+/// The instance also gets the thinking modes its chat template offers
+/// (`ThinkingDraft`); `thinking(log:)` finds only those.
 public struct DraftCommand {
     public var source: String
     /// Where Recipes/, Instances/ and probe/ go (default draft-NAME here; a
@@ -75,6 +78,7 @@ public struct DraftCommand {
         }
         let data = try hub.bytes(repo: repo, revision: commit, path: "config.json", offset: 0, count: Int(config.size))
         try data.write(to: work.appendingPathComponent("config.json"))
+        try fetchTemplate(files, repo: repo, revision: commit, to: work)
         var m = Material(config: try Self.config(data), configDirectory: work, repo: repo, revision: commit,
                          name: String(repo.split(separator: "/")[1]).lowercased())
         // The files at the top (another format may sit in a folder); beside
@@ -88,6 +92,44 @@ public struct DraftCommand {
         try WeightHeaders.fetch(weights, repo: repo, revision: commit, hub: hub, to: dir)
         do { m.store = try WeightStore(directory: dir) } catch let e as SafeTensorsError { m.noStore = "\(e)" }
         return m
+    }
+
+    /// Where a chat template may be.
+    static let templateFiles = ["chat_template.jinja", "tokenizer_config.json"]
+
+    func fetchTemplate(_ files: [HubFile], repo: String, revision: String, to dir: URL) throws {
+        for name in Self.templateFiles {
+            guard let f = files.first(where: { $0.path == name }), f.size < 64 << 20 else { continue }
+            try hub.bytes(repo: repo, revision: revision, path: name, offset: 0, count: Int(f.size)).write(to: dir.appendingPathComponent(name))
+        }
+    }
+
+    /// The thinking modes of the folder's chat template (nil: it has none
+    /// that can be read).
+    static func thinking(_ dir: URL, log: (String) -> Void) -> ThinkingDraft? {
+        do {
+            guard let t = try ChatTemplate.load(directory: dir) else { log("thinking       no chat template"); return nil }
+            let d = try ThinkingDraft(t)
+            d.report(log)
+            return d
+        } catch { log("thinking       the chat template cannot be read: \(error)"); return nil }
+    }
+
+    /// Only the thinking modes: for an instance that is already here. Reads
+    /// the chat template and nothing else.
+    public func thinking(log: (String) -> Void) throws -> Outcome {
+        let fm = FileManager.default, path = URL(fileURLWithPath: source)
+        if fm.fileExists(atPath: path.path) { return Self.thinking(path, log: log) == nil ? .failed : .checked }
+        guard let (repo, rev) = Self.parse(source) else {
+            throw DraftError("\(source): neither a folder nor a Hugging Face model (ORG/NAME[@REVISION])")
+        }
+        let work = fm.temporaryDirectory.appendingPathComponent("chicken-draft-\(UUID().uuidString)")
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        let commit = try hub.commit(repo: repo, revision: rev), files = try hub.files(repo: repo, revision: commit)
+        try fetchTemplate(files, repo: repo, revision: commit, to: work)
+        log("model          \(repo), revision \(commit)")
+        return Self.thinking(work, log: log) == nil ? .failed : .checked
     }
 
     static func config(_ data: Data) throws -> [String: RValue] {
@@ -166,7 +208,7 @@ public struct DraftCommand {
                         return .failed
                     }
                 }
-                try write(d, to: out, log: log)
+                try write(d, to: out, thinking: Self.thinking(m.configDirectory, log: log), log: log)
                 log("CHECKED        matches transformers on a tiny random model; the real weights are still to be compared")
                 return .checked
             } catch let e as ReferencePython.Unsupported {
@@ -185,7 +227,7 @@ public struct DraftCommand {
             }
             return .failed
         }
-        try write(drafter.emit(f.result), to: out, log: log)
+        try write(drafter.emit(f.result), to: out, thinking: Self.thinking(m.configDirectory, log: log), log: log)
         log("UNVERIFIED     not compared with transformers (\(unchecked))")
         log("               every weight has its place, but numbers and the order of operations may be wrong")
         if !f.alternatives.isEmpty { log("               these recipes fit as well: \(f.alternatives.joined(separator: ", "))") }
@@ -232,7 +274,7 @@ public struct DraftCommand {
         return r.failingLayers == nil ? try drafter.emit(r) : nil
     }
 
-    func write(_ d: Drafter.Draft, to out: URL, log: (String) -> Void) throws {
+    func write(_ d: Drafter.Draft, to out: URL, thinking: ThinkingDraft? = nil, log: (String) -> Void) throws {
         let fm = FileManager.default
         let recipes = out.appendingPathComponent("Recipes"), instances = out.appendingPathComponent("Instances")
         if let name = d.recipeName, let data = d.recipe {
@@ -241,7 +283,13 @@ public struct DraftCommand {
             log("recipe         \(recipes.path)/\(name).json" + (d.recipeGeneral ? "" : " (not general: see the instance)"))
         }
         try fm.createDirectory(at: instances, withIntermediateDirectories: true)
-        try d.instance.write(to: instances.appendingPathComponent("\(d.instanceName).json"))
+        var instance = d.instance
+        if let thinking, !thinking.modes.isEmpty, var o = try JSONSerialization.jsonObject(with: instance) as? [String: Any] {
+            o["thinking"] = thinking.json
+            instance = try JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            _ = try ModelInstance(name: d.instanceName, json: instance)     // reads back
+        }
+        try instance.write(to: instances.appendingPathComponent("\(d.instanceName).json"))
         log("instance       \(instances.path)/\(d.instanceName).json")
         for c in d.checks { log("check          \(c)") }
         for g in d.gaps { log("gap            \(g) (in the instance only)") }

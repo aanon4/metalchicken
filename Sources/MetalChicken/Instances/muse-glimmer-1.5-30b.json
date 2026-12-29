@@ -5,6 +5,12 @@
   "recipe": "muse_glimmer_text",
   "description": "Muse Glimmer 1.5 30B (text only): dense 52-layer decoder, sliding and full NoPE attention, output-gated, softcapped logits",
   "license": "Apache-2.0",
+  "thinking": [
+    {"name": "Low", "set": {"reasoning_effort": "low"}},
+    {"name": "Medium", "set": {"reasoning_effort": "medium"}},
+    {"name": "High", "set": {"reasoning_effort": "high"}},
+    {"name": "Extra High"}
+  ],
   "formats": {
     "bf16": {},
     "int4": {

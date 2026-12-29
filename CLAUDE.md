@@ -206,8 +206,14 @@ read it before making structural decisions.
   what its chat template offers, by template variable, least first; the one
   without "set" is the default. Labels (Tim): Off, Low, Medium, High whatever
   the template calls them (Qwen4's "high" is Medium, "xhigh" High), Off / On
-  for a switch. Declared for Dory2, gpt-oss, Qwen4, Qwen3.5-0.8B; Qwen3,
-  SmolLM3 and Muse Glimmer not yet (templates not on this Mac).
+  for a switch. `metalchicken draft` always looks for them (`Draft/ThinkingDraft.swift`;
+  `--thinking-only`: nothing else, for an instance already here): it renders the
+  template with each variable named like thinking or effort set to true, false
+  and the usual level names, and what changes the prompt is a mode; what it
+  cannot settle it says (a template that prints any word, gpt-oss; names that
+  are a guess, Dory2's medium_effort). It gives the four lists first written by
+  hand exactly; Qwen3, SmolLM3 and Muse Glimmer (four levels, the top one the
+  default: Extra High) are its own.
   `ChatClientTests`; the window itself has no tests. Headless: `--chat TEXT
   [MODE]`. The circle beside the served model's name unloads it; without a
   model it is empty and grey but still there.

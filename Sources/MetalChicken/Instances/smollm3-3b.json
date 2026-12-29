@@ -5,6 +5,10 @@
   "recipe": "smollm3",
   "description": "SmolLM3 3B: 36 GQA layers (16 / 4 heads), rope off on every fourth layer, tied head; recipe drafted by `metalchicken draft`",
   "license": "Apache-2.0",
+  "thinking": [
+    {"name": "Off", "set": {"enable_thinking": false}},
+    {"name": "On"}
+  ],
   "formats": {
     "bf16": {}
   },

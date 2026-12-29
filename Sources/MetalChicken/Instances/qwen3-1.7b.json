@@ -4,6 +4,10 @@
   "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
   "recipe": "qwen3",
   "license": "Apache-2.0",
+  "thinking": [
+    {"name": "Off", "set": {"enable_thinking": false}},
+    {"name": "On"}
+  ],
   "formats": {
     "bf16": {},
     "int4": {
