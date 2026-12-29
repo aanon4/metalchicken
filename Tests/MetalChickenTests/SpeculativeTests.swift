@@ -44,10 +44,47 @@ import Testing
         case .wrong: #expect(st.accepted == 0 && st.cycles == n - 2, "\(st)")
         case .mixed: #expect(st.accepted > 0 && st.accepted < st.cycles, "\(st)")
         }
+        // Every verify step but the first was encoded while the one before ran.
+        #expect(s.preparedAhead == st.cycles - 1)
         #expect(s.position == g.position)
         // Continue both sessions with the last token: identical logits.
         let a = try g.forward([greedy.last!], logits: .last), b = try s.forward([spec.last!], logits: .last)
         #expect(a == b, "\(name) \(guesser): state after speculative decoding differs")
+    }
+
+    /// A step whose ids the CPU knows looks its n-grams up from the commit
+    /// on, in one command buffer; a prepared step that is dropped leaves no
+    /// trace, and one prepared before another was committed is not used.
+    @Test func earlyLookupAndDroppedSteps() throws {
+        let model = try Self.load("synthetic-qwen4")
+        let a = try model.makeSession(maxContext: 64, maxChunk: 16), b = try model.makeSession(maxContext: 64, maxChunk: 16)
+        let v = model.arch.vocabSize
+        for t in [5, 9, 5, 9, 7] {
+            a.writeInputs(slot: 0, tokens: [t], startPosition: a.position)
+            b.writeInputs(slot: 0, tokens: [t], startPosition: b.position)
+            try a.finish(a.encodeStep(tokens: 1, slot: 0, headRows: 1, sample: nil))
+            #expect(a.batch.lastStats.commandBuffers == 2 && a.batch.lastStats.syncs == 1)
+            let value = b.batch.eventValue, position = b.position
+            _ = try b.batch.prepareStep([b.stepEntry(tokens: 1, headRows: 1, sample: nil)], slot: 0, idsKnown: true)
+            #expect(b.batch.eventValue == value && b.position == position)
+            try b.finish(b.encodeStep(tokens: 1, slot: 0, headRows: 1, sample: nil, idsKnown: true))
+            #expect(b.batch.lastStats.commandBuffers == 1 && b.batch.lastStats.syncs == 1)
+            #expect(memcmp(a.logits.contents(), b.logits.contents(), v * 4) == 0)
+        }
+    }
+
+    /// Every verify step drops a prepared one here, more of them than a Metal
+    /// queue has command buffers (64): dropped ones must give theirs back,
+    /// or the next one waits forever.
+    @Test func droppedStepsGiveTheirBuffersBack() throws {
+        let model = try Self.load("synthetic-qwen4"), v = model.arch.vocabSize, n = 100
+        let greedy = try model.makeSession(maxContext: 128, maxChunk: 16)
+            .generateGreedy(prompt: [5, 9], maxNewTokens: n, stopAtEOS: false)
+        let s = try model.makeSession(maxContext: 128, maxChunk: 16)
+        let spec = try s.generateSpeculative(prompt: [5, 9], maxNewTokens: n, stopAtEOS: false,
+                                             draft: { out in out.count < n ? (greedy[out.count] + 1) % v : 0 })
+        #expect(spec == greedy)
+        #expect(s.lastSpeculativeStats.cycles == n - 2 && s.lastSpeculativeStats.accepted == 0)
     }
 
     /// With the (random) MTP head's drafts: greedy's tokens and state.

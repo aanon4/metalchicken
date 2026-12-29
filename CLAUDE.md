@@ -2071,6 +2071,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (streamed, no tools or JSON format) the same way. A chat gets 38 tok/s of 8
   sessions anyway, faster than anyone reads, and the others pay ~30% for a
   guess; clients that want it send a priority.
+- Verify steps encoded ahead (2026-12-28; same tokens): `Batch.prepareStep`
+  encodes a step without committing it or advancing anything, `commit` runs
+  it (it traps if another step was committed since). `generateSpeculative`
+  encodes the next verify step while the GPU runs this one, once for each
+  outcome of the draft, and drops the wrong one. `idsKnown` (solo speculative
+  and `StepRunner`: the CPU wrote the ids, nothing else in flight): the n-gram
+  lookup starts at the commit, not when the GPU gets there, and the step stays
+  one command buffer. Qwen4 int4-linears, M5 Max, ms per token (3 texts,
+  alternating in one process; the same with the n-gram table evicted): 7.30,
+  early lookup 7.12, ahead 6.86, both 6.72. `metalchicken generate` 85.5 -> 91.2
+  tok/s; `metalchicken serve` (early lookup only) 1 request 143.6 -> 147.4, 4
+  requests 230 -> 235. A dropped step must give its command buffers back (a
+  queue has 64, and `makeCommandBuffer` waits forever without one): hence the
+  autoreleasepool around it; without it the thread sanitizer build hung
+  (`SpeculativeTests.droppedStepsGiveTheirBuffersBack`: only that build shows
+  it). Not done: the scheduler's steps ahead.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

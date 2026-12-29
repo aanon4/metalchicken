@@ -432,7 +432,8 @@ public final class StepRunner {
             row += n
         }
         heads = mtpOrder.map { headByIndex[$0]! }
-        try batch.finish(try batch.encodeStep(entries, slot: slot, mtp: heads, draftVocabulary: config.draftVocabulary))
+        try batch.finish(try batch.encodeStep(entries, slot: slot, mtp: heads, draftVocabulary: config.draftVocabulary,
+                                              idsKnown: true))
         steps += 1
 
         // Prompt tokens for snapshot keys, and the snapshots.

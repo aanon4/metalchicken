@@ -101,14 +101,41 @@ extension Batch {
         }
     }
 
-    /// Encodes and commits one step of `entries` (rows side by side from
-    /// row 0), reading ids/positions from `slot`. Advances each session's
-    /// position immediately; does not wait for the GPU.
+    /// A step encoded but not committed: dropped, it leaves no trace.
+    struct Prepared {
+        fileprivate struct Gate {
+            /// nil: the host action starts at commit, not when the GPU gets there.
+            let done: UInt64?
+            let ready: UInt64
+            let host: (() throws -> Void)?
+            let reduce: (slice: BufferSlice, count: Int)?
+        }
+        fileprivate let buffers: [MTLCommandBuffer]
+        fileprivate let gates: [Gate]
+        fileprivate let entries: [Entry]
+        fileprivate let segments: Int
+        /// The batch's event values the step was encoded after, and leaves.
+        fileprivate let firstValue, lastValue: UInt64
+        fileprivate let lastReady: UInt64?
+    }
+
+    /// Encodes and commits one step of `entries` (see `prepareStep`).
+    /// Advances each session's position immediately; does not wait for the GPU.
+    func encodeStep(_ es: [Entry], slot: Int, extra: [Session.Work] = [], mtp: [MTPEntry] = [],
+                    draftVocabulary: Int? = nil, idsKnown: Bool = false) throws -> Session.InFlight {
+        commit(try prepareStep(es, slot: slot, extra: extra, mtp: mtp, draftVocabulary: draftVocabulary, idsKnown: idsKnown))
+    }
+
+    /// Encodes one step of `entries` (rows side by side from
+    /// row 0), reading ids/positions from `slot` (which may be written until
+    /// the step is committed). `idsKnown`: the CPU has written the ids by
+    /// then and no other step is in flight, so host actions (the n-gram
+    /// lookup) start at the commit instead of when the GPU reaches them.
     /// `mtp`: the MTP head over some of the entries' rows after the main
     /// model (see `MTPEntry`), drafting from the first `draftVocabulary`
     /// token ids (nil: all).
-    func encodeStep(_ es: [Entry], slot: Int, extra: [Session.Work] = [], mtp: [MTPEntry] = [],
-                    draftVocabulary: Int? = nil) throws -> Session.InFlight {
+    func prepareStep(_ es: [Entry], slot: Int, extra: [Session.Work] = [], mtp: [MTPEntry] = [],
+                     draftVocabulary: Int? = nil, idsKnown: Bool = false) throws -> Prepared {
         precondition(!es.isEmpty, "empty step")
         var next = 0, nextLogit = 0
         for e in es {
@@ -125,13 +152,14 @@ extension Batch {
         segments[segments.count - 1].work += extra
         segments[segments.count - 1].work += try buildMTPWork(mtp, firstLogitRow: nextLogit, vocabulary: draftVocabulary)
         let ctx = model.context
-        let state = Session.GatedRunState()
-        var buffers: [MTLCommandBuffer] = []
-        func newEncoder(_ label: String, waitFor: UInt64?) throws -> (MTLCommandBuffer, MTLComputeCommandEncoder) {
-            guard let cmd = ctx.queue.makeCommandBuffer() else {
+        var buffers: [MTLCommandBuffer] = [], gates: [Prepared.Gate] = []
+        let firstValue = eventValue
+        var value = eventValue
+        func newEncoder(_ label: String, waitFor: UInt64?, in open: MTLCommandBuffer?) throws -> (MTLCommandBuffer, MTLComputeCommandEncoder) {
+            guard let cmd = open ?? ctx.queue.makeCommandBuffer() else {
                 throw MetalChickenError.commandBufferFailed("could not create command buffer")
             }
-            cmd.label = label
+            if open == nil { cmd.label = label }
             if let w = waitFor { cmd.encodeWaitForEvent(event, value: w) }
             guard let enc = model.stepEncoder(cmd, tokens: es.map(\.tokens).max()!) else {
                 throw MetalChickenError.commandBufferFailed("could not create encoder")
@@ -164,39 +192,57 @@ extension Batch {
         if !group.isEmpty { groups.append(group) }
         let chained = segments.contains(where: syncs)
         var waitFor = chained ? lastReady : nil
+        /// The buffer the next group continues (after a host action that
+        /// does not wait for the GPU).
+        var open: MTLCommandBuffer? = nil
         for g in groups {
-            let (cmd, enc) = try newEncoder(groups.count == 1 ? "step" : g[0].label, waitFor: waitFor)
+            let (cmd, enc) = try newEncoder(groups.count == 1 ? "step" : g[0].label, waitFor: waitFor, in: open)
+            if open == nil { buffers.append(cmd) }
+            open = nil
             do { for seg in g { for w in seg.work { try w.body(enc) } } } catch { enc.endEncoding(); throw error }
             enc.endEncoding()
             if let seg = g.last, syncs(seg) {
                 let reduce = reduces ? seg.allReduce : nil
-                let host = seg.host
-                eventValue += 1
-                let done = eventValue
-                eventValue += 1
-                let ready = eventValue
-                cmd.encodeSignalEvent(event, value: done)
-                let syncQueue = self.syncQueue, collective = self.collective
-                event.notify(Session.listener, atValue: done) { ev, _ in
-                    syncQueue.async {
-                        if state.error == nil {
-                            do {
-                                try host?()
-                                if let r = reduce { try collective.allReduceSum(r.slice, count: r.count) }
-                            } catch { state.fail(error) }
-                        }
-                        state.syncs += 1
-                        // Always release the GPU, even after a failure, so
-                        // no command buffer is left waiting forever.
-                        ev.signaledValue = ready
-                    }
-                }
+                let early = idsKnown && reduce == nil
+                let done = value + 1, ready = value + 2
+                value = ready
+                if early { open = cmd } else { cmd.encodeSignalEvent(event, value: done) }
+                gates.append(.init(done: early ? nil : done, ready: ready, host: seg.host, reduce: reduce))
                 waitFor = ready
             }
-            buffers.append(cmd)
         }
-        if chained {
-            lastReady = waitFor
+        return Prepared(buffers: buffers, gates: gates, entries: es, segments: segments.count,
+                        firstValue: firstValue, lastValue: value, lastReady: chained ? waitFor : lastReady)
+    }
+
+    /// Commits a prepared step; its inputs must be written. No other step
+    /// may have been committed since it was prepared.
+    func commit(_ p: Prepared) -> Session.InFlight {
+        precondition(p.firstValue == eventValue, "a step was committed after this one was prepared")
+        let state = Session.GatedRunState()
+        eventValue = p.lastValue
+        let syncQueue = self.syncQueue, collective = self.collective, event = self.event
+        for g in p.gates {
+            let run = {
+                if state.error == nil {
+                    do {
+                        try g.host?()
+                        if let r = g.reduce { try collective.allReduceSum(r.slice, count: r.count) }
+                    } catch { state.fail(error) }
+                }
+                state.syncs += 1
+                // Always release the GPU, even after a failure, so
+                // no command buffer is left waiting forever.
+                event.signaledValue = g.ready
+            }
+            if let done = g.done {
+                event.notify(Session.listener, atValue: done) { _, _ in syncQueue.async(execute: run) }
+            } else {
+                syncQueue.async(execute: run)
+            }
+        }
+        if !p.gates.isEmpty {
+            lastReady = p.lastReady
             // The sync queue's actions read what this thread wrote (inputs,
             // the run state) once the GPU signals; that order goes through
             // the GPU, which the thread sanitizer cannot see. A block queued
@@ -205,20 +251,20 @@ extension Batch {
             syncQueue.async {}
         }
         // Pre-queue the whole chain; callers wait only for its end.
-        for cmd in buffers { cmd.commit() }
-        for e in es {
+        for cmd in p.buffers { cmd.commit() }
+        for e in p.entries {
             e.session.position += e.tokens
             e.session.stateIndex += 1
         }
-        return Session.InFlight(buffers: buffers, state: state,
-                        stats: Session.ExecutionStats(segments: segments.count, commandBuffers: buffers.count, syncs: 0))
+        return Session.InFlight(buffers: p.buffers, state: state, hasSyncs: !p.gates.isEmpty,
+                                stats: Session.ExecutionStats(segments: p.segments, commandBuffers: p.buffers.count, syncs: 0))
     }
 
 
     /// Waits for a committed step and surfaces GPU or collective errors.
     func finish(_ step: Session.InFlight) throws {
         step.buffers.last?.waitUntilCompleted()
-        if step.buffers.count > 1 { syncQueue.sync {} }   // syncs / host actions of this step are done
+        if step.hasSyncs { syncQueue.sync {} }   // syncs / host actions of this step are done
         for cmd in step.buffers where cmd.error != nil {
             throw MetalChickenError.commandBufferFailed(cmd.error!.localizedDescription)
         }

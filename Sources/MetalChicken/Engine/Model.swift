@@ -403,6 +403,9 @@ public final class Session: @unchecked Sendable {
     /// If set, the next chunk reads its recurrent state from this slot
     /// instead of stateIndex % slots (a rolled-back speculative step).
     var stateFromOverride: Int? = nil
+    /// Verify steps of the last `generateSpeculative` encoded before the
+    /// step ahead of them had finished (tests).
+    var preparedAhead = 0
     var mlpScratch: SwiGLUScratch? { batch.mlpScratch }
     var moeScratch: MoEScratch? { batch.moeScratch }
     var x: MTLBuffer { batch.x }
@@ -618,6 +621,8 @@ public final class Session: @unchecked Sendable {
     struct InFlight {
         let buffers: [MTLCommandBuffer]
         let state: GatedRunState
+        /// Host actions or all-reduces run beside it.
+        let hasSyncs: Bool
         let stats: ExecutionStats
     }
 
@@ -625,9 +630,9 @@ public final class Session: @unchecked Sendable {
     /// session position, reading ids/positions from `slot`. Advances
     /// `position` immediately; does not wait for the GPU.
     func encodeStep(tokens n: Int, slot: Int, headRows: Int, sample: SampleTarget?,
-                    mid: Int? = nil, extra: [Work] = []) throws -> InFlight {
+                    mid: Int? = nil, extra: [Work] = [], idsKnown: Bool = false) throws -> InFlight {
         try batch.encodeStep([stepEntry(tokens: n, headRows: headRows, sample: sample, mid: mid)], slot: slot,
-                             extra: extra)
+                             extra: extra, idsKnown: idsKnown)
     }
 
     /// Waits for a committed step and surfaces GPU or collective errors.

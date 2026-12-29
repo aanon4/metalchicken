@@ -27,8 +27,9 @@ extension Session {
     /// for both outcomes: its row 0 input is the model's first prediction
     /// either way), or from `draft` (given the tokens generated so far, it
     /// guesses the one after the last; tests use it on models without a
-    /// head). One step at a time: the CPU reads each step's result before
-    /// encoding the next.
+    /// head). One step at a time on the GPU: the CPU reads each step's result
+    /// before committing the next, which it has encoded meanwhile, once for
+    /// each outcome.
     ///
     /// The head drafts from the first `draftVocabulary` token ids only
     /// (default `defaultDraftVocabulary`; nil or 0: all). In a BPE vocabulary
@@ -101,7 +102,8 @@ extension Session {
                     })
                 }
             }
-            try finish(try encodeStep(tokens: n, slot: 0, headRows: isLast ? 1 : 0, sample: nil, extra: extra))
+            try finish(try encodeStep(tokens: n, slot: 0, headRows: isLast ? 1 : 0, sample: nil, extra: extra,
+                                  idsKnown: true))
             start += n
         }
         var next = result(0)                                  // first token: emitted, not yet in the cache
@@ -110,7 +112,48 @@ extension Session {
         if useHead && recordDrafts { drafts[out.count] = DraftRecord(token: guess, logits: batch.logitsHash(row: 0, count: dv)) }
 
         // Verify steps: the cache holds everything before `next`.
+        // A step is encoded while the one before it runs on the GPU: once
+        // for each outcome of that one's draft, the wrong one dropped.
+        struct Verify {
+            let step: Batch.Prepared
+            let from, to, mid: Int
+            /// `stateFromOverride` once the step is committed.
+            let override: Int?
+        }
+        /// Encodes the verify step number `k` at the session's position and state.
+        func prepareVerify(_ k: Int) throws -> Verify {
+            let from = stateFromOverride ?? stateIndex % r.slots, to = (stateIndex + 1) % r.slots
+            let mid = r.midSlots[k % 2], p0 = position
+            var extra = [Work(label: "sample", bytes: 0) { enc in
+                for i in 0..<2 {
+                    try ops.argmaxSample(enc, logits: logitsRow(i), vocab: v,
+                                         nextID: BufferSlice(self.ids, offset: self.idsSlot(1).offset + i * 4),
+                                         generated: res, outIndex: i)
+                }
+            }]
+            if useHead {
+                extra += try buildMTPWork(tokens: 2, hidden: BufferSlice(r.streams), slot: 1, start: p0, headRows: 2,
+                                          vocabulary: dv).work
+                extra.append(Work(label: "sample draft", bytes: 0) { enc in
+                    for i in 0..<2 {
+                        try ops.argmaxSample(enc, logits: logitsRow(i), vocab: dv, nextID: dummy, generated: res,
+                                             outIndex: 2 + i)
+                    }
+                })
+            }
+            let before = stateFromOverride
+            defer { stateFromOverride = before }
+            let e = stepEntry(tokens: 2, headRows: 2, sample: nil, mid: mid)
+            // A queue has 64 command buffers; a dropped step gives its own back
+            // only once the references Metal autoreleased are gone.
+            let step = try autoreleasepool {
+                try batch.prepareStep([e], slot: 0, extra: extra, idsKnown: true)
+            }
+            return Verify(step: step, from: from, to: to, mid: mid, override: stateFromOverride)
+        }
         var verifies = 0
+        preparedAhead = 0
+        var ready: Verify? = nil
         while out.count < maxNewTokens && !stopped {
             let p0 = position
             if out.count == maxNewTokens - 1 {
@@ -129,29 +172,29 @@ extension Session {
                 emit(result(0))
                 break
             }
-            let from = stateFromOverride ?? stateIndex % r.slots, to = (stateIndex + 1) % r.slots
-            let mid = r.midSlots[verifies % 2]
+            let verify = try ready ?? prepareVerify(verifies)
+            if ready != nil { preparedAhead += 1 }
+            ready = nil
             verifies += 1
             writeInputs(slot: 0, tokens: [next, guess], startPosition: p0)
             writeInputs(slot: 1, tokens: nil, startPosition: p0, count: 2)
-            var extra = [Work(label: "sample", bytes: 0) { enc in
-                for i in 0..<2 {
-                    try ops.argmaxSample(enc, logits: logitsRow(i), vocab: v,
-                                         nextID: BufferSlice(self.ids, offset: self.idsSlot(1).offset + i * 4),
-                                         generated: res, outIndex: i)
+            stateFromOverride = verify.override
+            let running = batch.commit(verify.step)
+            // The next step, if it is a verify step too (two tokens to go).
+            var ifKept: Verify? = nil, ifRejected: Verify? = nil
+            do {
+                if out.count + 2 < maxNewTokens - 1 { ifKept = try prepareVerify(verifies) }
+                if out.count + 1 < maxNewTokens - 1 {
+                    let o = stateFromOverride
+                    position -= 1; stateFromOverride = verify.mid
+                    defer { position += 1; stateFromOverride = o }
+                    ifRejected = try prepareVerify(verifies)
                 }
-            }]
-            if useHead {
-                extra += try buildMTPWork(tokens: 2, hidden: BufferSlice(r.streams), slot: 1, start: p0, headRows: 2,
-                                          vocabulary: dv).work
-                extra.append(Work(label: "sample draft", bytes: 0) { enc in
-                    for i in 0..<2 {
-                        try ops.argmaxSample(enc, logits: logitsRow(i), vocab: dv, nextID: dummy, generated: res,
-                                             outIndex: 2 + i)
-                    }
-                })
+            } catch {
+                try finish(running)
+                throw error
             }
-            try finish(try encodeStep(tokens: 2, slot: 0, headRows: 2, sample: nil, mid: mid, extra: extra))
+            try finish(running)
             stats.cycles += 1
             stats.drafted += 1
             let g0 = result(0), g1 = result(1)
@@ -164,11 +207,13 @@ extension Session {
             if keepSecond {
                 // The cache holds next and the draft (= g0); g1 comes next.
                 next = g1
+                ready = ifKept
                 guess = useHead ? result(3) : draft!(out)
                 if useHead && recordDrafts { drafts[out.count] = DraftRecord(token: guess, logits: batch.logitsHash(row: 1, count: dv)) }
             } else {
                 // Keep only `next`: roll the draft's position back.
-                rollBack(from: from, to: to, mid: mid)
+                rollBack(from: verify.from, to: verify.to, mid: verify.mid)
+                ready = ifRejected
                 next = g0
                 guess = useHead ? result(2) : draft!(out)
                 if useHead && recordDrafts { drafts[out.count] = DraftRecord(token: guess, logits: batch.logitsHash(row: 0, count: dv)) }
@@ -213,6 +258,7 @@ extension Session {
 }
 
 extension Model {
+
     /// Tokens a verify step may have: [last, draft] or [last, draft, second
     /// draft] where every convolution history holds that many inputs
     /// (`Session.rollBack`) and the layers can keep both middle states.
