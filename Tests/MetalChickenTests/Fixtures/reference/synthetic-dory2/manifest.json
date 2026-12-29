@@ -1,0 +1,66 @@
+{
+ "model": "synthetic-dory2",
+ "transformers_version": "5.27.1",
+ "torch_version": "2.16.0",
+ "compute_dtype": "float32",
+ "input_ids": [
+  225,
+  13,
+  250,
+  90,
+  95,
+  201,
+  158,
+  93,
+  38,
+  45,
+  237,
+  155
+ ],
+ "rope_attention_scaling": null,
+ "attention_scaling": 0.2041241452319315,
+ "tensors": {
+  "input": [
+   12,
+   64
+  ],
+  "input_ids": [
+   12
+  ],
+  "logits": [
+   12,
+   256
+  ],
+  "logits.loops1": [
+   12,
+   256
+  ],
+  "logits.loops2": [
+   12,
+   256
+  ],
+  "logits.loops4": [
+   12,
+   256
+  ],
+  "loop0": [
+   12,
+   64
+  ],
+  "loop1": [
+   12,
+   64
+  ],
+  "loop2": [
+   12,
+   64
+  ]
+ },
+ "notes": [
+  "From tools/reference/dory2_model.py, not transformers.",
+  "loopK: the state after pass K."
+ ],
+ "prompt": null,
+ "prompt_prefixed_with_bos": false,
+ "weights": "bf16 -> float32"
+}

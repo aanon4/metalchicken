@@ -56,6 +56,8 @@ public struct ModelArchitecture: Sendable, Equatable {
 
     public var rope: RopeSpec
     public var layers: [LayerSpec]
+    /// A stretch of `layers` run several times per token (Dory2).
+    public var loop: LoopSpec? = nil
     /// How blocks read and write the residual stream.
     public var residual: ResidualSpec
     /// Hashed n-gram embedding injected before one layer (Qwen4 "PLE").
@@ -449,11 +451,23 @@ public struct GatedDeltaNetSpec: Sendable, Equatable {
         case silu = 1
     }
     public var outputGate: Gate = .sigmoid
+    /// Updates of the state per token (Dory2's Gated DeltaProduct: 3): the
+    /// decay once, then S += beta_s (v_s - S k_s) k_s^T for each s in order,
+    /// then one read S q. Each has its own k, v and beta.
+    public var updates: Int = 1
+    /// q_proj / k_proj / v_proj / z_proj / a_proj / b_proj rather than
+    /// in_proj_*; the convolution's channels are then all v, all k, q.
+    public var separateProjections: Bool = false
+    /// The output is core * act(z), then an RMSNorm per key-head group with a
+    /// weight of the whole value width (else a norm per value head, then the gate).
+    public var groupedNorm: Bool = false
 
     public var keyDim: Int { numKeyHeads * keyHeadDim }
     public var valueDim: Int { numValueHeads * valueHeadDim }
-    /// Channels of the causal convolution: q, k and v.
-    public var convDim: Int { 2 * keyDim + valueDim }
+    /// Channels of the causal convolution: q, and k and v of every update.
+    public var convDim: Int { keyDim + updates * (keyDim + valueDim) }
+    /// Whether this runs as a Gated DeltaProduct (`Engine/DeltaProduct.swift`).
+    public var isProduct: Bool { updates != 1 || separateProjections || groupedNorm }
 }
 
 public enum ResidualSpec: Sendable, Equatable {
@@ -657,6 +671,11 @@ public struct LayerSpec: Sendable, Equatable {
     public var index: Int
     public var mixers: [MixerBranch]
     public var ffn: FFNSpec?
+    /// Set by `ModelArchitecture.unrolled` only (not part of the JSON form):
+    /// the checkpoint's layer whose weights this one uses (nil: its own
+    /// index), and the loop pass whose conditioning it gets (nil: none).
+    public var source: Int? = nil
+    public var pass: Int? = nil
 
     public init(index: Int, mixer: MixerSpec, ffn: FFNSpec) {
         self.init(index: index, mixers: [MixerBranch(mixer)], ffn: ffn)

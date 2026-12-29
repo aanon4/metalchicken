@@ -1,0 +1,136 @@
+{
+  "activation" : "relu2",
+  "bosTokenID" : 0,
+  "eosTokenIDs" : [
+    1
+  ],
+  "family" : "Dory2",
+  "format" : 1,
+  "gatedFFN" : false,
+  "hiddenSize" : 64,
+  "layers" : [
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 16,
+          "numKeyHeads" : 2,
+          "numValueHeads" : 4,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 16,
+          "numKeyHeads" : 2,
+          "numValueHeads" : 4,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "mixer" : {
+        "attention" : {
+          "headDim" : 24,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "softmaxScale" : 0.20412415
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 16,
+          "numKeyHeads" : 2,
+          "numValueHeads" : 4,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "mixer" : {
+        "attention" : {
+          "headDim" : 24,
+          "numHeads" : 4,
+          "numKVHeads" : 2,
+          "softmaxScale" : 0.20412415
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 96
+        }
+      },
+      "mixers" : [
+
+      ]
+    }
+  ],
+  "loop" : {
+    "adapterRank" : 12,
+    "conditioningSize" : 16,
+    "count" : 3,
+    "firstLayer" : 2,
+    "inputMixing" : true,
+    "layerCount" : 3,
+    "maxCount" : 4
+  },
+  "maxPositionEmbeddings" : 256,
+  "modelType" : "dory2",
+  "names" : {
+    "attention" : "mixer",
+    "finalNorm" : "norm_f",
+    "inputNorm" : "norm",
+    "linearAttention" : "mixer",
+    "mlp" : "mixer"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 0,
+  "rope" : {
+    "dim" : 24,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 256
+}

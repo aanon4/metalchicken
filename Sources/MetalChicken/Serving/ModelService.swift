@@ -21,9 +21,12 @@ public final class ModelService: @unchecked Sendable {
         public var lockWeights: Bool
         /// Seconds without requests before the lock is released; nil: never.
         public var idleUnlockAfter: TimeInterval?
+        /// Passes per token of a looped model (Dory2); nil: its description's.
+        public var loops: Int?
 
         public init(host: String = "127.0.0.1", port: UInt16 = 8080, scheduler: Scheduler.Config = .init(maxContext: 4096),
-                    lockWeights: Bool = true, idleUnlockAfter: TimeInterval? = 300) {
+                    lockWeights: Bool = true, idleUnlockAfter: TimeInterval? = 300, loops: Int? = nil) {
+            self.loops = loops
             self.host = host
             self.port = port
             self.scheduler = scheduler
@@ -149,7 +152,7 @@ public final class ModelService: @unchecked Sendable {
             tokenCount = 0
         }
         do {
-            let model = try Model(directory: directory, context: MetalContext(), memory: memory)
+            let model = try Model(directory: directory, context: MetalContext(), loops: config.loops, memory: memory)
             model.prepareKernels()
             var locked = ModelWeights.LockResult()
             if config.lockWeights { locked = model.weights.lockGPUFiles() }

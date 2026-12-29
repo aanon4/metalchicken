@@ -35,7 +35,8 @@ extension ModelArchitecture {
                     + "\(opts.joined(separator: ", ")) (\(which))")
             case .gatedDeltaNet(let d):
                 lines.append("linear attn    Gated DeltaNet, qk \(d.numKeyHeads) x \(d.keyHeadDim), "
-                    + "v \(d.numValueHeads) x \(d.valueHeadDim), conv \(d.convKernel) (\(which))")
+                    + "v \(d.numValueHeads) x \(d.valueHeadDim), conv \(d.convKernel)"
+                    + (d.updates > 1 ? ", \(d.updates) updates per token" : "") + " (\(which))")
             case .mamba2(let m):
                 lines.append("state space    Mamba2, \(m.numHeads) heads x \(m.headDim), state \(m.stateSize), "
                     + "\(m.groups) group(s), conv \(m.convKernel)\(m.convBias ? " + bias" : "") (\(which))")
@@ -47,6 +48,10 @@ extension ModelArchitecture {
         let ffnOnly = layers.filter { $0.mixers.isEmpty }.map(\.index)
         if !mixerOnly.isEmpty { lines.append("mixer only     \(mixerOnly.count) layers (no FFN)") }
         if !ffnOnly.isEmpty { lines.append("FFN only       layers \(ffnOnly.map(String.init).joined(separator: ","))") }
+        if let l = loop {
+            lines.append("loop           layers \(l.firstLayer)-\(l.firstLayer + l.layerCount - 1), \(l.count) passes "
+                + "(1-\(l.maxCount)): \(l.layersRun(of: layers.count)) layers per token")
+        }
         if case .hyper(let n, let r) = residual { lines.append("residual       \(n) hyper-connection streams, rank \(r)") }
         if let g = ngram {
             lines.append("n-gram embed   before layer \(g.layer): \(g.ngramSize)-grams, \(g.heads) heads x \(g.headDim), "

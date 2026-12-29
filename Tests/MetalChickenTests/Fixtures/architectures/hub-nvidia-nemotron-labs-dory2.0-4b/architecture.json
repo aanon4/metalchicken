@@ -1,0 +1,677 @@
+{
+  "activation" : "relu2",
+  "bosTokenID" : 1,
+  "eosTokenIDs" : [
+    11,
+    2
+  ],
+  "family" : "Dory2",
+  "format" : 1,
+  "gatedFFN" : false,
+  "hiddenSize" : 3072,
+  "layers" : [
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 24,
+          "numKVHeads" : 8,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 24,
+          "numKVHeads" : 8,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 24,
+          "numKVHeads" : 8,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 24,
+          "numKVHeads" : 8,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 24,
+          "numKVHeads" : 8,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "mixer" : {
+        "attention" : {
+          "headDim" : 128,
+          "numHeads" : 24,
+          "numKVHeads" : 8,
+          "softmaxScale" : 0.088388346
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    },
+    {
+      "mixer" : {
+        "gatedDeltaNet" : {
+          "convKernel" : 4,
+          "groupedNorm" : true,
+          "keyHeadDim" : 64,
+          "numKeyHeads" : 8,
+          "numValueHeads" : 96,
+          "outputGate" : "silu",
+          "separateProjections" : true,
+          "updates" : 3,
+          "valueHeadDim" : 32
+        }
+      }
+    },
+    {
+      "ffn" : {
+        "dense" : {
+          "intermediateSize" : 12288
+        }
+      },
+      "mixers" : [
+
+      ]
+    }
+  ],
+  "loop" : {
+    "adapterRank" : 256,
+    "conditioningSize" : 256,
+    "count" : 4,
+    "firstLayer" : 14,
+    "inputMixing" : true,
+    "layerCount" : 24,
+    "maxCount" : 4
+  },
+  "maxPositionEmbeddings" : 262144,
+  "modelType" : "dory2",
+  "names" : {
+    "attention" : "mixer",
+    "finalNorm" : "norm_f",
+    "inputNorm" : "norm",
+    "linearAttention" : "mixer",
+    "mlp" : "mixer"
+  },
+  "norm" : {
+    "eps" : 1e-05
+  },
+  "padTokenID" : 11,
+  "rope" : {
+    "dim" : 128,
+    "theta" : 10000
+  },
+  "storedDType" : "bfloat16",
+  "vocabSize" : 131072
+}

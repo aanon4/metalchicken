@@ -189,6 +189,7 @@ extension ModelArchitecture: Codable {
         rope = try r.req("rope")
         layers = try r.req("layers")
         for i in layers.indices { layers[i].index = i }
+        loop = try r.opt("loop")
         residual = try r.get("residual", .single)
         ngram = try r.opt("ngram")
         mtp = try r.opt("mtp")
@@ -226,6 +227,7 @@ extension ModelArchitecture: Codable {
         try w.put("parallelBlocks", parallelBlocks, default: false)
         try w.put("rope", rope)
         try w.put("layers", layers)
+        try w.opt("loop", loop)
         try w.put("residual", residual, default: .single)
         try w.opt("ngram", ngram)
         try w.opt("mtp", mtp)
@@ -474,6 +476,9 @@ extension GatedDeltaNetSpec: Codable {
                   keyHeadDim: try r.req("keyHeadDim"), valueHeadDim: try r.req("valueHeadDim"),
                   convKernel: try r.req("convKernel"))
         outputGate = try r.get("outputGate", .sigmoid)
+        updates = try r.get("updates", 1)
+        separateProjections = try r.get("separateProjections", false)
+        groupedNorm = try r.get("groupedNorm", false)
         try r.finish()
     }
     public func encode(to e: Encoder) throws {
@@ -481,6 +486,25 @@ extension GatedDeltaNetSpec: Codable {
         try w.put("numKeyHeads", numKeyHeads); try w.put("numValueHeads", numValueHeads)
         try w.put("keyHeadDim", keyHeadDim); try w.put("valueHeadDim", valueHeadDim); try w.put("convKernel", convKernel)
         try w.put("outputGate", outputGate, default: .sigmoid)
+        try w.put("updates", updates, default: 1)
+        try w.put("separateProjections", separateProjections, default: false)
+        try w.put("groupedNorm", groupedNorm, default: false)
+    }
+}
+
+extension LoopSpec: Codable {
+    public init(from d: Decoder) throws {
+        let r = try ObjectReader(d)
+        self.init(firstLayer: try r.req("firstLayer"), layerCount: try r.req("layerCount"), count: try r.req("count"),
+                  maxCount: try r.req("maxCount"), conditioningSize: try r.req("conditioningSize"),
+                  adapterRank: try r.get("adapterRank", 0), inputMixing: try r.get("inputMixing", false))
+        try r.finish()
+    }
+    public func encode(to e: Encoder) throws {
+        let w = ObjectWriter(e)
+        try w.put("firstLayer", firstLayer); try w.put("layerCount", layerCount); try w.put("count", count)
+        try w.put("maxCount", maxCount); try w.put("conditioningSize", conditioningSize)
+        try w.put("adapterRank", adapterRank, default: 0); try w.put("inputMixing", inputMixing, default: false)
     }
 }
 

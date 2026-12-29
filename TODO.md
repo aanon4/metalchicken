@@ -24,6 +24,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       routed experts, linears): BF16 routed experts, then MLA's per-head
       products (`linear_mm_batched`, 0.24 ms per Moonlight layer at 512
       tokens).
+- [ ] Dory2: int4 linears (teach `metalchicken convert` its names; decode is at
+      the memory's speed, 26.8 ms GPU per token at 2 loops). Its loop count in
+      the app's settings (2 there now).
 - [ ] Int4 in the MLA kernels (Moonlight, DeepSeek, Kimi) and for the token
       embedding.
 - [ ] Batched generation: queue steps on the GPU ahead, as single-sequence

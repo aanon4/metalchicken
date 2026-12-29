@@ -51,7 +51,7 @@ import Testing
             #expect(book.recipe(modelType: r.modelTypes[0])?.name == r.name)
         }
         #expect(ModelArchitecture.supportedFamilies.contains { $0.name == "DeepSeek-V2" && $0.modelTypes == ["deepseek_v2"] })
-        #expect(ModelArchitecture.supportedFamilies.flatMap(\.modelTypes).count == 28)
+        #expect(ModelArchitecture.supportedFamilies.flatMap(\.modelTypes).count == 29)
     }
 
     @Test func unknownModelTypeIsUnsupported() throws {

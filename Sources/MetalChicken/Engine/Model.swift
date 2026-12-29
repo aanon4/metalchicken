@@ -16,6 +16,8 @@ public final class Model: @unchecked Sendable {
         case attention(AttentionWeights)
         case gatedDeltaNet(DeltaNetWeights)
         case mamba2(Mamba2Weights)
+        /// Gated DeltaNet with several updates per token (Dory2).
+        case deltaProduct(DeltaProductWeights)
     }
     /// Hyper-connection weights around the two blocks of a layer.
     public struct HyperPair: Sendable {
@@ -46,6 +48,8 @@ public final class Model: @unchecked Sendable {
         public var ffnOutNorm: GPUTensor? = nil
         /// Hyper-connection models.
         public let hyper: HyperPair?
+        /// Looped models: the conditioning of the layer in its pass.
+        public var condition: LayerCondition? = nil
         /// MLA layers: the attention weights (as `mixer`).
         public var attention: MLAWeights! { if case .mla(let w) = mixers.first?.mixer { w } else { nil } }
         /// The mixer of a layer with exactly one (every layer outside the
@@ -80,6 +84,7 @@ public final class Model: @unchecked Sendable {
         if nGramReadAhead { ngram?.table.readAhead(sequence, range: range) }
     }
 
+    /// As the engine runs it: a loop's layers once per pass (`unrolled`).
     public let arch: ModelArchitecture
     public let plan: PartitionPlan
     /// MLA models (DeepSeek-shaped): the shared MLA spec.
@@ -105,6 +110,8 @@ public final class Model: @unchecked Sendable {
     /// Multi-token prediction head (hyper-connection models that have one).
     public let mtp: MTPHead?
     public let ngram: NGram?
+    /// Looped models (`arch.loop`): the steps around each pass.
+    public private(set) var loop: LoopWeights? = nil
     public let head: GPUTensor
     let attention: MLAAttention!
     let moe: MoEFFN?
@@ -124,7 +131,8 @@ public final class Model: @unchecked Sendable {
 
     /// Refuses (`MetalChickenError.outOfMemory`) a model the Mac has no free
     /// memory for now, whatever holds it.
-    public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single,
+    /// `loops`: passes of a looped model (nil: its description's).
+    public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single, loops: Int? = nil,
                             memory: SystemMemory = .current) throws {
         let arch = try ModelArchitecture.load(directory: directory)
         let store = try WeightStore(directory: directory)
@@ -132,14 +140,15 @@ public final class Model: @unchecked Sendable {
         // A small model needs no session reserve.
         let need = bytes < memory.ignoreBelow ? bytes : bytes + ModelCatalog.sessionReserve
         if let why = memory.shortage(adding: need, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
-        try self.init(arch: arch, store: store, context: context, plan: plan)
+        try self.init(arch: arch, store: store, context: context, plan: plan, loops: loops)
         weights.memory = memory
     }
 
     public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext,
-                plan: PartitionPlan = .single) throws {
+                plan: PartitionPlan = .single, loops: Int? = nil) throws {
         let gaps = arch.unsupportedFeatures
         guard gaps.isEmpty else { throw ConfigError.unsupported(gaps.joined(separator: "; ")) }
+        let arch = try arch.unrolled(loops: loops)
         self.arch = arch
         self.plan = plan
         self.context = context
@@ -166,8 +175,9 @@ public final class Model: @unchecked Sendable {
             attention = nil
             embedding = try w.tensor("\(root)\(names.embed).weight", shape: [arch.vocabSize, h])
             if arch.embeddingNorm { embeddingNormWeight = try w.constant("embedding norm (none)", value: 1, count: h) }
+            let looped = try arch.loop.map { try LoopLoader(weights: w, root: root, spec: $0, hidden: h) }
             layers = try arch.layers.map { l in
-                let p = names.layer(root, l.index)
+                let p = names.layer(root, l.source ?? l.index)
                 let mixers: [Layer.Branch] = try l.mixers.map { b in
                     let mixer: Mixer
                     switch b.mixer {
@@ -177,6 +187,9 @@ public final class Model: @unchecked Sendable {
                                                                 hidden: h, quantization: arch.quantization,
                                                                 fusedQKV: names.fusedQKV,
                                                                 normOffset: arch.norm.weightOffset))
+                    case .gatedDeltaNet(let d) where d.isProduct:
+                        mixer = .deltaProduct(try DeltaProductWeights(weights: w, prefix: "\(p).\(names.linearAttention)",
+                                                                      spec: d, hidden: h, quantization: arch.quantization))
                     case .gatedDeltaNet(let d):
                         mixer = .gatedDeltaNet(try DeltaNetWeights(weights: w, prefix: "\(p).\(names.linearAttention)",
                                                                    spec: d, hidden: h, quantization: arch.quantization))
@@ -197,6 +210,15 @@ public final class Model: @unchecked Sendable {
                                               quantization: arch.quantization, prefix: "\(p).\(names.moeBlock)", names: names))
                 case nil:
                     break
+                }
+                if let looped, let k = l.pass {
+                    // One block per layer (`unsupportedFeatures`), its norm scaled by the pass.
+                    let (norm, condition) = try looped.condition(layer: p, norm: names.inputNorm, pass: k,
+                                                                 quantization: arch.quantization)
+                    var layer = Layer(index: l.index, mixers: mixers, ffn: ffn, attnNorm: mixers.isEmpty ? nil : norm,
+                                      ffnNorm: mixers.isEmpty ? norm : nil, hyper: nil)
+                    layer.condition = condition
+                    return layer
                 }
                 guard let (streams, rank) = hyperShape else {
                     // A layer's first block reads `inputNorm` (an FFN-only layer's FFN too).
@@ -270,6 +292,7 @@ public final class Model: @unchecked Sendable {
                 }
             }
             layerInvFreq = tables
+            loop = try looped?.loop(quantization: arch.quantization)
             return
         }
         self.mla = mla

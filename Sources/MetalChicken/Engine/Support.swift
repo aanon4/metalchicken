@@ -150,6 +150,22 @@ extension ModelArchitecture {
                 if case .longrope = r.kind, a.indexer != nil { add("longrope with an indexer") }
             }
         }
+        for m in mixers {
+            guard case .gatedDeltaNet(let d) = m, d.isProduct else { continue }
+            if !d.separateProjections || !d.groupedNorm || d.outputGate != .silu || d.updates < 1 {
+                add("DeltaNet with several updates, separate projections or a grouped norm, but not all of them with a SiLU gate")
+            }
+            if residual != .single || mtp != nil { add("DeltaProduct with hyper-connections") }
+        }
+        if let loop {
+            if residual != .single || mtp != nil || ngram != nil || hasMLA || parallelBlocks || norm.kind != .rms
+                || norm.placement != .pre || norm.weightOffset != 0 {
+                add("looped layers outside one-stream models with plain RMS pre-norms")
+            }
+            if layers.dropFirst(loop.firstLayer).contains(where: { $0.mixers.count + ($0.ffn == nil ? 0 : 1) != 1 }) {
+                add("conditioned layers of more than one block")
+            }
+        }
         if case .unsupported(let q) = quantization { add("quantization \(q)") }
         return out
     }

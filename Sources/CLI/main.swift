@@ -47,7 +47,7 @@ func usage() -> Never {
                                  --verbose logs every base's search
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
       generate <model-dir> [--] TEXT [-n N] [--no-lock] [--no-speculative] [--draft-vocab K]
-               [--temperature T] [--top-k K] [--top-p P] [--seed S]
+               [--temperature T] [--top-k K] [--top-p P] [--seed S] [--loops N]
                                  continuation of TEXT (default 64 tokens), greedy
                                  unless T > 0 (then sampled, top-k / top-p off by
                                  default, seed random unless given; not speculative);
@@ -55,11 +55,15 @@ func usage() -> Never {
                                  models with an MTP head draft with it (same
                                  tokens, fewer steps) unless --no-speculative,
                                  from the first K token ids (default 65536,
-                                 0: all); options go before "--", if any
+                                 0: all); models that run layers in a loop
+                                 (Dory2) make N passes per token (default:
+                                 the model's; also for serve and profile);
+                                 options go before "--", if any
       serve <model> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
             [--name NAME] [--no-lock] [--no-speculative] [--speculate N] [--draft-vocab K]
             [--no-prefix-cache] [--prefix-cache-mb N] [--prefix-cache-disk-mb N]
             [--prefix-cache-dir DIR] [--no-preemption] [--time-slice S] [--idle-unlock MIN]
+            [--loops N]
                                  HTTP completions server (OpenAI-style
                                  POST /v1/completions, /v1/chat/completions
                                  if the model has a chat template,
@@ -91,6 +95,7 @@ func usage() -> Never {
                                  after MIN minutes without requests (default
                                  5, 0: never) and locked again on the next
       profile <model-dir> [context]   GPU time per block of one decode step
+              [--loops N]
               [--sessions 1,2,4,8]    instead: of steps shared by that many sessions
       tune <model-dir> [--dry-run] [--output FILE]
                                  measure performance settings on this Mac and
@@ -322,7 +327,12 @@ do {
             counts = c
             rest.removeSubrange(i...(i + 1))
         }
-        let model = try Model(directory: modelDir(1), context: MetalContext())
+        var loops: Int? = nil
+        if let i = rest.firstIndex(of: "--loops"), i + 1 < rest.count {
+            loops = Int(rest[i + 1])
+            rest.removeSubrange(i...(i + 1))
+        }
+        let model = try Model(directory: modelDir(1), context: MetalContext(), loops: loops)
         try lockInMemory(model)
         let n = rest.first.flatMap { Int($0) } ?? 32
         if let counts {
@@ -349,6 +359,7 @@ do {
         let context = number("--context") ?? 4096
         let chunk = number("--chunk")
         let sessions = number("--sessions")
+        let loops = number("--loops")
         let speculateUpTo = number("--speculate")
         let draftVocab = number("--draft-vocab") ?? Session.defaultDraftVocabulary
         let name = option("--name") ?? catalogName ?? dir.lastPathComponent
@@ -390,7 +401,7 @@ do {
             scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
                              speculative: speculative, speculativeMaxDecoding: speculateUpTo,
                              draftVocabulary: draftVocab, prefixCache: prefixCache, preemption: preemption),
-            lockWeights: lockWeights, idleUnlockAfter: idleMinutes > 0 ? idleMinutes * 60 : nil))
+            lockWeights: lockWeights, idleUnlockAfter: idleMinutes > 0 ? idleMinutes * 60 : nil, loops: loops))
         service.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         let lockStart = Date()
         try service.load(directory: dir, name: name)
@@ -479,6 +490,7 @@ do {
         let topK = value("--top-k").map { Int($0) ?? -1 } ?? 0
         let topP = value("--top-p").map { Float($0) ?? -1 } ?? 1
         let seedText = value("--seed")
+        let loops = value("--loops").flatMap { Int($0) }
         guard temperature >= 0, topK >= 0, topP > 0, topP <= 1 else { usage() }
         var sampling: SamplingParams? = nil
         if temperature > 0 {
@@ -489,7 +501,7 @@ do {
         guard !rest.isEmpty else { usage() }
         let text = rest.joined(separator: " ")
         let ctx = try MetalContext()
-        let model = try Model(directory: dir, context: ctx)
+        let model = try Model(directory: dir, context: ctx, loops: loops)
         if lockWeights { try lockInMemory(model) }
         // Speculative decoding wins when over ~half the drafts are accepted
         // (measured 64-88% on Qwen4 across prose, code, translation, random hex).

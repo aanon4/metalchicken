@@ -19,15 +19,15 @@ struct CommandOptions {
                                    "--chat-template": .text], words: 2...2),
         "inspect": .init(options: ["--json": .none], words: 1...1),
         "draft": .init(options: ["--no-check": .none, "--output": .text, "--hide": .text, "--verbose": .none], words: 1...1),
-        "generate": .init(options: ["-n": .count, "--no-lock": .none, "--no-speculative": .none, "--draft-vocab": .count,
+        "generate": .init(options: ["-n": .count, "--no-lock": .none, "--no-speculative": .none, "--draft-vocab": .count, "--loops": .count,
                                     "--temperature": .number, "--top-k": .count, "--top-p": .number, "--seed": .count],
                           words: 2...Int.max),
         "serve": .init(options: ["--host": .text, "--port": .count, "--context": .count, "--chunk": .count, "--sessions": .count,
                                  "--name": .text, "--no-lock": .none, "--no-speculative": .none, "--speculate": .count,
                                  "--draft-vocab": .count, "--no-prefix-cache": .none, "--prefix-cache-mb": .count,
                                  "--prefix-cache-disk-mb": .count, "--prefix-cache-dir": .text, "--no-preemption": .none,
-                                 "--time-slice": .number, "--idle-unlock": .number], words: 1...1),
-        "profile": .init(options: ["--sessions": .text], words: 1...2),
+                                 "--time-slice": .number, "--idle-unlock": .number, "--loops": .count], words: 1...1),
+        "profile": .init(options: ["--sessions": .text, "--loops": .count], words: 1...2),
         "tune": .init(options: ["--dry-run": .none, "--output": .text], words: 1...1),
         // tokenize: everything after the model is text.
     ]

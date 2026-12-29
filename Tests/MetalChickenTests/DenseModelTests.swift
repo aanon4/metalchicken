@@ -46,9 +46,9 @@ import Testing
         try JSONDecoder().decode(Reference.self, from: Data(contentsOf: url))
     }
 
-    static func check(directory: URL, reference url: URL, atol: Float, name: String) throws {
+    static func check(directory: URL, reference url: URL, atol: Float, name: String, loops: Int? = nil) throws {
         let ref = try reference(url)
-        let model = try MetalChicken.Model(directory: directory, context: MetalContext())
+        let model = try MetalChicken.Model(directory: directory, context: MetalContext(), loops: loops)
         let logits = try model.makeSession(maxContext: 64).forward(ref.prompt_ids)
         let c = Comparison(logits, ref.last_logits, atol: atol, rtol: 0)
         #expect(c.passed, "\(name) last-token logits: \(c)")
@@ -383,7 +383,9 @@ import Testing
         var local: String? = nil
         /// Long-prompt logit tolerance (most models: 1e-3).
         var longAtol: Float = 1e-3
-        var description: String { id.components(separatedBy: "@")[0] }
+        /// Passes of a looped model; nil: the instance's.
+        var loops: Int? = nil
+        var description: String { id.components(separatedBy: "@")[0] + (loops.map { " (\($0) loops)" } ?? "") }
     }
 
     /// METALCHICKEN_HUB_CASES: only the cases whose id contains one of its
@@ -458,6 +460,14 @@ import Testing
         // muse-glimmer-1.5-30b --format int4`); reference layer-wise on that copy.
         Case(id: "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
              referenceDir: "muse-glimmer-1.5-30b", local: "muse-glimmer-1.5-30b/int4"),
+        // OpenMDW 1.1; Dory2: Gated DeltaProduct, NoPE attention and relu2 MLP
+        // layers, 24 of 52 run in a loop; reference tools/reference/
+        // dory2_reference.py [--loops 4] --long (checked against NVIDIA's
+        // llama.cpp branch). At the instance's 2 loops and the config's 4.
+        Case(id: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@9707c00c3ead134b9aa301a8ee568b03607e25a3",
+             referenceDir: "nemotron-labs-dory2.0-4b"),
+        Case(id: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@9707c00c3ead134b9aa301a8ee568b03607e25a3",
+             referenceDir: "nemotron-labs-dory2.0-4b/loops4", loops: 4),
     ]
 
     static func directory(_ c: Case) -> URL? {
@@ -513,7 +523,7 @@ import Testing
             }
             return
         }
-        try DenseModelTests.check(directory: dir, reference: Self.referenceURL(c), atol: 5e-4, name: c.description)
+        try DenseModelTests.check(directory: dir, reference: Self.referenceURL(c), atol: 5e-4, name: c.description, loops: c.loops)
         let ref = try DenseModelTests.reference(Self.referenceURL(c))
         let tok = try loadTokenizer(directory: dir)
         for t in ref.tokenizer_cases {
@@ -521,7 +531,7 @@ import Testing
         }
         try Self.checkTemplate(c, directory: dir)
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext(), loops: c.loops)
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let cmp = Comparison(logits, expected, atol: c.longAtol, rtol: 0)
         #expect(cmp.passed, "\(c) long-prompt logits: \(cmp)")

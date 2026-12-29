@@ -14,6 +14,8 @@ final class HybridScratch: @unchecked Sendable {
     let hyper: HyperScratch?
     let delta: DeltaNetScratch?
     let mamba: Mamba2Scratch?
+    let product: DeltaProductScratch?
+    let loop: LoopScratch?
     let attn: AttentionScratch?
     let ngram: NGramScratch?
     let mtpA, mtpB: MTLBuffer?   // [maxRows, streams * hidden]
@@ -55,7 +57,9 @@ final class HybridScratch: @unchecked Sendable {
                 throw ConfigError.unsupported("MLA layers on the general path")
             }
         } }
-        delta = try deltaSpec.map { try DeltaNetScratch(context: ctx, spec: $0, maxTokens: t) }
+        product = try deltaSpec.flatMap { $0.isProduct ? try DeltaProductScratch(context: ctx, spec: $0, maxTokens: t) : nil }
+        loop = try a.loop.map { try LoopScratch(context: ctx, spec: $0, hidden: h, maxTokens: t) }
+        delta = try deltaSpec.flatMap { $0.isProduct ? nil : $0 }.map { try DeltaNetScratch(context: ctx, spec: $0, maxTokens: t) }
         mamba = try mambaSpec.map { try Mamba2Scratch(context: ctx, spec: $0, maxTokens: t) }
         attn = try attnSpec.map { try AttentionScratch(context: ctx, spec: $0, maxTokens: t, maxPositions: maxContext) }
         ngram = try a.ngram.map { try NGramScratch(context: ctx, spec: $0, maxTokens: t, hidden: h, streams: n) }
@@ -261,6 +265,32 @@ extension Batch {
                 segs.append(cur)
                 cur = Session.Segment(label: "layer \(layer.index)", startsLayer: true)
             }
+            let loopRuns = runs.map { (ops: $0.ops, row0: $0.row0, rows: $0.tokens) }
+            // Looped models: the pending output joins x, then a pass begins or ends.
+            func loopStep(_ label: String, bytes: Int = 0, _ step: @escaping (MTLComputeCommandEncoder) throws -> Void) {
+                let delta = pending ? y : nil
+                pending = false
+                cur.add(label, bytes: bytes) { enc in
+                    if let delta { try ops.add(enc, x, delta, out: x, count: n * h) }
+                    try step(enc)
+                }
+            }
+            let pass = m.loop.flatMap { l in (0..<l.spec.count).first { l.layers($0).contains(layer.index) } }
+            if let l = m.loop, let k = pass, l.layers(k).first == layer.index {
+                loopStep("loop entry") { enc in
+                    try ops.loopEnter(enc, w: l, pass: k, x: x, rows: n, hidden: h, eps: eps, scratch: r.loop!)
+                }
+            }
+            func condition() {
+                guard let c = layer.condition else { return }
+                cur.add("conditioning", bytes: totalBytes([c.adapter?.down, c.adapter?.up]) * runs.count) { enc in
+                    try ops.conditionInput(enc, c, u: mixed, runs: loopRuns, hidden: h, scratch: r.loop!)
+                }
+            }
+            func conditionOutput() {
+                guard let c = layer.condition else { return }
+                cur.add("conditioning") { enc in try ops.scaleColumns(enc, x: y, by: c.outputScale, cols: h, count: n * h) }
+            }
             // One mixer, reading `input` and writing `output` (rows of the step).
             func addMixer(_ mixer: Model.Mixer, input: BufferSlice, output: BufferSlice) {
                 switch mixer {
@@ -274,6 +304,18 @@ extension Batch {
                             }
                             try run.ops.deltaNet(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0), tokens: run.tokens,
                                                  sequences: sequences, eps: eps, scratch: r.delta!)
+                        }
+                    }
+                case .deltaProduct(let w):
+                    cur.add("DeltaProduct", bytes: w.byteCount * runs.count) { enc in
+                        for run in runs {
+                            let sequences = run.entries.map {
+                                Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
+                                                     state: $0.session.hybrid!.deltaStates[layer.index]!,
+                                                     from: $0.from, to: $0.to, mid: $0.mid, mid2: $0.mid2)
+                            }
+                            try run.ops.deltaProduct(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0),
+                                                     tokens: run.tokens, sequences: sequences, eps: eps, scratch: r.product!)
                         }
                     }
                 case .mamba2(let w):
@@ -309,6 +351,7 @@ extension Batch {
             }
             if !layer.mixers.isEmpty {
                 read(layer.hyper?.attn, layer.attnNorm, bias: layer.attnNormBias)
+                condition()
                 if layer.mixers.count == 1, layer.mixers[0].inputScale == nil, layer.mixers[0].outputScale == nil {
                     addMixer(layer.mixers[0].mixer, input: mixed, output: y)
                 } else {
@@ -335,12 +378,14 @@ extension Batch {
                         }
                     }
                 }
+                conditionOutput()
                 if !parallel { write(layer.attnOutNorm) }
             }
             if let ffn = layer.ffn {
                 // Parallel blocks: the FFN reads the mixer's input (still in
                 // `mixed`) into branchOut, then joins the mixer's output in y.
                 if !parallel { read(layer.hyper?.ffn, layer.ffnNorm, bias: layer.ffnNormBias) }
+                condition()
                 let ffnOut = parallel ? BufferSlice(r.branchOut!) : y
                 switch ffn {
                 case .moe(let w):
@@ -364,7 +409,13 @@ extension Batch {
                 if parallel {
                     cur.add("parallel sum") { enc in try ops.add(enc, y, ffnOut, out: y, count: n * h) }
                 }
+                conditionOutput()
                 write(layer.ffnOutNorm)
+            }
+            if let l = m.loop, let k = pass, l.layers(k).last == layer.index {
+                loopStep("loop exit", bytes: l.update.byteCount * runs.count) { enc in
+                    try ops.loopLeave(enc, w: l, pass: k, x: x, runs: loopRuns, hidden: h, scratch: r.loop!)
+                }
             }
         }
         let headRows = es.reduce(0) { $0 + $1.headRows }

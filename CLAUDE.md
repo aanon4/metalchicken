@@ -895,7 +895,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   mamba_* keys), mamba-layers (hybrid layer lists), qwen-hybrid (Qwen4
   and Qwen3.5: DeltaNet / gated attention layers from layer_types or
   full_attention_interval, (1 + w) norms, `model.language_model.` roots,
-  one FFN per layer). 28 model types in 27 files, plus the 8 pieces. `RecipeBook(directories:)` (unique names and model types),
+  one FFN per layer). 29 model types in 28 files, plus the 8 pieces. `RecipeBook(directories:)` (unique names and model types),
   `RecipeBook.bundled`; `ModelArchitecture.parse(json:recipes:)` /
   `load(directory:recipes:)` (default the bundled book);
   `supportedFamilies` lists the book's families. `RecipeTests`: the 83
@@ -1699,6 +1699,47 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   and template cases equal (`HubFamilyTests`). M1 Pro, 14.9 GB locked:
   decode step 110 ms GPU (MLP 81, attention 22; ~145 GB/s), 9 tok/s;
   512-token prefill 41 tok/s (compute-bound: ~29 TFLOP per chunk).
+- Dory2 (2026-12-28, model type dory2, `Recipes/dory2.json`;
+  Nemotron-Labs-Dory2.0-4B): one block per layer (DeltaProduct, NoPE
+  attention or ungated relu2 MLP), and the 24 layers after the first 14 run
+  several times per token. Decisions (Tim): loop count fixed when the model
+  is loaded (`Model(loops:)`, `--loops` for generate / serve / profile,
+  `ModelService.Config.loops`), 2 by default (NVIDIA's advice; the instance's
+  `config` sets it, config.json says 4; 1 to 4).
+  Loop (`LoopSpec`, `Engine/Loop.swift`, `recurrent/loop.metal`):
+  `ModelArchitecture.unrolled` writes the loop's layers out once per pass, so
+  caches, states, prefix snapshots and rollbacks, all keyed by layer index,
+  need no loop code; weights are looked up by `LayerSpec.source` and are
+  shared. The conditioning (pass, count) is constant then: `LoopLoader` works
+  every head out on the CPU at load, folds gamma into the norms' weights, and
+  the GPU only shifts, runs the low-rank adapter and scales. The prefix
+  cache's identity has the count. Refused: recurrent_kv_cache_mode last_loop
+  (results would depend on chunking).
+  DeltaProduct (`GatedDeltaNetSpec.updates` > 1, `Engine/DeltaProduct.swift`,
+  `recurrent/delta_product.metal`): DeltaNet's recurrence kernels over
+  updates x tokens virtual tokens (decay 1 but for the first), read at each
+  token's last. The kernel (chunked or not) is chosen by real tokens, so
+  decode-sized steps keep their bits however split; states inside a verify
+  step by running it in pieces.
+  Reference: transformers has no such class; `tools/reference/dory2_model.py`
+  is plain PyTorch written from NVIDIA's vLLM code, and agrees with NVIDIA's
+  llama.cpp branch to 3e-5 (its Metal path is off by ~0.013 on 823 tokens;
+  its CPU path and our float64 run agree with ours). Fixture
+  `synthetic-dory2` (`dory2_fixtures.py`; 3 loops, logits also at 1, 2, 4) in
+  the end-to-end list; `LoopTests`; 18 of 18 mutations caught. Real model
+  (revision 9707c00c, OpenMDW-1.1, 8.2 GB BF16; `HubFamilyTests`, 2 and 4
+  loops): logits 2.5e-5 / 9.0e-5 (823 tokens), greedy tokens, tokenizer and 10
+  template cases equal (transformers cannot read its config: run
+  template_cases.py on a folder of its tokenizer files only). Served:
+  reasoning split, tool calls, schema JSON.
+  M5 Max, generate at 1 / 2 / 4 loops 42 / 31 / 21 tok/s; at 2: step 26.8 ms GPU
+  (MLP 12.2, DeltaProduct 10.2, head 1.8, attention 1.3, conditioning 1.1) at
+  370-440 GB/s, near this Mac's 442: only smaller weights would make it
+  faster (the converter does not take its names yet). 512-token prefill 1308
+  tok/s.
+  `metalchicken draft` on a model nothing fits now lists what the weights hold
+  by kind of layer (`WeightContents`) and the config keys no recipe names
+  (`RecipeBook.unknownKeys`).
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
   conversion): `quantize_int4.py --linears` also quantises attention
   q / k / v / o (not in MLA models: their projections have own kernels),

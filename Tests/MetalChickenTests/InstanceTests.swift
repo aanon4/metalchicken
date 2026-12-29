@@ -44,7 +44,7 @@ import Testing
     }
 
     /// Every model here that matches an instance is read through it (and,
-    /// with no overrides, exactly as by its model_type).
+    /// with no overrides or config values, exactly as by its model_type).
     @Test func localModelsMatchTheirInstances() throws {
         let book = try InstanceBook.bundled.get()
         let none = try InstanceBook(directories: [])
@@ -57,7 +57,7 @@ import Testing
             let type = try #require(config.root["model_type"] as? String)
             #expect(try RecipeBook.bundled.get().recipe(modelType: type)?.name == i.recipe, "\(i.name): \(type)")
             let via = try ModelArchitecture.load(directory: dir, instances: book)
-            if !i.hasOverrides { #expect(via == (try ModelArchitecture.load(directory: dir, instances: none)), "\(i.name)") }
+            if !i.hasOverrides, i.config.isEmpty { #expect(via == (try ModelArchitecture.load(directory: dir, instances: none)), "\(i.name)") }
         }
         print("INSTANCES matched here: \(Set(matched).sorted())")
     }

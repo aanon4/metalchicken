@@ -131,6 +131,7 @@ public final class StepRunner {
             h.update(data: try model.fileIdentity)
             h.update(data: Data(try model.context.numericsFingerprint.utf8))
             h.update(data: Data("chunk \(config.chunkTokens) context \(config.maxContext) speculative \(speculative)".utf8))
+            if let l = model.arch.loop { h.update(data: Data("loops \(l.count)".utf8)) }
             store = try PrefixCache(config: pc, identity: h.finalize().map { String(format: "%02x", $0) }.joined())
         } else {
             store = nil

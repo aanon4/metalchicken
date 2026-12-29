@@ -177,6 +177,12 @@ public struct DraftCommand {
         guard let f = found, f.fit.fits else {
             log("result         nothing written (not checked: \(unchecked)); " + (m.store == nil
                 ? "without weights to compare there is nothing to go by" : "the engine or its recipes lack something this model needs"))
+            if let store = m.store {
+                log("what it has, to compare with what the recipes describe:")
+                WeightContents(store).lines.forEach { log("  " + $0) }
+                let keys = drafter.book.unknownKeys(plain.tinyConfig)
+                if !keys.isEmpty { log("  config keys no recipe knows: " + keys.joined(separator: ", ")) }
+            }
             return .failed
         }
         try write(drafter.emit(f.result), to: out, log: log)

@@ -219,6 +219,8 @@ import Testing
         let r = try Self.run(dir)
         #expect(r.outcome == .failed)
         #expect(try FileManager.default.contentsOfDirectory(atPath: r.out.path).isEmpty)
+        // It says what there is instead.
+        #expect(r.log.contains { $0.contains("layers.N for N = 0-") && $0.contains("self_attn.q_proj.weight [") })
         // transformers agrees with a recipe the weights do not fit.
         let probe = TestPaths.fixtures.appendingPathComponent("probes/smollm3")
         let r2 = try Self.run(Self.models.appendingPathComponent("synthetic-qwen3")) { _, out, _, _ in
@@ -227,6 +229,18 @@ import Testing
         }
         #expect(r2.outcome == .failed && r2.log.contains { $0.contains("not with the weights") })
         #expect(!FileManager.default.fileExists(atPath: r2.out.appendingPathComponent("Instances").path))
+    }
+
+    /// Layers of one kind together, and the config keys no recipe names.
+    @Test func contentsAreListedByKindOfLayer() throws {
+        let store = try WeightStore(directory: Self.models.appendingPathComponent("synthetic-dory2"))
+        let lines = WeightContents(store).lines
+        #expect(lines.contains { $0.hasPrefix("model.layers.N for N = 0: ") && $0.contains("mixer.A_log [4]") })
+        #expect(lines.contains { $0.contains("N = 2, 5: ") && $0.contains("loop_conditioning.down_proj.weight [12, 64]") })
+        #expect(lines.last?.hasPrefix("outside the layers: ") == true && lines.last!.contains("model.state_update.proj.weight [64, 64]"))
+        #expect(WeightContents.ranges([0, 1, 2, 5, 7, 8]) == "0-2, 5, 7-8")
+        let book = try RecipeBook.bundled.get()
+        #expect(book.unknownKeys(["n_recurrent_loops": .num(2), "mystery": .num(1), "use_cache": .bool(true)]) == ["mystery"])
     }
 
     @Test func sources() throws {

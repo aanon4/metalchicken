@@ -1,0 +1,29 @@
+{
+  "instance": 1,
+  "repo": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+  "revision": "9707c00c3ead134b9aa301a8ee568b03607e25a3",
+  "recipe": "dory2",
+  "description": "Nemotron-Labs-Dory2.0 4B: 52 one-block layers (Gated DeltaProduct, NoPE attention, relu2 MLP), 24 of them run in a loop; 2 passes per token, as NVIDIA recommends (its config.json says 4; --loops 1 to 4)",
+  "license": "OpenMDW-1.1",
+  "formats": {
+    "bf16": {}
+  },
+  "config": {
+    "n_recurrent_loops": 2
+  },
+  "verified": [
+    {
+      "format": "bf16",
+      "against": "plain PyTorch float32 from NVIDIA's vLLM code (dory2_reference.py --long, 2 and 4 loops), itself equal to NVIDIA's llama.cpp branch to 3e-5",
+      "date": "2026-12-28",
+      "test": "HubFamilyTests",
+      "logits": {
+        "short": 2.5e-05,
+        "long": 9e-05
+      },
+      "greedyTokens": 16,
+      "tokenizer": true,
+      "notes": "chat template renders as transformers (10 cases)"
+    }
+  ]
+}

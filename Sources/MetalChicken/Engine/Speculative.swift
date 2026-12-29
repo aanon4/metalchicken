@@ -244,6 +244,7 @@ extension Session {
             for b in model.layers.first(where: { $0.index == index })?.mixers ?? [] {
                 switch b.mixer {
                 case .gatedDeltaNet(let w): shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
+                case .deltaProduct(let w): shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
                 case .mamba2(let w): shift(s.conv[from], s.conv[to], s.conv[mid], rows: w.spec.convKernel - 1)
                 default: continue
                 }
@@ -268,6 +269,7 @@ extension Model {
             switch b.mixer {
             case .gatedDeltaNet(let w): most = min(most, w.spec.convKernel - 1)
             case .mamba2: most = min(most, 2)
+            case .deltaProduct(let w): most = min(most, w.spec.convKernel - 1)
             default: break
             }
         } }

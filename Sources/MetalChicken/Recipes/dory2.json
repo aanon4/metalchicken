@@ -1,0 +1,51 @@
+{
+  "recipe": 1,
+  "extends": "decoder",
+  "family": "Dory2",
+  "modelTypes": ["dory2"],
+  "description": "Nemotron-Labs-Dory2.0: every layer one block after a norm (layer_types): Gated DeltaProduct (linear_num_householder state updates per token), NoPE GQA attention or an ungated relu2 MLP. The n_recurrent_layers after the first n_input_layers run n_recurrent_loops times per token; they and the layers after them are conditioned on the pass and the count.",
+  "let": {
+    "types": {"$config": "layer_types", "type": "list", "required": true},
+    "attentionMixer": {"attention": {"numHeads": "$heads", "numKVHeads": "$kvHeads", "headDim": "$headDim",
+                                     "softmaxScale": "$softmaxScale"}},
+    "deltaProduct": {"gatedDeltaNet": {
+      "numKeyHeads": "$keyHeads", "numValueHeads": "$valueHeads",
+      "keyHeadDim": {"$config": "linear_key_head_dim", "type": "int", "required": true},
+      "valueHeadDim": {"$config": "linear_value_head_dim", "type": "int", "required": true},
+      "convKernel": {"$config": "linear_conv_kernel_dim", "type": "int", "required": true},
+      "updates": {"$config": "linear_num_householder", "type": "int", "required": true},
+      "outputGate": "silu", "separateProjections": true, "groupedNorm": true}},
+    "keyHeads": {"$config": "linear_num_key_heads", "type": "int", "required": true},
+    "valueHeads": {"$config": "linear_num_value_heads", "type": "int", "required": true},
+    "firstLayer": {"$config": "n_input_layers", "type": "int", "required": true},
+    "loopLayers": {"$config": "n_recurrent_layers", "type": "int", "required": true},
+    "lastLayers": {"$config": "n_output_layers", "type": "int", "required": true},
+    "loops": {"$config": "n_recurrent_loops", "type": "int", "required": true},
+    "maxLoops": {"$config": "loop_conditioning_max_loops", "type": "int", "required": true},
+    "cacheMode": {"$config": "recurrent_kv_cache_mode", "type": "string", "default": "per_loop"}
+  },
+  "checks": {
+    "d_ropeDim": null,
+    "e_types": {"$require": {"$eq": [{"$len": "$types"}, "$numLayers"]}, "field": "layer_types"},
+    "f_heads": {"$require": {"$and": [{"$ge": ["$keyHeads", 1]}, {"$eq": [{"$mod": ["$valueHeads", "$keyHeads"]}, 0]}]},
+                "field": "linear_num_value_heads"},
+    "g_loop": {"$require": {"$and": [{"$gt": ["$firstLayer", 0]}, {"$gt": ["$loopLayers", 0]}, {"$ge": ["$lastLayers", 0]},
+                                     {"$eq": [{"$add": ["$firstLayer", "$loopLayers", "$lastLayers"]}, "$numLayers"]}]},
+               "field": "n_recurrent_layers"},
+    "h_loops": {"$require": {"$and": [{"$ge": ["$loops", 1]}, {"$le": ["$loops", "$maxLoops"]}]}, "field": "n_recurrent_loops"},
+    "i_cache": {"$if": {"$ne": ["$cacheMode", "per_loop"]},
+                "then": {"$unsupported": {"$concat": ["recurrent_kv_cache_mode '", "$cacheMode", "'"]}}}
+  },
+  "architecture": {
+    "gatedFFN": false,
+    "layers": {"$map": "$types", "as": "t", "to": {"$switch": "$t", "cases": {
+      "linear_attention": {"mixer": "$deltaProduct"}, "full_attention": {"mixer": "$attentionMixer"},
+      "mlp": {"ffn": {"dense": {"intermediateSize": "$intermediate"}}}},
+      "unsupported": "layer_types entry"}},
+    "loop": {"firstLayer": "$firstLayer", "layerCount": "$loopLayers", "count": "$loops", "maxCount": "$maxLoops",
+             "conditioningSize": {"$config": "loop_conditioning_hidden_size", "type": "int", "required": true},
+             "adapterRank": {"$config": "loop_adapter_rank", "type": "int", "default": 0},
+             "inputMixing": {"$config": "loop_input_mixing", "type": "bool", "default": false}},
+    "names": {"inputNorm": "norm", "attention": "mixer", "linearAttention": "mixer", "mlp": "mixer", "finalNorm": "norm_f"}
+  }
+}

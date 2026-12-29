@@ -69,6 +69,68 @@ enum WeightHeaders {
     }
 }
 
+/// A checkpoint's tensors as a reader of its modelling code would list them:
+/// the kinds of layer (layers holding the same tensors at the same shapes)
+/// and everything outside the layers. Said when no recipe fits.
+struct WeightContents {
+    let lines: [String]
+
+    init(_ store: WeightStore) {
+        var layers: [String: [Int: [String]]] = [:]   // by the layers' root
+        var outside: [String: Int] = [:]
+        for n in store.tensorNames {
+            let shape = (try? store.info(n).shape) ?? []
+            guard let m = n.firstMatch(of: #/^((?:.*?\.)?layers\.)(\d+)\.(.+)$/#), let i = Int(m.output.2) else {
+                outside["\(WeightFit.pattern(n)) \(shape)", default: 0] += 1
+                continue
+            }
+            layers[String(m.output.1), default: [:]][i, default: []].append("\(WeightFit.pattern(String(m.output.3))) \(shape)")
+        }
+        var out: [String] = []
+        for (root, byLayer) in layers.sorted(by: { $0.key < $1.key }) {
+            var kinds: [(tensors: [String], layers: [Int])] = []
+            for (i, tensors) in byLayer.sorted(by: { $0.key < $1.key }) {
+                if let k = kinds.firstIndex(where: { $0.tensors == tensors }) { kinds[k].layers.append(i) }
+                else { kinds.append((tensors, [i])) }
+            }
+            for k in kinds.prefix(8) {
+                out.append("\(root)N for N = \(Self.ranges(k.layers)): \(Self.list(Self.counted(k.tensors)))")
+            }
+            if kinds.count > 8 { out.append("\(root)N: \(kinds.count - 8) more kinds of layer") }
+        }
+        if !outside.isEmpty { out.append("outside the layers: " + Self.list(outside)) }
+        lines = out
+    }
+
+    private static func counted(_ t: [String]) -> [String: Int] { t.reduce(into: [:]) { $0[$1, default: 0] += 1 } }
+    private static func list(_ d: [String: Int]) -> String {
+        d.keys.sorted().prefix(40).map { d[$0]! > 1 ? "\($0) x \(d[$0]!)" : $0 }.joined(separator: ", ")
+            + (d.count > 40 ? ", and \(d.count - 40) more" : "")
+    }
+
+    /// [0, 1, 2, 5] -> "0-2, 5".
+    static func ranges(_ v: [Int]) -> String {
+        var runs: [(Int, Int)] = []
+        for i in v { if let l = runs.last, l.1 + 1 == i { runs[runs.count - 1].1 = i } else { runs.append((i, i)) } }
+        return runs.map { $0.0 == $0.1 ? "\($0.0)" : "\($0.0)-\($0.1)" }.joined(separator: ", ")
+    }
+}
+
+extension RecipeBook {
+    /// Keys of `config` that no recipe names, but for those that say nothing
+    /// about the forward pass.
+    func unknownKeys(_ config: [String: RValue]) -> [String] {
+        var named: Set<String> = []
+        func walk(_ v: RValue) {
+            if let s = v.string { named.formUnion(s.split { !($0.isLetter || $0.isNumber || $0 == "_") }.map(String.init)) }
+            v.items?.forEach(walk)
+            v.members?.values.forEach(walk)
+        }
+        for f in files.values { [f.lets, f.checks, f.architecture].forEach { $0.values.forEach(walk) } }
+        return config.keys.filter { !named.contains($0) && !WeightDraft.notTheForwardPass.contains($0) }.sorted()
+    }
+}
+
 /// How a description fits a checkpoint's tensors.
 struct WeightFit {
     /// Why the engine cannot load it (nil: it can).
@@ -193,10 +255,11 @@ struct WeightDraft {
     }
 
     /// Keys that say nothing about the forward pass.
-    private static func unread(_ p: DraftProbe, _ reads: Set<String>) -> [String] {
-        let known: Set<String> = ["architectures", "initializer_range", "transformers_version", "torch_dtype", "dtype", "use_cache",
+    static let notTheForwardPass: Set<String> = ["architectures", "initializer_range", "transformers_version", "torch_dtype", "dtype", "use_cache",
                                   "auto_map", "_name_or_path", "model_type", "attention_dropout", "pretraining_tp"]
-        return p.tinyConfig.keys.filter { !reads.contains($0) && !known.contains($0) }.sorted()
+
+    private static func unread(_ p: DraftProbe, _ reads: Set<String>) -> [String] {
+        p.tinyConfig.keys.filter { !reads.contains($0) && !notTheForwardPass.contains($0) }.sorted()
     }
 
     /// Every switch, model-wide, away from what `arch` has.
