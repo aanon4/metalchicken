@@ -72,6 +72,34 @@ import Testing
         #expect(wrong.isEmpty, "window \(window), head \(headDim): \(wrong.count) of \(n) tokens differ, first \(wrong.prefix(5))")
     }
 
+    /// Only the pieces of 8 keys some token of a tile picked: the same bits,
+    /// with nothing else of the scores read (NaN there), for dense and sparse
+    /// picks, ragged chunks, passes and short last tiles.
+    @Test(arguments: [Shape(heads: 16, kvHeads: 2, headDim: 256, ratio: 4), Shape(heads: 6, kvHeads: 2, headDim: 40, ratio: 3),
+                      Shape(heads: 4, kvHeads: 1, headDim: 72, ratio: 2), Shape(heads: 3, kvHeads: 1, headDim: 32, ratio: 16),
+                      Shape(heads: 4, kvHeads: 2, headDim: 64, ratio: 4, sinks: true)])
+    func pickedPiecesKeepTheBits(_ sh: Shape) throws {
+        let n = 700, chunks: [([Int], Int?)] = [([n], nil), ([200, 16, 33, 39, 130, 65, 217], nil), ([n], 57), ([161, 539], 64)]
+        let sparse: (Int, Int) -> Bool = { pos, g in (pos / 5 * 31 + g * 17) % 41 == 0 || g == pos % 7 }
+        let runs: (Int, Int) -> Bool = { pos, g in (g / 40 + pos / 50) % 3 == 0 }
+        for (which, pick) in [("usual", { Fast.selected(pos: $0, group: $1) }), ("sparse", sparse), ("runs", runs),
+                              ("own", { _, _ in false })] as [(String, (Int, Int) -> Bool)] {
+            // The indexer always picks something: a token that sees no key has no softmax.
+            let pick = { (pos: Int, g: Int) in g == 0 || pick(pos, g) }
+            for cache in which == "sparse" ? [Fast.CacheFormat.f32, .bf16] : [.f32] {
+                let want = try Fast.run(sh, positions: n, chunks: [n], fast: true, cache: cache, whole: 16, selected: pick)
+                let sound = want.allSatisfy(\.isFinite) && want.contains { $0 != 0 }
+                #expect(sound)
+                for (c, per) in chunks {
+                    let got = try Fast.run(sh, positions: n, chunks: c, fast: true, cache: cache, whole: 16, wholeTokens: per,
+                                           picked: true, selected: pick)
+                    let same = got.withUnsafeBytes { x in want.withUnsafeBytes { x.elementsEqual($0) } }
+                    #expect(same, "\(which) \(cache) \(c.count) chunks, \(per ?? 0) per pass")
+                }
+            }
+        }
+    }
+
     /// A small partials buffer at long context still holds the smallest pass.
     @Test func longContext() throws {
         for sh in [Shape(heads: 8, kvHeads: 2, headDim: 64, ratio: nil),

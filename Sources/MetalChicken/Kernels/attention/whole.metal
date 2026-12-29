@@ -1,5 +1,6 @@
 #include "../include/attention.h"
 #include "../include/whole.h"
+#include "../include/qsa_whole.h"
 
 // Prefill attention over all keys at once (as mla/attention_whole.metal):
 // scores, softmax and output as three dispatches instead of
@@ -10,29 +11,6 @@
 // kQSAWholeKeyAlign so that the softmax's lanes, and so its bits, do not
 // depend on it. Requires headDim % 8 == 0 and at least 8 tokens per pass.
 // KV: the cache's element format (LoadF32 / LoadBF16).
-
-constant uint kQSAWholeKeyAlign = 128;   // 32 lanes x 4 keys (Ops.wholeKeyAlign)
-
-struct QSAWholeParams {
-    uint tokens;       // tokens in this pass
-    uint heads;
-    uint kvHeads;
-    uint headDim;
-    uint startPos;     // position of token 0
-    uint ratio;        // indexer group size (positions)
-    uint hasIndexer;
-    uint groups;       // row width of `selected`
-    uint keyBase;      // position of S's first key
-    uint keys;         // S's row stride
-    uint window;       // 0: none
-    uint sinks;        // 1: a logit per head joins each softmax
-    float scale;
-};
-
-// The first position a query at `pos` sees.
-static inline uint qsa_whole_start(uint pos, constant QSAWholeParams &p) {
-    return p.window != 0 && pos + 1 > p.window ? pos + 1 - p.window : 0;
-}
 
 // Grid: (keys / tile, ceil(tokens / tile), heads) x 32.
 template <typename KV>

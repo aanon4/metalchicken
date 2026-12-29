@@ -36,10 +36,12 @@ import Testing
 
     static func run(_ sh: Shape, positions: Int, chunks: [Int], fast: Bool, splitTokens: Int? = nil,
                     simdgroups: Int? = nil, minThreadgroups: Int? = nil, matrixRows: Int? = nil,
-                    cache: CacheFormat = .f32, whole: Int = 0, wholeTokens: Int? = nil) throws -> [Float] {
+                    cache: CacheFormat = .f32, whole: Int = 0, wholeTokens: Int? = nil, picked: Bool = false,
+                    selected: (Int, Int) -> Bool = { selected(pos: $0, group: $1) }) throws -> [Float] {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
         ops.matmulMinRows = matrixRows ?? 16   // whatever this chip's tuning says
         ops.attentionWholeFrom = whole
+        ops.attentionPickedFrom = picked ? 1 : 0
         let spec = AttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
                                         softmaxScale: 1 / Float(sh.headDim).squareRoot(), outputGate: false,
                                         slidingWindow: sh.window, sinks: sh.sinks, rope: nil, indexer: nil)
@@ -49,6 +51,7 @@ import Testing
                                                   maxPositions: positions, splitTokens: splitTokens)
         scratch.kernels = fast ? .fast : .reference
         scratch.wholeTokens = wholeTokens
+        if picked { scratch.picks = try ctx.floatBuffer(count: (maxChunk / 32 + 1) * Ops.wholePickWords(keys: positions + 64)) }
         if let simdgroups { scratch.splitSimdgroups = simdgroups }
         if let minThreadgroups { scratch.splitMinThreadgroups = minThreadgroups }
         let (kv, vv, qAll) = inputs(sh, positions: positions)
@@ -78,7 +81,11 @@ import Testing
             if let r = sh.ratio {
                 groups = (start + n) / r
                 let p = sel.contents().bindMemory(to: UInt8.self, capacity: maxChunk * maxGroups)
-                for t in 0..<n { for g in 0..<groups { p[t * groups + g] = Self.selected(pos: start + t, group: g) ? 1 : 0 } }
+                for t in 0..<n { for g in 0..<groups { p[t * groups + g] = selected(start + t, g) ? 1 : 0 } }
+            }
+            if picked {     // what it leaves out must not be read
+                memset(scratch.partO!.contents(), 0xff, scratch.partO!.length)
+                memset(scratch.picks!.contents(), 0, scratch.picks!.length)
             }
             try ctx.run { enc in
                 try ops.qsaAttention(enc, q: BufferSlice(q), keys: keys, values: values,
@@ -86,6 +93,7 @@ import Testing
                                      spec: spec, ratio: sh.ratio ?? 1, groups: groups, scratch: scratch,
                                      sinks: sinks, bf16: cache == .bf16)
             }
+            if picked { #expect(scratch.picks!.contents().load(as: UInt32.self) > 0, "the picking kernels did not run") }
             result += out.floats(count: n * qRow)
             start += n
         }

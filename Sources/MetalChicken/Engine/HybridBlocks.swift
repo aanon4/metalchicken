@@ -802,6 +802,8 @@ final class AttentionScratch: @unchecked Sendable {
     /// Split-key partials for `splitTokens` tokens at a time: per (token,
     /// head, block) the unnormalised output [headDim] and (m, l).
     let partO, partML: MTLBuffer?
+    /// The keys a pass's tiles need (attention/whole_picked; with an indexer; tests set it).
+    var picks: MTLBuffer?
     let maxBlocks: Int
     let splitTokens: Int
     /// Simdgroups per split threadgroup (`performance.attentionSplitSimdgroups`;
@@ -890,8 +892,11 @@ final class AttentionScratch: @unchecked Sendable {
             partO = try c.floatBuffer(count: max(a.numHeads * splitTokens * maxBlocks * a.headDim,
                                                  min(t, max(fit, Ops.wholeMinTokens)) * perRow))
             partML = try c.floatBuffer(count: splitTokens * a.numHeads * maxBlocks * 2)
+            let tiles = min(t, max(fit, splitTokens * a.headDim, Ops.wholeMinTokens)) / MLAAttention.wholeTileRows + 1
+            picks = a.indexer == nil || c.tuning.performance.attentionPickedFrom == 0 ? nil
+                : try c.floatBuffer(count: tiles * Ops.wholePickWords(keys: maxBlocks * Self.splitKeys))
         } else {
-            maxBlocks = 0; splitTokens = 0; partO = nil; partML = nil
+            maxBlocks = 0; splitTokens = 0; partO = nil; partML = nil; picks = nil
         }
         kv = c.tuning.numerics.kvCacheBF16 ? try c.floatBuffer(count: t * 2 * a.numKVHeads * a.headDim) : nil
         qg = try c.floatBuffer(count: t * a.numHeads * a.headDim * 2)
@@ -1208,7 +1213,7 @@ extension Ops {
                 return try encodeWholeAttention(enc, q: q, keys: keys, values: values,
                                                 selected: selected.map { BufferSlice($0, offset: selectedOffset) },
                                                 out: BufferSlice(out, offset: outBase), tokens: n, start: start, spec: a,
-                                                ratio: ratio, groups: groups, scores: partO, maxTokens: s.wholeTokens,
+                                                ratio: ratio, groups: groups, scores: partO, picks: s.picks, maxTokens: s.wholeTokens,
                                                 sinks: sinks, format: fmt)
             }
             let decode = !matrix && AttentionScratch.decodeSupported(a)

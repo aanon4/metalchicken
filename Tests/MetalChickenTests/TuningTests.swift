@@ -79,7 +79,7 @@ import Testing
         #expect(invalid { $0.performance.attentionWideThreads = 1024 })   // above this device's limit
         #expect(invalid { $0.numerics.matmulMinRows = 0 })
         #expect(invalid { $0.numerics.normThreads = 384 } && invalid { $0.numerics.normThreads = 1024 })   // 512 threads here
-        #expect(invalid { $0.numerics.serveChunk = 0 } && invalid { $0.numerics.prefillChunk = 0 } && invalid { $0.performance.sampleSplitFrom = -1 })
+        #expect(invalid { $0.numerics.serveChunk = 0 } && invalid { $0.performance.attentionPickedFrom = -1 } && invalid { $0.numerics.prefillChunk = 0 } && invalid { $0.performance.sampleSplitFrom = -1 })
         #expect(!invalid { $0.performance.expertTileRows = 64 })
     }
 

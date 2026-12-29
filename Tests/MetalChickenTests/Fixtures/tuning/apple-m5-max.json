@@ -23,6 +23,7 @@
     "attentionNarrowFrom" : 63,
     "attentionNarrowThreads" : 512,
     "attentionPairedFrom" : 126,
+    "attentionPickedFrom" : 6144,
     "attentionScoreTokens" : 64,
     "attentionSplitMinThreadgroups" : 32,
     "attentionSplitSimdgroups" : 16,

@@ -27,7 +27,7 @@ read it before making structural decisions.
   element-wise, `sample` (samplers), `sample_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
   (Qwen4's group scores and selection), `attention_ref`, `split`
-  (split-key decode + merges), `matrix` and `whole` (prefill)), `mla/`, `moe/`
+  (split-key decode + merges), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked, Mamba2, Mamba2 chunked), `hyper/` (hyper-
@@ -904,8 +904,19 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   at 32k, less than a tile: `performance.attentionScoreTokens` (M5 Max 64, as
   fast as 128; at most 256 MB) and passes of whole tiles: 71 -> 44 ms per layer
   at 32k; gpt-oss, 32k tokens 63.6 -> 54.0 s. Left there: attention 44 ms, scores
-  5.6. Any 32 tokens in a row choose about a third of the groups at 32k, so
-  leaving out the keys none of them chose could save up to two thirds.
+  5.6. (3) `attention/whole_picked` (`performance.attentionPickedFrom`, M5
+  Max 6144 positions, others 0 = never; later on 2026-12-29; same bits): products
+  over only the pieces of 8 keys that some token of a 32-token tile picked, S
+  in its old layout so that the softmax's lanes do not move. Pieces needed
+  (code and prose alike): 90% at 4k, 80 at 8k, 61-65 at 16k, 42-45 at 32k.
+  Attention per layer and chunk, ms: 8.3 -> 7.6 at 8k, 19.2 -> 12.2 at 16k, 44.1
+  -> 21.7 at 32k; break-even at 4k. Reading 32k tokens in 512-token chunks 39.0
+  -> 33.5 s (that day's numbers); served, a 28,206-token prompt's first token
+  30.3 -> 26.7 s, same text. Two traps: a simdgroup_store whose column came from
+  a thread array made the scores 3 times slower (read the list again instead),
+  and building a tile's list in one simdgroup took 13 ms (bits in parallel,
+  then the list: 0.1). `pickedPiecesKeepTheBits` (NaN in all that is left out):
+  9 of 9 mutations caught.
   Lean / drafting session at context 32768: 2.2 / 2.5 GB.
   `metalchicken info` prints the device, its resolved tuning and the numerics
   fingerprint. `metalchicken tune <model-dir> [--dry-run] [--output FILE]`

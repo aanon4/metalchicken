@@ -22,6 +22,8 @@ public final class Ops: @unchecked Sendable {
     public var matmulMinRows: Int
     /// General attention over all keys at once (`usesWholeAttention`).
     var attentionWholeFrom: Int
+    /// ... over only the keys someone picked, from this context on (0: never; same bits).
+    var attentionPickedFrom: Int
     /// `linearKernels` `.tensor`: rows and outputs from which `linear_tensor` runs.
     public var tensorLinearMinRows: Int
     public var tensorLinearMinOutputs: Int
@@ -82,6 +84,7 @@ public final class Ops: @unchecked Sendable {
         v.linearKernels = linearKernels
         v.matmulMinRows = matmulMinRows
         v.attentionWholeFrom = attentionWholeFrom
+        v.attentionPickedFrom = attentionPickedFrom
         v.tensorLinearMinRows = tensorLinearMinRows
         v.tensorLinearMinOutputs = tensorLinearMinOutputs
         v.fusedDecode = fusedDecode
@@ -108,6 +111,7 @@ public final class Ops: @unchecked Sendable {
         linearKernels = t.numerics.linearKernels
         matmulMinRows = t.numerics.matmulMinRows
         attentionWholeFrom = t.numerics.attentionWholeFrom
+        attentionPickedFrom = t.performance.attentionPickedFrom
         tensorLinearMinRows = t.numerics.tensorLinearMinRows
         tensorLinearMinOutputs = t.numerics.tensorLinearMinOutputs
         fusedDecode = t.performance.fusedDecode

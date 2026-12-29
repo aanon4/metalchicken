@@ -31,9 +31,8 @@ measurements) on 2026-12-27. Remove an item when it is done.
       -> 76 tok/s): needs a converter option for which linears; or int8 there.
 - [ ] Int4 in the MLA kernels (Moonlight, DeepSeek, Kimi) and for the token
       embedding.
-- [ ] Reading long prompts (32k tokens of code: Qwen4 37 s, gpt-oss 54 s, most of
-      it attention): leave out keys that no token of a tile chose (Qwen4, about
-      two thirds at 32k); 16-bit keys and values on the matrix units (every
+- [ ] Reading long prompts (32k tokens of code: Qwen4 33.5 s, gpt-oss 54 s, most
+      of it attention): 16-bit keys and values on the matrix units (every
       model, changes results slightly); more prefix snapshots per prompt, so
       that a changed file or a second task does not read everything again.
 - [ ] Batched generation: queue steps on the GPU ahead, as single-sequence

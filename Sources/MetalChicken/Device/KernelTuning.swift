@@ -159,6 +159,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// a tile's 32 rows they waste much of each. 0: what fits the split
         /// kernels' partials.
         public var attentionScoreTokens = 0
+        /// Positions from which those kernels compute only the keys an indexer
+        /// picked for some token of a tile. 0: never.
+        public var attentionPickedFrom = 0
         public init() {}
     }
 
@@ -208,6 +211,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.favouredMaxDecoding = 2
         t.performance.sampleSplitFrom = 16384
         t.performance.attentionScoreTokens = 64
+        t.performance.attentionPickedFrom = 6144
         return t
     }()
 
@@ -299,6 +303,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.prefillChunk >= 1 && n.serveChunk >= 1, "prefillChunk and serveChunk must be >= 1")
         try require(p.sampleSplitFrom >= 0, "sampleSplitFrom must be >= 0")
         try require(p.attentionScoreTokens >= 0, "attentionScoreTokens must be >= 0")
+        try require(p.attentionPickedFrom >= 0, "attentionPickedFrom must be >= 0")
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
         try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
         try require(p.speculativeMaxDecoding >= 0, "speculativeMaxDecoding must be >= 0")
