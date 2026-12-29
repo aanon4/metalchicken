@@ -14,8 +14,16 @@ elif [ -n "${DEVELOPMENT_TEAM:-}" ]; then
 else
     sign=(-allowProvisioningUpdates)
 fi
-xcodebuild -project MetalChicken.xcodeproj -scheme MetalChickenMenu -configuration Release \
-    -derivedDataPath build "${sign[@]}" build -quiet
+# Not -quiet: it prints "error: the following command failed with exit code 0"
+# for compilations that only gave warnings (Xcode 27.3).
+mkdir -p build
+log="$PWD/build/install.log"
+if ! xcodebuild -project MetalChicken.xcodeproj -scheme MetalChickenMenu -configuration Release \
+    -derivedDataPath build "${sign[@]}" build >"$log" 2>&1; then
+    grep -E "error:|\*\* BUILD FAILED" "$log" >&2 || tail -20 "$log" >&2
+    echo "the build failed; all its output: $log" >&2
+    exit 1
+fi
 app="$HOME/Applications/MetalChicken.app"
 if [ -d "$app" ]; then
     osascript -e 'quit app id "dev.metalchicken.MetalChicken"' 2>/dev/null || true
