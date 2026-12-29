@@ -103,7 +103,10 @@ kernel void qsa_whole_output(device const float *S                    [[buffer(0
 {
     uint h = tg.z, t0 = tg.y * 8 * kWholeRows, c0 = tg.x * 8 * kWholeCols;
     uint last = min(t0 + 8 * kWholeRows, p.tokens) - 1;
-    uint lo = qsa_whole_start(p.startPos + t0, p) - p.keyBase, hi = p.startPos + last + 1 - p.keyBase;
+    // From the first row computed: a short last tile starts before t0 (whole_fragment)
+    // and stores those rows too.
+    uint first = whole_fragment(t0, 0, p.tokens);
+    uint lo = qsa_whole_start(p.startPos + first, p) - p.keyBase, hi = p.startPos + last + 1 - p.keyBase;
     uint row = p.kvHeads * p.headDim, kv = h / (p.heads / p.kvHeads);
     WholeAcc acc;
     whole_clear(acc);

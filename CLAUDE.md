@@ -864,6 +864,11 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `WholeIndexedAttentionTests`: 16 of 18
   mutations caught (2 equivalent: the sink left out of the maximum, the
   column clamp, which only prevents reads past the edge).
+  Fixed 2026-12-29: with a sliding window, a pass of 1 to 7 tokens past a
+  multiple of 32 could get up to 7 rows wrong, differently from run to run: its
+  last tile moves back over rows of the tile before, both store them, and it
+  left out those rows' first keys (`lastTileMovedBack`; heads of 256 show it
+  most). A test that fails once is worth its cause.
   `metalchicken info` prints the device, its resolved tuning and the numerics
   fingerprint. `metalchicken tune <model-dir> [--dry-run] [--output FILE]`
   (`Tuner`) sweeps the performance settings with the model's shapes (expert

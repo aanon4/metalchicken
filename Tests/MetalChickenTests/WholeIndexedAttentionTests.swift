@@ -58,6 +58,20 @@ import Testing
         #expect(bf != whole || sh.sinkOffset != 0, "the values were rounded")
     }
 
+    /// Chunks with 1 to 7 tokens past a multiple of a tile's 32 rows: the last
+    /// tile moves back over rows of the one before, and both write them. With a
+    /// window it once left out those rows' first keys, so a row was right or
+    /// wrong by which tile ended last: hence many chunks.
+    @Test(arguments: [5, 131, 515, 1026], [32, 64, 256]) func lastTileMovedBack(_ window: Int, _ headDim: Int) throws {
+        let sh = Shape(heads: 16, kvHeads: 4, headDim: headDim, ratio: nil, window: window)
+        let chunks = (0..<56).map { 33 + $0 % 7 }, n = chunks.reduce(0, +)
+        let want = try Fast.run(sh, positions: n, chunks: Array(repeating: 32, count: n / 32), fast: true, whole: 16)
+        let got = try Fast.run(sh, positions: n, chunks: chunks, fast: true, whole: 16)
+        let row = sh.heads * sh.headDim
+        let wrong = (0..<n).filter { t in (t * row..<(t + 1) * row).contains { got[$0].bitPattern != want[$0].bitPattern } }
+        #expect(wrong.isEmpty, "window \(window), head \(headDim): \(wrong.count) of \(n) tokens differ, first \(wrong.prefix(5))")
+    }
+
     /// A small partials buffer at long context still holds the smallest pass.
     @Test func longContext() throws {
         for sh in [Shape(heads: 8, kvHeads: 2, headDim: 64, ratio: nil),
