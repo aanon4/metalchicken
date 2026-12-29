@@ -36,6 +36,10 @@
     "i_cache": {"$if": {"$ne": ["$cacheMode", "per_loop"]},
                 "then": {"$unsupported": {"$concat": ["recurrent_kv_cache_mode '", "$cacheMode", "'"]}}}
   },
+  "options": {
+    "n_recurrent_loops": {"title": "Loops", "type": "int", "min": 1, "max": "$maxLoops", "default": "$loops",
+                          "description": "Times the middle layers run for every token. More is slower and may answer better."}
+  },
   "architecture": {
     "gatedFFN": false,
     "layers": {"$map": "$types", "as": "t", "to": {"$switch": "$t", "cases": {

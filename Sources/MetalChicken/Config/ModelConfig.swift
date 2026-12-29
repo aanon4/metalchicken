@@ -33,12 +33,13 @@ extension ModelArchitecture {
     /// Qwen4 lists <|im_end|> there but not in config.json), after config's.
     /// Read by the instance the folder came from (`InstanceBook.instance(for:)`)
     /// if there is one, else by the recipe for its model_type. Defaults: the
-    /// library's and the user's recipes and instances.
-    public static func load(directory: URL, recipes: RecipeBook? = nil,
-                            instances: InstanceBook? = nil) throws -> ModelArchitecture {
+    /// library's and the user's recipes and instances. `options`: the user's
+    /// choices (`options(directory:)` lists what there is to choose).
+    public static func load(directory: URL, recipes: RecipeBook? = nil, instances: InstanceBook? = nil,
+                            options: [String: ModelOption.Value] = [:]) throws -> ModelArchitecture {
         let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let instance = try (instances ?? InstanceBook.standard()).instance(for: directory)
-        var a = try parse(json: config, recipes: recipes ?? RecipeBook.standard(), instance: instance)
+        var a = try parse(json: config, recipes: recipes ?? RecipeBook.standard(), instance: instance, options: options)
         let gen = directory.appendingPathComponent("generation_config.json")
         if FileManager.default.fileExists(atPath: gen.path) {
             guard let g = try JSONSerialization.jsonObject(with: Data(contentsOf: gen)) as? [String: Any] else {
@@ -54,6 +55,15 @@ extension ModelArchitecture {
             for i in ids where !a.eosTokenIDs.contains(i) { a.eosTokenIDs.append(i) }
         }
         return a
+    }
+
+    /// What the user may choose about the model in `directory`, read as
+    /// `load(directory:)` reads it.
+    public static func options(directory: URL, recipes: RecipeBook? = nil, instances: InstanceBook? = nil) throws -> [ModelOption] {
+        let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let instance = try (instances ?? InstanceBook.standard()).instance(for: directory)
+        let m = try material(json: config, recipes: recipes ?? RecipeBook.standard(), instance: instance)
+        return try m.recipe.options(root: m.root, outer: m.outer, wrapperModelType: m.wrapper)
     }
 
     /// A config file's top-level object. Python's json writes non-finite
@@ -111,23 +121,37 @@ extension ModelArchitecture {
         return (top, nil, nil)
     }
 
-    /// The description by `instance`'s recipe and overrides, or without one
-    /// by the recipe for the config's model_type.
-    public static func parse(json data: Data, recipes: RecipeBook, instance: ModelInstance? = nil) throws -> ModelArchitecture {
-        let (root, outer, wrapper) = try configParts(data)
+    /// The recipe that reads a config (`instance`'s with its overrides, or
+    /// without one the recipe for its model_type), and the config for it.
+    private static func material(json data: Data, recipes: RecipeBook, instance: ModelInstance?) throws
+        -> (recipe: Recipe, root: [String: Any], outer: [String: Any]?, wrapper: String?) {
+        var (root, outer, wrapper) = try configParts(data)
         guard let modelType = root["model_type"] as? String else { throw ConfigError.missingField("model_type") }
         if let instance {
-            var root = root
             for (k, v) in instance.config { root[k] = v.json }
-            return try instance.recipe(in: recipes)
-                .evaluate(root: root, outer: outer, wrapperModelType: wrapper)
+            return (try instance.recipe(in: recipes), root, outer, wrapper)
         }
         guard let recipe = recipes.recipe(modelType: modelType) else {
             throw ConfigError.unsupported("model_type '\(modelType)' (no recipe; supported: "
                 + recipes.families.map { "\($0.name): \($0.modelTypes.joined(separator: ", "))" }
                     .joined(separator: "; ") + ")")
         }
-        return try recipe.evaluate(root: root, outer: outer, wrapperModelType: wrapper)
+        return (recipe, root, outer, wrapper)
+    }
+
+    /// The description by `instance`'s recipe and overrides, or without one
+    /// by the recipe for the config's model_type, with the user's `options`.
+    public static func parse(json data: Data, recipes: RecipeBook, instance: ModelInstance? = nil,
+                             options: [String: ModelOption.Value] = [:]) throws -> ModelArchitecture {
+        var m = try material(json: data, recipes: recipes, instance: instance)
+        if !options.isEmpty {
+            let known = try m.recipe.options(root: m.root, outer: m.outer, wrapperModelType: m.wrapper)
+            for (k, v) in options.sorted(by: { $0.key < $1.key }) {
+                guard known.first(where: { $0.id == k })?.accepts(v) == true else { throw ConfigError.unsupported("option \(k) = \(v)") }
+                m.root[k] = v.json
+            }
+        }
+        return try m.recipe.evaluate(root: m.root, outer: m.outer, wrapperModelType: m.wrapper)
     }
 
     public static func parse(json data: Data) throws -> ModelArchitecture {

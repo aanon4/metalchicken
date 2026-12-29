@@ -178,6 +178,19 @@ read it before making structural decisions.
   while the panel is closed); the
   list has a fixed height (a ScrollView in a menu bar window shrinks to
   one row otherwise).
+  Model options (2026-12-28; Tim: driven by the config, not by code for one
+  model): a recipe's "options" declare what the user may choose before a model
+  is loaded, by the config key each sets (int with min / max, bool, choice;
+  limits and default are expressions over the config: `ModelOption.swift`).
+  `ModelCatalog.Copy.options` carries them; `ModelHost.setOptions` checks and
+  saves the choices per instance (`Settings.modelOptions`, defaults left out)
+  and reloads the model if it is served; `ModelArchitecture.load(options:)`
+  merges them over the config before the recipe reads it (after the
+  instance's `config`); the prefix cache's identity has them. The cog beside
+  the served model's name (`App/MenuApp/ModelOptions.swift`; grey without a
+  model or options) opens a popover with a control per option. First use:
+  Dory2's loops. `RecipeTests.recordedOptionsRead` lists every option there
+  is: add new ones to it. Headless: `--options ID [KEY=VALUE ...]`.
   The helper pushes changes, nothing polls (2026-12-27): the app's
   connection exports `ChickenClient` and calls `subscribe`; the helper's
   `Pusher` sends the snapshot to every subscriber on each host change,

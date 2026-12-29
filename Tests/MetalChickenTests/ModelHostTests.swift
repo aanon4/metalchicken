@@ -24,7 +24,8 @@ import Testing
                 ModelCatalogTests.instance(repo, rev, recipe: recipe, formats: #"{"bf16": {}}"#, verified: ["bf16"])
             }
             book = try ModelCatalogTests.book(["mla": inst("test/mla", "deepseek_v3"), "qwen4": inst("test/qwen4", "qwen4_moe_text"),
-                                               "notok": inst("test/notok", "deepseek_v3"), "llama": inst("test/llama", "llama")])
+                                               "notok": inst("test/notok", "deepseek_v3"), "llama": inst("test/llama", "llama"),
+                                               "dory": inst("test/dory", "dory2")])
             let served = root.appendingPathComponent("hub-llama")
             try fm.createDirectory(at: root, withIntermediateDirectories: true)
             try fm.copyItem(at: TestPaths.fixtures.appendingPathComponent("models/synthetic-llama"), to: served)
@@ -32,7 +33,7 @@ import Testing
             hub = FakeHub(root: served)
             try fm.createDirectory(at: models, withIntermediateDirectories: true)
             for (name, fixture, tokenizer) in [("mla", "synthetic-mla", true), ("qwen4", "synthetic-qwen4", true),
-                                               ("notok", "synthetic-mla", false)] {
+                                               ("notok", "synthetic-mla", false), ("dory", "synthetic-dory2", true)] {
                 let d = models.appendingPathComponent("\(name)/bf16")
                 try fm.createDirectory(at: d.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try fm.copyItem(at: TestPaths.fixtures.appendingPathComponent("models/\(fixture)"), to: d)
@@ -152,6 +153,70 @@ import Testing
         host.waitForLoads()
         #expect(host.snapshot().status.model == "qwen4" && host.snapshot().modelID == t.id("qwen4"))
         _ = try await Self.complete(host)
+        host.unloadForTest()
+    }
+
+    /// A model's options: in the catalog as its recipe declares them, saved
+    /// per instance, the served model reloaded with them; refused when it
+    /// has no such option; the settings window's copy never changes them.
+    @Test func modelOptions() async throws {
+        let t = try Setup()
+        let host = t.host(), key = "n_recurrent_loops"
+        let copy = try #require(host.catalog().resolve(t.id("dory")))
+        #expect(copy.options.map(\.id) == [key] && copy.options[0].title == "Loops")
+        #expect(copy.options[0].kind == .int(min: 1, max: 4) && copy.options[0].defaultValue == .int(3))
+        #expect(host.catalog().resolve(t.id("mla"))?.options == [])
+        #expect(try JSONDecoder().decode(ModelCatalog.Copy.self, from: JSONEncoder().encode(copy)) == copy)
+        func loops() -> Int? { host.waitForLoads(); return host.service.loaded?.model.arch.loop?.count }
+
+        // Before it is served: saved only.
+        let stale = host.snapshot().settings
+        try host.setOptions(t.id("dory"), [key: .int(1)])
+        #expect(host.snapshot().modelID == nil && !host.snapshot().pending)
+        try host.select(t.id("dory"))
+        #expect(loops() == 1)
+        _ = try await Self.complete(host)
+        // Served: reloaded; the same again is not.
+        try host.setOptions(t.id("dory"), [key: .int(2)])
+        #expect(loops() == 2 && host.snapshot().status.phase == .ready)
+        _ = try await Self.complete(host)
+        try host.setOptions(t.id("dory"), [key: .int(2)])
+        host.waitForLoads()
+        #expect(host.snapshot().status.tokensGenerated == 6)
+        // Another model's options do not touch it.
+        #expect(throws: ModelHost.HostError.badOption("mla:bf16", "\(key) = 2")) { try host.setOptions(t.id("mla"), [key: .int(2)]) }
+        for bad: ModelOption.Value in [.int(0), .int(5), .text("2"), .bool(true)] {
+            #expect(throws: ModelHost.HostError.self) { try host.setOptions(t.id("dory"), [key: bad]) }
+        }
+        #expect(throws: ModelHost.HostError.unknownModel("nothing")) { try host.setOptions("nothing", [:]) }
+        // Settings from before keep the choice, through a reload.
+        var s = stale
+        s.context = 128
+        try host.update(s)
+        #expect(loops() == 2 && host.snapshot().settings.modelOptions == ["dory": [key: .int(2)]])
+        host.unloadForTest()
+        // Saved, and read at the next start.
+        let again = t.host()
+        again.start()
+        again.waitForLoads()
+        #expect(again.service.loaded?.model.arch.loop?.count == 2)
+        // Its default is no choice.
+        try again.setOptions(t.id("dory"), [key: .int(3)])
+        again.waitForLoads()
+        #expect(again.service.loaded?.model.arch.loop?.count == 3 && again.snapshot().settings.modelOptions.isEmpty)
+        again.unloadForTest()
+    }
+
+    /// A saved choice the model no longer allows: its default, not a failure.
+    @Test func staleOptionsFallBack() throws {
+        let t = try Setup()
+        var s = try JSONDecoder().decode(ModelHost.Settings.self, from: Data(contentsOf: t.settingsFile))
+        s.modelOptions = ["dory": ["n_recurrent_loops": .int(9), "gone": .bool(true)]]
+        try JSONEncoder().encode(s).write(to: t.settingsFile)
+        let host = t.host()
+        try host.select(t.id("dory"))
+        host.waitForLoads()
+        #expect(host.snapshot().status.phase == .ready && host.service.loaded?.model.arch.loop?.count == 3)
         host.unloadForTest()
     }
 
@@ -297,6 +362,11 @@ import Testing
         s.loadAtStart = false
         try host.update(s)
         try await settled("plain setting")
+        try host.select(t.id("dory"))
+        try await settled("another model")
+        try host.setOptions(t.id("dory"), ["n_recurrent_loops": .int(1)])
+        #expect(now()?.settings.modelOptions["dory"] == ["n_recurrent_loops": .int(1)])
+        try await settled("options")
         host.unload()
         #expect(now()?.modelID == nil)
         try await settled("unload")

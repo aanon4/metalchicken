@@ -142,8 +142,10 @@ public final class ModelService: @unchecked Sendable {
     /// Loads the model in `directory` (replacing any loaded one) and starts
     /// serving it. Returns once the server is listening; on failure the
     /// service is left with no model (phase failed) and the error thrown.
-    /// `tokenizer`: instead of the folder's (tests).
-    public func load(directory: URL, name: String? = nil, tokenizer: (any Tokenizer)? = nil) throws {
+    /// `options`: the user's choices for this model. `tokenizer`: instead
+    /// of the folder's (tests).
+    public func load(directory: URL, name: String? = nil, options: [String: ModelOption.Value] = [:],
+                     tokenizer: (any Tokenizer)? = nil) throws {
         switching.lock(); defer { switching.unlock() }
         stopCurrent(reason: "the model is being replaced")
         let name = name ?? directory.lastPathComponent
@@ -152,7 +154,7 @@ public final class ModelService: @unchecked Sendable {
             tokenCount = 0
         }
         do {
-            let model = try Model(directory: directory, context: MetalContext(), loops: config.loops, memory: memory)
+            let model = try Model(directory: directory, context: MetalContext(), loops: config.loops, options: options, memory: memory)
             model.prepareKernels()
             var locked = ModelWeights.LockResult()
             if config.lockWeights { locked = model.weights.lockGPUFiles() }

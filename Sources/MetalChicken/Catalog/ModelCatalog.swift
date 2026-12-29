@@ -37,6 +37,8 @@ public struct ModelCatalog: Sendable {
         public let support: Support
         /// The instance records a check of this format.
         public let verified: Bool
+        /// What the user may choose about it before it is loaded.
+        public let options: [ModelOption]
     }
 
     /// One instance.
@@ -117,7 +119,8 @@ public struct ModelCatalog: Sendable {
                 let format = inst.formatName(recorded: info?.format ?? facts.format, int4: info?.int4)
                 let copy = Copy(id: "\(inst.name):\(format)", instance: inst.name, format: format, directory: dir,
                                 diskBytes: facts.diskBytes, gpuBytes: facts.gpuBytes, support: facts.support,
-                                verified: inst.isVerified(format: format))
+                                verified: inst.isVerified(format: format),
+                                options: (try? ModelArchitecture.options(directory: dir)) ?? [])
                 // One copy per format: the fetcher's place (<instance>/<format>) first.
                 let canonical = dir.standardizedFileURL.path.hasSuffix("/\(inst.name)/\(format)")
                 if let i = found[inst.name]?.firstIndex(where: { $0.format == format }) {

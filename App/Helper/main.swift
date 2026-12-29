@@ -57,6 +57,13 @@ final class Service: NSObject, ChickenControl {
 
     func freeMemory(reply: @escaping @Sendable (Bool) -> Void) { reply(host.freeMemory()) }
 
+    func setOptions(_ id: String, values: Data, reply: @escaping @Sendable (String?) -> Void) {
+        do {
+            try host.setOptions(id, try JSONDecoder().decode([String: ModelOption.Value].self, from: values))
+            reply(nil)
+        } catch { reply("\(error)") }
+    }
+
     func update(settings: Data, reply: @escaping @Sendable (String?) -> Void) {
         do {
             try host.update(try JSONDecoder().decode(ModelHost.Settings.self, from: settings))

@@ -86,6 +86,8 @@ public final class Model: @unchecked Sendable {
 
     /// As the engine runs it: a loop's layers once per pass (`unrolled`).
     public let arch: ModelArchitecture
+    /// The user's choices it was loaded with.
+    public private(set) var options: [String: ModelOption.Value] = [:]
     public let plan: PartitionPlan
     /// MLA models (DeepSeek-shaped): the shared MLA spec.
     public let mla: MLASpec!
@@ -131,10 +133,11 @@ public final class Model: @unchecked Sendable {
 
     /// Refuses (`MetalChickenError.outOfMemory`) a model the Mac has no free
     /// memory for now, whatever holds it.
-    /// `loops`: passes of a looped model (nil: its description's).
+    /// `loops`: passes of a looped model (nil: its description's). `options`:
+    /// the user's choices (`ModelArchitecture.options(directory:)`).
     public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single, loops: Int? = nil,
-                            memory: SystemMemory = .current) throws {
-        let arch = try ModelArchitecture.load(directory: directory)
+                            options: [String: ModelOption.Value] = [:], memory: SystemMemory = .current) throws {
+        let arch = try ModelArchitecture.load(directory: directory, options: options)
         let store = try WeightStore(directory: directory)
         let bytes = store.files.filter { ModelWeights.staysInMemory($0) }.reduce(0) { $0 + $1.mappedByteCount }
         // A small model needs no session reserve.
@@ -142,6 +145,7 @@ public final class Model: @unchecked Sendable {
         if let why = memory.shortage(adding: need, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
         try self.init(arch: arch, store: store, context: context, plan: plan, loops: loops)
         weights.memory = memory
+        self.options = options
     }
 
     public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext,

@@ -26,6 +26,9 @@ public final class ModelHost: @unchecked Sendable {
         public var model: String?
         /// Load `model` when the helper starts.
         public var loadAtStart = true
+        /// The user's choices per instance (`ModelOption`), but for those at
+        /// their defaults. Changed by `setOptions`.
+        public var modelOptions: [String: [String: ModelOption.Value]] = [:]
 
         public init() {}
 
@@ -43,6 +46,7 @@ public final class ModelHost: @unchecked Sendable {
             preemption = try c.decodeIfPresent(Bool.self, forKey: .preemption) ?? d.preemption
             model = try c.decodeIfPresent(String.self, forKey: .model)
             loadAtStart = try c.decodeIfPresent(Bool.self, forKey: .loadAtStart) ?? d.loadAtStart
+            modelOptions = try c.decodeIfPresent([String: [String: ModelOption.Value]].self, forKey: .modelOptions) ?? d.modelOptions
         }
 
         /// Problems that make these settings unusable (empty: fine).
@@ -110,10 +114,12 @@ public final class ModelHost: @unchecked Sendable {
         case notOffered(String)
         case inUse(String)
         case alreadyHere(String)
+        case badOption(String, String)
 
         public var description: String {
             switch self {
             case .notOffered(let id): "\(id) is not offered for download (an instance and one of its verified formats)"
+            case .badOption(let id, let what): "\(id) has no option \(what)"
             case .inUse(let id): "\(id) is being served: unload it first"
             case .alreadyHere(let id): "\(id) is already on this Mac (delete it first to fetch it again)"
             case .unknownModel(let id): "no model '\(id)' in the catalog"
@@ -139,7 +145,7 @@ public final class ModelHost: @unchecked Sendable {
 
     private let lock = NSLock()
     private var settings: Settings
-    private var service: ModelService
+    private(set) var service: ModelService
     private var modelID: String?
     private var pendingWork = 0
     private let loads = DispatchQueue(label: "chicken.host.loads")
@@ -258,12 +264,14 @@ public final class ModelHost: @unchecked Sendable {
     }
 
     /// Saves new settings; a change to a serving setting reloads the model.
-    /// (`model` in the argument is ignored: use `select` / `unload`.)
+    /// (`model` and `modelOptions` in the argument are ignored: use `select`,
+    /// `unload` and `setOptions`.)
     public func update(_ new: Settings) throws {
         guard new.problems.isEmpty else { throw HostError.badSettings(new.problems) }
         let (reload, old) = lock.withLock { () -> (Bool, ModelService?) in
             var n = new
             n.model = settings.model
+            n.modelOptions = settings.modelOptions
             let changed = n.servingKey() != settings.servingKey()
             settings = n
             guard changed else { return (false, nil) }
@@ -279,6 +287,29 @@ public final class ModelHost: @unchecked Sendable {
         if reload, let id = lock.withLock({ modelID }), let entry = makeCatalog().resolve(id) {
             queueLoad(entry)
         }
+    }
+
+    /// Sets the user's choices for a model (those not named go back to their
+    /// defaults), saved for its instance; reloads it if it is the one served
+    /// or loading. Refuses what `ModelCatalog.Copy.options` does not allow.
+    public func setOptions(_ id: String, _ values: [String: ModelOption.Value]) throws {
+        let catalog = makeCatalog()
+        guard let copy = catalog.resolve(id) else { throw HostError.unknownModel(id) }
+        var kept: [String: ModelOption.Value] = [:]
+        for (k, v) in values.sorted(by: { $0.key < $1.key }) {
+            guard let o = copy.options.first(where: { $0.id == k }), o.accepts(v) else { throw HostError.badOption(copy.id, "\(k) = \(v)") }
+            if v != o.defaultValue { kept[k] = v }
+        }
+        let (same, serving) = lock.withLock { () -> (Bool, String?) in
+            let same = settings.modelOptions[copy.instance] ?? [:] == kept
+            settings.modelOptions[copy.instance] = kept.isEmpty ? nil : kept
+            return (same, modelID)
+        }
+        guard !same else { return }
+        save()
+        log?("options of \(copy.instance): " + (kept.isEmpty ? "defaults" : kept.sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value)" }.joined(separator: ", ")))
+        if let serving, let entry = catalog.resolve(serving), entry.instance == copy.instance { queueLoad(entry) }
+        changed()
     }
 
     // MARK: downloads
@@ -381,13 +412,17 @@ public final class ModelHost: @unchecked Sendable {
     private func queueLoad(_ entry: ModelCatalog.Copy) {
         queue { [weak self] in
             guard let self else { return }
-            let (service, current) = self.lock.withLock { (self.service, self.modelID) }
+            let (service, current, chosen) = self.lock.withLock {
+                (self.service, self.modelID, self.settings.modelOptions[entry.instance] ?? [:])
+            }
             // A later select or unload supersedes this one.
             guard current == entry.id else { return }
+            // Saved choices the model no longer has fall back to its defaults.
+            let options = chosen.filter { k, v in entry.options.contains { $0.id == k && $0.accepts(v) } }
             self.log?("loading \(entry.id)")
             service.log = self.log
             do {
-                try service.load(directory: entry.directory, name: entry.instance,
+                try service.load(directory: entry.directory, name: entry.instance, options: options,
                                  tokenizer: self.tokenizerFor?(entry.directory))
                 self.log?("serving \(entry.instance) on port \(service.status.port ?? 0)")
             } catch {

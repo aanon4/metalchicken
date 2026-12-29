@@ -16,6 +16,13 @@ import Foundation
 //    "let": {name: expression},   named values (replace the parent's)
 //    "checks": {name: expression} evaluated for their errors, in name
 //                                 order (null removes a parent's check)
+//    "options": {key: option}     what the user may choose before loading:
+//                                 `key` is the config value it sets, option
+//                                 {"title", "description", "type": "int" with
+//                                 "min" and "max" | "bool" | "choice" with
+//                                 "values", "default"}, expressions allowed
+//                                 (by key, null removes a parent's option;
+//                                 ModelOption.swift)
 //    "architecture": template}    the description (ArchitectureJSON.swift)
 //                                 with expressions; merged into the
 //                                 parent's object by object (expressions,
@@ -32,6 +39,7 @@ public struct Recipe: Sendable {
     public let modelTypes: [String]
     let lets: [String: RValue]
     let checks: [String: RValue]
+    let options: [String: RValue]
     let architecture: RValue
 
     static let format = 1
@@ -45,6 +53,7 @@ public struct Recipe: Sendable {
         var modelTypes: [String]
         var lets: [String: RValue]
         var checks: [String: RValue]
+        var options: [String: RValue]
         var architecture: [String: RValue]
 
         init(name: String, json data: Data) throws {
@@ -55,7 +64,7 @@ public struct Recipe: Sendable {
             }
             guard let top = parsed as? [String: Any] else { throw bad("not a JSON object") }
             let known: Set<String> = ["recipe", "description", "extends", "family", "modelTypes", "let", "checks",
-                                      "architecture"]
+                                      "options", "architecture"]
             if let extra = top.keys.sorted().first(where: { !known.contains($0) }) { throw bad("unknown key '\(extra)'") }
             guard top["recipe"] as? Int == Recipe.format else { throw bad("\"recipe\" must be \(Recipe.format)") }
             self.name = name
@@ -76,6 +85,7 @@ public struct Recipe: Sendable {
             }
             lets = try object("let")
             checks = try object("checks")
+            options = try object("options")
             architecture = try object("architecture")
         }
     }
@@ -93,11 +103,12 @@ public struct Recipe: Sendable {
             order.append(f)
         }
         try visit(file, [file.name])
-        var lets: [String: RValue] = [:], checks: [String: RValue] = [:], arch: RValue = .obj([:])
+        var lets: [String: RValue] = [:], checks: [String: RValue] = [:], options: [String: RValue] = [:], arch: RValue = .obj([:])
         var family: String? = nil
         for f in order {
             lets.merge(f.lets) { $1 }
             checks.merge(f.checks) { $1 }
+            options.merge(f.options) { $1 }
             arch = Self.merge(arch, .obj(f.architecture))
             family = f.family ?? family
         }
@@ -108,6 +119,7 @@ public struct Recipe: Sendable {
         modelTypes = file.modelTypes
         self.lets = lets
         self.checks = checks.filter { $0.value != .null }
+        self.options = options.filter { $0.value != .null }
         architecture = arch
     }
 

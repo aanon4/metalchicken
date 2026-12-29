@@ -55,6 +55,9 @@ enum Control {
     func cancelDownload(_ id: String, reply: @escaping @Sendable () -> Void)
     /// Deletes a copy's folder; nil, or why not.
     func delete(_ id: String, reply: @escaping @Sendable (String?) -> Void)
+    /// The user's choices for a model (JSON `[String: ModelOption.Value]`), which
+    /// is reloaded if it is served; nil, or why not.
+    func setOptions(_ id: String, values: Data, reply: @escaping @Sendable (String?) -> Void)
     /// JSON `ModelHost.Settings`; nil, or why not.
     func update(settings: Data, reply: @escaping @Sendable (String?) -> Void)
 }

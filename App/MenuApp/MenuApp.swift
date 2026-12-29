@@ -8,7 +8,8 @@ import SwiftUI
 // as a login item on first launch; this app only shows and controls it.
 // Headless use (scripts, checks): MetalChicken --register | --unregister |
 // --snapshot | --catalog | --select ID | --download ID | --cancel ID |
-// --delete ID | --unload | --free (IDs: instance:format) | --watch SECONDS
+// --delete ID | --unload | --free (IDs: instance:format) | --options ID [KEY=VALUE ...]
+// (sets the model's options, those not named to their defaults) | --watch SECONDS
 // (prints each pushed snapshot's phase, downloads and catalog version)
 
 final class ReplyBox<T>: @unchecked Sendable { var value: T? }
@@ -100,6 +101,12 @@ final class HelperLink: @unchecked Sendable {
 
     func freeMemory() -> Bool { call { p, r in p.freeMemory(reply: r) } ?? false }
 
+    func setOptions(_ id: String, _ values: [String: ModelOption.Value]) -> String? {
+        guard let data = try? JSONEncoder().encode(values) else { return "could not encode the options" }
+        let r: String?? = call { p, r in p.setOptions(id, values: data, reply: r) }
+        return r ?? "the helper did not answer"
+    }
+
     func update(_ s: ModelHost.Settings) -> String? {
         guard let data = try? JSONEncoder().encode(s) else { return "could not encode settings" }
         let r: String?? = call { p, r in p.update(settings: data, reply: r) }
@@ -122,10 +129,11 @@ final class Model: ObservableObject {
         (snapshot.map { !Self.sameSettings(draft, $0.settings) } ?? false) || loginDraft != loginEnabled
     }
 
-    /// Equal but for the model served (chosen in the panel, not the window).
+    /// Equal but for the model served and its options (chosen in the panel, not the window).
     static func sameSettings(_ a: ModelHost.Settings, _ b: ModelHost.Settings) -> Bool {
         var a = a
         a.model = b.model
+        a.modelOptions = b.modelOptions
         return a == b
     }
 
@@ -259,6 +267,12 @@ final class Model: ObservableObject {
                 if refresh { self.refreshCatalog() }
             }
         }
+    }
+
+    /// The copy served or loading (nil also while the catalog is not here yet).
+    var served: ModelCatalog.Copy? {
+        guard let id = snapshot?.modelID else { return nil }
+        return entries.lazy.flatMap(\.copies).first { $0.id == id }
     }
 
     var symbol: String {
@@ -577,7 +591,15 @@ struct Panel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            StatusView(snapshot: model.snapshot, helperState: model.helperState)
+            HStack(alignment: .top) {
+                StatusView(snapshot: model.snapshot, helperState: model.helperState)
+                Spacer(minLength: 8)
+                let served = model.served
+                ModelOptionsButton(model: served?.id, options: served?.options ?? [],
+                                   chosen: served.flatMap { model.snapshot?.settings.modelOptions[$0.instance] } ?? [:]) { values in
+                    if let id = served?.id { model.run { $0.setOptions(id, values) } }
+                }
+            }
             if let m = model.message {
                 Text(m).font(.caption).foregroundStyle(.orange).lineLimit(4)
             }
@@ -631,11 +653,11 @@ struct MetalChickenApp: App {
     init() {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let cmd = args.first, cmd.hasPrefix("--") else { return }
-        print(Self.headless(cmd, args.dropFirst().first))
+        print(Self.headless(cmd, args.dropFirst().first, Array(args.dropFirst(2))))
         exit(0)
     }
 
-    nonisolated static func headless(_ cmd: String, _ arg: String?) -> String {
+    nonisolated static func headless(_ cmd: String, _ arg: String?, _ more: [String] = []) -> String {
         let link = HelperLink()
         let agent = SMAppService.agent(plistName: Control.agentPlist)
         func json<T: Encodable>(_ v: T?) -> String {
@@ -655,6 +677,15 @@ struct MetalChickenApp: App {
         case "--download": return arg.map { link.download($0) ?? "queued" } ?? "--download needs instance:format"
         case "--cancel": return arg.map { link.cancelDownload($0) ? "cancelled" : "no answer from the helper" } ?? "--cancel needs instance:format"
         case "--delete": return arg.map { link.delete($0) ?? "deleted" } ?? "--delete needs instance:format"
+        case "--options":
+            guard let id = arg else { return "--options needs instance:format" }
+            var values: [String: ModelOption.Value] = [:]
+            for a in more {
+                let p = a.split(separator: "=", maxSplits: 1).map(String.init)
+                guard p.count == 2 else { return "KEY=VALUE, not '\(a)'" }
+                values[p[0]] = (try? JSONDecoder().decode(ModelOption.Value.self, from: Data(p[1].utf8))) ?? .text(p[1])
+            }
+            return link.setOptions(id, values) ?? "set"
         case "--watch":
             let until = Date().addingTimeInterval(TimeInterval(arg ?? "") ?? 10)
             let start = Date()

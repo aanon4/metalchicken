@@ -128,6 +128,51 @@ import Testing
         }
     }
 
+    /// Options: expressions over the config, inherited by key, strict.
+    @Test func options() throws {
+        func options(_ o: String, parent: String = "{}", config: [String: Any] = ["n": 2, "top": 6]) throws -> [ModelOption] {
+            try Self.recipe([("child", #"{"recipe": 1, "extends": "base", "options": \#(o)}"#),
+                             ("base", #"{"recipe": 1, "let": {"n": "@n"}, "options": \#(parent)}"#)])
+                .options(root: config, outer: nil, wrapperModelType: nil)
+        }
+        let n = #""n": {"title": "N", "type": "int", "min": 1, "max": {"$add": ["@top", 1]}, "default": "$n"}"#
+        let all = try options(#"{\#(n), "b": {"title": "B", "description": "d", "type": "bool", "default": false}, "gone": null}"#,
+                              parent: #"{"c": {"title": "C", "type": "choice", "values": ["x", "y"], "default": "y"}, "gone": 1}"#)
+        #expect(all == [
+            ModelOption(id: "b", title: "B", description: "d", kind: .bool, defaultValue: .bool(false)),
+            ModelOption(id: "c", title: "C", description: nil, kind: .choice(["x", "y"]), defaultValue: .text("y")),
+            ModelOption(id: "n", title: "N", description: nil, kind: .int(min: 1, max: 7), defaultValue: .int(2)),
+        ])
+        #expect(try JSONDecoder().decode([ModelOption].self, from: JSONEncoder().encode(all)) == all)
+        #expect(all[1].accepts(.text("x")) && !all[1].accepts(.text("z")) && !all[0].accepts(.int(1)) && !all[2].accepts(.int(8)))
+        for bad in [#"{"type": "bool", "default": true}"#, #"{"title": "A", "type": "float", "default": 1}"#,
+                    #"{"title": "A", "type": "int", "min": 1, "default": 1}"#, #"{"title": "A", "type": "int", "min": 1, "max": 2, "default": 3}"#,
+                    #"{"title": "A", "type": "choice", "values": [1], "default": "1"}"#, #"{"title": "A", "type": "bool"}"#,
+                    #"{"title": "A", "type": "bool", "default": true, "extra": 1}"#] {
+            #expect(throws: RecipeError.self, "\(bad)") { try options(#"{"a": \#(bad)}"#) }
+        }
+    }
+
+    /// Every recorded config's options can be read, and each value they
+    /// allow (an int's ends) gives a description.
+    @Test func recordedOptionsRead() throws {
+        var found: Set<String> = []
+        for dir in try FileManager.default.contentsOfDirectory(at: Self.goldens, includingPropertiesForKeys: nil) where dir.hasDirectoryPath {
+            for o in try ModelArchitecture.options(directory: dir) {
+                found.insert(o.id)
+                let values: [ModelOption.Value] = switch o.kind {
+                case .bool: [.bool(false), .bool(true)]
+                case .int(let lo, let hi): [.int(lo), .int(hi)]
+                case .choice(let c): c.map { .text($0) }
+                }
+                let read = try values.map { try ModelArchitecture.load(directory: dir, options: [o.id: $0]) }
+                #expect(read[0] != read.last, "\(dir.lastPathComponent): \(o.id) changes nothing")
+                #expect(throws: ConfigError.self) { try ModelArchitecture.load(directory: dir, options: ["nothing": .int(1)]) }
+            }
+        }
+        #expect(found == ["n_recurrent_loops"])
+    }
+
     /// Lets and checks replaced by name (a null check removed), architecture
     /// objects merged, and a child's value seen by its parent's templates.
     @Test func extendsMerges() throws {
