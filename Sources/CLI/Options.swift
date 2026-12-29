@@ -15,7 +15,7 @@ struct CommandOptions {
         "models": .init(options: ["--all": .none, "--dir": .text], words: 0...0, repeatable: ["--dir"]),
         "instances": .init(options: ["--all": .none, "--dir": .text], words: 0...0, repeatable: ["--dir"]),
         "get": .init(options: ["--format": .text], words: 1...1),
-        "convert": .init(options: ["--linears": .none, "--head": .none, "--floats": .none, "--source": .text,
+        "convert": .init(options: ["--linears": .none, "--head": .none, "--fitted": .none, "--floats": .none, "--source": .text,
                                    "--chat-template": .text], words: 2...2),
         "inspect": .init(options: ["--json": .none], words: 1...1),
         "draft": .init(options: ["--no-check": .none, "--output": .text, "--hide": .text, "--verbose": .none], words: 1...1),

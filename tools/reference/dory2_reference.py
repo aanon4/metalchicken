@@ -18,7 +18,7 @@ from safetensors import safe_open
 from transformers import PreTrainedTokenizerFast
 
 sys.path.insert(0, str(Path(__file__).parent))
-from dense_reference import LONG_TEXT, PROMPT, TOKENIZER_CASES
+from dense_reference import LONG_TEXT, PROMPT, TOKENIZER_CASES, dequantize_int4
 from dory2_model import Dory2
 
 
@@ -27,6 +27,9 @@ def load(directory):
     for f in sorted(Path(directory).glob("*.safetensors")):
         with safe_open(f, "pt") as s:
             tensors.update({k: s.get_tensor(k) for k in s.keys()})
+    for k in [k for k in tensors if k.endswith(".weight_packed")]:   # int4 (quantize_int4.py), decoded exactly
+        base = k[:-len("_packed")]
+        tensors[base] = dequantize_int4(tensors.pop(k), tensors.pop(base + "_scale"), *tensors.pop(base + "_shape").tolist())
     return Dory2(json.loads((Path(directory) / "config.json").read_text()), tensors)
 
 

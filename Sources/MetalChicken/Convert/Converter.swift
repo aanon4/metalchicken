@@ -45,13 +45,16 @@ public struct ConversionOptions: Codable, Equatable, Sendable {
     public var linears: Bool
     /// lm_head too.
     public var head: Bool
+    /// Int4 scales chosen for the least rounding error (`Quantize.fittedScale`).
+    public var fitted: Bool
 
-    public init(experts: Bool = true, linears: Bool = false, head: Bool = false) {
-        self.experts = experts; self.linears = linears; self.head = head
+    public init(experts: Bool = true, linears: Bool = false, head: Bool = false, fitted: Bool = false) {
+        self.experts = experts; self.linears = linears; self.head = head; self.fitted = fitted
     }
 
-    /// As metalchicken.json's "int4" names it: "experts", "experts+linears+head".
-    public var scope: String { (["experts"] + (linears ? ["linears"] : []) + (head ? ["head"] : [])).joined(separator: "+") }
+    /// As metalchicken.json's "int4" names it: "experts", "experts+linears+head",
+    /// "experts+linears+fitted".
+    public var scope: String { (["experts"] + (linears ? ["linears"] : []) + (head ? ["head"] : []) + (fitted ? ["fitted"] : [])).joined(separator: "+") }
 }
 
 public final class Converter {
@@ -72,6 +75,8 @@ public final class Converter {
     /// The source's experts are MXFP4 (quantization_config quant_method).
     public let mxfp4: Bool
     let quantizeAttention: Bool
+    /// Blocks named `mixer` hold the plain linears (Dory2).
+    let quantizeMixer: Bool
     let tied: Bool
     let gptOssLayout: Bool
     /// Values per n-gram table row (nil: no table).
@@ -106,6 +111,9 @@ public final class Converter {
             arch = try ModelArchitecture.parse(json: config, recipes: recipes ?? RecipeBook.standard(), instance: instance)
         } catch where !options.experts && !options.linears && !options.head { arch = nil }
         quantizeAttention = arch?.layers.contains { l in l.mixers.contains { if case .mla = $0.mixer { true } else { false } } } == false
+        quantizeMixer = arch?.layers.contains { l in
+            l.mixers.contains { if case .gatedDeltaNet(let d) = $0.mixer { d.separateProjections } else { false } }
+        } == true
         tied = arch?.tieWordEmbeddings ?? false
         tableDim = arch?.ngram?.headDim
         gptOssLayout = modelType.map(Self.interleavedExpertTypes.contains) ?? false
@@ -130,6 +138,9 @@ public final class Converter {
     static let mlp = rx(#"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$"#)
     /// Gated DeltaNet's large projections (its b / a projections stay float).
     static let deltaNet = rx(#"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$"#)
+    /// Dory2's blocks (`quantizeMixer`): DeltaProduct, attention and MLP; its b / a
+    /// projections and the loop's conditioning stay float.
+    static let mixer = rx(#"(^|\.)mixer\.(q|k|v|o|z|out|up|down)_proj\.weight$"#)
     static let deltaNetPacked = rx(#"(^|\.)linear_attn\.[a-z_]+\.weight_packed$"#)
 
     /// The capture groups of `re`'s match in `s` (nil: no match).
@@ -224,10 +235,10 @@ public final class Converter {
         stats.quantized += 1
         // Quantised once, on the first of the three tensors written.
         final class Once: @unchecked Sendable { var v: (packed: Data, scales: Data)? }
-        let once = Once()
+        let once = Once(), fitted = options.fitted
         func get() -> (packed: Data, scales: Data) {
             if let v = once.v { return v }
-            let v = Quantize.int4(w)
+            let v = Quantize.int4(w, fitted: fitted)
             once.v = v
             return v
         }
@@ -273,7 +284,7 @@ public final class Converter {
     func quantizes(_ name: String) -> Bool {
         if options.experts, Self.matches(Self.anyExpert, name) { return true }
         if options.linears, (quantizeAttention && Self.matches(Self.attention, name)) || Self.matches(Self.mlp, name)
-            || Self.matches(Self.deltaNet, name) { return true }
+            || Self.matches(Self.deltaNet, name) || quantizeMixer && Self.matches(Self.mixer, name) { return true }
         return options.head && Self.matches(Self.head, name)
     }
 
@@ -323,7 +334,7 @@ public final class Converter {
             return out
         }
         if options.linears, (quantizeAttention && Self.matches(Self.attention, name)) || Self.matches(Self.mlp, name)
-            || Self.matches(Self.deltaNet, name) {
+            || Self.matches(Self.deltaNet, name) || quantizeMixer && Self.matches(Self.mixer, name) {
             return int4(String(name.dropLast("weight".count)), try float2D(info, bytes), &stats)
         }
         if options.head, Self.matches(Self.head, name) {

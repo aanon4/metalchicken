@@ -225,8 +225,17 @@ read it before making structural decisions.
   F16 llama); 8 of 9 mutations caught (the survivor: an int8 clamp that
   cannot trigger). Real: Qwen3-1.7B --linears --head (4 s) and Granite
   4.0-H Tiny (13.9 GB, 23 s) weights byte-identical to the Python
-  conversions. `metalchicken convert SRC DST [--linears] [--head] [--floats]
+  conversions. `metalchicken convert SRC DST [--linears] [--head] [--fitted] [--floats]
   [--source ORG/NAME@REV] [--chat-template NAME]`.
+  Fitted scales (2026-12-28; `ConversionOptions.fitted`, `--fitted`, an int4
+  format's "fitted": true; Tim: per model, only Dory2 uses it, so checked copies
+  stay as they are): each group's scale is the one of BF16(+-max|w| / d), d =
+  6.75, 7, ... 12.5, with the least squared error (`Quantize.fittedScale`), not
+  max|w| / 7.5: about a quarter less squared error at the same size and speed.
+  Scales may be negative (kernels only take magnitudes where they need ranges).
+  metalchicken.json's scope ends in "+fitted"; a copy with the other kind of
+  scales cannot be converted further. Byte-identical in both converters (float64
+  sums in a fixed order).
 - `Sources/MetalChicken/Download/` (2026-12-27): `HubClient` (the
   Hugging Face API's file list at a revision, paged; resumable ranged
   downloads; User-Agent metalchicken/1; the hf client's token ($HF_TOKEN,
@@ -1747,9 +1756,20 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   reasoning split, tool calls, schema JSON.
   M5 Max, generate at 1 / 2 / 4 loops 42 / 31 / 21 tok/s; at 2: step 26.8 ms GPU
   (MLP 12.2, DeltaProduct 10.2, head 1.8, attention 1.3, conditioning 1.1) at
-  370-440 GB/s, near this Mac's 442: only smaller weights would make it
-  faster (the converter does not take its names yet). 512-token prefill 1308
-  tok/s.
+  370-440 GB/s, near this Mac's 442: only smaller weights make it faster.
+  512-token prefill 1308 tok/s.
+  Int4 (2026-12-28; format "int4": linears, fitted; no engine change): `mixer.*`
+  q / k / v / o / z / out / up / down_proj; b / a, the conditioning and lm_head stay
+  BF16. The converters take these names for this model only (Nemotron-H's
+  `mixer` linears are not checked). 8.23 -> 2.95 GB locked; step 27.0 -> 12.6 ms
+  GPU, generate at 2 loops 32 -> ~62 tok/s, prefill 1305 -> 1200. References
+  (dory2_reference.py decodes int4; Models/.../int4-loops{2,4}): 3.4e-5 / 1.1e-4.
+  Quality against BF16 at 2 loops (1,117 tokens of prose, code, maths, French;
+  KL in nats, same top token): largest-value scales with an int4 head 0.114,
+  86.7%; fitted scales 0.077, 87.7%; fitted with BF16 head (chosen) 0.059, 90.3%.
+  Not worse at 4 loops (0.114 -> 0.108). For scale: 2 against 4 loops is 0.024.
+  One group int4 at a time (largest-value scales): MLP 0.043, head 0.028,
+  DeltaProduct out 0.017, attention 0.009, v 0.008, z 0.005, k / q 0.003.
   `metalchicken draft` on a model nothing fits now lists what the weights hold
   by kind of layer (`WeightContents`) and the config keys no recipe names
   (`RecipeBook.unknownKeys`).

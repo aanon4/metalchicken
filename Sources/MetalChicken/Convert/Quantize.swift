@@ -6,6 +6,8 @@ import Foundation
 //   int4 (compressed-tensors pack-quantized, group 32): scale = BF16(max|w|
 //     / 7.5) per group, q = clamp(round(w / scale), -8, 7) (0 where the
 //     scale is 0), value k of each I32 word at bits 4k, stored q + 8;
+//   the same with fitted scales: of the scales BF16(+-max|w| / d), d = 6.75,
+//     7, ... 12.5, the one with the least squared error (`fittedScale`);
 //   int8 rows (n-gram tables): scale = max|w| / 127 (F32) per row,
 //     q = clamp(round(w / scale), -127, 127);
 //   MXFP4: e2m1 code bytes kept, e8m0 scales 2^(e - 127) as BF16 (exact).
@@ -91,8 +93,40 @@ enum Quantize {
         }
     }
 
+    /// The scale of a group with the least squared error, summed in float64 in
+    /// a fixed order (halves added pairwise, as quantize_int4.py does); the
+    /// first of equals, positive before negative (which reaches 8 steps on
+    /// the side of the group's largest value), smaller divisors first.
+    /// `g`: the group's 32 values; `e`: room for 32.
+    @inline(__always)
+    static func fittedScale(_ g: UnsafePointer<Float>, max m: Float, work e: UnsafeMutablePointer<Double>) -> UInt16 {
+        // Adding and taking away 1.5 * 2^23 rounds to the nearest integer, half to
+        // even (|x| < 2^22): plain loops the compiler vectorises.
+        let round: Float = 12_582_912
+        var best: UInt16 = 0, least = Double.infinity
+        for sign: Float in [1, -1] {
+            for i in 27...50 {
+                let sh = bf16(sign * m / (Float(i) * 0.25)), s = float(bf16: sh)
+                guard s != 0 else { continue }                      // a group of (nearly) zeros: scale 0
+                let wide = Double(s)
+                for j in 0..<group {
+                    var q = (g[j] / s + round) - round
+                    q = q > 7 ? 7 : q
+                    q = q < -8 ? -8 : q
+                    let d = Double(q) * wide - Double(g[j])
+                    e[j] = d * d
+                }
+                for j in 0..<16 { e[j] += e[j + 16] }
+                for j in 0..<8 { e[j] += e[j + 8] }
+                let sum = ((e[0] + e[4]) + (e[2] + e[6])) + ((e[1] + e[5]) + (e[3] + e[7]))
+                if sum < least { (least, best) = (sum, sh) }
+            }
+        }
+        return best
+    }
+
     /// int4 of `w` [out, in]: (packed I32 [out, in/8], scales BF16 [out, in/32]).
-    static func int4(_ w: MatrixView) -> (packed: Data, scales: Data) {
+    static func int4(_ w: MatrixView, fitted: Bool = false) -> (packed: Data, scales: Data) {
         let out = w.rows, inn = w.cols
         precondition(inn % group == 0, "in \(inn) not a multiple of \(group)")
         var packed = Data(count: out * inn / 8 * 4), scales = Data(count: out * inn / group * 2)
@@ -101,7 +135,9 @@ enum Quantize {
                 let P = UnsafeMutableRawPointer(pb.baseAddress!).assumingMemoryBound(to: UInt32.self)
                 let S = UnsafeMutableRawPointer(sb.baseAddress!).assumingMemoryBound(to: UInt16.self)
                 eachRow(out) { rows in
-                    var g = [Float](repeating: 0, count: group)
+                    let g = UnsafeMutablePointer<Float>.allocate(capacity: group)      // one group
+                    let work = UnsafeMutablePointer<Double>.allocate(capacity: group)
+                    defer { g.deallocate(); work.deallocate() }
                     for r in rows {
                         for k in 0..<(inn / group) {
                             var m: Float = 0
@@ -110,14 +146,14 @@ enum Quantize {
                                 g[j] = v
                                 m = max(m, abs(v))
                             }
-                            let sh = bf16(m / 7.5)
+                            let sh = fitted ? fittedScale(g, max: m, work: work) : bf16(m / 7.5)
                             S[r * (inn / group) + k] = sh
                             let s = float(bf16: sh)
                             for word in 0..<(group / 8) {
                                 var u: UInt32 = 0
                                 for n in 0..<8 {
                                     var q: Float = 0
-                                    if s > 0 { q = min(7, max(-8, (g[word * 8 + n] / s).rounded(.toNearestOrEven))) }
+                                    if s != 0 { q = min(7, max(-8, (g[word * 8 + n] / s).rounded(.toNearestOrEven))) }
                                     u |= UInt32(Int(q) + 8) << (4 * UInt32(n))
                                 }
                                 P[r * (inn / 8) + k * (group / 8) + word] = u

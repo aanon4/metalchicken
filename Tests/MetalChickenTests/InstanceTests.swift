@@ -150,8 +150,12 @@ import Testing
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}, "int4-same": {}}}"#,
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4-a": {"head": true}, "int4-b": {"head": true}}}"#,
         ]
-        let variants = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}, "int4-all-2": {"linears": true}}}"#
-        #expect(try Self.book(["v": variants]).instances.first?.formats.keys.sorted() == ["int4", "int4-all-2"])
+        let variants = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}, "int4-all-2": {"linears": true}, "int4-fit": {"linears": true, "fitted": true}}}"#
+        #expect(try Self.book(["v": variants]).instances.first?.formats.keys.sorted() == ["int4", "int4-all-2", "int4-fit"])
+        let made = try #require(try Self.book(["v": variants]).instances.first)
+        #expect(made.formats["int4-fit"] == ConversionOptions(linears: true, fitted: true))
+        #expect(made.formatName(recorded: "int4", int4: "experts+linears+fitted") == "int4-fit")
+        #expect(made.formatName(recorded: "int4", int4: "experts+linears") == "int4-all-2")
         for text in bad { #expect(throws: InstanceError.self, "\(text)") { try Self.book(["x": text]) } }
         // One instance per repo and revision.
         let one = #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}}"#

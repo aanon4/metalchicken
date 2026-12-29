@@ -15,6 +15,9 @@ Every form also takes --bf16: F16 tensors that stay float are written as
 BF16 (the engine reads BF16 / F32 / int4, not F16; Bamba-9B ships F16).
 Whole conversions and --finish take --source ORG/NAME@REVISION (the hub
 repo converted): written to metalchicken.json for MetalChicken's catalog.
+--fitted chooses each group's scale for the least squared error (fitted_scales)
+instead of max|w| / 7.5.
+
 Every form takes --linears (also quantise the Linears the engine reads as
 plain linears: attention q/k/v/o outside MLA models, dense MLP and shared
 expert gate/up/down, Gated DeltaNet's in_proj_qkv / in_proj_z / out_proj,
@@ -99,12 +102,16 @@ ATTENTION = re.compile(r"(^|\.)self_attn\.(q|k|v|o|gate)_proj\.weight$")
 MLP = re.compile(r"(^|\.)mlp\.(shared_experts?\.)?(gate|up|down)_proj\.weight$")
 # Gated DeltaNet's large projections (its b / a projections stay float).
 DELTANET = re.compile(r"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$")
+# Dory2's blocks: DeltaProduct, attention and MLP; b / a projections and the
+# loop's conditioning stay float.
+MIXER = re.compile(r"(^|\.)mixer\.(q|k|v|o|z|out|up|down)_proj\.weight$")
+MIXER_TYPES = {"dory2"}
 HEAD = re.compile(r"^(language_model\.)?lm_head\.weight$")
 DELTANET_PACKED = re.compile(r"(^|\.)linear_attn\.[a-z_]+\.weight_packed$")
 DELTANET_FLOAT = "re:.*linear_attn\\.in_proj_(a|b)$"   # ignored when the rest of DeltaNet is int4
 MLA_TYPES = {"deepseek_v3", "kimi_k2", "kimi_k25", "deepseek_v2"}
 # --linears / --head, and what the source config says (set_options).
-OPTIONS = {"linears": False, "head": False, "attention": True, "tied": False, "gpt_oss": False, "mxfp4": False,
+OPTIONS = {"linears": False, "head": False, "attention": True, "mixer": False, "fitted": False, "tied": False, "gpt_oss": False, "mxfp4": False,
            "bf16": False}
 GPT_OSS = re.compile(r"(^|\.)mlp\.experts\.(gate_up_proj|down_proj)(_bias|_blocks|_scales)?$")
 FP4_FORMAT = "mxfp4-bf16-pack-quantized"
@@ -178,9 +185,28 @@ def set_options(config_dir: Path, linears: bool, head: bool):
     if mxfp4 and (linears or head):
         sys.exit("--linears / --head: not for MXFP4 checkpoints (their experts stay FP4)")
     OPTIONS.update(linears=linears, head=head,
-                   attention=model_type not in MLA_TYPES,
+                   attention=model_type not in MLA_TYPES, mixer=model_type in MIXER_TYPES,
                    tied=tied_head(text, cfg, model_type),
                    gpt_oss=model_type == "gpt_oss", mxfp4=mxfp4)
+
+
+def fitted_scales(g: torch.Tensor):
+    """The scale of each group [..., 32] with the least squared error (--fitted):
+    BF16(+-max|w| / d), d = 6.75, 7, ... 12.5; positive first, smaller d first,
+    the first of equals. Float64 sums in a fixed order (the Swift converter's)."""
+    m, exact = g.abs().amax(dim=2), g.double()
+    best, least = torch.zeros_like(m), torch.full_like(m, float("inf"), dtype=torch.float64)
+    for sign in (1, -1):
+        for i in range(27, 51):
+            scale = (sign * m / (i * 0.25)).to(torch.bfloat16).float()
+            s = scale.unsqueeze(2)
+            q = torch.where(s != 0, torch.round(g / torch.where(s != 0, s, 1)), 0).clamp(-8, 7)
+            e = (q.double() * s.double() - exact) ** 2
+            while e.shape[2] > 1:
+                e = e[..., :e.shape[2] // 2] + e[..., e.shape[2] // 2:]
+            better = e[..., 0] < least
+            best, least = torch.where(better, scale, best), torch.where(better, e[..., 0], least)
+    return best.to(torch.bfloat16)
 
 
 def quantize(w: torch.Tensor):
@@ -188,9 +214,9 @@ def quantize(w: torch.Tensor):
     out, inn = w.shape
     assert inn % GROUP == 0, f"in={inn} not a multiple of {GROUP}"
     g = w.float().reshape(out, inn // GROUP, GROUP)
-    scale = (g.abs().amax(dim=2) / 7.5).to(torch.bfloat16)
+    scale = fitted_scales(g) if OPTIONS["fitted"] else (g.abs().amax(dim=2) / 7.5).to(torch.bfloat16)
     s = scale.float().unsqueeze(2)
-    q = torch.where(s > 0, torch.round(g / torch.where(s > 0, s, 1)), 0).clamp(-8, 7)
+    q = torch.where(s != 0, torch.round(g / torch.where(s != 0, s, 1)), 0).clamp(-8, 7)
     nib = (q.to(torch.int64) + 8).reshape(out, inn // 8, 8)
     shifts = torch.arange(8, dtype=torch.int64) * 4
     words = (nib << shifts).sum(dim=2)                       # 0 .. 2^32-1
@@ -375,7 +401,8 @@ def transform(name: str, t: torch.Tensor, stats, get=None):
             else:
                 out += int4_outputs(f"{prefix}{e}.down_proj.", t[e], stats)
         return out, []
-    if OPTIONS["linears"] and ((OPTIONS["attention"] and ATTENTION.search(name)) or MLP.search(name) or DELTANET.search(name)):
+    if OPTIONS["linears"] and ((OPTIONS["attention"] and ATTENTION.search(name)) or MLP.search(name) or DELTANET.search(name)
+                               or (OPTIONS["mixer"] and MIXER.search(name))):
         assert t.ndim == 2, name
         return int4_outputs(name[: -len("weight")], t, stats), []
     if OPTIONS["head"] and HEAD.search(name):
@@ -453,6 +480,8 @@ def finish(src: Path, dst: Path):
             ignore.append("re:.*self_attn.*")
         if not OPTIONS["head"]:
             ignore.append("re:.*lm_head.*")
+        if OPTIONS["mixer"] and OPTIONS["linears"]:
+            ignore += ["re:.*mixer\\.(a|b)_proj$", "re:.*loop_.*", "re:.*state_update.*"]
         if any(DELTANET_PACKED.search(k) for k in weight_map):
             ignore[ignore.index("re:.*linear_attn.*")] = DELTANET_FLOAT
         quant["ignore"] = ignore
@@ -481,7 +510,8 @@ def finish(src: Path, dst: Path):
     install_chat_template(src, dst, config)
     if SOURCE:
         repo, _, rev = SOURCE.partition("@")
-        scope = "+".join(["experts"] + (["linears"] if OPTIONS["linears"] else []) + (["head"] if OPTIONS["head"] else []))
+        scope = "+".join(["experts"] + (["linears"] if OPTIONS["linears"] else []) + (["head"] if OPTIONS["head"] else [])
+                         + (["fitted"] if OPTIONS["fitted"] else []))
         info = {"source": repo, "revision": rev or None, "format": "mxfp4" if OPTIONS["mxfp4"] else "int4",
                 "int4": "experts-mxfp4" if OPTIONS["mxfp4"] else scope}
         if not quantized:
@@ -537,7 +567,8 @@ if __name__ == "__main__":
         del a[i:i + 2]
     linears, head = "--linears" in a, "--head" in a
     OPTIONS["bf16"] = "--bf16" in a
-    a = [x for x in a if x not in ("--linears", "--head", "--bf16")]
+    OPTIONS["fitted"] = "--fitted" in a
+    a = [x for x in a if x not in ("--linears", "--head", "--bf16", "--fitted")]
     if len(a) == 3 and a[0] == "--shard":
         set_options(Path(a[1]).parent, linears, head)
     elif len(a) == 3 and a[0] == "--finish" or len(a) == 2:

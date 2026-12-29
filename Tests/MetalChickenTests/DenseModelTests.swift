@@ -468,6 +468,11 @@ import Testing
              referenceDir: "nemotron-labs-dory2.0-4b"),
         Case(id: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@9707c00c3ead134b9aa301a8ee568b03607e25a3",
              referenceDir: "nemotron-labs-dory2.0-4b/loops4", loops: 4),
+        // Its int4 linears (fitted scales, BF16 head), the reference on the decoded weights.
+        Case(id: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@9707c00c3ead134b9aa301a8ee568b03607e25a3",
+             referenceDir: "nemotron-labs-dory2.0-4b/int4-loops2", local: "nemotron-labs-dory2.0-4b/int4"),
+        Case(id: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@9707c00c3ead134b9aa301a8ee568b03607e25a3",
+             referenceDir: "nemotron-labs-dory2.0-4b/int4-loops4", local: "nemotron-labs-dory2.0-4b/int4", loops: 4),
     ]
 
     static func directory(_ c: Case) -> URL? {

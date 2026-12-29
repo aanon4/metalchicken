@@ -8,9 +8,11 @@ Usage (from the repo root): .venv/bin/python tools/reference/dory2_fixtures.py
 block kind in and out of the loop; value width 128 != hidden 64, so the
 grouped norm and the projections cannot be mixed up. forward.safetensors has
 the logits at the config's loop count and, as `logits.loopsK`, at 1, 2 and 4.
+`synthetic-dory2-int4` is the same model with int4 linears (fitted scales).
 """
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -107,13 +109,28 @@ def greedy(model, prompt, steps):
 
 
 def main(seed):
-    dst, out = FIXTURES / "models" / NAME, FIXTURES / "reference" / NAME
+    dst = FIXTURES / "models" / NAME
     if dst.exists():
         shutil.rmtree(dst)
     dst.mkdir(parents=True)
-    out.mkdir(parents=True, exist_ok=True)
     (dst / "config.json").write_text(json.dumps(CONFIG, indent=2) + "\n")
     save_file(tensors(CONFIG, seed), str(dst / "model.safetensors"), metadata={"format": "pt"})
+    return reference(NAME, "bf16 -> float32")
+
+
+def int4():
+    """The same model converted by quantize_int4.py, run on its decoded weights."""
+    dst = FIXTURES / "models" / (NAME + "-int4")
+    if dst.exists():
+        shutil.rmtree(dst)
+    subprocess.run([sys.executable, "-I", "tools/quantize_int4.py", "--linears", "--fitted", str(FIXTURES / "models" / NAME), str(dst)],
+                   check=True)
+    return reference(NAME + "-int4", "int4 linears decoded, the rest bf16 -> float32")
+
+
+def reference(name, weights):
+    dst, out = FIXTURES / "models" / name, FIXTURES / "reference" / name
+    out.mkdir(parents=True, exist_ok=True)
     model = load(dst)
     ids = torch.randint(2, CONFIG["vocab_size"], (12,), generator=torch.Generator().manual_seed(77)).tolist()
     model.captures = {}
@@ -125,12 +142,12 @@ def main(seed):
     save_file({k: v.contiguous() for k, v in caps.items()}, str(out / "forward.safetensors"),
               metadata={"generator": "dory2_fixtures.py"})
     (out / "manifest.json").write_text(json.dumps({
-        "model": NAME, "transformers_version": transformers.__version__, "torch_version": torch.__version__,
+        "model": name, "transformers_version": transformers.__version__, "torch_version": torch.__version__,
         "compute_dtype": "float32", "input_ids": ids, "rope_attention_scaling": None,
         "attention_scaling": CONFIG["head_dim"] ** -0.5,
         "tensors": {k: list(v.shape) for k, v in sorted(caps.items())},
         "notes": ["From tools/reference/dory2_model.py, not transformers.", "loopK: the state after pass K."],
-        "prompt": None, "prompt_prefixed_with_bos": False, "weights": "bf16 -> float32"}, indent=1) + "\n")
+        "prompt": None, "prompt_prefixed_with_bos": False, "weights": weights}, indent=1) + "\n")
     gen, margins = greedy(model, ids[:6], 32)
     (out / "greedy.json").write_text(json.dumps({"prompt_ids": ids[:6], "generated": gen, "margins": margins}, indent=1) + "\n")
     return gen, min(margins), {k: float(v.abs().max()) for k, v in caps.items()}
@@ -138,3 +155,4 @@ def main(seed):
 
 if __name__ == "__main__":
     print(main(int(sys.argv[1]) if len(sys.argv) > 1 else 4604))
+    print(int4())

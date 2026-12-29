@@ -50,6 +50,7 @@ extension Converter {
                       #"re:.*indexer.*"#, #"re:.*hyper_connection.*"#, #"re:.*ple.*"#]
             if !options.linears { ignore += standard.prefix(3) } else if !quantizeAttention { ignore.append(#"re:.*self_attn.*"#) }
             if !options.head { ignore.append(#"re:.*lm_head.*"#) }
+            if quantizeMixer && options.linears { ignore += [#"re:.*mixer\.(a|b)_proj$"#, #"re:.*loop_.*"#, #"re:.*state_update.*"#] }
             if deltaNet, let i = ignore.firstIndex(of: #"re:.*linear_attn.*"#) { ignore[i] = #"re:.*linear_attn\.in_proj_(a|b)$"# }
         }
         return JSONObject([("config_groups", groups), ("format", "pack-quantized"), ("ignore", ignore),
@@ -137,6 +138,12 @@ extension Converter {
     @discardableResult
     public func convertAll(source src: URL, into dst: URL, info: ModelCatalog.ConvertedInfo,
                            chatTemplate: String? = nil, progress: ((Int, Int, String) -> Void)? = nil) throws -> Stats {
+        // Its int4 tensors pass through, so their scales must be what is asked for.
+        if let d = try? Data(contentsOf: src.appendingPathComponent(ModelCatalog.convertedInfoFile)),
+           let made = try? JSONDecoder().decode(ModelCatalog.ConvertedInfo.self, from: d).int4, made != "experts-mxfp4",
+           made.split(separator: "+").contains("fitted") != options.fitted {
+            throw ConversionError.refused("its int4 weights were made \(options.fitted ? "without" : "with") fitted scales: convert from the original")
+        }
         var stats = Stats()
         let files = try Self.sourceFiles(src)
         for (i, f) in files.enumerated() {

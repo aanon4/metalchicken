@@ -19,8 +19,9 @@ import Foundation
 //                accepted licence to download)
 //   formats      what can be made of it here, by format: {"bf16" | "f32":
 //                {} (the published floats; F16 is written BF16), "int4":
-//                {"linears", "head": bool} (routed experts int4, and with
-//                those the plain linears / lm_head), "mxfp4": {} (its
+//                {"linears", "head", "fitted": bool} (routed experts int4,
+//                and with those the plain linears / lm_head; fitted: scales
+//                of the least rounding error), "mxfp4": {} (its
 //                MXFP4 experts rewritten)}; further int4 conversions are
 //                named "int4-VARIANT" (lower case letters, digits, "-":
 //                Qwen4's "int4-linears"), each with its own options, no
@@ -148,12 +149,12 @@ public struct ModelInstance: Sendable {
                 throw bad("formats: unknown format '\(f)' (\(Self.formatNames.sorted().joined(separator: ", ")), int4-VARIANT)")
             }
             guard let o = v as? [String: Any] else { throw bad("formats.\(f): an object") }
-            try only(o, Self.isInt4(f) ? ["linears", "head"] : [], "formats.\(f).")
+            try only(o, Self.isInt4(f) ? ["linears", "head", "fitted"] : [], "formats.\(f).")
             for (k, v) in o where !((v as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false) {
                 throw bad("formats.\(f).\(k): true or false")
             }
             formats[f] = ConversionOptions(experts: Self.isInt4(f) || f == "mxfp4", linears: o["linears"] as? Bool ?? false,
-                                           head: o["head"] as? Bool ?? false)
+                                           head: o["head"] as? Bool ?? false, fitted: o["fitted"] as? Bool ?? false)
         }
         // A copy's int4 format is told by its scope, so no two may share one.
         let scopes = formats.filter { Self.isInt4($0.key) }.map(\.value.scope)

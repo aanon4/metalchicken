@@ -243,7 +243,7 @@ do {
         let src = URL(fileURLWithPath: args[1]), dst = URL(fileURLWithPath: args[2])
         let rest = Array(args.dropFirst(3))
         let options = ConversionOptions(experts: !rest.contains("--floats"), linears: rest.contains("--linears"),
-                                        head: rest.contains("--head"))
+                                        head: rest.contains("--head"), fitted: rest.contains("--fitted"))
         // A converted folder converted further keeps its source and instance.
         var info = (try? JSONDecoder().decode(ModelCatalog.ConvertedInfo.self, from: Data(contentsOf:
             src.appendingPathComponent(ModelCatalog.convertedInfoFile)))).map {

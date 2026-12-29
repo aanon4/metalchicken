@@ -53,7 +53,7 @@ import Testing
                               "synthetic-starcoder2", "synthetic-glm", "synthetic-glm4",
                               "synthetic-llama-mlp-bias", "synthetic-cohere", "synthetic-qwen3_5",
                               "synthetic-qwen3_5-moe", "synthetic-qwen3_5-int4", "synthetic-muse-glimmer",
-                              "synthetic-muse-glimmer-int4", "synthetic-dory2"].map {
+                              "synthetic-muse-glimmer-int4", "synthetic-dory2", "synthetic-dory2-int4"].map {
         Model(name: $0, weights: TestPaths.fixtures.appendingPathComponent("models/\($0)"), available: true)
     }
 

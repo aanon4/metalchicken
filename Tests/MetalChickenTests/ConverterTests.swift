@@ -30,6 +30,7 @@ import Testing
         Case(source: "convert/gpt-oss-mxfp4-src", converted: "convert/gpt-oss-mxfp4", options: .init()),
         Case(source: "convert/llama-f16", converted: "convert/llama-f16-bf16", options: .init(experts: false)),
         Case(source: "convert/llama-f16", converted: "convert/llama-f16-int4", options: .init(linears: true, head: true)),
+        Case(source: "models/synthetic-dory2", converted: "models/synthetic-dory2-int4", options: .init(linears: true, fitted: true)),
     ] + ["synthetic-llama", "synthetic-mixtral", "synthetic-qwen2-moe", "synthetic-granite-moe", "synthetic-qwen3_5",
            "synthetic-muse-glimmer"].map {
         Case(source: "models/\($0)", converted: "models/\($0)-int4", options: .init(linears: true, head: true))
@@ -235,6 +236,7 @@ import Testing
         defer { for d in [linears, tied, fp4] { try? FileManager.default.removeItem(at: d) } }
         #expect(throws: ConversionError.self) { try again(linears, .init()) }
         try again(linears, .init(linears: true, head: true))
+        #expect(throws: ConversionError.self) { try again(linears, .init(linears: true, head: true, fitted: true)) }
         #expect(throws: ConversionError.self) { try again(tied, .init(head: true)) }
         #expect(throws: ConversionError.self) { try again(fp4, .init(linears: true)) }
         let out = try Self.tempDir()
@@ -274,6 +276,36 @@ import Testing
         #expect(abs(r[0] - 0.02) < 1e-7 && r[1] == 0)
         // BF16 rounding: to nearest, ties to even.
         #expect(Quantize.bf16(Float(bitPattern: 0x3F80_8000)) == 0x3F80 && Quantize.bf16(Float(bitPattern: 0x3F81_8000)) == 0x3F82)
+    }
+
+    /// Fitted scales: against a plain search over the same candidates, never
+    /// worse than the largest value's, negative where that side needs 8 steps.
+    @Test func fittedScales() throws {
+        var rng = SplitMix(seed: 5)
+        var w = (0..<(64 * 32)).map { _ in Float(rng.next() % 2001) / 1000 - 1 }
+        for i in 0..<32 { w[i] = 0 }                                       // a group of zeros
+        for i in 32..<64 { w[i] = i == 40 ? 8 : Float(i % 8) }             // 8 on the positive side only
+        func decode(_ fitted: Bool) -> (scales: [Float], errors: [Double]) {
+            let (p, s) = w.withUnsafeBytes { Quantize.int4(MatrixView($0, dtype: .f32, rows: 2, cols: 1024), fitted: fitted) }
+            let words = p.withUnsafeBytes { Array($0.bindMemory(to: UInt32.self)) }
+            let scales = s.withUnsafeBytes { $0.bindMemory(to: UInt16.self).map { Quantize.float(bf16: $0) } }
+            return (scales, scales.indices.map { g in (0..<32).reduce(0) { sum, j in
+                let i = g * 32 + j, q = Int(words[i / 8] >> UInt32(4 * (i % 8)) & 15) - 8
+                let e = Double(q) * Double(scales[g]) - Double(w[i])
+                return sum + e * e
+            } })
+        }
+        let plain = decode(false), fitted = decode(true)
+        #expect(fitted.scales[0] == 0 && fitted.scales[1] == -1 && fitted.errors[1] == 0)
+        for g in 1..<64 {
+            let v = Array(w[(g * 32)..<(g * 32 + 32)]), m = v.map(abs).max()!
+            let least = [1, -1].flatMap { sign in (27...50).map { i -> Double in
+                let s = Quantize.float(bf16: Quantize.bf16(Float(sign) * m / (Float(i) / 4)))
+                return v.reduce(0) { let e = Double(min(7, max(-8, ($1 / s).rounded(.toNearestOrEven)))) * Double(s) - Double($1); return $0 + e * e }
+            } }.min()!
+            #expect(abs(fitted.errors[g] - least) <= 1e-12 * max(1, least) && fitted.errors[g] <= plain.errors[g], "group \(g)")
+        }
+        #expect(fitted.errors.reduce(0, +) < 0.95 * plain.errors.reduce(0, +))
     }
 
     /// Large pieces go to the file in slices (write(2) refuses more than
