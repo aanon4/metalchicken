@@ -643,6 +643,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   21.4; the pause when growing at ~4000 tokens 92 / 63 ms. The rest of a larger
   context's cost is the batch's scratch. `GrowingSessionsTests` (5 of 5 mutations
   caught); the whole suite also passes with growBy 1.
+  Default context 32768 (`Scheduler.Config.defaultContext`: serve and the app;
+  was 4096), cut to the model's max_position_embeddings by `ModelService`.
 - Overlapping launches (2026-12-28, `Engine/Overlap.swift`,
   `performance.overlappingLaunches`: M5 Max on, off elsewhere (not
   measured)): decode steps (`Model.stepEncoder`: every session below
@@ -2513,7 +2515,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (up to 16) are matched on the decoded text (Unicode scalars), cut from
   it, and cancel the scheduler's request; streams hold back an ending
   that may start one. n / best_of > 1, echo and suffix are
-  refused (400), not ignored. Defaults: context 4096, chunks of
+  refused (400), not ignored. Defaults: context 32768, chunks of
   `numerics.serveChunk`, sessions as fit.
   Streamed text holds back a trailing partial character (U+FFFD); the
   deltas join to the whole body's text (tested; mutations caught). Tests

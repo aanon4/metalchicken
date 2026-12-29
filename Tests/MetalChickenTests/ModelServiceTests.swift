@@ -88,12 +88,12 @@ import Testing
 
     /// Not while a request runs: its steps would lose the lock mid-stream.
     @Test func noFreeingWhileBusy() async throws {
-        let service = ModelService(config: .init(port: 0, scheduler: .init(maxContext: 1024, chunkTokens: 16, maxSessions: 1),
+        let service = ModelService(config: .init(port: 0, scheduler: .init(maxContext: 512, chunkTokens: 16, maxSessions: 1),
                                                  lockWeights: true, idleUnlockAfter: nil))
-        try service.load(directory: Self.model("synthetic-mla"), tokenizer: S.ByteTokenizer())
+        try service.load(directory: Self.model("synthetic-qwen4"), tokenizer: S.ByteTokenizer())
         let port = try #require(service.status.port)
         let long = Task {
-            try await S.post("http://127.0.0.1:\(port)", ["prompt": "A", "max_tokens": 1000, "temperature": 0,
+            try await S.post("http://127.0.0.1:\(port)", ["prompt": "A", "max_tokens": 500, "temperature": 0,
                                                           "ignore_eos": true])
         }
         #expect(await Self.waitFor(service) { $0.phase == .busy && $0.running == 1 })
@@ -148,5 +148,19 @@ import Testing
         #expect(service.status.phase == .ready && service.status.error == nil)
         _ = try await Self.complete(service)
         service.unload()
+    }
+
+    /// The context asked for is cut to the model's own maximum.
+    @Test func contextIsAtMostTheModels() throws {
+        let dir = TestPaths.fixtures.appendingPathComponent("models/synthetic-mla")
+        let most = try ModelArchitecture.load(directory: dir).maxPositionEmbeddings
+        for (asked, got) in [(1 << 20, most), (48, 48)] {
+            var c = Self.config(idle: nil)
+            c.scheduler.maxContext = asked
+            let service = ModelService(config: c)
+            try service.load(directory: dir, tokenizer: CompletionServerTests.ByteTokenizer())
+            #expect(service.loaded?.scheduler.maxContext == got)
+            service.unload()
+        }
     }
 }

@@ -24,7 +24,7 @@ public final class ModelService: @unchecked Sendable {
         /// Passes per token of a looped model (Dory2); nil: its description's.
         public var loops: Int?
 
-        public init(host: String = "127.0.0.1", port: UInt16 = 8080, scheduler: Scheduler.Config = .init(maxContext: 4096),
+        public init(host: String = "127.0.0.1", port: UInt16 = 8080, scheduler: Scheduler.Config = .init(maxContext: Scheduler.Config.defaultContext),
                     lockWeights: Bool = true, idleUnlockAfter: TimeInterval? = 300, loops: Int? = nil) {
             self.loops = loops
             self.host = host
@@ -168,6 +168,13 @@ public final class ModelService: @unchecked Sendable {
             var scheduler: Scheduler!
             var schedulerConfig = config.scheduler
             schedulerConfig.memory = memory
+            // Positions past the model's own maximum are none it was trained on.
+            let most = max(model.arch.maxPositionEmbeddings, 1)
+            if schedulerConfig.maxContext > most {
+                log?("context \(most): the longest \(name) takes")
+                schedulerConfig.maxContext = most
+                schedulerConfig.chunkTokens = schedulerConfig.chunkTokens.map { min($0, most) }
+            }
             let server = try CompletionServer(
                 backend: { [weak self, schedulerConfig] onEvent in
                     scheduler = try Scheduler(model: model, config: schedulerConfig, onEvent: { event in

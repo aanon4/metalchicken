@@ -58,6 +58,9 @@ import Foundation
 /// `runUntilIdle`) from one thread at a time, which also delivers events.
 public final class Scheduler: @unchecked Sendable {
     public struct Config: Sendable {
+        /// What front ends take when none is given (`ModelService`: at most
+        /// the model's own). Sessions grow, so short chats do not pay for it.
+        public static let defaultContext = 32768
         /// Longest sequence of a request: prompt plus generated tokens fed back.
         public var maxContext: Int
         /// Prompt chunk boundaries (tokens); nil: the chip's

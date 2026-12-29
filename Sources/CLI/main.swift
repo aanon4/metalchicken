@@ -74,7 +74,7 @@ func usage() -> Never {
                                  GET /v1/models)
                                  on 127.0.0.1:8080 by default; requests share
                                  batched steps; up to N tokens per request
-                                 (default 4096), prompts in N-token chunks
+                                 (default 32768, at most the model's), prompts in N-token chunks
                                  (default 256; 512 on M5 Max); sessions as fit in memory
                                  unless --sessions; models with an MTP head
                                  draft with it while at most N requests are
@@ -361,7 +361,7 @@ do {
         }
         let host = option("--host") ?? "127.0.0.1"
         let port = number("--port") ?? 8080
-        let context = number("--context") ?? 4096
+        let context = number("--context") ?? Scheduler.Config.defaultContext
         let chunk = number("--chunk")
         let sessions = number("--sessions")
         let loops = number("--loops")

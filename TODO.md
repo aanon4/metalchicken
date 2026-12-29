@@ -31,10 +31,6 @@ measurements) on 2026-12-27. Remove an item when it is done.
       -> 76 tok/s): needs a converter option for which linears; or int8 there.
 - [ ] Int4 in the MLA kernels (Moonlight, DeepSeek, Kimi) and for the token
       embedding.
-- [ ] A larger default context (32768, at most the model's own; nothing checks
-      that now, Moonlight's is 8192), also in the app's saved settings:
-      sessions grow now, so it costs little (one chat, M5 Max: Qwen4 +0.5 GB,
-      gpt-oss +0.4).
 - [ ] Reading long prompts (32k tokens of code: Qwen4 37 s, gpt-oss 54 s, most of
       it attention): leave out keys that no token of a tile chose (Qwen4, about
       two thirds at 32k); 16-bit keys and values on the matrix units (every

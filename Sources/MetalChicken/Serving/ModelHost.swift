@@ -11,7 +11,8 @@ public final class ModelHost: @unchecked Sendable {
     public struct Settings: Codable, Equatable, Sendable {
         /// 0: any free port.
         public var port: UInt16 = 8080
-        public var context: Int = 4096
+        /// At most this; less for a model that takes less.
+        public var context: Int = Scheduler.Config.defaultContext
         /// Prompt chunk (tokens); nil: the chip's (`numerics.serveChunk`).
         public var chunk: Int?
         /// nil: as many as fit in memory.
