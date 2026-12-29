@@ -189,7 +189,8 @@ public final class ModelService: @unchecked Sendable {
                 do {
                     try box.scheduler?.prepare()
                     if let t = box.scheduler?.stepTimes, !t.isEmpty {
-                        serviceLog?("step times by rows, ms: " + t.map { String(format: "%.1f", $0) }.joined(separator: " "))
+                        let known = box.scheduler?.stepTimesRemembered == true ? "remembered " : ""
+                        serviceLog?(known + "step times by rows, ms: " + t.map { String(format: "%.1f", $0) }.joined(separator: " "))
                     }
                     box.scheduler = nil
                     try box.server?.run()

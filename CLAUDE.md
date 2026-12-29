@@ -2261,6 +2261,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   lose (gpt-oss new code 51 -> 44 beside edits 50 -> 62). Same text everywhere.
   Timing the steps delays the first answer after loading (gpt-oss 5.4 -> 7.4 s,
   Dory2 1.9 -> 3.2).
+  Since 2026-12-29 they are remembered (`Scheduler.Config.stepTimesDirectory`,
+  ~/Library/Caches/MetalChicken/step-times; the app, serve and generate): one
+  file per model files, options, tuning, kernels, GPU and system
+  (`StepRunner.stepTimesKey`), forgotten once real steps run in under 0.7 of
+  them (measured on a busy machine). First answer from the second load on:
+  gpt-oss 8.0 -> 4.8 s, Dory2 3.9 -> 1.3, Qwen4 12.5 -> 10.3.
   `CopiedDraftsTests` (45 fixtures); 6 of 8 mutations caught, the others change
   no result (a disallowed draft is dropped again by its mask; a step encoded
   ahead with the wrong state slot is not used).

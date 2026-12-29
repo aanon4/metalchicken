@@ -89,6 +89,9 @@ public final class Scheduler: @unchecked Sendable {
         /// all are); nil: measured (`prepare`) where the device's
         /// `performance.measuresStepTimes` says so.
         public var decodeStepCosts: [Double]?
+        /// Where measured step times are remembered for the next load (nil:
+        /// measured every time).
+        public var stepTimesDirectory: URL?
         /// The head drafts from the first this many token ids (nil or 0: all).
         public var draftVocabulary: Int?
 
@@ -151,6 +154,9 @@ public final class Scheduler: @unchecked Sendable {
     private var measuresStepTimes: Bool
     /// The step times in use, ms (empty: none).
     var stepTimes: [Double] { stepCosts?.values ?? [] }
+    /// The file they are kept in for the next load, and whether they came from it.
+    private var remembered: RememberedStepTimes?
+    private(set) var stepTimesRemembered = false
     /// Drafts are judged by the head's probabilities (with step times).
     private let byConfidence: Bool
     private(set) var confidence = DraftConfidence()
@@ -313,9 +319,19 @@ public final class Scheduler: @unchecked Sendable {
         guard measuresStepTimes, active.isEmpty else { return }
         measuresStepTimes = false
         guard runner.verifies, speculateUpTo > 0 else { return }
-        let t = try runner.measureStepTimes(upTo: min(24, max(2 * speculateUpTo, runner.maxVerifyTokens),
-                                                      min(sessionLimit, 24) * runner.maxVerifyTokens, stepTokens - chunkTokens))
-        if !t.isEmpty { stepCosts = StepCosts(t) }
+        let most = runner.measurableRows(upTo: min(24, max(2 * speculateUpTo, runner.maxVerifyTokens),
+                                                   min(sessionLimit, 24) * runner.maxVerifyTokens, stepTokens - chunkTokens))
+        remembered = try config.stepTimesDirectory.map { RememberedStepTimes(directory: $0, key: try runner.stepTimesKey(rows: most)) }
+        if let t = remembered?.load(count: most) {
+            stepCosts = StepCosts(t)
+            stepTimesRemembered = true
+            return
+        }
+        let t = try runner.measureStepTimes(upTo: most)
+        if !t.isEmpty {
+            stepCosts = StepCosts(t)
+            remembered?.save(t)
+        }
     }
 
     /// Admits waiting requests and runs one step. Returns false (and runs
@@ -426,6 +442,7 @@ public final class Scheduler: @unchecked Sendable {
         let results = try runner.run(StepManifest(step: steps, entries: entries))
         if config.decodeStepCosts == nil, order.count == decoding.count {
             stepCosts?.observe(rows: rows, time: Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            if stepCosts?.measuredTooSlow == true { remembered?.forget(); remembered = nil }
         }
         steps += 1
         lastStep = entries.map { ($0.requestID, $0.tokens.count) }

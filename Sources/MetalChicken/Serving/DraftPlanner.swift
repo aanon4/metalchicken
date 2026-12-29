@@ -103,6 +103,10 @@ struct StepCosts {
     /// Recent over measured time, of all steps and by rows (nil: none yet).
     private var overall = 1.0
     private var ratio: [Double?]
+    private var seen = 0
+    /// Steps run much faster than the times said: they were measured while
+    /// the machine was busy, and are not worth remembering.
+    var measuredTooSlow: Bool { seen >= 50 && overall < 0.7 }
 
     init(_ measured: [Double]) {
         self.measured = measured
@@ -116,6 +120,7 @@ struct StepCosts {
         guard rows >= 1, rows <= measured.count else { return }
         let x = time / measured[rows - 1], now = ratio[rows - 1] ?? overall
         guard x > 0, x < 3 * now else { return }          // paging, another program
+        seen += 1
         overall += 0.1 * (x - overall)
         ratio[rows - 1] = now + 0.1 * (x - now)
     }

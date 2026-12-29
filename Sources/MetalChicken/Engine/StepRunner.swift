@@ -211,13 +211,34 @@ public final class StepRunner {
         return true
     }
 
+    /// The step sizes `measureStepTimes` measures.
+    func measurableRows(upTo most: Int) -> Int {
+        max(0, min(most, config.maxRows, config.maxContext, model.ops.matmulMinRows - 1,
+                   model.context.tuning.numerics.batchedExpertMinTokens - 1))
+    }
+
+    /// What step times depend on: the model's files and options, the kernels,
+    /// the GPU, the system and the tuning, and what a step computes.
+    func stepTimesKey(rows: Int) throws -> String {
+        var h = SHA256()
+        h.update(data: Data("step-times v1".utf8))
+        h.update(data: try model.fileIdentity)
+        let c = model.context, enc = JSONEncoder()
+        enc.outputFormatting = .sortedKeys
+        h.update(data: Data(try c.numericsFingerprint.utf8))
+        h.update(data: try enc.encode(c.tuning.performance))
+        h.update(data: Data("\(c.device.name) rows \(rows) speculative \(speculative) drafts \(draftVocabulary)".utf8))
+        if let l = model.arch.loop { h.update(data: Data("loops \(l.count)".utf8)) }
+        for (k, v) in model.options.sorted(by: { $0.key < $1.key }) { h.update(data: Data("option \(k) \(v)".utf8)) }
+        return h.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Milliseconds of steps of 1, 2, ... rows (up to `most`, fewer where
     /// prompt kernels would take over), with no request running: the best of
     /// two after a warm-up, in one session, which stays in the pool.
     func measureStepTimes(upTo most: Int) throws -> [Double] {
         precondition(sessions.isEmpty, "step times are measured before requests run")
-        let most = min(most, config.maxRows, config.maxContext, model.ops.matmulMinRows - 1,
-                       model.context.tuning.numerics.batchedExpertMinTokens - 1)
+        let most = measurableRows(upTo: most)
         guard most >= 1 else { return [] }
         let id = Int.min, v = model.arch.vocabSize
         let tokens = (0..<most).map { ($0 * 7919 + 1009) % v }

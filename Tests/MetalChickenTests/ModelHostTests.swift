@@ -54,7 +54,7 @@ import Testing
 
         func host() -> ModelHost {
             let (models, book, hub) = (self.models, self.book, self.hub)
-            return ModelHost(settingsFile: settingsFile,
+            return ModelHost(settingsFile: settingsFile, stepTimes: nil,
                              catalog: { ModelCatalog(instances: book, modelsDirectories: [models], gpuBudget: 64 << 30) },
                              tokenizer: { _ in S.ByteTokenizer() },
                              instances: { book },

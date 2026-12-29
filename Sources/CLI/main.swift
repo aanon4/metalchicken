@@ -401,11 +401,12 @@ do {
         let idleMinutes = option("--idle-unlock").map { Double($0) ?? -1 } ?? 5
         guard rest.isEmpty, port <= Int(UInt16.max), context >= 1, (chunk ?? 1) >= 1, (sessions ?? 1) >= 1,
               idleMinutes >= 0 else { usage() }
+        var serving = Scheduler.Config(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
+                                       speculative: speculative, speculativeMaxDecoding: speculateUpTo,
+                                       draftVocabulary: draftVocab, prefixCache: prefixCache, preemption: preemption)
+        serving.stepTimesDirectory = Scheduler.Config.defaultStepTimesDirectory
         let service = ModelService(config: .init(
-            host: host, port: UInt16(port),
-            scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
-                             speculative: speculative, speculativeMaxDecoding: speculateUpTo,
-                             draftVocabulary: draftVocab, prefixCache: prefixCache, preemption: preemption),
+            host: host, port: UInt16(port), scheduler: serving,
             lockWeights: lockWeights, idleUnlockAfter: idleMinutes > 0 ? idleMinutes * 60 : nil, loops: loops))
         service.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         let lockStart = Date()
@@ -519,10 +520,10 @@ do {
         var copying: Scheduler? = nil
         var emit: (Int) -> Void = { _ in }
         if allowSpeculative && model.mtp == nil && maxTokens > 0 && model.context.tuning.performance.measuresStepTimes {
-            let s = try Scheduler(model: model, config: .init(
-                maxContext: context, chunkTokens: min(model.context.tuning.numerics.prefillChunk, context), maxSessions: 1)) {
-                    if case .token(_, let t, _) = $0 { emit(t) }
-                }
+            var c = Scheduler.Config(maxContext: context, chunkTokens: min(model.context.tuning.numerics.prefillChunk, context),
+                                     maxSessions: 1)
+            c.stepTimesDirectory = Scheduler.Config.defaultStepTimesDirectory
+            let s = try Scheduler(model: model, config: c) { if case .token(_, let t, _) = $0 { emit(t) } }
             if s.copiesDrafts { copying = s; try s.prepare() }
         }
         // Stream: re-decode the generated ids and print only the new suffix,

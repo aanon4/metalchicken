@@ -65,13 +65,15 @@ public final class ModelHost: @unchecked Sendable {
              "\(speculative)", "\(prefixCache)", "\(preemption)"]
         }
 
-        public func serviceConfig() -> ModelService.Config {
+        /// `stepTimes`: where measured step times are remembered (nil: not).
+        public func serviceConfig(stepTimes: URL? = nil) -> ModelService.Config {
             let store = PrefixCache.Config(directory: PrefixCache.defaultDirectory)
-            return .init(host: "127.0.0.1", port: port,
-                         scheduler: .init(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
-                                          speculative: speculative,
-                                          prefixCache: prefixCache ? store : nil,
-                                          preemption: preemption ? .init(store: store) : nil),
+            var scheduler = Scheduler.Config(maxContext: context, chunkTokens: chunk, maxSessions: sessions,
+                                             speculative: speculative,
+                                             prefixCache: prefixCache ? store : nil,
+                                             preemption: preemption ? .init(store: store) : nil)
+            scheduler.stepTimesDirectory = stepTimes
+            return .init(host: "127.0.0.1", port: port, scheduler: scheduler,
                          lockWeights: lockWeights,
                          idleUnlockAfter: idleUnlockMinutes > 0 ? idleUnlockMinutes * 60 : nil)
         }
@@ -133,6 +135,7 @@ public final class ModelHost: @unchecked Sendable {
         ModelCatalog.defaultModelsDirectory.deletingLastPathComponent().appendingPathComponent("settings.json")
     }
 
+    private let stepTimes: URL?
     public let settingsFile: URL
     /// Builds the catalog (default: the instances and the models folder, this GPU's budget).
     let makeCatalog: @Sendable () -> ModelCatalog
@@ -171,11 +174,13 @@ public final class ModelHost: @unchecked Sendable {
     private func attach(_ s: ModelService) { s.onChange = { [weak self] _ in self?.changed() } }
 
     public init(settingsFile: URL = ModelHost.defaultSettingsFile,
+                stepTimes: URL? = Scheduler.Config.defaultStepTimesDirectory,
                 catalog: (@Sendable () -> ModelCatalog)? = nil,
                 tokenizer: (@Sendable (URL) -> (any Tokenizer)?)? = nil,
                 instances: (@Sendable () throws -> InstanceBook)? = nil,
                 fetcher: (@Sendable (ModelInstance, String) throws -> ModelFetcher)? = nil) {
         self.settingsFile = settingsFile
+        self.stepTimes = stepTimes
         let budget = Int(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0)
         makeCatalog = catalog ?? { ModelCatalog(gpuBudget: budget) }
         self.instances = instances ?? { try InstanceBook.standard() }
@@ -187,7 +192,7 @@ public final class ModelHost: @unchecked Sendable {
             s = saved
         }
         settings = s
-        service = ModelService(config: s.serviceConfig())
+        service = ModelService(config: s.serviceConfig(stepTimes: stepTimes))
         attach(service)
     }
 
@@ -276,7 +281,7 @@ public final class ModelHost: @unchecked Sendable {
             settings = n
             guard changed else { return (false, nil) }
             let old = service
-            service = ModelService(config: n.serviceConfig())
+            service = ModelService(config: n.serviceConfig(stepTimes: stepTimes))
             return (modelID != nil, old)
         }
         if old != nil { attach(lock.withLock { service }) }

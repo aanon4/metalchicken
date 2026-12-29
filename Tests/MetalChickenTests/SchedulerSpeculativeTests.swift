@@ -437,6 +437,46 @@ import Testing
         #expect(s.stepTimes != times)                    // corrected by the steps
     }
 
+    /// Measured step times are kept for the next load of the same model and
+    /// options, read back exactly, measured again when the file is damaged,
+    /// and dropped once real steps show they were far too slow.
+    @Test func stepTimesAreRemembered() throws {
+        var t = try MetalContext().tuning
+        t.performance.measuresStepTimes = true
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("step-times-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func files() -> [URL] { (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] }
+        let ids = try ReferenceFixture(Self.models[0]).inputIDs
+        func load(_ name: String, sessions: Int = 3, run: Int = 0) throws -> Scheduler {
+            let model = try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"),
+                                               context: MetalContext(tuning: t))
+            var c = Scheduler.Config(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40, maxSessions: sessions,
+                                     speculativeMaxDecoding: 3)
+            c.stepTimesDirectory = dir
+            let s = try Scheduler(model: model, config: c) { _ in }
+            try s.prepare()
+            for _ in 0..<run {
+                _ = try s.submit(prompt: SchedulerTests.prompt(ids, 0, 9), maxNewTokens: 40, stopAtEOS: false)
+                try s.runUntilIdle()
+            }
+            return s
+        }
+        let name = Self.models[0], first = try load(name)
+        #expect(!first.stepTimesRemembered && files().count == 1)
+        let again = try load(name)
+        #expect(again.stepTimesRemembered && again.stepTimes == first.stepTimes)
+        #expect(try !load(name, sessions: 1).stepTimesRemembered && files().count == 2)   // other step sizes
+        t.performance.linearFastOuts = t.performance.linearFastOuts == 4 ? 2 : 4
+        #expect(try !load(name).stepTimesRemembered && files().count == 3)                // another tuning
+        for f in files() { try Data("[1, 2]".utf8).write(to: f) }
+        #expect(try !load(name).stepTimesRemembered)
+        // Times taken on a busy machine: used, then forgotten.
+        for f in files() { try JSONEncoder().encode(first.stepTimes.map { $0 * 50 }).write(to: f) }
+        let slow = try load(name, run: 4)
+        #expect(slow.stepTimesRemembered && files().count == 2)
+        #expect(try !load(name).stepTimesRemembered)
+    }
+
     /// A right draft that is a stop token: not verified (the runner keeps
     /// a matching draft, which must not end the request), so the request
     /// takes a plain step and stops there with the same tokens, for greedy
