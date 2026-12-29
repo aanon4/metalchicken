@@ -77,6 +77,7 @@ import Testing
     @Test(arguments: [1, 3, 8, 40])
     func swiGLUMatchesDequantised(rows: Int) throws {
         let ctx = try MetalContext(), ops = Ops(context: ctx)
+        ops.linearKernels = .fast   // `.tensor` takes int4 weights but not float32 ones
         let h = 128, inter = 256
         let g = try Self.weights(ctx, out: inter, inDim: h, group: 32, seed: 1)
         let u = try Self.weights(ctx, out: inter, inDim: h, group: 32, seed: 2)

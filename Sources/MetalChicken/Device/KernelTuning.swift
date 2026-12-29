@@ -32,11 +32,15 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var linearKernels: KernelFamily = .fast
         /// Rows from which `linear` uses the tiled matrix kernel (`linear_mm`).
         public var matmulMinRows = 16
-        /// With `linearKernels` tensor: rows and outputs from which a BF16 or
-        /// int4 linear runs `linear_tensor` rather than `linear_mm` (it has a
-        /// higher fixed cost: M5 Max, 2048 inputs: 60-100 us a call).
-        public var tensorLinearMinRows = 128
-        public var tensorLinearMinOutputs = 512
+        /// With `linearKernels` tensor: the rows from which a BF16 or int4
+        /// linear may run `linear_tensor`, and the rows x outputs from which
+        /// it does (`Ops.usesTensorLinear`; rows rounded down to a power of
+        /// two); below, per-row kernels. Wide: for weights with outputs x
+        /// linearWideRatio <= inputs. (M5 Max, 17 shapes, 16-512 rows,
+        /// weights read from memory.)
+        public var tensorLinearMinRows = 9
+        public var tensorLinearMinWork = 20480
+        public var tensorLinearMinWorkWide = 6144
         /// Decode linears with outputs x ratio <= inputs use `linear_wide`
         /// (0: never).
         public var linearWideRatio = 8
@@ -69,8 +73,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var mamba2ChunkFrom = 16
         /// Routed experts: `MoEFFN`.
         public var expertKernels: KernelFamily = .fast
-        /// Tokens from which routed experts run batched by expert.
+        /// Tokens from which routed experts run batched by expert; FP4: for
+        /// experts in that format (with tensor kernels they are read in
+        /// place, which pays earlier).
         public var batchedExpertMinTokens = 16
+        public var batchedExpertMinTokensFP4 = 16
         /// Threads per row of the norm kernels (ROW_THREADS): it fixes the
         /// order of their sums.
         public var normThreads = 256
@@ -197,11 +204,13 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.linearFastOuts = 2
         t.performance.linearSwigluOuts = 1
         t.performance.linearRowsInside = true
-        // 2026-12-28 (Qwen4 int4-linears, Moonlight, gpt-oss-20b): the
-        // per-row kernels win up to ~40 tokens, per-token experts up to ~24.
-        t.numerics.matmulMinRows = 40
+        // 2026-12-29 (chunks of 10 to 200 tokens on Qwen4 int4-linears,
+        // Moonlight, gpt-oss-20b, Dory2, Gemma 3 1B, Qwen3.5-0.8B).
+        t.numerics.matmulMinRows = 24
         t.numerics.batchedExpertMinTokens = 24
-        t.numerics.tensorLinearMinRows = 80
+        t.numerics.batchedExpertMinTokensFP4 = 13
+        t.numerics.deltaNetChunkFrom = 96
+        t.numerics.mamba2ChunkFrom = 40
         t.numerics.normThreads = 512
         t.numerics.prefillChunk = 2048
         t.numerics.serveChunk = 512
@@ -273,8 +282,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
                         "\(name) tensor: needs a GPU with neural accelerators (apple10)")
         }
         try require(n.matmulMinRows >= 1, "matmulMinRows must be >= 1")
-        try require(n.tensorLinearMinRows >= 1 && n.tensorLinearMinOutputs >= 1, "tensorLinear thresholds must be >= 1")
-        try require(n.batchedExpertMinTokens >= 1, "batchedExpertMinTokens must be >= 1")
+        // Steps that check drafts (up to `Model.maxVerifyTokens` tokens of a
+        // session) must give the bits of one token at a time.
+        try require(n.tensorLinearMinRows > 8, "tensorLinearMinRows must be > 8")
+        try require(n.tensorLinearMinWork >= 1 && n.tensorLinearMinWorkWide >= 1, "tensorLinearMinWork(Wide) must be >= 1")
+        try require(n.batchedExpertMinTokens >= 1 && n.batchedExpertMinTokensFP4 >= 1, "batchedExpertMinTokens(FP4) must be >= 1")
         try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")
         try require(n.matmulWideMaxOutputs >= 0, "matmulWideMaxOutputs must be >= 0")
         try require(n.attentionWholeFrom >= 0, "attentionWholeFrom must be >= 0")

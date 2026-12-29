@@ -26,7 +26,7 @@ read it before making structural decisions.
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
   element-wise, `sample` (samplers), `sample_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
-  (Qwen4's group scores and selection), `attention_ref`, `split`
+  (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attention_ref`, `split`
   (split-key decode + merges), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
@@ -492,7 +492,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   per group). Prefill chunks (>= 16 rows: `Ops.matmulMinRows`,
   `MoEFFN.batchMinTokens`) use tiled simdgroup-matrix kernels: `linear_mm`,
   `linear_mm_batched` (MLA q absorb / v expand, one batch per head), and
-  routed experts batched by expert (`moe_worklist` + `moe_*_mm`); these
+  routed experts batched by expert (`moe_worklist_slots` / `_tiles` + `moe_*_mm`); these
   stage 16-wide k slices with the next slice prefetched into registers
   (tile shapes swept on M1 Pro: register pressure, not reuse, limits them).
   `linear_mm64` (2026-12-24): 64 x 64 tile, 32 x 32 per simdgroup, same
@@ -697,7 +697,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - M1 choices rechecked on M5 Max (2026-12-28; all in the M5 Max entry of
   `KernelTuning`, every other chip keeps its values: pinned by tests, and 45
   fixture models under the M1 settings gave the same bits before and
-  after). Row counts (numerics): per-row kernels up to `matmulMinRows` 40
+  after; row counts set again on 2026-12-29, see the next entry). Row counts
+  (numerics): per-row kernels up to `matmulMinRows` 40
   (was 16), experts batched from 24 (16), TensorOps linears from 80 (128).
   Qwen4 int4-linears, ms per prompt of 16 / 32 / 90 tokens: 81 / 91 / 130 ->
   42 / 78 / 118; Moonlight 41.6 / 46.9 / 72.5 -> 30.4 / 49.5 / 63.2; gpt-oss
@@ -722,8 +723,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   of the wide linears (64-512), linearWideRatio, linearLargeTileFrom,
   matmulWideMaxOutputs, tensorLinearMinOutputs, DeltaNet chunk columns,
   command buffer size; a BF16 KV cache (0.254 -> 0.240 ms per attention
-  layer at context 8000). Not checked: `token_logprobs` (also one
-  threadgroup per row), Mamba2.
+  layer at context 8000).
   Server chunks (`numerics.serveChunk`, for `Scheduler.Config`,
   `metalchicken serve` and the app when none is given: M5 Max 512, others 256;
   a chunk saved in the app's settings.json stays). Qwen4 int4-linears, ms at
@@ -735,6 +735,60 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   3.8 / 4.7 GB.
   Tests of kernels picked by row count must set the counts themselves,
   not take this Mac's.
+- Kernels reviewed for M5 Max (2026-12-29; every tuning value and hard-coded
+  size, by timing each launch of real steps). Changed:
+  Linears read in place (`core/linear_tensor.metal`, `Engine/TensorLinear.swift`):
+  `linear_split_rows` writes each activation row once as hi / lo halves, then
+  one threadgroup per 32 x 32 tile lets the accelerators read activations and
+  weights from device memory (int4 as `uint4b_format`, stored q + 8: minus 8
+  times each row's sum per scale group, scaled as float products). Alone,
+  512 rows: int4 12-15 -> 20-22 TFLOPS, BF16 15-19 -> 18-24, about half the
+  error. A tile's 4 simdgroups each take a run of k (few tiles: 256 outputs
+  from 8192 inputs 350 -> 155 us). When: rows (power of two below, at least
+  `tensorLinearMinRows` 9) x outputs >= `tensorLinearMinWork` 20480, or
+  `tensorLinearMinWorkWide` 6144 where `linear_wide` is the alternative; else
+  per-row kernels: `linear_mm` wins at no size where TensorOps can run
+  (`Ops.linearKernel` decides). `LinearClass` is therefore {matrix,
+  tensorRows}, still by each session's own tokens. The split buffer is one per
+  model (`Ops.tensorScratch`).
+  Expert lists on every core (`moe/worklist.metal`, every chip, same lists):
+  one core did it all, 380 us per layer for Qwen4's 512 tokens.
+  Indexer scores as matrix tiles (`attention/indexer_matrix.metal`,
+  `Engine/IndexerScores.swift`) wherever chunks attend to whole keys.
+  DeltaNet chunks (`recurrent/deltanet_chunked.metal`, every chip, same bits):
+  the state kernel scales Q and K in registers instead of reading scaled
+  copies per value head; logs in parallel. 460 -> 371 us (Qwen4's shape, 512
+  tokens), 1319 -> 1039 (Dory2's). Swept again: 32 tokens and 16 columns stay.
+  No help: right-looking substitution, skipping T's zero blocks.
+  Same bits, every chip: `mamba2_chunk_cb` 8 loads ahead (3 times faster;
+  Granite 1B's scan of 512 tokens 254 -> 219 us, synthetic weights only: no
+  Mamba2 model is here), `token_logprobs` (a thread looks again only when its
+  own id was listed; 20 alternatives of 248k 1.05 -> 0.29 ms; the drafts'
+  confidence uses it every step).
+  Row counts, M5 Max (chunks of 10 to 200 tokens, six models):
+  `matmulMinRows` 24 (only F32 weights, MLA's per-head products and the fused
+  decode kernels still go by it), `batchedExpertMinTokens` 24 but
+  `batchedExpertMinTokensFP4` 13 (read in place; gpt-oss at 18 tokens 58 -> 49
+  ms), `deltaNetChunkFrom` 96, `mamba2ChunkFrom` 40 (were 16). Step times are
+  measured with decode kernels whatever these say (`Batch.decodeKernels`).
+  Prompt chunks before -> after, ms at 16 / 32 / 64 / 128 / 512 tokens, same top
+  token: Qwen4 int4-linears 41 / 71 / 105 / 134 / 322 -> 35 / 51 / 69 / 95 / 255
+  (512 at context 24576: 554 -> 448); Dory2 int4 41 / 81 / 92 / 127 / 427 -> 27 /
+  31 / 47 / 76 / 291; Moonlight 29 / 45 / 54 / 70 / 192 -> 29 / 36 / 45 / 59 / 167;
+  gpt-oss 52 / 60 / 76 / 95 / 227 -> 47 / 57 / 67 / 84 / 208; Gemma 3 1B 8.9 / 15 /
+  20 / 24 / 59 -> 8.2 / 9.4 / 10 / 14 / 43; Qwen3.5-0.8B 8.3 / 12 / 15 / 19 / 47 ->
+  6.9 / 8.5 / 9.6 / 12 / 36. References met on all six (Qwen3.5, 799 tokens:
+  6.8e-5 -> 4.4e-5). `serveChunk` stays 512 (4096 tokens of Qwen4 at 256 / 512 /
+  1024: 2.51 / 2.19 / 2.10 s, longest step 167 / 293 / 558 ms).
+  Generated text (1,600-token prompts, 128 tokens) is the same on five; Qwen4's
+  parts at a near-tie (0.15 to 0.25 of 21) where the new kernels agree with a
+  token-by-token run and the old ones did not.
+  Left as they are: int4 expert tiles (reading in place gains nothing at 16-48
+  rows per expert), hyper reads and element-wise kernels (at the memory limit),
+  decode attention (8000 tokens of context cost 1 ms per token), sharing one
+  split between linears of the same x (< 1%).
+  A test comparing one kernel on two weight formats must name the kernel:
+  `.tensor` takes int4 and BF16 but not F32.
 - Device and tuning (`Device/`): `DeviceInfo` (chip name and generation /
   tier, GPU architecture, IORegistry core count, families, limits) and
   `KernelTuning`, owned by `MetalContext`: every kernel choice and tuning
@@ -772,7 +826,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   0.2-0.35 s to compile (once per process): `Model.prepareKernels` starts
   it in the background before the weights are locked (one lock per
   library: other kernels do not wait).
-  TensorOps linears (2026-12-27, `core/linear_tensor.metal`,
+  TensorOps linears (2026-12-27; rewritten 2026-12-29, see "Kernels
+  reviewed for M5 Max"; `core/linear_tensor.metal`,
   `numerics.linearKernels` `.tensor`, M5 Max only; number format, scaling
   and staging shared with the experts in `include/tensor.h`): every
   general linear (shared experts, dense MLP, attention, DeltaNet and

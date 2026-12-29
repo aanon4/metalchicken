@@ -17,17 +17,20 @@ struct TensorLinearTests {
         }
     }
     static let shapes: [Shape] = [
-        .init(out: 128, inDim: 64, rows: 32),                       // one whole tile
+        .init(out: 64, inDim: 64, rows: 64),                        // one threadgroup
         .init(out: 256, inDim: 2048, rows: 100),
-        .init(out: 300, inDim: 216, rows: 45),                      // ragged outputs, rows and last k step
-        .init(out: 33, inDim: 40, rows: 17),                        // smaller than a tile
-        .init(out: 160, inDim: 8, rows: 3),                         // less than one k step
+        .init(out: 32, inDim: 32, rows: 32),                        // one tile, one k step
+        .init(out: 300, inDim: 224, rows: 45),                      // last tiles move back, both ways
+        .init(out: 97, inDim: 96, rows: 33),
+        .init(out: 200, inDim: 128, rows: 9),                       // fewer rows than a tile
         .init(out: 290, inDim: 256, rows: 40, rowView: 17..<280),
-        .init(out: 140, inDim: 256, rows: 40, columns: 6..<206),    // stride > inDim
-        .init(out: 128, inDim: 64, rows: 32, group: 32),
+        .init(out: 140, inDim: 256, rows: 40, columns: 6..<198),    // stride > inDim
+        .init(out: 64, inDim: 64, rows: 64, group: 32),
         .init(out: 256, inDim: 2048, rows: 100, group: 32),
-        .init(out: 300, inDim: 216, rows: 45, group: 8),
-        .init(out: 33, inDim: 256, rows: 17, group: 128),
+        .init(out: 32, inDim: 32, rows: 32, group: 32),
+        .init(out: 300, inDim: 224, rows: 45, group: 32),
+        .init(out: 97, inDim: 96, rows: 33, group: 32),
+        .init(out: 200, inDim: 128, rows: 9, group: 32),
         .init(out: 290, inDim: 256, rows: 40, group: 32, rowView: 17..<280),
         .init(out: 140, inDim: 256, rows: 40, group: 32, columns: 64..<192),
     ]
@@ -36,7 +39,7 @@ struct TensorLinearTests {
         let o = Ops(context: ctx)
         o.linearKernels = kernels
         o.matmulMinRows = 1; o.matmulWideMaxOutputs = 0
-        o.tensorLinearMinRows = 1; o.tensorLinearMinOutputs = 1
+        o.tensorLinearMinRows = 1; o.tensorLinearMinWork = 1; o.tensorLinearMinWorkWide = 1
         return o
     }
     /// `x` rows sit `gap` floats apart; so do the results, whose gaps must stay untouched.
@@ -65,18 +68,18 @@ struct TensorLinearTests {
         let x = BatchedExpertTests.input(s.rows, w.shape[1], seed: 4)
         let o = Self.ops(ctx, .tensor)
         let all = try Self.run(o, w, x, rows: s.rows, gap: 8)
-        #expect(o.pipelineNames == ["linear_tensor_\(s.group == nil ? "bf16" : "int4")"])
+        #expect(o.pipelineNames == ["linear_split_rows", "linear_tensor_\(s.group == nil ? "bf16" : "int4")"])
         let c = Comparison(all, try Self.run(Self.ops(ctx, .reference), w, x, rows: s.rows), atol: 1e-5, rtol: 1e-4)
         #expect(c.passed, "\(c)")
         // A row's bits do not depend on the rows beside it.
-        let first = s.rows / 3, n = max(1, s.rows / 2), h = w.shape[1], v = w.shape[0]
+        let n = max(1, s.rows / 2), first = s.rows / 3, h = w.shape[1], v = w.shape[0]
         let part = try Self.run(o, w, Array(x[(first * h)..<((first + n) * h)]), rows: n)
         #expect(part == Array(all[(first * v)..<((first + n) * v)]))
     }
 
     /// Activation rows from 1e-4 to 1e5 (and zero, and one large outlier),
     /// weight rows from 2^-30 to 2^14: one relative tolerance everywhere.
-    @Test(arguments: [nil, 8, 32] as [Int?])
+    @Test(arguments: [nil, 32] as [Int?])
     func extremeMagnitudes(group: Int?) throws {
         let ctx = try MetalContext(), out = 200, inDim = 256, rows = 40
         func size(_ o: Int) -> Float { Float(sign: .plus, exponent: 2 * (o % 23) - 30, significand: 1) }
@@ -106,29 +109,62 @@ struct TensorLinearTests {
         }
     }
 
-    /// Rows and outputs decide; F32 weights keep the simdgroup kernel.
+    /// Rows (rounded down to a power of two) x outputs decide; weights the
+    /// kernel cannot read keep the simdgroup ones.
     @Test func selection() throws {
         let ctx = try MetalContext(tuning: .defaults)
-        func used(_ out: Int, _ rows: Int, _ dtype: DType = .bf16, _ kernels: KernelFamily = .tensor,
-                  _ view: (Ops) -> Ops = { $0 }) throws -> Bool {
+        func kernel(_ out: Int, _ rows: Int, _ dtype: DType = .bf16, _ kernels: KernelFamily = .tensor, inDim: Int = 64,
+                    group: Int? = nil, _ view: (Ops) -> Ops = { $0 }) throws -> Ops.LinearKernel {
             let o = Ops(context: ctx)
-            o.linearKernels = kernels
-            let w = try MatmulLinearTests.weights(ctx, out: out, inDim: 64, dtype: dtype, seed: 1)
-            _ = try Self.run(view(o), w, [Float](repeating: 1, count: rows * 64), rows: rows)
-            return o.pipelineNames.contains { $0.hasPrefix("linear_tensor") }
+            (o.linearKernels, o.matmulMinRows, o.matmulWideMaxOutputs, o.linearWideRatio) = (kernels, 40, 8, 8)
+            (o.tensorLinearMinRows, o.tensorLinearMinWork, o.tensorLinearMinWorkWide) = (24, 65536, 16384)
+            let w = try group.map { try Int4LinearTests.weights(ctx, out: out, inDim: inDim, group: $0, seed: 1).int4 }
+                ?? MatmulLinearTests.weights(ctx, out: out, inDim: inDim, dtype: dtype, seed: 1)
+            let v = view(o), k = v.linearKernel(w, rows: rows)
+            _ = try Self.run(v, w, [Float](repeating: 1, count: rows * inDim), rows: rows)
+            let name = switch k {
+            case .reference: "linear"
+            case .perRow: "linear_fast"
+            case .wide: "linear_wide"
+            case .matrix: "linear_mm"
+            case .tensor: "linear_tensor"
+            }
+            #expect(o.pipelineNames.contains { $0.hasPrefix(name) }, "\(k) but ran \(o.pipelineNames)")
+            return k
         }
-        #expect(try used(512, 128))
-        #expect(try !used(511, 128) && !used(512, 127) && !used(512, 128, .f32) && !used(512, 128, .bf16, .fast))
-        #expect(try !used(512, 128, .bf16, .tensor) { $0.view(linears: .matrix, perTokenExperts: false) })
-        #expect(try !used(512, 128, .bf16, .tensor) { $0.view(linears: .perRow, perTokenExperts: false) })
+        #expect(try kernel(512, 128) == .tensor && kernel(511, 128) == .perRow && kernel(512, 127) == .perRow)
+        #expect(try kernel(2048, 32) == .tensor && kernel(2048, 31) == .perRow && kernel(2731, 24) == .tensor)
+        #expect(try kernel(8192, 23) == .perRow)
+        #expect(try kernel(64, 256, inDim: 512) == .tensor && kernel(64, 255, inDim: 512) == .wide)   // outputs x 8 <= inputs
+        #expect(try kernel(512, 128, group: 32) == .tensor)
+        #expect(try kernel(512, 128, group: 8) == .matrix && kernel(512, 39, group: 8) == .perRow)
+        #expect(try kernel(512, 128, .f32) == .matrix && kernel(512, 128, inDim: 72) == .matrix)
+        #expect(try kernel(512, 128, .bf16, .fast) == .matrix && kernel(512, 128, .bf16, .reference) == .reference)
+        // A view keeps its class for any row count.
+        #expect(try kernel(512, 128) { $0.view(linears: .perRow, perTokenExperts: false) } == .perRow)
+        #expect(try kernel(512, 128) { $0.view(linears: $0.linearClass(rows: 100), perTokenExperts: false) } == .perRow)
+        #expect(try kernel(512, 40, .f32) { $0.view(linears: $0.linearClass(rows: 39), perTokenExperts: false) } == .perRow)
     }
 
-    static func model(_ m: ReferenceHarnessTests.Model, minRows: Int) throws -> MetalChicken.Model {
+    /// Row counts share a class exactly when every weight gets the same kernel.
+    @Test func classes() throws {
+        let o = Ops(context: try MetalContext(tuning: .defaults))
+        (o.linearKernels, o.matmulMinRows, o.tensorLinearMinRows) = (.tensor, 40, 24)
+        #expect(o.linearClass(rows: 23) == .perRow)
+        let starts = (2...600).filter { o.linearClass(rows: $0) != o.linearClass(rows: $0 - 1) }
+        #expect(starts == [24, 32, 40, 64, 128, 256, 512])
+        o.linearKernels = .fast
+        #expect((2...600).filter { o.linearClass(rows: $0) != o.linearClass(rows: $0 - 1) } == [40])
+        #expect(o.linearClass(rows: 600) == .matrix)
+    }
+
+    static func model(_ m: ReferenceHarnessTests.Model, minRows: Int, minWork: Int = 1) throws -> MetalChicken.Model {
         var t = KernelTuning.defaults
         t.numerics.linearKernels = .tensor
         t.numerics.expertKernels = .tensor
         t.numerics.tensorLinearMinRows = minRows
-        t.numerics.tensorLinearMinOutputs = 1
+        t.numerics.tensorLinearMinWork = minWork
+        t.numerics.tensorLinearMinWorkWide = (minWork + 1) / 2
         return try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t))
     }
     static func prompt(_ m: ReferenceHarnessTests.Model, _ i: Int, _ length: Int) throws -> [Int] {
@@ -150,23 +186,24 @@ struct TensorLinearTests {
         #expect(!f32 || m.name.hasPrefix("tiny"), "\(m.name): linear_tensor never ran")
     }
 
-    /// Chunks of all three classes in one step (per-row, matrix ones whose
-    /// rows add up past the TensorOps threshold, TensorOps): each session
-    /// gets its solo bits.
+    /// Chunks of every class in one step, whose rows add up to larger ones,
+    /// with weights that take TensorOps from different row counts: each
+    /// session gets its solo bits.
     @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func batchedChunksKeepSoloBits(_ m: ReferenceHarnessTests.Model) throws {
         try #require(m.available, "model weights not downloaded")
-        let model = try Self.model(m, minRows: 24)
-        let lengths = [18, 20, 30, 3, 5, 17]
-        let batch = try model.makeBatch(maxContext: 128)
-        let shared = try lengths.indices.map { try model.makeSession(maxContext: 128, requestID: $0, batch: batch) }
+        let model = try Self.model(m, minRows: 9, minWork: 1024)   // 32 outputs from 32 rows, 64 from 16, 128 from 9
+        let lengths = [8, 9, 12, 16, 23, 34, 41, 31, 1, 5]
+        let batch = try model.makeBatch(maxContext: 200)
+        let shared = try lengths.indices.map { try model.makeSession(maxContext: 200, requestID: $0, batch: batch) }
         let tokens = try lengths.enumerated().map { try Self.prompt(m, $0.offset, $0.element) }
         let together = try batch.run(StepManifest(step: 0, entries: lengths.indices.map {
             .init(requestID: $0, tokens: tokens[$0], startPosition: 0, logits: .all)
         }), sessions: shared)
         for i in lengths.indices {
-            let alone = try model.makeSession(maxContext: 128).forward(tokens[i], logits: .all)
+            let alone = try model.makeSession(maxContext: 200).forward(tokens[i], logits: .all)
             #expect(together[i] == alone, "\(m.name) session \(i) (\(lengths[i]) tokens)")
         }
+        #expect(m.name.hasPrefix("tiny") || model.ops.pipelineNames.contains { $0.hasPrefix("linear_tensor") }, "never ran")
     }
 }

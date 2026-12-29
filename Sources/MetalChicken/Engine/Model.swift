@@ -281,6 +281,7 @@ public final class Model: @unchecked Sendable {
             moe = try arch.layers.lazy.compactMap { l -> MoESpec? in
                 if case .moe(let s) = l.ffn { return s } else { return nil }
             }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
+            moe?.batchMinTokens = Self.batchedExpertsFrom(layers, context.tuning)
             invFreq = try context.floatBuffer(arch.rope.frequencyTable())
             var tables: [Int: MTLBuffer] = [:], made: [(RopeSpec, MTLBuffer)] = []
             for l in arch.layers {
@@ -334,6 +335,7 @@ public final class Model: @unchecked Sendable {
         moe = try arch.layers.lazy.compactMap { l -> MoESpec? in
             if case .moe(let s) = l.ffn { return s } else { return nil }
         }.first.map { try MoEFFN(spec: $0, hidden: h, tuning: context.tuning) }
+        moe?.batchMinTokens = Self.batchedExpertsFrom(layers, context.tuning)
     }
 
     /// Chunks of at most `maxChunk` tokens (capped at the context; at least

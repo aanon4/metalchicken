@@ -4,7 +4,7 @@
 //
 // For chunks of many tokens, each expert's weights are read once per tile of
 // up to kEMMRows of its tokens instead of once per token:
-//   moe_worklist (moe/worklist.metal)  lists every expert's slots (slot =
+//   moe_worklist_* (moe/worklist.metal)  list every expert's slots (slot =
 //                  t * topK + k) in slot order, cuts them into tiles and
 //                  writes the indirect dispatch sizes;
 //   moe_gate_up_mm / moe_down_mm  tiled matrix products on the simdgroup

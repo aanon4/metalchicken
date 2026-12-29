@@ -94,8 +94,7 @@ extension Ops {
         let act = BufferSlice(s.act)
         if let fullGate = w.gate {
             let gate = fullGate.rows(r), up = w.up.rows(r)
-            if gateScale == nil && !w.hasBias && fusedDecode && fastLinear && !matrixRows(rows) && fastLinearSupported(gate) && fastLinearSupported(up)
-                && !usesWideLinear(gate)
+            if gateScale == nil && !w.hasBias && fusedDecode && usesFastLinear(gate, rows: rows) && usesFastLinear(up, rows: rows)
                 && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize {
                 steps.append { try self.linearSwiGLU(enc, x: x, gate: gate, up: up, out: act, rows: rows, activation: activation) }
             } else {
@@ -415,8 +414,9 @@ public final class MoEScratch: @unchecked Sendable {
     let logits, indices, weights, h, y, sharedOut, sharedGate: MTLBuffer
     /// LatentMoE: the experts' input fc1(x) and their weighted sum [tokens, latent].
     let latentX, latentSum: MTLBuffer?
-    /// Batched (prefill) path: slots by expert, tiles, indirect dispatch sizes.
-    let slotList, tiles, dispatchArgs: MTLBuffer
+    /// Batched (prefill) path: slots by expert, each expert's range of them,
+    /// tiles, indirect dispatch sizes.
+    let slotList, slotRanges, tiles, dispatchArgs: MTLBuffer
     /// TensorOps tiles: the power of two of each input row (tokens, then slots).
     let rowScale: MTLBuffer
     let shared: SwiGLUScratch?
@@ -440,6 +440,7 @@ public final class MoEScratch: @unchecked Sendable {
         sharedOut = try context.floatBuffer(count: t * hidden)
         sharedGate = try context.floatBuffer(count: t)
         slotList = try context.floatBuffer(count: t * k)
+        slotRanges = try context.floatBuffer(count: 2 * spec.numRoutedExperts)
         let rows = min(MoEFFN.batchRows(context), MoEFFN.thinRows)   // the most tiles either shape cuts
         tiles = try context.floatBuffer(count: 4 * ((t * k + rows - 1) / rows + spec.numRoutedExperts))
         dispatchArgs = try context.floatBuffer(count: 6)
@@ -485,7 +486,7 @@ public final class MoEFFN: @unchecked Sendable {
     public var routerKernels: KernelFamily
     static let fastRouterMaxExperts = 1024   // kRouterMaxExperts in moe/router_fast.metal
     /// From this many tokens, `.fast` runs the routed experts batched by
-    /// expert (moe_worklist + moe_*_mm): each expert's weights are read once
+    /// expert (moe_worklist_* + moe_*_mm): each expert's weights are read once
     /// per tile of `batchRows` of its tokens. `Int.max` disables it.
     public var batchMinTokens: Int
     /// Batched tile rows: EMM_ROWS, which the context compiled moe/experts_mm.metal with.
@@ -554,7 +555,7 @@ public final class MoEFFN: @unchecked Sendable {
         self.hidden = hidden
         expertKernels = tuning.numerics.expertKernels
         routerKernels = tuning.performance.routerKernels
-        batchMinTokens = tuning.numerics.batchedExpertMinTokens
+        batchMinTokens = tuning.numerics.batchedExpertMinTokens   // by format: `Model.batchedExpertsFrom`
         thinBelow = tuning.performance.expertThinBelow
     }
 
@@ -609,17 +610,25 @@ public final class MoEFFN: @unchecked Sendable {
             let gateUpOuts = direct ? Self.directOuts : tensor ? Self.tensorOuts
                 : thin ? (ungated ? Self.thinDownOuts : Self.thinGateUpOuts) : Self.batchOuts
             let downOuts = direct ? Self.directOuts : tensor ? Self.tensorOuts : thin ? Self.thinDownOuts : Self.batchOuts
+            let worklist = WorklistParams(slots: UInt32(tokens * spec.topK), experts: UInt32(spec.numRoutedExperts),
+                                          gateUpTilesX: UInt32((w.localExpertIntermediate + gateUpOuts - 1) / gateUpOuts),
+                                          downTilesX: UInt32((ed + downOuts - 1) / downOuts), tileRows: UInt32(rows))
             routedLane.append { [self] in
-                let pw = try ops.pipeline("moe_worklist")
-                enc.setComputePipelineState(pw)
+                enc.setComputePipelineState(try ops.pipeline("moe_worklist_slots"))
                 ops.bind(enc, BufferSlice(s.indices), 0)
                 ops.bind(enc, BufferSlice(s.slotList), 1)
-                ops.bind(enc, BufferSlice(s.tiles), 2)
-                ops.bind(enc, BufferSlice(s.dispatchArgs), 3)
-                ops.set(enc, WorklistParams(slots: UInt32(tokens * spec.topK), experts: UInt32(spec.numRoutedExperts),
-                                            gateUpTilesX: UInt32((w.localExpertIntermediate + gateUpOuts - 1) / gateUpOuts),
-                                            downTilesX: UInt32((ed + downOuts - 1) / downOuts),
-                                            tileRows: UInt32(rows)), index: 4)
+                ops.bind(enc, BufferSlice(s.slotRanges), 2)
+                ops.set(enc, worklist, index: 3)
+                enc.launchThreadgroups(MTLSize(width: spec.numRoutedExperts, height: 1, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            }
+            routedLane.append {
+                let pw = try ops.pipeline("moe_worklist_tiles")
+                enc.setComputePipelineState(pw)
+                ops.bind(enc, BufferSlice(s.slotRanges), 0)
+                ops.bind(enc, BufferSlice(s.tiles), 1)
+                ops.bind(enc, BufferSlice(s.dispatchArgs), 2)
+                ops.set(enc, worklist, index: 3)
                 enc.launchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                        threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
                                                                       height: 1, depth: 1))
@@ -810,5 +819,16 @@ public final class MoEFFN: @unchecked Sendable {
         let hh = max(1, min(p.maxTotalThreadsPerThreadgroup / w, y))
         enc.launchThreads(MTLSize(width: x, height: y, depth: z),
                           threadsPerThreadgroup: MTLSize(width: w, height: hh, depth: 1))
+    }
+}
+
+extension Model {
+    /// Tokens from which these layers' experts run batched: their format decides.
+    static func batchedExpertsFrom(_ layers: [Layer], _ t: KernelTuning) -> Int {
+        let first = layers.lazy.compactMap { layer -> ExpertFormat? in
+            if case .moe(let w) = layer.ffn { w.expertFormat } else { nil }
+        }.first
+        if case .fp4 = first { return t.numerics.batchedExpertMinTokensFP4 }
+        return t.numerics.batchedExpertMinTokens
     }
 }

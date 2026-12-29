@@ -88,8 +88,9 @@ import Testing
 
     @Test(arguments: chunkedSpecs)
     func chunkedMatchesReference(_ m: Mamba2Spec) throws {
-        let ctx = try MetalContext()
-        #expect(Ops(context: ctx).usesChunkedMamba2(m, tokens: 16))
+        let ops = Ops(context: try MetalContext())
+        ops.mamba2ChunkFrom = 16
+        #expect(ops.usesChunkedMamba2(m, tokens: 16) && !ops.usesChunkedMamba2(m, tokens: 15))
         // Whole and partial token groups, a short chunk between (per token,
         // with the mid state), several groups in one chunk.
         let chunks = [40, 3, 96, 17]

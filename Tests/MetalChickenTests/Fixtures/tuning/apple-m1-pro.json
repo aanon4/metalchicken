@@ -3,6 +3,7 @@
     "attentionKernels" : "fast",
     "attentionWholeFrom" : 0,
     "batchedExpertMinTokens" : 16,
+    "batchedExpertMinTokensFP4" : 16,
     "deltaNetChunkFrom" : 16,
     "deltaNetKernels" : "fast",
     "expertKernels" : "fast",
@@ -16,8 +17,9 @@
     "normThreads" : 256,
     "prefillChunk" : 1024,
     "serveChunk" : 256,
-    "tensorLinearMinOutputs" : 512,
-    "tensorLinearMinRows" : 128
+    "tensorLinearMinRows" : 9,
+    "tensorLinearMinWork" : 20480,
+    "tensorLinearMinWorkWide" : 6144
   },
   "performance" : {
     "attentionNarrowFrom" : 64,

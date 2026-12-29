@@ -8,14 +8,17 @@ public final class Ops: @unchecked Sendable {
     /// Shared with `view(linears:perTokenExperts:)`s of this object.
     private final class PipelineCache: @unchecked Sendable {
         var pipelines: [String: MTLComputePipelineState] = [:]
+        /// `tensorScratch`.
+        var tensorScratch: MTLBuffer?
         let lock = NSLock()
     }
     private let cache: PipelineCache
 
     // Defaults come from `context.tuning`; tests override them per object.
     /// Linear kernels: `.fast` uses `linear_fast` / `linear_mm` where the
-    /// shapes allow; `.tensor` replaces `linear_mm` by `linear_tensor` for
-    /// BF16 and int4 weights; `.reference` forces the reference `linear` kernel.
+    /// shapes allow; `.tensor` runs `linear_tensor` for large enough calls on
+    /// BF16 and int4 weights, and per-row kernels for the smaller ones;
+    /// `.reference` forces the reference `linear` kernel.
     public var linearKernels: KernelFamily
     /// Row count from which `linear` uses the tiled matrix kernel
     /// (`linear_mm`); below it, `linear_fast`. `Int.max` disables it.
@@ -24,9 +27,10 @@ public final class Ops: @unchecked Sendable {
     var attentionWholeFrom: Int
     /// ... over only the keys someone picked, from this context on (0: never; same bits).
     var attentionPickedFrom: Int
-    /// `linearKernels` `.tensor`: rows and outputs from which `linear_tensor` runs.
+    /// `linearKernels` `.tensor`: when `linear_tensor` runs (`usesTensorLinear`).
     public var tensorLinearMinRows: Int
-    public var tensorLinearMinOutputs: Int
+    public var tensorLinearMinWork: Int
+    public var tensorLinearMinWorkWide: Int
     /// Use fused decode kernels (`linear_swiglu_fast`, ...) where they
     /// apply; `false` runs the separate dispatches they replace (tests
     /// compare the two: results are bit-identical).
@@ -50,31 +54,35 @@ public final class Ops: @unchecked Sendable {
     /// `linear_mm64` (bit-identical to `linear_mm`); fewer underfill the
     /// GPU. `Int.max`: never.
     public var linearLargeTileFrom: Int
-    /// The kernels a call's row count selects for linears: per row (decode),
-    /// tiled matrix (`linear_mm`), or TensorOps (`linear_tensor`, where the
-    /// weight allows, else matrix).
-    public enum LinearClass: Int, Comparable, Sendable {
-        case perRow, matrix, tensor
-        public static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+    /// What a call's row count decides about its linears: whether matrix
+    /// kernels may run, and the row count the TensorOps rule goes by
+    /// (`usesTensorLinear`): rounded down to a power of two, so that sessions
+    /// of about the same size share a class; 0 where it never applies.
+    public struct LinearClass: Equatable, Sendable {
+        public var matrix: Bool, tensorRows: Int
+        public static let perRow = LinearClass(matrix: false, tensorRows: 0)
+        public static let matrix = LinearClass(matrix: true, tensorRows: 0)
     }
-    /// Set in `view(linears:perTokenExperts:)`: the highest class linears (and fused
-    /// decode kernels) take, whatever their row count.
-    public private(set) var linearLimit = LinearClass.tensor
+    /// Set in `view(linears:perTokenExperts:)`: the class of linears (and
+    /// fused decode kernels), whatever their row count.
+    public private(set) var fixedLinearClass: LinearClass? = nil
     /// Set in `view(perTokenExperts: true)`: MoE uses the per-token expert
     /// kernels for any token count.
     public private(set) var perTokenExperts = false
 
     /// Whether linears over `rows` rows run the matrix (prefill) kernels.
-    func matrixRows(_ rows: Int) -> Bool { linearClass(rows: rows) >= .matrix }
+    func matrixRows(_ rows: Int) -> Bool { linearClass(rows: rows).matrix }
 
     /// The class linears over `rows` rows take.
     func linearClass(rows: Int) -> LinearClass {
-        guard rows >= matmulMinRows else { return .perRow }
-        return min(linearLimit, linearKernels == .tensor && rows >= tensorLinearMinRows ? .tensor : .matrix)
+        if let c = fixedLinearClass { return c }
+        let tensor = linearKernels == .tensor && rows >= tensorLinearMinRows
+        return LinearClass(matrix: rows >= matmulMinRows,
+                           tensorRows: tensor ? max(tensorLinearMinRows, 1 << (Int.bitWidth - 1 - rows.leadingZeroBitCount)) : 0)
     }
 
     /// A copy of these settings (sharing the pipeline cache) whose linears
-    /// take at most the class `linears` for any row count and, with
+    /// take the class `linears` for any row count and, with
     /// `perTokenExperts`, whose MoE takes the per-token expert kernels: a
     /// batched step encodes the rows of small sequences with it, so each
     /// gets the kernels (and bits) it would get alone, however many rows the
@@ -86,7 +94,8 @@ public final class Ops: @unchecked Sendable {
         v.attentionWholeFrom = attentionWholeFrom
         v.attentionPickedFrom = attentionPickedFrom
         v.tensorLinearMinRows = tensorLinearMinRows
-        v.tensorLinearMinOutputs = tensorLinearMinOutputs
+        v.tensorLinearMinWork = tensorLinearMinWork
+        v.tensorLinearMinWorkWide = tensorLinearMinWorkWide
         v.fusedDecode = fusedDecode
         v.linearWideRatio = linearWideRatio
         v.matmulWideMaxOutputs = matmulWideMaxOutputs
@@ -95,7 +104,7 @@ public final class Ops: @unchecked Sendable {
         v.mamba2Kernels = mamba2Kernels
         v.mamba2ChunkFrom = mamba2ChunkFrom
         v.linearLargeTileFrom = linearLargeTileFrom
-        v.linearLimit = min(linearLimit, linears)
+        v.fixedLinearClass = linears
         v.perTokenExperts = perTokenExperts || experts
         return v
     }
@@ -113,7 +122,8 @@ public final class Ops: @unchecked Sendable {
         attentionWholeFrom = t.numerics.attentionWholeFrom
         attentionPickedFrom = t.performance.attentionPickedFrom
         tensorLinearMinRows = t.numerics.tensorLinearMinRows
-        tensorLinearMinOutputs = t.numerics.tensorLinearMinOutputs
+        tensorLinearMinWork = t.numerics.tensorLinearMinWork
+        tensorLinearMinWorkWide = t.numerics.tensorLinearMinWorkWide
         fusedDecode = t.performance.fusedDecode
         linearWideRatio = t.numerics.linearWideRatio
         matmulWideMaxOutputs = t.numerics.matmulWideMaxOutputs
@@ -153,6 +163,20 @@ public final class Ops: @unchecked Sendable {
         let p = try context.pipeline(function: function)
         cache.pipelines[function] = p
         return p
+    }
+
+    /// At least `bytes` for the split rows of one TensorOps linear. Every
+    /// call shares it: each writes it and reads it back within one encoder,
+    /// and Metal keeps encoders of one queue that touch a buffer in order. A
+    /// larger one replaces it; steps already encoded hold on to theirs.
+    func tensorScratch(bytes: Int) throws -> MTLBuffer {
+        cache.lock.lock(); defer { cache.lock.unlock() }
+        if let b = cache.tensorScratch, b.length >= bytes { return b }
+        guard let b = context.device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+            throw EngineError.bufferCreationFailed("\(bytes) bytes of split rows")
+        }
+        cache.tensorScratch = b
+        return b
     }
 
     /// Names of the pipelines made so far (for tests).
@@ -386,30 +410,24 @@ public final class Ops: @unchecked Sendable {
     public func linear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
                        rows: Int, inStride: Int? = nil, outStride: Int? = nil) throws {
         let outDim = w.shape[0], inDim = w.shape[1]
-        let supported = fastLinear && fastLinearSupported(w)
-        let narrow = outDim <= matmulWideMaxOutputs && usesWideLinear(w)
-        let mm = supported && matrixRows(rows) && !narrow
-        let fast = !mm && supported
-        let wide = fast && usesWideLinear(w)
-        let tensor = mm && usesTensorLinear(w, rows: rows)
+        let kernel = linearKernel(w, rows: rows)
+        let mm = kernel == .matrix, wide = kernel == .wide, fast = kernel == .perRow
         let large = mm && ((outDim + 63) / 64) * ((rows + 63) / 64) >= linearLargeTileFrom
+        let shift = w.int4.map { UInt32($0.groupShift) } ?? 0
+        let params = LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim),
+                                  inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
+                                  wStride: UInt32(w.rowStride), groupShift: shift)
+        if kernel == .tensor { return try tensorLinear(enc, x: x, weight: w, out: out, params: params) }
         let fastRows = Ops.linearFastBlockRows(rows)
-        let p = try weightPipeline(tensor ? "linear_tensor" : large ? "linear_mm64" : mm ? "linear_mm" : wide ? "linear_wide"
+        let p = try weightPipeline(large ? "linear_mm64" : mm ? "linear_mm" : wide ? "linear_wide"
                                    : fast ? "linear_fast_r\(fastRows)" : "linear", w)
         enc.setComputePipelineState(p)
         bind(enc, x, 0)
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
         bind(enc, out, 2)
-        let shift = bindScales(enc, w, index: 4)
-        set(enc, LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim),
-                              inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
-                              wStride: UInt32(w.rowStride), groupShift: shift), index: 3)
-        if tensor {
-            let tileRows = 32, tileOuts = 128   // kXLRows, kXLOuts in core/linear_tensor.metal
-            enc.launchThreadgroups(MTLSize(width: (outDim + tileOuts - 1) / tileOuts,
-                                           height: (rows + tileRows - 1) / tileRows, depth: 1),
-                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        } else if large {
+        _ = bindScales(enc, w, index: 4)
+        set(enc, params, index: 3)
+        if large {
             let tile = 64   // kMM64 in core/linear_mm.metal
             enc.launchThreadgroups(MTLSize(width: (outDim + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -431,12 +449,6 @@ public final class Ops: @unchecked Sendable {
         }
     }
 
-    /// Whether a matrix-sized `linear` on this weight runs `linear_tensor`:
-    /// the accelerators take 16-bit weights, so F32 ones keep `linear_mm`.
-    func usesTensorLinear(_ w: GPUTensor, rows: Int) -> Bool {
-        linearClass(rows: rows) == .tensor && w.shape[0] >= tensorLinearMinOutputs && (w.int4 != nil || w.dtype == .bf16)
-    }
-
     /// Rows per block of `linear_fast` for a call of `rows` rows: the next
     /// power of two up to 8 (blocks of fixed size keep its sums in registers;
     /// every block size gives each row the same bits).
@@ -450,13 +462,22 @@ public final class Ops: @unchecked Sendable {
         linearWideRatio > 0 && w.shape[0] * linearWideRatio <= w.shape[1]
     }
 
-    /// Whether `linear` on this weight for `rows` rows runs `linear_fast`.
-    func usesFastLinear(_ w: GPUTensor, rows: Int) -> Bool {
-        let supported = fastLinear && fastLinearSupported(w)
-        let narrow = w.shape[0] <= matmulWideMaxOutputs && usesWideLinear(w)
-        let mm = supported && matrixRows(rows) && !narrow
-        return supported && !mm && !usesWideLinear(w)
+    enum LinearKernel { case reference, perRow, wide, matrix, tensor }
+
+    /// The kernel `linear` runs on this weight for `rows` rows: `linear`,
+    /// `linear_fast`, `linear_wide`, `linear_mm` / `linear_mm64` or `linear_tensor`.
+    func linearKernel(_ w: GPUTensor, rows: Int) -> LinearKernel {
+        guard fastLinear && fastLinearSupported(w) else { return .reference }
+        let wide = usesWideLinear(w)
+        if takesTensorLinear(w) {   // the matrix kernels win at no size (M5 Max)
+            return usesTensorLinear(w, rows: rows) ? .tensor : wide ? .wide : .perRow
+        }
+        let narrow = w.shape[0] <= matmulWideMaxOutputs && wide
+        return matrixRows(rows) && !narrow ? .matrix : wide ? .wide : .perRow
     }
+
+    /// Whether `linear` on this weight for `rows` rows runs `linear_fast`.
+    func usesFastLinear(_ w: GPUTensor, rows: Int) -> Bool { linearKernel(w, rows: rows) == .perRow }
 
     /// Several `linear`s over the same x (up to three, e.g. attention q, k
     /// and v): one `linear_fast_multi` dispatch when each would run

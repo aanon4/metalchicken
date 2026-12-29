@@ -351,8 +351,7 @@ public final class StepRunner {
 
     /// The step sizes `measureStepTimes` measures.
     func measurableRows(upTo most: Int) -> Int {
-        max(0, min(most, config.maxRows, config.maxContext, model.ops.matmulMinRows - 1,
-                   model.context.tuning.numerics.batchedExpertMinTokens - 1))
+        max(0, min(most, config.maxRows, config.maxContext, model.ops.matmulMinRows - 1))
     }
 
     /// What step times depend on: the model's files and options, the kernels,
@@ -371,13 +370,15 @@ public final class StepRunner {
         return h.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Milliseconds of steps of 1, 2, ... rows (up to `most`, fewer where
-    /// prompt kernels would take over), with no request running: the best of
+    /// Milliseconds of decode steps of 1, 2, ... rows (up to `most`), with no
+    /// request running: the best of
     /// two after a warm-up, in one session, which stays in the pool.
     func measureStepTimes(upTo most: Int) throws -> [Double] {
         precondition(sessions.isEmpty, "step times are measured before requests run")
         let most = measurableRows(upTo: most)
         guard most >= 1 else { return [] }
+        batch.decodeKernels = true
+        defer { batch.decodeKernels = false }
         let id = Int.min, v = model.arch.vocabSize
         let tokens = (0..<most).map { ($0 * 7919 + 1009) % v }
         func time(_ rows: Int) throws -> Double {

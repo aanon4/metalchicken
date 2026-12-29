@@ -16,22 +16,27 @@
 // how a prompt is cut into chunks (as for every prefill matrix kernel).
 //
 // deltanet_chunk_prep (all groups and heads in parallel) writes, per
-// (group, value head), zero-padded tiles to a scratch buffer;
+// (group, value head), its products to a scratch buffer;
 // deltanet_chunk_state then walks the groups in order, one threadgroup per
 // (16 state columns, value head), keeping those columns in threadgroup
-// memory. Requires kDim % 8 == 0, kDim <= 128, vDim % 16 == 0 (host checks).
+// memory. Both read Q, K and V where they are (a partial last group: from
+// zero-padded copies); the state kernel scales Q and K by G as it loads
+// them, since scaled copies per value head cost a fifth of the time.
+// Sizes swept on M5 Max too (groups of 16 and 32, 8 to 32 columns).
+// Requires kDim % 8 == 0, kDim <= 128, vDim % 16 == 0 (host checks).
 
 constant uint kDNChunk = 32;     // tokens per group (Ops.deltaNetChunk)
 constant uint kDNChunkCols = 16; // state columns per threadgroup in deltanet_chunk_state
 
-// Scratch tile offsets (floats) within one (group, value head) block.
+// Scratch tile offsets (floats) within one (group, value head) block: k, q
+// and v (partial groups), Wn, Ut, P, G_C, then G_t and G_C / G_t 8 times each.
 struct DNChunkLayout {
-    uint ks, qs, qg, kd, wn, vs, ut, pm, gend, block;
+    uint ks, qs, wn, vs, ut, pm, gend, gt, gd, block;
     DNChunkLayout(uint kDim, uint vDim) {
         constexpr uint C = kDNChunk;
-        ks = 0; qs = C * kDim; qg = 2 * C * kDim; kd = 3 * C * kDim; wn = 4 * C * kDim;
-        vs = 5 * C * kDim; ut = vs + C * vDim; pm = ut + C * vDim; gend = pm + C * C;
-        block = (gend + 4) & ~3u;
+        ks = 0; qs = C * kDim; wn = 2 * C * kDim; vs = 3 * C * kDim;
+        ut = vs + C * vDim; pm = ut + C * vDim; gend = pm + C * C;
+        gt = gend + 4; gd = gt + 8 * C; block = gd + 8 * C;
     }
 };
 
@@ -58,40 +63,41 @@ kernel void deltanet_chunk_prep(device const float *qn       [[buffer(0)]],
     device float *blk = scratch + (g * p.vHeads + h) * L.block;
 
     // Running log decay (fixed order) and beta; padded tokens: d = 1, beta = 0.
+    if (tid < C) {
+        gam[tid] = tid < nt ? log(max(decay[(g0 + tid) * p.vHeads + h], 1e-30f)) : 0.0f;
+        bet[tid] = tid < nt ? beta[(g0 + tid) * p.vHeads + h] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         float acc = 0.0f;
-        for (uint t = 0; t < C; ++t) {
-            float lg = t < nt ? log(max(decay[(g0 + t) * p.vHeads + h], 1e-30f)) : 0.0f;
-            acc += lg;
-            gam[t] = acc;
-            bet[t] = t < nt ? beta[(g0 + t) * p.vHeads + h] : 0.0f;
-        }
+        for (uint t = 0; t < C; ++t) { acc += gam[t]; gam[t] = acc; }
         blk[L.gend] = exp(acc);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Tiles G Q and (G_C / G) K, zero-padded; K, Q and V are read in place
-    // for a full group, else copied zero-padded (ks, qs, vs).
     float gC = gam[C - 1];
+    for (uint e = tid; e < 8 * C; e += 128) {
+        blk[L.gt + e] = exp(gam[e / 8]);
+        blk[L.gd + e] = exp(gC - gam[e / 8]);
+    }
+
+    // K, Q and V are read in place for a full group, else copied zero-padded.
     bool full = nt == C;
     uint vOff = 2 * p.kHeads * p.kDim + h * p.vDim;
     device const float *Ks = full ? kn + (g0 * p.kHeads + kh) * p.kDim : blk + L.ks;
     device const float *Qs = full ? qn + (g0 * p.kHeads + kh) * p.kDim : blk + L.qs;
     device const float *Vs = full ? conv + g0 * p.convDim + vOff : blk + L.vs;
     uint kStride = full ? p.kHeads * p.kDim : p.kDim, vStride = full ? p.convDim : p.vDim;
-    for (uint e = tid; e < C * p.kDim; e += 128) {
-        uint t = e / p.kDim, i = e % p.kDim;
-        uint src = ((g0 + t) * p.kHeads + kh) * p.kDim + i;
-        float k = t < nt ? kn[src] : 0.0f, q = t < nt ? qn[src] : 0.0f;
-        if (!full) { blk[L.ks + e] = k; blk[L.qs + e] = q; }
-        blk[L.qg + e] = exp(gam[t]) * q;
-        blk[L.kd + e] = exp(gC - gam[t]) * k;
-    }
-    if (!full)
+    if (!full) {
+        for (uint e = tid; e < C * p.kDim; e += 128) {
+            uint t = e / p.kDim, src = ((g0 + t) * p.kHeads + kh) * p.kDim + e % p.kDim;
+            blk[L.ks + e] = t < nt ? kn[src] : 0.0f;
+            blk[L.qs + e] = t < nt ? qn[src] : 0.0f;
+        }
         for (uint e = tid; e < C * p.vDim; e += 128) {
             uint t = e / p.vDim, v = e % p.vDim;
             blk[L.vs + e] = t < nt ? conv[(g0 + t) * p.convDim + vOff + v] : 0.0f;
         }
+    }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
     // K K^T and Q K^T (C x C): simdgroup sg owns rows 8 sg .. 8 sg + 7.
@@ -165,12 +171,20 @@ kernel void deltanet_chunk_prep(device const float *qn       [[buffer(0)]],
     }
 }
 
-// Grid: (vDim / 16, vHeads) x 128.
+// a's elements times g's.
+static inline void dn_scale(thread simdgroup_float8x8 &a, thread simdgroup_float8x8 &g) {
+    a.thread_elements()[0] *= g.thread_elements()[0];
+    a.thread_elements()[1] *= g.thread_elements()[1];
+}
+
+// Grid: (vDim / 16, vHeads) x 128. qn and kn as for deltanet_chunk_prep.
 kernel void deltanet_chunk_state(device const float *scratch  [[buffer(0)]],
                                  device const float *stateIn  [[buffer(1)]],
                                  device float *stateOut       [[buffer(2)]],
                                  device float *core           [[buffer(3)]],
                                  constant DeltaParams &p      [[buffer(4)]],
+                                 device const float *qn       [[buffer(5)]],
+                                 device const float *kn       [[buffer(6)]],
                                  uint2 tg   [[threadgroup_position_in_grid]],
                                  uint tid   [[thread_index_in_threadgroup]],
                                  uint sg    [[simdgroup_index_in_threadgroup]])
@@ -178,7 +192,7 @@ kernel void deltanet_chunk_state(device const float *scratch  [[buffer(0)]],
     constexpr uint C = kDNChunk, JB = kDNChunkCols, maxRowFrags = 128 / 8 / 4;
     threadgroup float Sb[128 * JB];   // S[i, j0 + jj] at i * JB + jj
     threadgroup float Ub[C * JB], Ob[C * JB];
-    uint j0 = tg.x * JB, h = tg.y;
+    uint j0 = tg.x * JB, h = tg.y, kh = h / (p.vHeads / p.kHeads);
     DNChunkLayout L(p.kDim, p.vDim);
     uint base = h * p.kDim * p.vDim;
     for (uint e = tid; e < p.kDim * JB; e += 128) {
@@ -189,6 +203,13 @@ kernel void deltanet_chunk_state(device const float *scratch  [[buffer(0)]],
     uint groups = (p.tokens + C - 1) / C;
     for (uint g = 0; g < groups; ++g) {
         device const float *blk = scratch + (g * p.vHeads + h) * L.block;
+        bool full = (g + 1) * C <= p.tokens;
+        uint at = (g * C * p.kHeads + kh) * p.kDim, kStride = full ? p.kHeads * p.kDim : p.kDim;
+        device const float *Ks = full ? kn + at : blk + L.ks, *Qs = full ? qn + at : blk + L.qs;
+        // G_t of this simdgroup's rows, and G_C / G_s of every token.
+        simdgroup_float8x8 gt, gd[C / 8];
+        simdgroup_load(gt, blk + L.gt + 64 * sg, 8);
+        for (uint s = 0; s < C / 8; ++s) simdgroup_load(gd[s], blk + L.gd + 64 * s, 8, ulong2(0, 0), true);
         // U = Ut + Wn S (rows 8 sg ..).
         simdgroup_float8x8 acc[2];
         for (uint c = 0; c < 2; ++c) simdgroup_load(acc[c], blk + L.ut + 8 * sg * p.vDim + j0 + 8 * c, p.vDim);
@@ -207,7 +228,8 @@ kernel void deltanet_chunk_state(device const float *scratch  [[buffer(0)]],
         for (uint c = 0; c < 2; ++c) acc[c] = simdgroup_float8x8(0.0f);
         for (uint k = 0; k < p.kDim; k += 8) {
             simdgroup_float8x8 a;
-            simdgroup_load(a, blk + L.qg + 8 * sg * p.kDim + k, p.kDim);
+            simdgroup_load(a, Qs + 8 * sg * kStride + k, kStride);
+            dn_scale(a, gt);
             for (uint c = 0; c < 2; ++c) {
                 simdgroup_float8x8 b;
                 simdgroup_load(b, Sb, JB, ulong2(8 * c, k));
@@ -224,7 +246,7 @@ kernel void deltanet_chunk_state(device const float *scratch  [[buffer(0)]],
             }
         }
         for (uint c = 0; c < 2; ++c) simdgroup_store(acc[c], Ob, JB, ulong2(8 * c, 8 * sg));
-        // S = G_C S + Kd^T U: simdgroup sg owns row fragments sg, sg + 4, ...
+        // S = G_C S + ((G_C / G) K)^T U: simdgroup sg owns row fragments sg, sg + 4, ...
         simdgroup_float8x8 sn[maxRowFrags][2];
         simdgroup_float8x8 gC = simdgroup_float8x8(blk[L.gend]);   // diagonal
         uint rows = p.kDim / 8;
@@ -238,7 +260,8 @@ kernel void deltanet_chunk_state(device const float *scratch  [[buffer(0)]],
             }
             for (uint s = 0; s < C; s += 8) {
                 simdgroup_float8x8 a;
-                simdgroup_load(a, blk + L.kd + s * p.kDim + 8 * rf, p.kDim, ulong2(0, 0), true);
+                simdgroup_load(a, Ks + s * kStride + 8 * rf, kStride, ulong2(0, 0), true);
+                dn_scale(a, gd[s / 8]);
                 for (uint c = 0; c < 2; ++c) {
                     simdgroup_float8x8 b;
                     simdgroup_load(b, Ub, JB, ulong2(8 * c, s));

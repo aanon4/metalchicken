@@ -5,17 +5,12 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Speed
 
-- [ ] Linear kernels that split activations once and let the M5's matrix units
-      read the weights in place (done for gpt-oss's experts; no gain for int4
-      experts). BF16 alone: Moonlight's shared experts 0.32 -> 0.27 ms, dense
-      MLP 1.20 -> 1.00. Int4 needs a correction for q + 8 by the activations'
-      sums; without it, int4 experts gained 9% at 192 rows per expert.
 - [ ] Qwen4 decode on M5 Max after MoE and DeltaNet (step 9.7 ms GPU):
       lanes for the attention indexer (~9 us per layer, independent of
       q / k / v), hyper reads (2.4 ms). (Time outside the GPU: steps are
       encoded ahead since 2026-12-28.)
-- [ ] M5 Max, one-core or M1 choices not checked yet: `token_logprobs` (one
-      threadgroup per row, as the sampler was), the Mamba2 kernels.
+- [ ] Mamba2 on M5 Max with a real model (switch points and the chunked scan
+      were timed on synthetic weights; none is downloaded here).
 - [ ] Measure `performance.overlappingLaunches` and `router_select_flat` on
       the M1 Pro.
 - [ ] Measure `numerics.attentionWholeFrom` on an M1 Pro (off there; no

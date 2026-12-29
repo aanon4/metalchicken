@@ -272,7 +272,7 @@ import Testing
     }
 }
 
-/// Routed experts batched by expert (prefill path: moe_worklist + moe_*_mm).
+/// Routed experts batched by expert (prefill path: moe_worklist_* + moe_*_mm).
 @Suite struct BatchedExpertTests {
     static func run(_ moe: MoEFFN, _ w: MoEWeights, ctx: MetalContext, ops: Ops, x: [Float], tokens t: Int,
                     kernels: KernelFamily, batchMin: Int) throws -> [Float] {

@@ -15,19 +15,27 @@ struct LogprobRow {
     uint out;
 };
 
-// Argmax of the non-NaN logits of `l` worse than (pv, pi) in the tie order
-// (pi = 0xffffffff: no bound), returned to every thread (lowest index wins
-// ties; 0xffffffff when there is none).
-static void logprob_pick(device const float *l, uint vocab, float pv, uint pi, thread float &v, thread uint &idx,
-                         threadgroup float *tv, threadgroup uint *ti,
-                         uint tid, uint nthreads, uint lane, uint sg, uint nsg) {
-    float bv = NAN;
-    uint bi = 0xffffffffu;
-    for (uint i = tid; i < vocab; i += nthreads) {
-        float x = l[i];
-        if (pi != 0xffffffffu && !better(pv, pi, x, i)) continue;
-        if (better_skip_nan(x, i, bv, bi)) { bv = x; bi = i; }
+// This thread's best non-NaN logit (of ids tid, tid + nthreads, ...) after
+// (pv, pi) in the tie order (pi = 0xffffffff: of all); bi = 0xffffffff when
+// there is none. Four loads at a time: each waits for memory.
+static void logprob_best(device const float *l, uint vocab, float pv, uint pi, thread float &bv, thread uint &bi,
+                         uint tid, uint nthreads) {
+    bv = NAN;
+    bi = 0xffffffffu;
+    for (uint i = tid; i < vocab; i += 4 * nthreads) {
+        float x[4];
+        for (uint j = 0; j < 4; ++j) x[j] = i + j * nthreads < vocab ? l[i + j * nthreads] : NAN;
+        for (uint j = 0; j < 4; ++j) {
+            uint at = i + j * nthreads;
+            if (pi != 0xffffffffu && !better(pv, pi, x[j], at)) continue;
+            if (better_skip_nan(x[j], at, bv, bi)) { bv = x[j]; bi = at; }
+        }
     }
+}
+
+// The best of all threads' (bv, bi), to every thread (lowest index wins ties).
+static void logprob_pick(float bv, uint bi, thread float &v, thread uint &idx, threadgroup float *tv, threadgroup uint *ti,
+                         uint lane, uint sg, uint nsg) {
     for (ushort off = 16; off > 0; off >>= 1) {
         float ov = simd_shuffle_down(bv, off);
         uint oi = simd_shuffle_down(bi, off);
@@ -70,15 +78,17 @@ kernel void token_logprobs(device const float *logits   [[buffer(0)]],
     threadgroup float lanes[kSampleLanes];
     threadgroup float shared[2];
 
-    float m;
-    uint mi;
-    logprob_pick(l, vocab, 0.0f, 0xffffffffu, m, mi, tv, ti, tid, nthreads, lane, sg, nsg);
+    float bv, m;     // this thread's best id not listed yet; the largest logit
+    uint bi, mi;
+    logprob_best(l, vocab, 0.0f, 0xffffffffu, bv, bi, tid, nthreads);
+    logprob_pick(bv, bi, m, mi, tv, ti, lane, sg, nsg);
     // Sum of exp(logit - max) by fixed lanes.
     for (uint j = tid; j < kSampleLanes; j += nthreads) {
         float s = 0.0f;
-        for (uint i = j; i < vocab; i += kSampleLanes) {
-            float x = l[i];
-            if (!isnan(x)) s += exp(x - m);
+        for (uint i = j; i < vocab; i += 4 * kSampleLanes) {
+            float x[4];
+            for (uint k = 0; k < 4; ++k) x[k] = i + k * kSampleLanes < vocab ? l[i + k * kSampleLanes] : NAN;
+            for (uint k = 0; k < 4; ++k) if (!isnan(x[k])) s += exp(x[k] - m);
         }
         lanes[j] = s;
     }
@@ -100,14 +110,12 @@ kernel void token_logprobs(device const float *logits   [[buffer(0)]],
         int c = *((device const int *)r.chosen);
         out[0] = as_type<uint>(c >= 0 && uint(c) < vocab ? l[c] - lse : NAN);
     }
-    float pv = 0.0f;
-    uint pi = 0xffffffffu;
     for (uint k = 0; k < r.top; ++k) {
-        float v;
-        uint idx;
-        logprob_pick(l, vocab, pv, pi, v, idx, tv, ti, tid, nthreads, lane, sg, nsg);
+        float v = m;
+        uint idx = mi;
+        if (k > 0) logprob_pick(bv, bi, v, idx, tv, ti, lane, sg, nsg);
         if (tid == 0) {
-            out[1 + k] = idx == 0xffffffffu ? 0xffffffffu : idx;
+            out[1 + k] = idx;
             out[1 + kMaxTopLogprobs + k] = as_type<uint>(idx == 0xffffffffu ? -INFINITY : v - lse);
         }
         if (idx == 0xffffffffu) {
@@ -117,7 +125,7 @@ kernel void token_logprobs(device const float *logits   [[buffer(0)]],
             }
             break;
         }
-        pv = v;
-        pi = idx;
+        // Only the thread whose id was listed looks again.
+        if (bi == idx) logprob_best(l, vocab, v, idx, bv, bi, tid, nthreads);
     }
 }

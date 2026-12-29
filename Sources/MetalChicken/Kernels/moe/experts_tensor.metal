@@ -3,7 +3,7 @@
 
 // ---- prefill: routed experts batched by expert, on TensorOps ---------------------
 //
-// The same work and buffers as moe/experts_mm.metal (tiles from moe_worklist,
+// The same work and buffers as moe/experts_mm.metal (tiles from moe_worklist_tiles,
 // h and y per slot), with the products done by Metal's matmul2d, which runs
 // on the GPU's neural accelerators (Apple10, M5) for 16-bit operands. For
 // int4 experts, whose values fit half exactly (fp4: moe/experts_direct.metal).

@@ -1,4 +1,5 @@
 #include "../include/rows.h"
+#include "../include/indexer.h"
 
 // ---- indexed (sparse) attention ---------------------------------------------------------
 
@@ -61,16 +62,6 @@ template [[host_name("qsa_compress_f32")]] kernel void qsa_compress<LoadF32>(
 template [[host_name("qsa_compress_bf16")]] kernel void qsa_compress<LoadBF16>(
     device const float *, device const ushort *, device const float *, device float *, constant CompressParams &,
     uint, uint, uint, uint);
-
-struct ScoreParams {
-    uint tokens;
-    uint heads;       // indexer query heads
-    uint dim;
-    uint ratio;
-    uint groups;      // groups scored per token (row width of scores)
-    uint startPos;    // position of token 0
-    float scale;      // dim^-0.5
-};
 
 // scores[t, g] = scale * sum_h relu(q[t, h] . key[g]) for complete groups
 // (g < (pos + 1) / ratio), else -inf. One simdgroup per (group, token).

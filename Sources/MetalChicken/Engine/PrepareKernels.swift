@@ -8,7 +8,7 @@ extension Model {
     /// other kernels do not wait. An error is left for that step to report.
     public func prepareKernels() {
         var names: [String] = []
-        if ops.linearKernels == .tensor { names += ["linear_tensor_bf16", "linear_tensor_int4"] }
+        if ops.linearKernels == .tensor { names += ["linear_split_rows", "linear_tensor_bf16", "linear_tensor_int4"] }
         let format = layers.lazy.compactMap { layer -> ExpertFormat? in
             if case .moe(let w) = layer.ffn { w.expertFormat } else { nil }
         }.first

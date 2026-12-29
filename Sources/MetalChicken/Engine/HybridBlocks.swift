@@ -56,7 +56,7 @@ extension Ops {
     /// Floats of chunk scratch for `tokens` tokens (DNChunkLayout).
     static func deltaNetChunkScratchFloats(kDim: Int, vDim: Int, vHeads: Int, tokens: Int) -> Int {
         let c = deltaNetChunk
-        let block = (c * (5 * kDim + 2 * vDim) + c * c + 4) & ~3
+        let block = c * (3 * kDim + 2 * vDim) + c * c + 4 + 16 * c
         return max(1, (tokens + c - 1) / c) * vHeads * block
     }
     static func deltaNetChunkScratchFloats(spec d: GatedDeltaNetSpec, tokens: Int) -> Int {
@@ -313,13 +313,11 @@ extension Ops {
     /// unfused path would run the down and inject projections on
     /// `linear_wide` and the up projection on `linear_fast`.
     func canFuseHyperRead(_ w: HyperWeights, tokens: Int) -> Bool {
-        guard fusedDecode, fastLinear, !matrixRows(tokens) else { return false }
-        guard fastLinearSupported(w.down), usesWideLinear(w.down),
-              fastLinearSupported(w.up), !usesWideLinear(w.up) else { return false }
+        guard fusedDecode, linearKernel(w.down, rows: tokens) == .wide, linearKernel(w.up, rows: tokens) == .perRow else { return false }
         if let inj = w.inject {
             // The same format, or an int4 down projection beside a float inject projection.
             let formats = w.down.int4 == nil ? inj.int4 == nil && inj.dtype == w.down.dtype : inj.int4 == nil
-            guard fastLinearSupported(inj), usesWideLinear(inj), formats,
+            guard linearKernel(inj, rows: tokens) == .wide, formats,
                   inj.rowStride == w.down.rowStride else { return false }
         }
         return true
@@ -576,8 +574,7 @@ extension Ops {
     /// projections in one dispatch: exactly when the unfused path would run
     /// both on `linear_wide`.
     func canFuseDeltaNetGates(_ w: DeltaNetWeights, tokens: Int) -> Bool {
-        guard fusedDecode, fastLinear, !matrixRows(tokens) else { return false }
-        return fastLinearSupported(w.b) && usesWideLinear(w.b) && fastLinearSupported(w.a) && usesWideLinear(w.a)
+        return fusedDecode && linearKernel(w.b, rows: tokens) == .wide && linearKernel(w.a, rows: tokens) == .wide
             && w.a.dtype == w.b.dtype && w.a.rowStride == w.b.rowStride && w.a.shape == w.b.shape
     }
 
@@ -613,6 +610,8 @@ extension Ops {
                 bind(enc, b, i)
             }
             set(enc, dp, index: 4)
+            bind(enc, qn, 5)
+            bind(enc, kn, 6)
             enc.launchThreadgroups(MTLSize(width: Int(dp.vDim) / Self.deltaNetChunkCols, height: Int(dp.vHeads), depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             return
@@ -1116,14 +1115,9 @@ extension Ops {
                 }
                 if groups > 0 {
                     precondition(groups <= s.maxGroups, "indexer scratch too small")
-                    let ps = try hybridPipeline("qsa_scores")
-                    enc.setComputePipelineState(ps)
-                    bind(enc, BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), 0); bind(enc, BufferSlice(keys), 1)
-                    bind(enc, BufferSlice(scores), 2)
-                    set(enc, ScoreParams(tokens: UInt32(t), heads: UInt32(ix.numHeads), dim: UInt32(d), ratio: UInt32(ratio),
-                                         groups: UInt32(groups), startPos: UInt32(start),
-                                         scale: 1 / Float(d).squareRoot()), index: 3)
-                    simdgroups(enc, groups, t)
+                    try groupScores(enc, q: BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), keys: BufferSlice(keys),
+                                    scores: BufferSlice(scores), tokens: t, heads: ix.numHeads, dim: d, ratio: ratio,
+                                    groups: groups, start: start, matrix: s.kernels != .reference && usesWholeAttention(tokens: t))
                     try selectGroups(enc, scores: scores, selected: BufferSlice(sel, offset: q.row * s.maxGroups), tokens: t,
                                      groups: groups, budget: ix.budget / ratio, start: start, ratio: ratio,
                                      fast: s.kernels != .reference)

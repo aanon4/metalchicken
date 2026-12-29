@@ -127,9 +127,14 @@ import Testing
         numerics.expertKernels = .tensor
         numerics.linearKernels = .tensor
         numerics.attentionWholeFrom = 16
-        numerics.matmulMinRows = 40
+        numerics.matmulMinRows = 24
         numerics.batchedExpertMinTokens = 24
-        numerics.tensorLinearMinRows = 80
+        numerics.batchedExpertMinTokensFP4 = 13
+        numerics.deltaNetChunkFrom = 96
+        numerics.mamba2ChunkFrom = 40
+        numerics.tensorLinearMinRows = 9
+        numerics.tensorLinearMinWork = 20480
+        numerics.tensorLinearMinWorkWide = 6144
         numerics.normThreads = 512
         numerics.prefillChunk = 2048
         numerics.serveChunk = 512
@@ -176,6 +181,7 @@ import Testing
         t.numerics.attentionKernels = .reference
         t.numerics.expertKernels = .reference
         t.numerics.batchedExpertMinTokens = 77
+        t.numerics.batchedExpertMinTokensFP4 = 66
         t.performance.fusedDecode = false
         t.performance.routerKernels = .reference
         t.performance.attentionTokensPerGroup = 3
@@ -186,6 +192,8 @@ import Testing
         #expect(model.attention.kernels == .reference && model.attention.attentionTokensPerGroup == 3)
         let moe = try #require(model.moe)
         #expect(moe.expertKernels == .reference && moe.routerKernels == .reference && moe.batchMinTokens == 77)
+        let fp4 = TestPaths.fixtures.appendingPathComponent("models/synthetic-gpt-oss-mxfp4")
+        #expect(try MetalChicken.Model(directory: fp4, context: ctx).moe?.batchMinTokens == 66)
         // And the defaults when nothing is said.
         let plain = try MetalChicken.Model(directory: TestPaths.syntheticModel, context: MetalContext(tuning: .defaults))
         #expect(plain.ops.linearKernels == .fast && plain.attention.kernels == .fast && plain.moe?.expertKernels == .fast)

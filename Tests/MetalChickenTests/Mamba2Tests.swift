@@ -90,7 +90,7 @@ import Testing
         for l in try Self.layers(s) {
             let p = "layers.\(l.index)"
             let x = try s.expected("\(p).attn_norm")
-            #expect(s.ops.usesChunkedMamba2(l.weights.spec, tokens: 16))
+            #expect(s.ops.usesChunkedMamba2(l.weights.spec, tokens: s.ops.mamba2ChunkFrom))
             let c = try Self.run(s, l, x: x, chunks: [s.tokens], chunkFrom: 1)
             expectClose(c.out, try s.expected("\(p).attn_out"), atol: 2e-5, rtol: 1e-4, "\(p) chunked output")
             let f = try Self.run(s, l, x: x, chunks: [s.tokens])

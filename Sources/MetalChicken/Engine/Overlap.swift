@@ -40,6 +40,17 @@ extension MTLComputeCommandEncoder {
         dispatchThreadgroups(groups, threadsPerThreadgroup: t)
     }
 
+    /// A launch that the next one of the same lane step reads. Only chunks
+    /// have such steps: on a serial encoder every launch waits for the one before.
+    func launchFirst(_ groups: MTLSize, threadsPerThreadgroup t: MTLSize) {
+        if Overlap.stage != nil {
+            precondition(dispatchType == .serial, "a lane step may launch one kernel only: the second would not wait for the first")
+        } else {
+            orderLaunch()
+        }
+        dispatchThreadgroups(groups, threadsPerThreadgroup: t)
+    }
+
     func launchThreads(_ threads: MTLSize, threadsPerThreadgroup t: MTLSize) {
         orderLaunch()
         dispatchThreads(threads, threadsPerThreadgroup: t)
@@ -80,9 +91,10 @@ extension MTLComputeCommandEncoder {
 extension Model {
     /// The encoder of a step whose sessions run at most `tokens` tokens
     /// each: overlapping (`performance.overlappingLaunches`) for decode-sized
-    /// steps; chunks, whose kernels are long, stay serial.
+    /// steps; chunks, whose kernels are long (and may launch twice in a lane's
+    /// step: `launchFirst`), stay serial.
     func stepEncoder(_ cmd: MTLCommandBuffer, tokens: Int) -> MTLComputeCommandEncoder? {
-        let decode = tokens < ops.matmulMinRows && tokens < (moe?.batchMinTokens ?? .max)
+        let decode = ops.linearClass(rows: tokens) == .perRow && tokens < (moe?.batchMinTokens ?? .max)
         return cmd.makeComputeCommandEncoder(dispatchType: overlappingLaunches && decode ? .concurrent : .serial)
     }
 }

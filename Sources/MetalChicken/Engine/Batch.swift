@@ -22,6 +22,10 @@ public final class Batch: @unchecked Sendable {
     /// each; 0: one buffer per step). From `performance`; results do not
     /// depend on it.
     public var commandBufferTokenLayers: Int
+    /// Linears and experts run the kernels of single tokens, however many an
+    /// entry has: one session's rows then cost what as many decoding sessions'
+    /// do (`StepRunner.measureStepTimes`).
+    var decodeKernels = false
 
     /// How the last step was executed (diagnostics and tests).
     public internal(set) var lastStats = Session.ExecutionStats()

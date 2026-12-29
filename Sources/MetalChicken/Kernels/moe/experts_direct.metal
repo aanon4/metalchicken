@@ -10,7 +10,7 @@
 // 32-wide k step is one scale group, so its products are scaled as floats
 // and added up: the weights are never decoded or rounded.
 //
-// Rows are positions in moe_worklist's slot list (a tile's are consecutive).
+// Rows are positions in moe_worklist_slots' list (a tile's are consecutive).
 // A split row holds, for every 32 values, 32 hi halves then 32 lo halves:
 // the size of the float row, so h is split in place and x into y's buffer.
 // A short tile still reads 32 rows: the buffers end with 31 spare ones.

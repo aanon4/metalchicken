@@ -43,7 +43,7 @@ extension KernelLimitsTests {
         guard ctx.info.supports("apple10") else { return }
         for d in ["bf16", "int4"] {
             let p = try ctx.pipeline(file: "core/linear_tensor", function: "linear_tensor_\(d)")
-            #expect(p.maxTotalThreadsPerThreadgroup >= 256 && p.threadExecutionWidth == 32)
+            #expect(p.maxTotalThreadsPerThreadgroup >= 128 && p.threadExecutionWidth == 32)
         }
         for rows in MoEFFN.tensorRowChoices {
             for base in ["moe_gate_up", "moe_up", "moe_down"] {
@@ -52,7 +52,7 @@ extension KernelLimitsTests {
                 #expect(p.threadExecutionWidth == 32)
             }
         }
-        for name in ["moe_split_rows", "moe_gate_up_direct_fp4", "moe_down_direct_fp4"] {
+        for name in ["linear_split_rows", "moe_split_rows", "moe_gate_up_direct_fp4", "moe_down_direct_fp4"] {
             #expect(try ctx.pipeline(function: name).threadExecutionWidth == 32, "\(name)")
         }
     }

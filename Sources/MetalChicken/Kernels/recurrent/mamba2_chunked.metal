@@ -55,7 +55,15 @@ kernel void mamba2_chunk_cb(device const float *conv     [[buffer(0)]],
         uint t = e / L, s = e % L;
         float acc = 0.0f;
         if (t < nt && s <= t)
-            for (uint n = 0; n < N; ++n) acc += C[t * p.convDim + n] * B[s * p.convDim + n];
+            for (uint n = 0; n < N; n += 8) {        // in order, 8 loads ahead (N % 8 == 0)
+                float4 cv[2], bv[2];
+                for (uint i = 0; i < 2; ++i) {
+                    cv[i] = float4(*(device const packed_float4 *)(C + t * p.convDim + n + 4 * i));
+                    bv[i] = float4(*(device const packed_float4 *)(B + s * p.convDim + n + 4 * i));
+                }
+                for (uint i = 0; i < 2; ++i)
+                    for (uint j = 0; j < 4; ++j) acc += cv[i][j] * bv[i][j];
+            }
         cb[e] = acc;
     }
     if (nt < L) {

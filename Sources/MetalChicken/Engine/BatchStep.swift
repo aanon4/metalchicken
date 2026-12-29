@@ -48,10 +48,10 @@ extension Batch {
     }
 
     /// A step's entries in runs of the same kind: the class of linears their
-    /// tokens select (`Ops.linearClass`: per-row, matrix, TensorOps) and
+    /// tokens select (`Ops.linearClass`) and
     /// batched MoE experts (batchedExpertMinTokens) or not. Each run's rows
     /// are encoded with the kernels its entries would get alone (a run whose
-    /// rows add up to more gets a limited view of the Ops), so every entry gets its
+    /// rows add up to another class gets a view of the Ops), so every entry gets its
     /// solo bits whatever the step holds. One run: the step's own encoding.
     /// `scale`: linear rows per token (the MTP head's per-stream fc_hidden
     /// runs on tokens x streams rows); the expert kernels go by tokens.
@@ -59,7 +59,7 @@ extension Batch {
         let ops = model.ops, expertsFrom = model.moe?.batchMinTokens ?? Int.max
         let redo = es.contains { $0.redo }
         func kind(_ e: Entry) -> (Ops.LinearClass, Bool, Bool) {
-            (ops.linearClass(rows: e.tokens * scale), e.tokens >= expertsFrom, redo && e.row + e.tokens <= Self.keptRows)
+            (decodeKernels ? .perRow : ops.linearClass(rows: e.tokens * scale), !decodeKernels && e.tokens >= expertsFrom, redo && e.row + e.tokens <= Self.keptRows)
         }
         var out: [Run] = []
         var i = 0
@@ -68,7 +68,7 @@ extension Batch {
             var j = i + 1
             while j < es.count && kind(es[j]) == k { j += 1 }
             let row0 = es[i].row, tokens = es[i..<j].reduce(0) { $0 + $1.tokens }
-            let linears = k.0 < ops.linearClass(rows: tokens * scale), experts = !k.1 && tokens >= expertsFrom
+            let linears = k.0 != ops.linearClass(rows: tokens * scale), experts = !k.1 && tokens >= expertsFrom
             let v = linears || experts ? ops.view(linears: k.0, perTokenExperts: experts) : ops
             out.append(Run(entries: es[i..<j].map { $0.rebased(by: row0) }, row0: row0, tokens: tokens, ops: v, keeps: k.2))
             i = j
@@ -91,7 +91,7 @@ extension Batch {
             var j = i + 1
             while j < heads.count && ops.linearClass(rows: heads[j].headRows) == kind { j += 1 }
             let rows = heads[i..<j].reduce(0) { $0 + $1.headRows }, first = heads[i].logitRow
-            let o = kind < ops.linearClass(rows: rows) ? ops.view(linears: kind, perTokenExperts: false) : ops
+            let o = kind != ops.linearClass(rows: rows) ? ops.view(linears: kind, perTokenExperts: false) : ops
             try o.linear(enc, x: BufferSlice(normed, offset: first * h * 4), weight: w,
                          out: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), rows: rows,
                          outStride: w.shape[0] == v ? nil : v)
@@ -169,7 +169,7 @@ extension Batch {
             }
             if open == nil { cmd.label = label }
             if let w = waitFor { cmd.encodeWaitForEvent(event, value: w) }
-            guard let enc = model.stepEncoder(cmd, tokens: es.map(\.tokens).max()!) else {
+            guard let enc = model.stepEncoder(cmd, tokens: decodeKernels ? 1 : es.map(\.tokens).max()!) else {
                 throw MetalChickenError.commandBufferFailed("could not create encoder")
             }
             return (cmd, enc)
