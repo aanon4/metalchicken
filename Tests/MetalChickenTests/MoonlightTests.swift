@@ -25,8 +25,9 @@ import Testing
         let s = try model.makeSession(maxContext: 64)
         let logits = try s.forward(ids)
         let expected = try ref.activation("logits").values
-        // Measured max abs error 2.5e-4 (2026-12-22, M1 Pro).
+        // Measured max abs error 2.8e-4 (2026-12-29, fitted scales, M5 Max).
         let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
+        print("LOGITS Moonlight int4: \(c)")
         #expect(c.passed, "Moonlight last-token logits: \(c)")
         #expect(argmax(logits) == argmax(expected))
     }

@@ -15,7 +15,8 @@ Writes to Models/moonlight-16b-a3b/reference/ (git-ignored, like the weights):
                                         conventions; logits of the last token)
   greedy.json                           greedy continuation with margins
 
-Usage: .venv/bin/python -I tools/reference/moonlight_reference.py [--steps N]
+Usage: .venv/bin/python -I tools/reference/moonlight_reference.py [--steps N] [--model DIR] [--out DIR] [--guess GREEDY_JSON]
+  --guess: another copy's greedy.json, checked in one pass (the same tokens as without it)
 """
 import json
 import sys
@@ -34,8 +35,8 @@ import make_fixtures as mf  # noqa: E402  (our own helpers: capture hooks, Kimi 
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / "Models" / "moonlight-16b-a3b"
-INT4 = MODEL / "int4"
-OUT = MODEL / "reference"
+INT4 = Path(sys.argv[sys.argv.index("--model") + 1]) if "--model" in sys.argv else MODEL / "int4"
+OUT = Path(sys.argv[sys.argv.index("--out") + 1]) if "--out" in sys.argv else MODEL / "reference"
 PROMPT = "The capital of France is Paris. The capital of Germany is"
 
 
@@ -154,15 +155,7 @@ def main():
           f"{int(caps['logits'][0].argmax())} {enc.decode([int(caps['logits'][0].argmax())])!r}", flush=True)
 
     # Greedy continuation by full recomputation (no cache), as make_fixtures.
-    seq, gen, margins = list(ids), [], []
-    for s in range(steps):
-        logits = model(input_ids=torch.tensor([seq]), use_cache=False).logits[0, -1].float()
-        top = torch.topk(logits, 2)
-        nxt = int(top.indices[0])
-        gen.append(nxt)
-        margins.append(float(top.values[0] - top.values[1]))
-        seq.append(nxt)
-        print(f"step {s + 1}/{steps} ({time.time() - t0:.0f}s): {enc.decode(gen)!r}", flush=True)
+    gen, margins = mf.greedy_continuation(model, ids, steps, enc.decode, mf.greedy_guess())
     (OUT / "greedy.json").write_text(json.dumps(
         {"prompt_ids": ids, "generated": gen, "margins": margins, "text": enc.decode(gen)}, indent=1,
         ensure_ascii=False) + "\n")

@@ -74,6 +74,7 @@ import shutil
 import math
 import base64
 import sys
+import time
 from pathlib import Path
 
 import os
@@ -767,6 +768,33 @@ def capture_qwen4(model, input_ids):
     caps["logits"] = out.logits[0].to(torch.float32).contiguous()
     caps["rope.inv_freq"] = m.rotary_emb.inv_freq.detach().to(torch.float32).reshape(1, -1).contiguous()
     return caps
+
+
+def greedy_continuation(model, ids, steps, decode, guess=()):
+    """Greedy tokens and their margins by full recomputation (no cache).
+    `guess` (another copy's tokens) is checked in one pass; only what follows
+    the first wrong token is computed again, so the result is the same."""
+    seq, gen, margins, t0 = list(ids), [], [], time.time()
+    while len(gen) < steps:
+        ahead = list(guess[len(gen):steps - 1])
+        logits = model(input_ids=torch.tensor([seq + ahead]), use_cache=False).logits[0, len(seq) - 1:].float()
+        for k in range(len(ahead) + 1):
+            top = torch.topk(logits[k], 2)
+            gen.append(int(top.indices[0]))
+            margins.append(float(top.values[0] - top.values[1]))
+            seq.append(gen[-1])
+            if k < len(ahead) and gen[-1] != ahead[k]:
+                guess = ()
+                break
+        print(f"step {len(gen)}/{steps} ({time.time() - t0:.0f}s): {decode(gen)!r}", flush=True)
+    return gen, margins
+
+
+def greedy_guess():
+    """The tokens of --guess GREEDY_JSON, if given."""
+    if "--guess" not in sys.argv:
+        return ()
+    return json.loads(Path(sys.argv[sys.argv.index("--guess") + 1]).read_text())["generated"]
 
 
 def deterministic_indexer():

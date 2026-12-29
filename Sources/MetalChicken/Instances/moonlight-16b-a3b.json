@@ -6,17 +6,19 @@
   "description": "Moonlight 16B-A3B (base): DeepSeek-V3 layout, MLA without q LoRA, 64 routed + 2 shared experts. Base model: its chat template renders, but it does not chat.",
   "license": "MIT",
   "formats": {
-    "int4": {}
+    "int4": {"fitted": true}
   },
   "verified": [
     {
       "format": "int4",
       "against": "transformers 5.x float32, int4 experts dequantised exactly (tools/reference/moonlight_reference.py)",
+      "date": "2026-12-29",
       "test": "MoonlightTests",
       "logits": {
-        "short": 0.00025
+        "short": 0.00028
       },
-      "greedyTokens": 16
+      "greedyTokens": 16,
+      "notes": "Scales of the least rounding error. Against the published BF16 weights on 2,560 tokens: KL 0.039 nats, 91.6% same top token (largest-value scales: 0.052, 91.4%)."
     }
   ]
 }

@@ -24,8 +24,8 @@ measurements) on 2026-12-27. Remove an item when it is done.
       routed experts, linears): BF16 routed experts, then MLA's per-head
       products (`linear_mm_batched`, 0.24 ms per Moonlight layer at 512
       tokens).
-- [ ] Fitted int4 scales (`--fitted`; done: Dory2, Qwen4 int4-linears) for the
-      other int4 models and Qwen4's int4 (KL 0.078 -> 0.068): compare quality,
+- [ ] Fitted int4 scales (`--fitted`; done: Dory2, Qwen4 int4-linears,
+      Moonlight) for the other int4 models and Qwen4's int4 (KL 0.078 -> 0.068): compare quality,
       then convert and check each again.
 - [ ] Qwen4 with DeltaNet qkv and shared experts in BF16 (KL 0.167 -> 0.123, 92
       -> 76 tok/s): needs a converter option for which linears; or int8 there.

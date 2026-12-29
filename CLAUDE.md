@@ -254,7 +254,7 @@ read it before making structural decisions.
   conversions. `metalchicken convert SRC DST [--linears] [--head] [--fitted] [--floats]
   [--source ORG/NAME@REV] [--chat-template NAME]`.
   Fitted scales (2026-12-28; `ConversionOptions.fitted`, `--fitted`, an int4
-  format's "fitted": true; Tim: per model; Dory2 and, since 2026-12-29, Qwen4's int4-linears, so other copies
+  format's "fitted": true; Tim: per model; Dory2 and, since 2026-12-29, Qwen4's int4-linears and Moonlight, so other copies
   stay as they are): each group's scale is the one of BF16(+-max|w| / d), d =
   6.75, 7, ... 12.5, with the least squared error (`Quantize.fittedScale`), not
   max|w| / 7.5: about a quarter less squared error at the same size and speed.
@@ -1863,6 +1863,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (76), int4 15.6 (59). Not made: a format with chosen linears in BF16 needs a
   converter option. Only the 23 shards without n-gram rows are needed (75 of 114
   GB); qwen4_reference.py --guess checks a greedy continuation in one pass.
+  Moonlight's int4 experts likewise (2026-12-29, the same texts): KL 0.052 ->
+  0.039 (every text better), same top token 91.4 -> 91.6%, loss unchanged (0.042
+  above BF16 either way); logits 2.8e-4 from transformers.
   Not yet: int4 embedding, int4 in the MLA kernels. DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
   `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference
