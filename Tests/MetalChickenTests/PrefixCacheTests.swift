@@ -222,6 +222,40 @@ import Testing
         #expect(again.count == c.diskEntryCount && again.count > 0)
     }
 
+    /// States beyond the memory budget leave memory: read back or written, on
+    /// a thread without an autorelease pool (as the stepping thread). 2 GB
+    /// pass through; the limit leaves room for tests running beside this one.
+    @Test func nothingIsKeptBeyondTheBudget() throws {
+        let dir = Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = try PrefixCache(config: .init(memoryBytes: 0, directory: dir, diskBytes: 1 << 30), identity: "test")
+        final class Growth: @unchecked Sendable { var writes = 0, reads = 0, failed = false }
+        let g = Growth(), done = DispatchSemaphore(value: 0)
+        Thread {
+            let bytes = 128 << 20, start = Self.footprint()
+            for i in 0..<8 {
+                c.insert(key: [i, i], data: Data(repeating: UInt8(i + 1), count: bytes))
+                g.writes = max(g.writes, Self.footprint() - start)
+            }
+            for i in 0..<8 where (try? c.take([i, i]))?.count != bytes { g.failed = true }
+            c.flush()
+            g.reads = Self.footprint() - start
+            done.signal()
+        }.start()
+        done.wait()
+        #expect(!g.failed)
+        #expect(g.writes < 600 << 20, "\(g.writes >> 20) MB while writing")
+        #expect(g.reads < 600 << 20, "\(g.reads >> 20) MB kept after reading")
+    }
+
+    private static func footprint() -> Int {
+        var info = rusage_info_v2()
+        _ = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V2, $0) }
+        }
+        return Int(info.ri_phys_footprint)
+    }
+
     /// A boundary inside an indexer compression group (chunks of 10, ratio
     /// 4: saved at 30, mid-group): the group's raw index keys come back too.
     @Test(arguments: SchedulerSpeculativeTests.models)

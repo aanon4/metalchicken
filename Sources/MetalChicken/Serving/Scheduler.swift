@@ -112,7 +112,8 @@ public final class Scheduler: @unchecked Sendable {
         public var preemption: Preemption?
 
         public struct Preemption: Sendable {
-            /// Equal-priority turns (seconds; nil: only better priorities pause).
+            /// Equal-priority turns (seconds, longer for long conversations;
+            /// nil: only better priorities pause).
             public var timeSlice: Double?
             /// Where paused states go when prefix caching is off (with it
             /// on, its store holds them).
@@ -242,6 +243,11 @@ public final class Scheduler: @unchecked Sendable {
     private var active: [Request] = []         // stepping thread only
     /// Tests: the clock for time slices (seconds).
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
+    /// How long an equal request runs before it gives way: `slice`, longer
+    /// for a long conversation (half a GB or more): saving and reading its
+    /// state back at 3 GB/s is at most 1/20 of its turn.
+    static func turn(slice: Double, stateBytes: Int) -> Double { max(slice, 20 * 2 * Double(stateBytes) / 3e9) }
+
     /// Requests paused so far.
     public private(set) var pauses = 0
     private var steps = 0
@@ -363,6 +369,12 @@ public final class Scheduler: @unchecked Sendable {
     /// requests as they were before the step.
     @discardableResult
     public func step() throws -> Bool {
+        // The stepping thread has no pool of its own: Metal's and Foundation's
+        // autoreleased objects (and the buffers they hold) would stay for good.
+        try autoreleasepool { try runStep() }
+    }
+
+    private func runStep() throws -> Bool {
         try prepare()
         let cancelling = takeCancellations()
         for i in active.indices.reversed() where cancelling.contains(active[i].id) {
@@ -808,7 +820,11 @@ public final class Scheduler: @unchecked Sendable {
             }
             // Equal priorities: turns once both waited and ran a slice.
             guard let slice, t - w.since >= slice else { continue }
-            if let v = free.filter({ active[$0].priority == w.priority && t - active[$0].since >= slice })
+            let done = free.filter { i in
+                active[i].priority == w.priority
+                    && t - active[i].since >= Self.turn(slice: slice, stateBytes: runner.stateBytes(active[i].id))
+            }
+            if let v = done
                 .min(by: { (active[$0].since, active[$0].id) < (active[$1].since, active[$1].id) }) {
                 chosen.append(v)
             }

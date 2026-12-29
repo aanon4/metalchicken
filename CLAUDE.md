@@ -789,6 +789,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   split between linears of the same x (< 1%).
   A test comparing one kernel on two weight formats must name the kernel:
   `.tensor` takes int4 and BF16 but not F32.
+- Several long conversations (2026-12-29; coding agents, prompts of 4k to 16k
+  tokens, on Qwen4 int4-linears, M5 Max; before: 4 agents 63 tok/s with failed
+  requests, 8 agents 53 and 7 of them failed, once the server was killed by
+  macOS). (1) The stepping thread had no autorelease pool: every state read
+  from disk (`FileHandle.read`) stayed in memory; now `Scheduler.step`,
+  `PrefixCache.readFile` and its writer have one, and only one write is queued
+  (queued bytes were not counted): `nothingIsKeptBeyondTheBudget`. (2) The
+  cache's default margin is 1/8 of memory (4 to 16 GB; was 2): "free" counts
+  other programs' inactive pages. (3) `StepRunner.fits` lets free sessions go
+  when making them small is not enough (each keeps its recurrent copies), and
+  with more than one session keeps room for 3 states in transit
+  (`savingBytes`). (4) Equal requests' turns last at least 40 x state bytes / 3
+  GB/s (`Scheduler.turn`): 2 s turns wrote 0.5 GB each. Now all finish, total
+  tok/s, prompts included: 4 agents 78 to 91, 8 agents 89. Two sessions hold
+  about all this Mac has room for at 16k tokens; two agents together are no
+  faster than one after the other (116 against 118).
 - Device and tuning (`Device/`): `DeviceInfo` (chip name and generation /
   tier, GPU architecture, IORegistry core count, families, limits) and
   `KernelTuning`, owned by `MetalContext`: every kernel choice and tuning

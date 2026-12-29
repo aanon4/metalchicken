@@ -117,6 +117,7 @@ public final class StepRunner {
     /// Free sessions held for coming starts (`reserve`), in order.
     private var ready: [Session] = []
     private var allSessions: [Session] = []
+    private var largestState = 0
     /// A session's bytes without its positional caches.
     private var baseBytes = 0
     /// See `shortage`: sessions that have run nothing, the size of the batch's
@@ -187,9 +188,14 @@ public final class StepRunner {
 
     /// Whether a running request's state could be saved now (pausing it).
     public func canPause(_ id: Int) -> Bool {
-        guard let st = store, let s = sessions[id] else { return false }
-        let bytes = s.prefixRegions(length: s.position, slot: 0).reduce(0) { $0 + $1.bytes }
-        return st.canPin(bytes)
+        guard let st = store, sessions[id] != nil else { return false }
+        return st.canPin(stateBytes(id))
+    }
+
+    /// What a running request's saved state would take.
+    func stateBytes(_ id: Int) -> Int {
+        guard let s = sessions[id] else { return 0 }
+        return s.prefixRegions(length: s.position, slot: 0).reduce(0) { $0 + $1.bytes }
     }
 
     /// Requests paused (state saved, no session).
@@ -277,7 +283,8 @@ public final class StepRunner {
         try s.resize(to: positions, keeping: rows)
     }
 
-    /// Whether `bytes` more fit. If not, free sessions are made small first.
+    /// Whether `bytes` more fit. If not, free sessions are made small, then
+    /// let go (all but one session: sizes are read from it).
     private func fits(_ bytes: Int) -> Bool {
         guard bytes > 0 else { return true }
         store?.makeRoom(bytes)
@@ -289,6 +296,13 @@ public final class StepRunner {
         if room(waiting: 0) { return true }
         let small = Session.wholeBlocks(config.growBy, maxContext: config.maxContext)
         for s in pool where s.capacity > small { try? resize(s, to: small, keeping: 0) }
+        if room(waiting: 0) { return true }
+        while allSessions.count > 1, let s = pool.popLast() {
+            ahead = []
+            allSessions.removeAll { $0 === s }
+            untouched.remove(ObjectIdentifier(s))
+            freedAt = Date()
+        }
         // Memory just let go shows late.
         return Date().timeIntervalSince(freedAt) < 2 && room(waiting: config.sessionBytes == nil ? 2 : 0)
     }
@@ -311,8 +325,20 @@ public final class StepRunner {
         noteWired()
         guard let now = m.wiredBytes() else { return nil }
         let rest = max(wiredAtStart ?? now, wiredBeside?.bytes ?? 0) + untouchedBatchBytes
-        return m.shortage(adding: max(rest + self.bytes(allSessions), now) - now + bytes, waiting: seconds)
+        return m.shortage(adding: max(rest + self.bytes(allSessions), now) - now + bytes + savingBytes, waiting: seconds)
     }
+
+    /// A session's state for the store; notes its size (`savingBytes`).
+    private func captured(_ s: Session) -> Data {
+        let d = s.capturePrefix()
+        largestState = max(largestState, d.count)
+        return d
+    }
+
+    /// Memory for states on their way to and from the disk: one just copied,
+    /// one being written and one being read. Not kept for a session alone,
+    /// which has nobody to make room for.
+    private var savingBytes: Int { allSessions.count > 1 ? 3 * largestState : 0 }
 
     /// What is wired beside our sessions: the most seen in the last minute.
     private func noteWired() {
@@ -465,7 +491,7 @@ public final class StepRunner {
             // The state at the session's position, then the session is free
             // (a start in this manifest may take it).
             let s = sessions.removeValue(forKey: id)!
-            store!.insert(key: Self.pauseKey(id), data: s.capturePrefix(), pinned: true)
+            store!.insert(key: Self.pauseKey(id), data: captured(s), pinned: true)
             let history = s.hybrid.map { r in (0..<s.position).map { Int(r.history[$0]) } }
                 ?? Array(repeating: 0, count: s.position)
             paused[id] = Paused(history: history, track: tracks.removeValue(forKey: id)!)
@@ -789,7 +815,7 @@ public final class StepRunner {
             tracks[e.requestID]!.tokens += e.tokens
             guard e.snapshot, let pc = prefixCache, tracks[e.requestID]!.tokens.count == ss[k].position else { continue }
             let key = tracks[e.requestID]!.tokens + [e.next!]
-            if !pc.contains(key) { pc.insert(key: key, data: ss[k].capturePrefix()) }
+            if !pc.contains(key) { pc.insert(key: key, data: captured(ss[k])) }
         }
 
         var results: [EntryResult] = []

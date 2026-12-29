@@ -132,6 +132,28 @@ import Testing
         #expect((0...3).allSatisfy { log.finished[$0] == .length })
     }
 
+    /// Three free sessions hold 6 of 6 GB, 1 GB each whatever their size:
+    /// they are let go for a request that needs 5 alone.
+    @Test func freeSessionsAreLetGo() throws {
+        let (model, ids) = try Self.load()
+        let log = SchedulerTests.Log()
+        let s = try Self.scheduler(model, room: 6, pausing: false, log: log)
+        for i in 0..<3 { _ = try s.submit(prompt: SchedulerTests.prompt(ids, i, 10), maxNewTokens: 30, stopAtEOS: false) }
+        try s.runUntilIdle()
+        #expect(s.runner.capacities == [64, 64, 64])
+        let prompt = SchedulerTests.prompt(ids, 3, 10)
+        let long = try s.submit(prompt: prompt, maxNewTokens: 230, stopAtEOS: false)
+        try s.runUntilIdle()
+        #expect(s.runner.capacities == [256] && log.finished[long] == .length)
+        #expect(try log.tokens[long] == Self.solo(model, prompt, 230))
+    }
+
+    /// Long conversations take longer turns.
+    @Test func turnsFollowTheStateSize() {
+        #expect(Scheduler.turn(slice: 2, stateBytes: 1_000_000) == 2)
+        #expect(abs(Scheduler.turn(slice: 2, stateBytes: 600_000_000) - 8) < 1e-9)
+    }
+
     /// A client is told: 503, or an error event once a stream has begun.
     @Test func serverSaysSo() async throws {
         let (model, ids) = try Self.load()

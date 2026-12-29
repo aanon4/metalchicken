@@ -38,7 +38,7 @@ public final class PrefixCache: @unchecked Sendable {
         /// Disk budget; nil: 25% of the volume's free space, at most 32 GB.
         public var diskBytes: Int?
 
-        public init(memoryBytes: Int? = nil, memoryMargin: Int = 2 << 30, directory: URL? = PrefixCache.defaultDirectory,
+        public init(memoryBytes: Int? = nil, memoryMargin: Int = PrefixCache.defaultMemoryMargin, directory: URL? = PrefixCache.defaultDirectory,
                     diskBytes: Int? = nil) {
             self.memoryBytes = memoryBytes
             self.memoryMargin = memoryMargin
@@ -46,6 +46,11 @@ public final class PrefixCache: @unchecked Sendable {
             self.diskBytes = diskBytes
         }
     }
+
+    /// 1/8 of the Mac's memory, 4 to 16 GB: what counts as free includes
+    /// other programs' idle pages, which macOS must compress or swap first.
+    /// Beside a model that barely fits, entries then go to disk.
+    public static let defaultMemoryMargin = min(max(Int(ProcessInfo.processInfo.physicalMemory) / 8, 4 << 30), 16 << 30)
 
     /// ~/Library/Caches/MetalChicken/prefix
     public static var defaultDirectory: URL? {
@@ -250,7 +255,10 @@ public final class PrefixCache: @unchecked Sendable {
         diskUsed += e.bytes
         stats.writtenToDisk += 1
         let key = e.key, id = identity
-        writer.async { try? Self.writeFile(url, key: key, identity: id, data: d) }
+        // One write at a time: a queued one keeps its bytes in memory, which
+        // no longer count here.
+        writer.sync {}
+        writer.async { autoreleasepool { try? Self.writeFile(url, key: key, identity: id, data: d) } }
         return true
     }
 
@@ -311,11 +319,15 @@ public final class PrefixCache: @unchecked Sendable {
     }
 
     private func readFile(_ url: URL, key: [Int]) throws -> Data? {
-        let h = try FileHandle(forReadingFrom: url)
-        defer { try? h.close() }
-        guard let header = try readHeader(h), header.key == key,
-              let d = try h.read(upToCount: header.bytes), d.count == header.bytes else { return nil }
-        return d
+        // FileHandle's reads are autoreleased: without a pool the stepping
+        // thread would keep every state it ever read.
+        try autoreleasepool {
+            let h = try FileHandle(forReadingFrom: url)
+            defer { try? h.close() }
+            guard let header = try readHeader(h), header.key == key,
+                  let d = try h.read(upToCount: header.bytes), d.count == header.bytes else { return nil }
+            return d
+        }
     }
 
     /// Indexes the entries on disk (headers only), oldest first by
