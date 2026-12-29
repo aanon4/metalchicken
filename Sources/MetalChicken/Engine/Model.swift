@@ -122,9 +122,18 @@ public final class Model: @unchecked Sendable {
     /// attention / DeltaNet layers) rather than the MLA step.
     public var isHybrid: Bool { !arch.isDeepseekShaped }
 
-    public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single) throws {
+    /// Refuses (`MetalChickenError.outOfMemory`) a model the Mac has no free
+    /// memory for now, whatever holds it.
+    public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single,
+                            memory: SystemMemory = .current) throws {
         let arch = try ModelArchitecture.load(directory: directory)
-        try self.init(arch: arch, store: WeightStore(directory: directory), context: context, plan: plan)
+        let store = try WeightStore(directory: directory)
+        let bytes = store.files.filter { ModelWeights.staysInMemory($0) }.reduce(0) { $0 + $1.mappedByteCount }
+        // A small model needs no session reserve.
+        let need = bytes < memory.ignoreBelow ? bytes : bytes + ModelCatalog.sessionReserve
+        if let why = memory.shortage(adding: need, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
+        try self.init(arch: arch, store: store, context: context, plan: plan)
+        weights.memory = memory
     }
 
     public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext,

@@ -10,6 +10,8 @@ public enum MetalChickenError: Error, CustomStringConvertible {
     case duplicateKernel(String, [String])
     case bufferAllocationFailed(Int)
     case commandBufferFailed(String)
+    /// The Mac has too little free memory for a model (see `SystemMemory`).
+    case outOfMemory(String)
 
     public var description: String {
         switch self {
@@ -20,6 +22,7 @@ public enum MetalChickenError: Error, CustomStringConvertible {
         case .duplicateKernel(let name, let files): "Kernel function '\(name)' is defined in several files: \(files)"
         case .bufferAllocationFailed(let bytes): "Failed to allocate Metal buffer of \(bytes) bytes"
         case .commandBufferFailed(let msg): "Command buffer failed: \(msg)"
+        case .outOfMemory(let msg): msg
         }
     }
 }

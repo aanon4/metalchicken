@@ -101,10 +101,14 @@ func usage() -> Never {
 
 /// Wires the model's GPU weights into memory so decode never re-reads them
 /// from disk; warns when the system's wire limit refuses some.
-func lockInMemory(_ model: Model) {
+func lockInMemory(_ model: Model) throws {
     let t0 = Date()
     model.prepareKernels()
     let r = model.weights.lockGPUFiles()
+    if let why = r.shortage {
+        model.weights.unlockGPUFiles()
+        throw MetalChickenError.outOfMemory(why)
+    }
     let gb = { (b: Int) in String(format: "%.2f GB", Double(b) / 1e9) }
     var msg = "[locked \(gb(r.locked)) of weights in memory in " + String(format: "%.1f s", Date().timeIntervalSince(t0)) + "]\n"
     if r.refused > 0 {
@@ -319,7 +323,7 @@ do {
             rest.removeSubrange(i...(i + 1))
         }
         let model = try Model(directory: modelDir(1), context: MetalContext())
-        lockInMemory(model)
+        try lockInMemory(model)
         let n = rest.first.flatMap { Int($0) } ?? 32
         if let counts {
             print(try model.profileSessions(counts, context: n))
@@ -486,7 +490,7 @@ do {
         let text = rest.joined(separator: " ")
         let ctx = try MetalContext()
         let model = try Model(directory: dir, context: ctx)
-        if lockWeights { lockInMemory(model) }
+        if lockWeights { try lockInMemory(model) }
         // Speculative decoding wins when over ~half the drafts are accepted
         // (measured 64-88% on Qwen4 across prose, code, translation, random hex).
         let speculative = allowSpeculative && model.mtp != nil && sampling == nil

@@ -124,6 +124,8 @@ public final class ModelWeights: @unchecked Sendable {
     /// Files locked by `lockGPUFiles` (Darwin counts mlock calls per page,
     /// so each file is locked at most once and unlocked once).
     private var lockedFiles: Set<ObjectIdentifier> = []
+    /// Asked before each file is locked. Set before the weights are used.
+    var memory = SystemMemory.current
 
     /// Default required offset alignment: Metal's minimum for device buffers.
     public static let defaultAlignment = 4
@@ -144,6 +146,20 @@ public final class ModelWeights: @unchecked Sendable {
         return Set(store.files.filter { fileBuffers[ObjectIdentifier($0)] != nil }.map { $0.url.lastPathComponent })
     }
 
+    public struct LockResult: Sendable, Equatable {
+        public var locked = 0
+        public var refused = 0
+        /// Why locking stopped, when the Mac is short of memory.
+        public var shortage: String?
+    }
+
+    /// Files `lockGPUFiles` locks (if they hold GPU tensors): not the token
+    /// embedding, nor tables read on the CPU.
+    static func staysInMemory(_ f: SafeTensorsFile) -> Bool {
+        let n = f.url.lastPathComponent
+        return !n.hasPrefix("embed-") && !n.hasPrefix("ngram-")
+    }
+
     /// Wires the files wrapped as GPU buffers into memory, so their weights
     /// are never re-read from disk: on a model whose weights barely fit,
     /// macOS otherwise drops routed-expert pages between tokens (Qwen4 on
@@ -152,21 +168,24 @@ public final class ModelWeights: @unchecked Sendable {
     /// pages are worth little next to the system's wire limit. Locks file
     /// by file; returns the bytes locked (including files already locked)
     /// and those the limit refused. Calling it again retries refused files.
+    /// Stops where the whole Mac runs short of memory (`shortage`: the model
+    /// must not run then, as the GPU would wire the rest).
     @discardableResult
-    public func lockGPUFiles() -> (locked: Int, refused: Int) {
+    public func lockGPUFiles() -> LockResult {
         lock.lock(); defer { lock.unlock() }
-        var locked = 0, refused = 0
-        for f in store.files where fileBuffers[ObjectIdentifier(f)] != nil && !f.url.lastPathComponent.hasPrefix("embed-") {
+        var r = LockResult()
+        for f in store.files where fileBuffers[ObjectIdentifier(f)] != nil && Self.staysInMemory(f) {
             let key = ObjectIdentifier(f)
-            if lockedFiles.contains(key) { locked += f.mappedByteCount; continue }
-            if (try? f.lockInMemory()) != nil {
+            if lockedFiles.contains(key) { r.locked += f.mappedByteCount; continue }
+            if r.shortage == nil { r.shortage = memory.shortage(adding: f.mappedByteCount, waiting: 2) }
+            if r.shortage == nil, (try? f.lockInMemory()) != nil {
                 lockedFiles.insert(key)
-                locked += f.mappedByteCount
+                r.locked += f.mappedByteCount
             } else {
-                refused += f.mappedByteCount
+                r.refused += f.mappedByteCount
             }
         }
-        return (locked, refused)
+        return r
     }
 
     /// Undoes `lockGPUFiles`: the mappings stay, but macOS may reclaim

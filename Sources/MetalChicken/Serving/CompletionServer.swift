@@ -146,7 +146,7 @@ public final class CompletionServer: @unchecked Sendable {
             if active && !stopping && backend.counts == (0, 0) {
                 wakeup.unlock()
                 active = false
-                onActivity?(false)
+                _ = onActivity?(false)
                 continue
             }
             while !stopping && backend.counts == (0, 0) { wakeup.wait() }
@@ -154,8 +154,14 @@ public final class CompletionServer: @unchecked Sendable {
             wakeup.unlock()
             if stop { return }
             if !active {
+                if let why = onActivity?(true) ?? nil {
+                    log?("requests refused: \(why)")
+                    refuseOpenRequests(why)
+                    // Lets the backend drop them, before anything runs.
+                    _ = try backend.step()
+                    continue
+                }
                 active = true
-                onActivity?(true)
             }
             do {
                 try backend.step()
@@ -170,8 +176,19 @@ public final class CompletionServer: @unchecked Sendable {
 
     /// Called on `run()`'s thread: true before the first step after a
     /// time without work (steps wait for it to return), false when the
-    /// last request has finished. Set before `run()`.
-    public var onActivity: ((Bool) -> Void)?
+    /// last request has finished. Set before `run()`. For true it may
+    /// return why the work cannot start: the open requests are then refused
+    /// (503) and the next one asks again.
+    public var onActivity: ((Bool) -> String?)?
+
+    private func refuseOpenRequests(_ message: String) {
+        router.lock.lock()
+        let all = router.handlers
+        router.handlers = [:]
+        for id in all.keys { backend.cancel(id) }
+        router.lock.unlock()
+        for c in all.values { c.fail(message, status: 503) }
+    }
 
     /// Fails every open request with `message` (after `stop()` and once
     /// `run()` has returned: nothing will finish them).
@@ -733,14 +750,14 @@ final class Completion: @unchecked Sendable {
         }
     }
 
-    func fail(_ message: String) {
+    func fail(_ message: String, status: Int = 500) {
         queue.async { [self] in
             guard !done else { return }
             done = true
             if stream {
                 close(with: HTTPResponse.event(json(["error": ["message": message, "type": "server_error"]])))
             } else {
-                close(with: HTTPResponse.error(500, message))
+                close(with: HTTPResponse.error(status, message))
             }
         }
     }

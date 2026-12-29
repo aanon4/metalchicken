@@ -560,6 +560,18 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (near-tie router flips); float staging matches decode within 1e-4.
   `metalchicken profile <dir> [context]` gives the per-block GPU breakdown for a
   decode step and a 512-token prefill chunk.
+- Memory check (2026-12-28, `Device/SystemMemory.swift`): the Mac panicked
+  twice (watchdogd timeout, 37 of 38.7 GB wired): once with Qwen4 in a CLI
+  beside the app's locked copy, once with one test process at 31.7 GB. mlock's
+  and Metal's limits did not prevent it. `SystemMemory.shortage` compares all wired memory plus
+  the request with physical memory less 6 GB (1/16 on large machines); under
+  100 MB is never refused. Asked by `Model.init(directory:)` (weights + 1 GB,
+  waits 5 s for memory to be released; not the arch / store init that drafting
+  uses), by `lockGPUFiles` before each file (`LockResult.shortage`: callers
+  must not run the model then), so also when an idle server locks again: open
+  requests get a 503, the model stays loaded and unlocked, the status shows
+  the error until a request succeeds. Not covered: sessions, caches and
+  scratch growing after the load.
 - Overlapping launches (2026-12-28, `Engine/Overlap.swift`,
   `performance.overlappingLaunches`: M5 Max on, off elsewhere (not
   measured)): decode steps (`Model.stepEncoder`: every session below

@@ -69,6 +69,8 @@ public final class ModelService: @unchecked Sendable {
     }
 
     public let config: Config
+    /// The Mac's memory (tests replace it before `load`).
+    var memory = SystemMemory.current
     /// Called with each changed status (see the type's description).
     public var onChange: (@Sendable (Status) -> Void)? {
         get { lock.withLock { changeHandler } }
@@ -147,10 +149,14 @@ public final class ModelService: @unchecked Sendable {
             tokenCount = 0
         }
         do {
-            let model = try Model(directory: directory, context: MetalContext())
+            let model = try Model(directory: directory, context: MetalContext(), memory: memory)
             model.prepareKernels()
-            var locked = (locked: 0, refused: 0)
+            var locked = ModelWeights.LockResult()
             if config.lockWeights { locked = model.weights.lockGPUFiles() }
+            if let why = locked.shortage {
+                model.weights.unlockGPUFiles()
+                throw MetalChickenError.outOfMemory(why)
+            }
             let chat = try ChatTemplate.load(directory: directory)
             let tok = try tokenizer ?? loadTokenizer(directory: directory)
             var scheduler: Scheduler!
@@ -166,7 +172,7 @@ public final class ModelService: @unchecked Sendable {
                 tokenizer: tok, chatTemplate: chat,
                 config: .init(host: config.host, port: config.port, modelName: name))
             server.log = log
-            server.onActivity = { [weak self] active in self?.activity(active) }
+            server.onActivity = { [weak self] active in self?.activity(active) ?? nil }
             try server.start()
             let loaded = Loaded(model: model, scheduler: scheduler, server: server, chatTemplate: chat)
             let finished = DispatchSemaphore(value: 0)
@@ -285,10 +291,11 @@ public final class ModelService: @unchecked Sendable {
         if counts { changed() }
     }
 
-    /// On the stepping thread.
-    private func activity(_ active: Bool) {
+    /// On the stepping thread. Returns why work cannot start: the weights
+    /// were unlocked while idle and another program holds the memory now.
+    private func activity(_ active: Bool) -> String? {
         lock.lock()
-        guard let c = current else { lock.unlock(); return }
+        guard let c = current else { lock.unlock(); return nil }
         c.active = active
         c.generation += 1
         let generation = c.generation
@@ -298,24 +305,36 @@ public final class ModelService: @unchecked Sendable {
             lock.unlock()
             changed()
             scheduleIdleUnlock(c, generation: generation)
-            return
+            return nil
         }
         let relock = config.lockWeights && state.lockedBytes == 0
         state.phase = relock ? .warming : .busy
         lock.unlock()
         changed()
-        guard relock else { return }
+        guard relock else { return nil }
         // Steps wait for this: pages already in memory lock quickly, the
         // rest are read back from the files first.
-        let r = c.loaded.model.weights.lockGPUFiles()
+        var r = c.loaded.model.weights.lockGPUFiles()
+        if r.shortage != nil {
+            c.loaded.model.weights.unlockGPUFiles()
+            (r.locked, r.refused) = (0, 0)
+        }
         lock.lock()
+        if r.shortage != nil {
+            c.active = false
+            c.idleSince = Date()
+        }
         if current === c {
             state.lockedBytes = r.locked
             state.refusedBytes = r.refused
+            // Shown until a later request finds the memory free.
+            state.error = r.shortage
+            if r.shortage != nil { state.phase = .unlocked }
             if state.phase == .warming { state.phase = .busy }
         }
         lock.unlock()
         changed()
+        return r.shortage
     }
 
     private func scheduleIdleUnlock(_ c: Current, generation: Int) {
