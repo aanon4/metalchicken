@@ -421,6 +421,7 @@ extension Session {
     /// Tests: fills every positional cache and every recurrent state copy
     /// with a finite junk pattern (so state a restore misses shows).
     func scrub() {
+        batch.settle()
         var buffers: [MTLBuffer] = cache?.layers ?? []
         func attention(_ c: AttentionCache) {
             buffers += [c.keys, c.values] + [c.rawIndexKeys, c.indexKeys].compactMap { $0 }
@@ -437,6 +438,7 @@ extension Session {
     /// This session's state after its first `position` tokens (at the
     /// current recurrent slot), as one block of bytes.
     func capturePrefix() -> Data {
+        batch.settle()
         let regions = prefixRegions(length: position, slot: stateFromOverride ?? stateIndex % (hybrid?.slots ?? 1))
         var d = Data(count: regions.reduce(0) { $0 + $1.bytes })
         d.withUnsafeMutableBytes { out in

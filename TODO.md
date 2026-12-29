@@ -36,10 +36,6 @@ measurements) on 2026-12-27. Remove an item when it is done.
       two thirds at 32k); 16-bit keys and values on the matrix units (every
       model, changes results slightly); more prefix snapshots per prompt, so
       that a changed file or a second task does not read everything again.
-- [ ] Copied drafts (done: models without a head, M5 Max): up to 7 for models
-      with recurrent state (Qwen3.5, Dory2: replayed, edits 2.2 -> 3.7 and 2.3
-      -> 4.0 times as fast as without; needs more state copies or replaying the
-      kept tokens), and beside Qwen4's own drafts.
 - [ ] Batched generation: queue steps on the GPU ahead, as single-sequence
       decode does (the server encodes likely ones ahead, but commits each only
       once the one before is read).

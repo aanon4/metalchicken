@@ -26,11 +26,14 @@ extension Batch {
         let to: Int
         let mid: Int?
         var mid2: Int? = nil
+        /// `mid` is not written: should the step keep only some of its tokens,
+        /// their states are redone into it (`Batch.redo`).
+        var redo = false
 
         /// The same entry with its rows counted from `row0`.
         func rebased(by row0: Int) -> Entry {
             Entry(session: session, row: row - row0, tokens: tokens, start: start, headRows: headRows,
-                  logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2)
+                  logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2, redo: redo)
         }
     }
 
@@ -40,6 +43,8 @@ extension Batch {
         let entries: [Entry]
         let row0, tokens: Int
         let ops: Ops
+        /// Its recurrence inputs stay (`HybridScratch.kept`) for entries with `redo`.
+        var keeps = false
     }
 
     /// A step's entries in runs of the same kind: the class of linears their
@@ -52,8 +57,9 @@ extension Batch {
     /// runs on tokens x streams rows); the expert kernels go by tokens.
     func runs(_ es: [Entry], scale: Int = 1) -> [Run] {
         let ops = model.ops, expertsFrom = model.moe?.batchMinTokens ?? Int.max
-        func kind(_ e: Entry) -> (Ops.LinearClass, Bool) {
-            (ops.linearClass(rows: e.tokens * scale), e.tokens >= expertsFrom)
+        let redo = es.contains { $0.redo }
+        func kind(_ e: Entry) -> (Ops.LinearClass, Bool, Bool) {
+            (ops.linearClass(rows: e.tokens * scale), e.tokens >= expertsFrom, redo && e.row + e.tokens <= Self.keptRows)
         }
         var out: [Run] = []
         var i = 0
@@ -64,7 +70,7 @@ extension Batch {
             let row0 = es[i].row, tokens = es[i..<j].reduce(0) { $0 + $1.tokens }
             let linears = k.0 < ops.linearClass(rows: tokens * scale), experts = !k.1 && tokens >= expertsFrom
             let v = linears || experts ? ops.view(linears: k.0, perTokenExperts: experts) : ops
-            out.append(Run(entries: es[i..<j].map { $0.rebased(by: row0) }, row0: row0, tokens: tokens, ops: v))
+            out.append(Run(entries: es[i..<j].map { $0.rebased(by: row0) }, row0: row0, tokens: tokens, ops: v, keeps: k.2))
             i = j
         }
         return out
@@ -268,11 +274,14 @@ extension Batch {
 
     /// Waits for a committed step and surfaces GPU or collective errors.
     func finish(_ step: Session.InFlight) throws {
+        defer { redoing = nil }
         step.buffers.last?.waitUntilCompleted()
         if step.hasSyncs { syncQueue.sync {} }   // syncs / host actions of this step are done
         for cmd in step.buffers where cmd.error != nil {
             throw MetalChickenError.commandBufferFailed(cmd.error!.localizedDescription)
         }
+        settle()
+        if let e = redoing?.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
         if let e = step.state.error { throw e }
         var stats = step.stats
         stats.syncs = step.state.syncs

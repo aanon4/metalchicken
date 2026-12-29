@@ -171,35 +171,26 @@ extension Ops {
     /// run over all `n` rows; the convolution and the scan per sequence with
     /// its own state (slot `from` read, `to` written).
     func mamba2(_ enc: MTLComputeCommandEncoder, w: Mamba2Weights, x: BufferSlice, out: BufferSlice, tokens n: Int,
-                sequences: [DeltaNetSequence], scratch s: Mamba2Scratch) throws {
-        let m = w.spec
+                sequences: [DeltaNetSequence], scratch s: Mamba2Scratch, keep: RecurrentInputs? = nil) throws {
+        let m = w.spec, at = keep?.row ?? 0
+        let xbc = BufferSlice(keep?.x ?? s.xbc, offset: at * m.convDim * 4)
+        let dt = BufferSlice(keep?.a ?? s.dt, offset: at * m.numHeads * 4)
+        let decay = BufferSlice(keep?.b ?? s.decay, offset: at * m.numHeads * 4)
         try linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n)
-        try linear(enc, x: x, weight: w.xbc, out: BufferSlice(s.xbc), rows: n)
+        try linear(enc, x: x, weight: w.xbc, out: xbc, rows: n)
         try linear(enc, x: x, weight: w.dt, out: BufferSlice(s.dtRaw), rows: n)
         if let ps = m.projScales {   // Falcon-H1: in_proj outputs times their section's multiplier
             try scale(enc, x: BufferSlice(s.z), by: ps[0], count: n * m.innerDim)
-            try scaleColumns(enc, x: BufferSlice(s.xbc), by: w.xbcScale!, cols: m.convDim, count: n * m.convDim)
+            try scaleColumns(enc, x: xbc, by: w.xbcScale!, cols: m.convDim, count: n * m.convDim)
             try scale(enc, x: BufferSlice(s.dtRaw), by: ps[4], count: n * m.numHeads)
         }
         let mp = Self.mamba2Params(m, tokens: n)
         let pg = try hybridPipeline("mamba2_gates")
         enc.setComputePipelineState(pg)
         bind(enc, BufferSlice(s.dtRaw), 0); bind(enc, w.headParams, 1)
-        bind(enc, BufferSlice(s.dt), 2); bind(enc, BufferSlice(s.decay), 3); set(enc, mp, index: 4)
+        bind(enc, dt, 2); bind(enc, decay, 3); set(enc, mp, index: 4)
         grid(enc, pg, m.numHeads, n)
-        for q in sequences {
-            let xbc = BufferSlice(s.xbc, offset: q.row * m.convDim * 4), conv = BufferSlice(s.conv, offset: q.row * m.convDim * 4)
-            try causalConv(enc, x: xbc, weight: w.conv, out: conv,
-                           stateIn: BufferSlice(q.state.conv[q.from]), stateOut: BufferSlice(q.state.conv[q.to]),
-                           tokens: q.tokens, channels: m.convDim, kernel: m.convKernel, dilation: 1, bias: w.convBias)
-            try mamba2Scan(enc, spec: m, params: mp, tokens: q.tokens, conv: conv,
-                           dt: BufferSlice(s.dt, offset: q.row * m.numHeads * 4),
-                           decay: BufferSlice(s.decay, offset: q.row * m.numHeads * 4), headParams: w.headParams,
-                           stateIn: BufferSlice(q.state.recurrent[q.from]), stateOut: BufferSlice(q.state.recurrent[q.to]),
-                           // A speculative step's state after its first token (else never written).
-                           stateMid: q.mid.map { BufferSlice(q.state.recurrent[$0]) },
-                           y: BufferSlice(s.y, offset: q.row * m.innerDim * 4), chunkScratch: s.chunk)
-        }
+        for q in sequences { try mamba2States(enc, w: w, q, xbc: xbc, dt: dt, decay: decay, scratch: s) }
         let pn = try w.norm.map { try weightPipeline("mamba2_gated_norm", $0) } ?? hybridPipeline("mamba2_gated_norm_f32")
         enc.setComputePipelineState(pn)
         bind(enc, BufferSlice(s.y), 0); bind(enc, BufferSlice(s.z), 1)
@@ -208,5 +199,23 @@ extension Ops {
         enc.launchThreadgroups(MTLSize(width: m.groups, height: n, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: normThreads, height: 1, depth: 1))
         try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
+    }
+
+    /// One sequence's convolution and scan (its rows of `xbc`, `dt` and
+    /// `decay` from `q.row`), from its states `from` to `to`.
+    func mamba2States(_ enc: MTLComputeCommandEncoder, w: Mamba2Weights, _ q: DeltaNetSequence, xbc: BufferSlice,
+                      dt: BufferSlice, decay: BufferSlice, scratch s: Mamba2Scratch) throws {
+        let m = w.spec
+        let xbc = xbc.advanced(byBytes: q.row * m.convDim * 4), conv = BufferSlice(s.conv, offset: q.row * m.convDim * 4)
+        try causalConv(enc, x: xbc, weight: w.conv, out: conv,
+                       stateIn: BufferSlice(q.state.conv[q.from]), stateOut: BufferSlice(q.state.conv[q.to]),
+                       tokens: q.tokens, channels: m.convDim, kernel: m.convKernel, dilation: 1, bias: w.convBias)
+        try mamba2Scan(enc, spec: m, params: Self.mamba2Params(m, tokens: q.tokens), tokens: q.tokens, conv: conv,
+                       dt: dt.advanced(byBytes: q.row * m.numHeads * 4),
+                       decay: decay.advanced(byBytes: q.row * m.numHeads * 4), headParams: w.headParams,
+                       stateIn: BufferSlice(q.state.recurrent[q.from]), stateOut: BufferSlice(q.state.recurrent[q.to]),
+                       // A speculative step's state after its first token (else never written).
+                       stateMid: q.mid.map { BufferSlice(q.state.recurrent[$0]) },
+                       y: BufferSlice(s.y, offset: q.row * m.innerDim * 4), chunkScratch: s.chunk)
     }
 }

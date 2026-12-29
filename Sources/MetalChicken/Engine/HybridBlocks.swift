@@ -440,16 +440,27 @@ extension Ops {
         var mid2: Int? = nil
     }
 
+    /// Where a block's recurrence inputs of a step stay when its states may
+    /// have to be redone for fewer tokens (`Batch.redo`): the convolution's
+    /// inputs and two values per head (beta and decay; Mamba2: dt and decay),
+    /// from row `row`.
+    struct RecurrentInputs {
+        let x, a, b: MTLBuffer
+        var row = 0
+    }
+
     /// DeltaNet over the rows of several sequences side by side: the
     /// projections, gates, output norm and output projection run over all
     /// `n` rows; the convolution, q/k norms and recurrence per sequence
     /// with its own state.
     func deltaNet(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, x: BufferSlice, out: BufferSlice, tokens n: Int,
-                  sequences: [DeltaNetSequence], eps: Float, scratch s: DeltaNetScratch) throws {
+                  sequences: [DeltaNetSequence], eps: Float, scratch s: DeltaNetScratch, keep: RecurrentInputs? = nil) throws {
         let d = w.spec
-        let dp = DeltaParams(tokens: UInt32(n), kHeads: UInt32(d.numKeyHeads), vHeads: UInt32(d.numValueHeads),
-                             kDim: UInt32(d.keyHeadDim), vDim: UInt32(d.valueHeadDim), convDim: UInt32(d.convDim))
-        try linear(enc, x: x, weight: w.qkv, out: BufferSlice(s.qkv), rows: n)
+        let qkvRows = BufferSlice(keep?.x ?? s.qkv, offset: (keep?.row ?? 0) * d.convDim * 4)
+        let betaRows = BufferSlice(keep?.a ?? s.beta, offset: (keep?.row ?? 0) * d.numValueHeads * 4)
+        let decayRows = BufferSlice(keep?.b ?? s.decay, offset: (keep?.row ?? 0) * d.numValueHeads * 4)
+        let dp = deltaParams(d, tokens: n)
+        try linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n)
         // Independent after qkv: z, the gates (needed by the recurrences) and
         // each sequence's convolution and recurrence.
         let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n) }
@@ -462,7 +473,7 @@ extension Ops {
                 enc.setComputePipelineState(pg)
                 bind(enc, x, 0)
                 for (i, t) in [w.b, w.a, w.aLog, w.dtBias].enumerated() { enc.setBuffer(t.buffer, offset: t.offset, index: 1 + i) }
-                bind(enc, BufferSlice(s.beta), 5); bind(enc, BufferSlice(s.decay), 6)
+                bind(enc, betaRows, 5); bind(enc, decayRows, 6)
                 let inDim = w.b.shape[1]
                 set(enc, LinearParams(rows: UInt32(n), inDim: UInt32(inDim), outDim: UInt32(d.numValueHeads),
                                       inStride: UInt32(inDim), outStride: UInt32(d.numValueHeads),
@@ -478,48 +489,13 @@ extension Ops {
                 bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
                 enc.setBuffer(w.aLog.buffer, offset: w.aLog.offset, index: 2)
                 enc.setBuffer(w.dtBias.buffer, offset: w.dtBias.offset, index: 3)
-                bind(enc, BufferSlice(s.beta), 4); bind(enc, BufferSlice(s.decay), 5); set(enc, dp, index: 6)
+                bind(enc, betaRows, 4); bind(enc, decayRows, 5); set(enc, dp, index: 6)
                 grid(enc, pg, d.numValueHeads, n)
             }
         }
         func fusedConv(_ q: DeltaNetSequence) -> Bool { fusedDecode && q.tokens < matmulMinRows }
-        func convolve(_ q: DeltaNetSequence) throws {
-            var qp = dp
-            qp.tokens = UInt32(q.tokens)
-            let state = q.state, from = q.from, to = q.to
-            let qkv = BufferSlice(s.qkv, offset: q.row * d.convDim * 4), conv = BufferSlice(s.conv, offset: q.row * d.convDim * 4)
-            let qn = BufferSlice(s.qn, offset: q.row * d.keyDim * 4), kn = BufferSlice(s.kn, offset: q.row * d.keyDim * 4)
-            if fusedConv(q) {
-                let cp = ConvParams(tokens: UInt32(q.tokens), channels: UInt32(d.convDim), taps: UInt32(d.convKernel),
-                                    dilation: 1, stateRows: UInt32(d.convKernel - 1))
-                let pc = try weightPipeline("deltanet_conv_norm", w.conv)
-                enc.setComputePipelineState(pc)
-                bind(enc, qkv, 0); bind(enc, BufferSlice(state.conv[from]), 1)
-                enc.setBuffer(w.conv.buffer, offset: w.conv.offset, index: 2)
-                bind(enc, conv, 3); bind(enc, BufferSlice(state.conv[to]), 4)
-                bind(enc, qn, 5); bind(enc, kn, 6)
-                set(enc, cp, index: 7); set(enc, qp, index: 8)
-                simdgroups(enc, (d.convDim + d.keyHeadDim - 1) / d.keyHeadDim, 1)
-            } else {
-                try causalConv(enc, x: qkv, weight: w.conv, out: conv,
-                               stateIn: BufferSlice(state.conv[from]), stateOut: BufferSlice(state.conv[to]),
-                               tokens: q.tokens, channels: d.convDim, kernel: d.convKernel, dilation: 1)
-                let pn = try hybridPipeline("deltanet_qk_norm")
-                enc.setComputePipelineState(pn)
-                bind(enc, conv, 0); bind(enc, qn, 1); bind(enc, kn, 2)
-                set(enc, qp, index: 3)
-                simdgroups(enc, d.numKeyHeads, q.tokens)
-            }
-        }
-        func recur(_ q: DeltaNetSequence) throws {
-            var qp = dp
-            qp.tokens = UInt32(q.tokens)
-            let state = q.state
-            try deltaNetRecurrence(enc, qn: s.qn, kn: s.kn, conv: s.conv, beta: s.beta, decay: s.decay,
-                                   stateIn: state.recurrent[q.from], stateOut: state.recurrent[q.to], core: s.core,
-                                   params: qp, chunkScratch: s.chunk, stateMid: q.mid.map { state.recurrent[$0] },
-                                   stateMid2: q.mid2.map { state.recurrent[$0] }, row: q.row)
-        }
+        func convolve(_ q: DeltaNetSequence) throws { try deltaNetConvolve(enc, w: w, q, qkv: qkvRows, scratch: s) }
+        func recur(_ q: DeltaNetSequence) throws { try deltaNetRecur(enc, w: w, q, beta: betaRows, decay: decayRows, scratch: s) }
         // Decode: every part is one launch, on buffers of its own (chunked
         // recurrences are two, and share their scratch). z runs beside the
         // convolutions (M5 Max, Qwen4: 80 us per layer; beside the
@@ -549,6 +525,53 @@ extension Ops {
         try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
     }
 
+    /// One sequence's convolution and q / k norms: rows of `qkv` (its rows
+    /// from `q.row`) and history `from` -> the scratch's rows, history `to`.
+    func deltaNetConvolve(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, _ q: DeltaNetSequence, qkv: BufferSlice,
+                          scratch s: DeltaNetScratch) throws {
+        let d = w.spec, qp = deltaParams(d, tokens: q.tokens)
+        let state = q.state, from = q.from, to = q.to
+        let qkv = qkv.advanced(byBytes: q.row * d.convDim * 4), conv = BufferSlice(s.conv, offset: q.row * d.convDim * 4)
+        let qn = BufferSlice(s.qn, offset: q.row * d.keyDim * 4), kn = BufferSlice(s.kn, offset: q.row * d.keyDim * 4)
+        if fusedDecode && q.tokens < matmulMinRows {
+            let cp = ConvParams(tokens: UInt32(q.tokens), channels: UInt32(d.convDim), taps: UInt32(d.convKernel),
+                                dilation: 1, stateRows: UInt32(d.convKernel - 1))
+            let pc = try weightPipeline("deltanet_conv_norm", w.conv)
+            enc.setComputePipelineState(pc)
+            bind(enc, qkv, 0); bind(enc, BufferSlice(state.conv[from]), 1)
+            enc.setBuffer(w.conv.buffer, offset: w.conv.offset, index: 2)
+            bind(enc, conv, 3); bind(enc, BufferSlice(state.conv[to]), 4)
+            bind(enc, qn, 5); bind(enc, kn, 6)
+            set(enc, cp, index: 7); set(enc, qp, index: 8)
+            simdgroups(enc, (d.convDim + d.keyHeadDim - 1) / d.keyHeadDim, 1)
+        } else {
+            try causalConv(enc, x: qkv, weight: w.conv, out: conv,
+                           stateIn: BufferSlice(state.conv[from]), stateOut: BufferSlice(state.conv[to]),
+                           tokens: q.tokens, channels: d.convDim, kernel: d.convKernel, dilation: 1)
+            let pn = try hybridPipeline("deltanet_qk_norm")
+            enc.setComputePipelineState(pn)
+            bind(enc, conv, 0); bind(enc, qn, 1); bind(enc, kn, 2)
+            set(enc, qp, index: 3)
+            simdgroups(enc, d.numKeyHeads, q.tokens)
+        }
+    }
+
+    /// One sequence's recurrence after `deltaNetConvolve`.
+    func deltaNetRecur(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, _ q: DeltaNetSequence, beta: BufferSlice,
+                       decay: BufferSlice, scratch s: DeltaNetScratch) throws {
+        let state = q.state
+        try deltaNetRecurrence(enc, qn: s.qn, kn: s.kn, conv: s.conv, beta: beta, decay: decay,
+                               stateIn: state.recurrent[q.from], stateOut: state.recurrent[q.to], core: s.core,
+                               params: deltaParams(w.spec, tokens: q.tokens), chunkScratch: s.chunk,
+                               stateMid: q.mid.map { state.recurrent[$0] }, stateMid2: q.mid2.map { state.recurrent[$0] },
+                               row: q.row)
+    }
+
+    func deltaParams(_ d: GatedDeltaNetSpec, tokens: Int) -> DeltaParams {
+        DeltaParams(tokens: UInt32(tokens), kHeads: UInt32(d.numKeyHeads), vHeads: UInt32(d.numValueHeads),
+                    kDim: UInt32(d.keyHeadDim), vDim: UInt32(d.valueHeadDim), convDim: UInt32(d.convDim))
+    }
+
     /// Whether `deltaNet` can compute beta and decay with the b and a
     /// projections in one dispatch: exactly when the unfused path would run
     /// both on `linear_wide`.
@@ -565,14 +588,15 @@ extension Ops {
     /// `deltaNetKernels`. The token buffers are read and written from token
     /// `row` (one sequence of a batched step).
     func deltaNetRecurrence(_ enc: MTLComputeCommandEncoder, qn qnBuf: MTLBuffer, kn knBuf: MTLBuffer,
-                            conv convBuf: MTLBuffer, beta betaBuf: MTLBuffer, decay decayBuf: MTLBuffer,
+                            conv convBuf: MTLBuffer, beta betaRows: BufferSlice, decay decayRows: BufferSlice,
                             stateIn: MTLBuffer, stateOut: MTLBuffer, core coreBuf: MTLBuffer, params dp: DeltaParams,
                             chunkScratch: MTLBuffer? = nil, stateMid: MTLBuffer? = nil, stateMid2: MTLBuffer? = nil,
                             row: Int = 0) throws {
         let keyWidth = Int(dp.kHeads * dp.kDim), valueWidth = Int(dp.vHeads * dp.vDim)
         func at(_ b: MTLBuffer, _ width: Int) -> BufferSlice { BufferSlice(b, offset: row * width * 4) }
         let qn = at(qnBuf, keyWidth), kn = at(knBuf, keyWidth), conv = at(convBuf, Int(dp.convDim))
-        let beta = at(betaBuf, Int(dp.vHeads)), decay = at(decayBuf, Int(dp.vHeads)), core = at(coreBuf, valueWidth)
+        let gate = row * Int(dp.vHeads) * 4
+        let beta = betaRows.advanced(byBytes: gate), decay = decayRows.advanced(byBytes: gate), core = at(coreBuf, valueWidth)
         if stateMid == nil && stateMid2 == nil, let scratch = chunkScratch, usesChunkedDeltaNet(dp),
            scratch.length >= 4 * Self.deltaNetChunkScratchFloats(kDim: Int(dp.kDim), vDim: Int(dp.vDim),
                                                                   vHeads: Int(dp.vHeads), tokens: Int(dp.tokens)) {
@@ -1609,8 +1633,9 @@ extension Ops {
     /// so the same bits).
     func ngramInject(_ enc: MTLComputeCommandEncoder, w: NGramWeights, spec g: NGramSpec, streams x: BufferSlice,
                      tokens n: Int, hidden: Int, count: Int, norm: NormSpec, sequences: [NGramSequence],
-                     embeddingRow: Int = 0, scratch s: NGramScratch) throws {
+                     embeddingRow: Int = 0, scratch s: NGramScratch, keep: BufferSlice? = nil) throws {
         let width = count * hidden
+        let inputs = keep ?? BufferSlice(s.gatedNormed)     // the convolution's
         // The CPU lookup fills the rows of every sequence of a step at once
         // (these sequences' from `embeddingRow`).
         let emb = BufferSlice(s.embedding, offset: embeddingRow * g.embedDim * 4)
@@ -1625,14 +1650,20 @@ extension Ops {
         bind(enc, BufferSlice(s.key), 0); bind(enc, BufferSlice(s.query), 1); bind(enc, BufferSlice(s.value), 2)
         bind(enc, BufferSlice(s.gated), 3); set(enc, hyperParams(n, hidden, count), index: 4)
         simdgroups(enc, count, n)
-        try normRows(enc, x: BufferSlice(s.gated), weight: w.normConv, out: BufferSlice(s.gatedNormed), rows: n * count,
+        try normRows(enc, x: BufferSlice(s.gated), weight: w.normConv, out: inputs, rows: n * count,
                      dim: hidden, eps: norm.eps, offset: norm.weightOffset)
         for q in sequences {
-            try causalConv(enc, x: BufferSlice(s.gatedNormed, offset: q.row * width * 4), weight: w.conv,
-                           out: BufferSlice(s.conv, offset: q.row * width * 4), stateIn: q.convIn, stateOut: q.convOut,
-                           tokens: q.tokens, channels: width, kernel: g.convKernel, dilation: g.convDilation)
+            try ngramConvolve(enc, w: w, spec: g, q, inputs: inputs, width: width, scratch: s)
         }
         try addSum(enc, x: x, BufferSlice(s.gated), BufferSlice(s.conv), count: n * width)
+    }
+
+    /// One sequence's convolution of the injection (its rows of `inputs`).
+    func ngramConvolve(_ enc: MTLComputeCommandEncoder, w: NGramWeights, spec g: NGramSpec, _ q: NGramSequence,
+                       inputs: BufferSlice, width: Int, scratch s: NGramScratch) throws {
+        try causalConv(enc, x: inputs.advanced(byBytes: q.row * width * 4), weight: w.conv,
+                       out: BufferSlice(s.conv, offset: q.row * width * 4), stateIn: q.convIn, stateOut: q.convOut,
+                       tokens: q.tokens, channels: width, kernel: g.convKernel, dilation: g.convDilation)
     }
 }
 

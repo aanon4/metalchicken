@@ -61,7 +61,7 @@ import Testing
             let dp = Ops.DeltaParams(tokens: UInt32(n), kHeads: UInt32(sh.kHeads), vHeads: UInt32(sh.vHeads),
                                      kDim: UInt32(sh.kDim), vDim: UInt32(sh.vDim), convDim: UInt32(convDim))
             try ctx.run { enc in
-                try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: beta, decay: decay,
+                try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: BufferSlice(beta), decay: BufferSlice(decay),
                                            stateIn: states[slot], stateOut: states[1 - slot], core: core, params: dp,
                                            chunkScratch: scratch)
             }

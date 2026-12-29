@@ -1,6 +1,6 @@
 import Foundation
 
-/// Drafts for models without a drafting head, copied from the sequence
+/// Drafts copied from the sequence
 /// itself: where its last tokens occurred before, what came after them then.
 /// Right when a model repeats what it was given (editing code, quoting,
 /// JSON), seldom in prose; how long the match is tells which.
@@ -8,6 +8,10 @@ struct CopiedDrafts {
     /// Matches are looked for among this many earlier places, the latest
     /// first, and measured up to this length (longer once one goes on).
     static let places = 32, longest = 64
+    /// Beside a head's drafts only matches this long count: where shorter
+    /// ones are right the head mostly is too (Qwen4, M5 Max: counting all
+    /// cost 3 to 7% on chat, new code and JSON).
+    static let leastBesideHead = 9
 
     private(set) var tokens: [Int] = []
     /// The place after the last occurrence of each pair of tokens, and by

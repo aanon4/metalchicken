@@ -428,7 +428,7 @@ import Testing
         #expect(s.stepTimes.isEmpty)
         try s.prepare()
         let times = s.stepTimes
-        #expect(times.count == min(6, model.ops.matmulMinRows - 1) && times.allSatisfy { $0 > 0 && $0.isFinite })
+        #expect(times.count == min(8, model.ops.matmulMinRows - 1) && times.allSatisfy { $0 > 0 && $0.isFinite })
         try s.prepare()
         #expect(s.stepTimes == times)                    // once
         for p in prompts { _ = try s.submit(prompt: p, maxNewTokens: 20, stopAtEOS: false) }
@@ -447,11 +447,11 @@ import Testing
         defer { try? FileManager.default.removeItem(at: dir) }
         func files() -> [URL] { (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] }
         let ids = try ReferenceFixture(Self.models[0]).inputIDs
-        func load(_ name: String, sessions: Int = 3, run: Int = 0) throws -> Scheduler {
+        func load(_ name: String, drafting: Int = 3, run: Int = 0) throws -> Scheduler {
             let model = try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"),
                                                context: MetalContext(tuning: t))
-            var c = Scheduler.Config(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40, maxSessions: sessions,
-                                     speculativeMaxDecoding: 3)
+            var c = Scheduler.Config(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40, maxSessions: 3,
+                                     speculativeMaxDecoding: drafting)
             c.stepTimesDirectory = dir
             let s = try Scheduler(model: model, config: c) { _ in }
             try s.prepare()
@@ -465,7 +465,7 @@ import Testing
         #expect(!first.stepTimesRemembered && files().count == 1)
         let again = try load(name)
         #expect(again.stepTimesRemembered && again.stepTimes == first.stepTimes)
-        #expect(try !load(name, sessions: 1).stepTimesRemembered && files().count == 2)   // other step sizes
+        #expect(try !load(name, drafting: 5).stepTimesRemembered && files().count == 2)   // other step sizes
         t.performance.linearFastOuts = t.performance.linearFastOuts == 4 ? 2 : 4
         #expect(try !load(name).stepTimesRemembered && files().count == 3)                // another tuning
         for f in files() { try Data("[1, 2]".utf8).write(to: f) }

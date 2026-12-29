@@ -121,11 +121,11 @@ import Testing
                             convDim: UInt32(convDim))
         }
         try ctx.run { enc in
-            try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: beta, decay: decay, stateIn: s0,
+            try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: BufferSlice(beta), decay: BufferSlice(decay), stateIn: s0,
                                        stateOut: one, core: core, params: params(1))
         }
         try ctx.run { enc in
-            try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: beta, decay: decay, stateIn: s0,
+            try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: BufferSlice(beta), decay: BufferSlice(decay), stateIn: s0,
                                        stateOut: two, core: core, params: params(2), stateMid: mid)
         }
         #expect(mid.floats(count: count) == one.floats(count: count))
@@ -134,7 +134,7 @@ import Testing
         let mid1 = try ctx.floatBuffer(count: count), mid2 = try ctx.floatBuffer(count: count)
         let three = try ctx.floatBuffer(count: count)
         try ctx.run { enc in
-            try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: beta, decay: decay, stateIn: s0,
+            try ops.deltaNetRecurrence(enc, qn: qn, kn: kn, conv: conv, beta: BufferSlice(beta), decay: BufferSlice(decay), stateIn: s0,
                                        stateOut: three, core: core, params: params(3), stateMid: mid1, stateMid2: mid2)
         }
         #expect(mid1.floats(count: count) == one.floats(count: count))

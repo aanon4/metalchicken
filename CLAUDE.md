@@ -2273,9 +2273,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   picks how many to check, as for the head's drafts. Only where step times are
   measured (M5 Max) or given; off with `--no-speculative`,
   `Scheduler.Config.copiedDrafts` false. `StepRunner.Config.callerDrafts`:
-  verify entries without a head. `Model.maxVerifyTokens`: 8 for models without
-  recurrent state (rollback is only the position), 3 with DeltaNet /
-  DeltaProduct (two state copies more per session), 2 with Mamba2.
+  verify entries without a head. Up to 7 for every model since later that day (next entry); first 2 with
+  DeltaNet / DeltaProduct, 1 with Mamba2.
   Constrained requests take one draft. `metalchicken generate` runs such models
   through a one-session Scheduler. Served on M5 Max, 12 tasks x up to 400 greedy
   tokens, one request, tok/s without -> with (chat / new code / editing code /
@@ -2297,6 +2296,30 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   ahead with the wrong state slot is not used).
   Swift 6.4.4 bug found: `var a = x.map { .. }, b = x.map { .. }` as stored
   properties in one declaration gives b the first closure: declare them apart.
+- Seven copied drafts with recurrent state, and beside Qwen4's head (2026-12-29;
+  same tokens). `Model.maxVerifyTokens` is 8 for all; `midTokens` (2 or 3) is
+  what the kernels keep states inside of. Longer verify steps (`Entry.redo`)
+  leave each recurrent layer's inputs (convolution inputs, beta / decay or dt /
+  decay, the n-gram convolution's) in buffers of their own
+  (`HybridScratch.kept`, 24 rows, once per batch); when only some drafts are
+  kept, `Batch.redo` (`BatchRedo.swift`) runs just the convolutions and
+  recurrences of the kept tokens again from the untouched `from` slot into
+  `mid`, in a command buffer before the next step. No more state copies per
+  session. Such entries must lie in a step's first 24 rows, so decoding
+  requests go first there. `Batch.settle` before the CPU touches states.
+  Beside a head (`Scheduler.offer`; only with step times): per request the
+  head's drafts or copied ones, whichever expect more tokens; matches under 9
+  tokens do not count (counting all cost chat, new code and JSON 3-7%: the
+  head is mostly right there too); no second draft while a copy is checked.
+  M5 Max, the 12 tasks above, one request, tok/s chat / new code / editing /
+  summaries / JSON, no drafts -> now: Qwen3.5-0.8B 217 -> 235 / 347 / 1176 / 406
+  / 382, Dory2 int4 77 -> 79 / 86 / 272 / 161 / 122; Qwen4 int4-linears, head only
+  -> now: 142 / 172 / 184 / 161 / 188 -> 142 / 173 / 252 / 161 / 188. Four at
+  once, total: Qwen3.5 602 -> 815, Dory2 187 -> 206, Qwen4 213 -> 217 (edits 63 ->
+  86, new code 55 -> 51: it waits for the longer steps). Same text everywhere.
+  Tests: `CopiedDraftsTests` on every fixture, Qwen4's included, and pauses
+  after partly right steps; 6 of 8 mutations caught, the other two change an
+  offset that is always 0 today (these entries are in a step's first run).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

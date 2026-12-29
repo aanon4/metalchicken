@@ -61,7 +61,7 @@ import Testing
         #expect(c.chance(2) > 0.95 && c.chance(4) < 0.05 && c.chance(50) == far)
     }
 
-    static let models = ReferenceHarnessTests.endToEndModels.filter { !$0.name.contains("qwen4") }
+    static let models = ReferenceHarnessTests.endToEndModels
 
     /// Guesses all right, all wrong or wrong from some draft on, greedy and
     /// sampled requests with log-probabilities arriving over time in reused
@@ -77,16 +77,17 @@ import Testing
             try SchedulerTests.solo(model, prompts[$0], maxNew[$0], sampling: SchedulerTests.sampling($0, true), stopAtEOS: false)
         }
         let most = model.maxVerifyTokens - 1
-        #expect(most == (model.keepsRecurrentState ? (model.arch.layers.contains { $0.mixers.contains {
-            if case .mamba2 = $0.mixer { true } else { false } } } ? 1 : 2) : 7))
+        let headed = model.mtp != nil         // copies beside a head's drafts
+        #expect(most == 7)
         for ahead in [0, 4] {
             var hits = 0
             for wrongFrom in 0...most {                       // most: none wrong
                 let log = SchedulerTests.Log()
                 let sched = try Scheduler(model: model, config: .init(maxContext: SchedulerTests.context, chunkTokens: SchedulerTests.chunk,
                                                                       stepTokens: 60, maxSessions: 3, speculativeMaxDecoding: 9,
-                                                                      decodeStepCosts: [])) { log.record($0) }
-                #expect(sched.copiesDrafts && !sched.speculative)
+                                                                      decodeStepCosts: headed ? Array(repeating: 1, count: 64) : [])) { log.record($0) }
+                #expect(sched.copiesDrafts && sched.speculative == headed)
+                sched.copyOverride = true
                 sched.runner.stepsAhead = ahead
                 sched.runner.encodesAheadAlways = true
                 sched.recordDrafts = true
@@ -114,9 +115,40 @@ import Testing
         }
     }
 
+    /// Paused right after a step kept only some of its drafts, its state
+    /// saved, the session scrubbed for another request: solo tokens still.
+    @Test(arguments: ["synthetic-llama", "synthetic-qwen3_5", "synthetic-dory2", "synthetic-granite", "synthetic-qwen4"])
+    func pausesAfterPartlyRightSteps(_ name: String) throws {
+        let model = try SchedulerSpeculativeTests.load(name)
+        let ids = try ReferenceFixture(name).inputIDs, v = model.arch.vocabSize
+        let long = SchedulerTests.prompt(ids, 0, 9), short = SchedulerTests.prompt(ids, 3, 6)
+        let truth = try SchedulerTests.solo(model, long, 30, stopAtEOS: false), other = try SchedulerTests.solo(model, short, 3, stopAtEOS: false)
+        for right in [0, 1, 2, 5] {
+            let log = SchedulerTests.Log()
+            let s = try Scheduler(model: model, config: .init(
+                maxContext: SchedulerTests.context, chunkTokens: SchedulerTests.chunk, maxSessions: 1,
+                preemption: .init(timeSlice: nil, store: .init(memoryBytes: 1 << 30, directory: nil)),
+                decodeStepCosts: Array(repeating: 1, count: 64)), onEvent: { log.record($0) }).scrubbing()
+            s.copyOverride = true
+            s.recordDrafts = true
+            var asked = 0
+            s.draftOverride = { id, out in
+                asked = out.count == (log.tokens[id]?.count ?? 0) ? 0 : asked + 1
+                let t = id == 0 && out.count < truth.count ? truth[out.count] : 0
+                return asked < right ? t : (t + 1) % v
+            }
+            _ = try s.submit(prompt: long, maxNewTokens: 30, stopAtEOS: false, priority: 5)
+            while !s.verifyLog.contains(where: { $0.drafts == 7 }) { try s.step() }
+            #expect(s.verifyLog.last?.kept == right)
+            _ = try s.submit(prompt: short, maxNewTokens: 3, stopAtEOS: false, priority: 0)
+            try s.runUntilIdle()
+            #expect(s.pauses == 1 && log.tokens[0] == truth && log.tokens[1] == other, "\(name) \(right)")
+        }
+    }
+
     /// Copies as found, with step times: same tokens; checked where longer
     /// steps are cheap, never where they cost too much, nor when turned off.
-    @Test(arguments: ["synthetic-llama", "synthetic-mla", "synthetic-qwen3_5"])
+    @Test(arguments: ["synthetic-llama", "synthetic-mla", "synthetic-qwen3_5", "synthetic-qwen4"])
     func copiesMatchSolo(_ name: String) throws {
         let model = try SchedulerSpeculativeTests.load(name)
         let ids = try ReferenceFixture(name).inputIDs
@@ -134,6 +166,11 @@ import Testing
             for i in prompts.indices { #expect(log.tokens[i] == truth[i], "\(name) request \(i)") }
             // The random llama falls into loops: copies are found and right.
             #expect(sched.copiesDrafts == on)
+            if sched.speculative {                       // the head's drafts go on without copies
+                #expect(on || sched.copiedStats.drafted == 0)
+                #expect((costs[1] < 2) == !sched.verifyLog.isEmpty)
+                continue
+            }
             #expect(on && costs[1] < 2 ? sched.speculativeStats.accepted >= (name == "synthetic-llama" ? 10 : 0) && !sched.verifyLog.isEmpty : sched.verifyLog.isEmpty,
                     "\(name) \(costs) \(sched.speculativeStats)")
         }

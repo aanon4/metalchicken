@@ -59,6 +59,8 @@ public final class Batch: @unchecked Sendable {
     /// Token masks of a step's sampled rows (`SampleTarget.masks`), grown
     /// as needed.
     var maskBuffer: MTLBuffer?
+    /// States being redone after the last step (`redo`).
+    var redoing: MTLCommandBuffer?
 
     init(model: Model, maxRows: Int, maxContext: Int, maxWindow: Int, collective: Collective) throws {
         precondition(maxWindow >= 1, "window must be at least 1")

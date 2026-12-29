@@ -231,11 +231,18 @@ extension Session {
     /// histories are the last R >= n inputs, so mid = from[k...] + the step's
     /// first k inputs, to[R - n ..< R - n + k]) and the next step reads it.
     /// The step must have finished.
-    func rollBack(from: Int, to: Int, mid: Int?, tokens n: Int = 2, keep k: Int = 1) {
+    /// `redo`: `mid` is written by `Batch.redo` instead.
+    func rollBack(from: Int, to: Int, mid: Int?, tokens n: Int = 2, keep k: Int = 1, redo: Bool = false) {
         precondition(k >= 1 && k < n, "a rollback keeps some of the step's tokens")
         // Caches are positional: without recurrent state that is all.
         guard let r = hybrid, model.keepsRecurrentState else { position -= n - k; return }
         let mid = mid!
+        defer {
+            position -= n - k
+            stateFromOverride = mid
+        }
+        guard !redo else { return }
+        batch.settle()
         func shift(_ f: MTLBuffer, _ t: MTLBuffer, _ m: MTLBuffer, rows: Int) {
             let row = f.length / rows
             precondition(rows >= n && row * rows == f.length, "convolution history layout")
@@ -256,8 +263,6 @@ extension Session {
         if let g = model.ngram, !r.ngramConv.isEmpty {
             shift(r.ngramConv[from], r.ngramConv[to], r.ngramConv[mid], rows: (g.spec.convKernel - 1) * g.spec.convDilation)
         }
-        position -= n - k
-        stateFromOverride = mid
     }
 }
 
@@ -273,13 +278,16 @@ extension Model {
         } }
     }
 
-    /// Tokens a verify step may have: [last, draft] or [last, draft, second
-    /// draft] where every convolution history holds that many inputs
-    /// (`Session.rollBack`) and the layers can keep both middle states.
-    /// Models with neither recurrent state nor a head: up to 7 drafts (a row
-    /// block of the decode kernels).
-    var maxVerifyTokens: Int {
-        guard keepsRecurrentState || mtp != nil else { return 8 }
+    /// Tokens a verify step may have, the last one and its drafts: a row
+    /// block of the decode kernels.
+    var maxVerifyTokens: Int { 8 }
+
+    /// Tokens of a verify step whose states inside the kernels keep (longer
+    /// ones: `Batch.redo`): 2 or 3 where every convolution history holds that
+    /// many inputs (`Session.rollBack`) and the layers can keep the states.
+    /// Without recurrent state any number.
+    var midTokens: Int {
+        guard keepsRecurrentState else { return .max }
         var most = 3
         for l in layers { for b in l.mixers {
             switch b.mixer {

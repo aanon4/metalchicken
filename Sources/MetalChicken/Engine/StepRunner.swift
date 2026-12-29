@@ -109,7 +109,8 @@ public final class StepRunner {
 
     let batch: Batch
     private let draftVocabulary: Int
-    /// Longest verify entry (`Model.maxVerifyTokens`).
+    /// Longest verify entry (`Model.maxVerifyTokens`; with only the head's
+    /// drafts at most two of them).
     public let maxVerifyTokens: Int
     private var pool: [Session] = []
     private var sessions: [Int: Session] = [:]
@@ -147,10 +148,11 @@ public final class StepRunner {
         speculative = config.speculative && model.mtp != nil
         verifies = speculative || (config.callerDrafts && model.mtp == nil && model.maxVerifyTokens >= 2)
         let v = model.arch.vocabSize
-        maxVerifyTokens = model.maxVerifyTokens
+        maxVerifyTokens = config.callerDrafts ? model.maxVerifyTokens : min(model.maxVerifyTokens, model.midTokens, 3)
         draftVocabulary = min(config.draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
         let allocated = model.context.device.currentAllocatedSize
         batch = try model.makeBatch(maxRows: config.maxRows, maxContext: config.maxContext, maxWindow: 1)
+        if verifies && model.keepsRecurrentState && maxVerifyTokens > model.midTokens { try batch.keepInputs() }
         untouchedBatchBytes = config.sessionBytes != nil ? 0 : max(0, model.context.device.currentAllocatedSize - allocated)
         if let pc = config.prefixCache ?? config.pauseStore {
             precondition(config.chunkTokens >= 1, "the store needs the chunk size")
@@ -519,8 +521,9 @@ public final class StepRunner {
         guard es.reduce(0, { $0 + $1.tokens.count }) <= config.maxRows else {
             throw ManifestError.unsupported("\(es.reduce(0) { $0 + $1.tokens.count }) tokens in a step of at most \(config.maxRows) rows")
         }
-        var seen = Set<Int>()
+        var seen = Set<Int>(), row = 0
         for e in es {
+            row += e.tokens.count
             guard let p = position(e.requestID) else { throw ManifestError.unsupported("request \(e.requestID) is not running") }
             guard seen.insert(e.requestID).inserted else { throw ManifestError.unsupported("request \(e.requestID) twice in one step") }
             guard !e.tokens.isEmpty else { throw ManifestError.empty }
@@ -537,6 +540,9 @@ public final class StepRunner {
                 guard (2...max(2, maxVerifyTokens)).contains(e.tokens.count), e.sample != nil, verifies else {
                     throw ManifestError.unsupported("a verify entry is [last, draft, ...] of at most \(maxVerifyTokens) tokens, sampled, in a session that can roll back")
                 }
+            }
+            if e.verify && e.tokens.count > model.midTokens && row > Batch.keptRows {
+                throw ManifestError.unsupported("a verify entry of \(e.tokens.count) tokens must be in the step's first \(Batch.keptRows) rows")
             }
             if e.draft && (!speculative || e.sample == nil) {
                 throw ManifestError.unsupported("drafts need a sampled entry in a speculative session")
@@ -706,7 +712,7 @@ public final class StepRunner {
                     n.tokens = next
                     n.verify = next > 1
                     n.draft = next == 1 && r.drafts > 0
-                    let override = dropped == 0 || !model.keepsRecurrentState ? nil : kept == 1 ? l.entries[k].mid : l.entries[k].mid2
+                    let override = dropped == 0 || !model.keepsRecurrentState ? nil : kept == 1 || l.entries[k].redo ? l.entries[k].mid : l.entries[k].mid2
                     choices.append((n, override, ((seen[Outcome(dropped: dropped, next: next)] ?? 0) + 0.1) / (total + 1)))
                 }
             }
@@ -773,7 +779,7 @@ public final class StepRunner {
                                                                         draftVocabulary: config.draftVocabulary, idsKnown: true))
         steps += 1
         let kinds = es.map { Kind(tokens: $0.verify ? $0.tokens.count : 1,
-                                  most: !speculative ? (verifies ? maxVerifyTokens - 1 : 0) : !($0.verify || $0.draft) ? 0 : $0.secondDraft && maxVerifyTokens >= 3 ? 2 : 1) }
+                                  most: !speculative || config.callerDrafts ? (verifies ? maxVerifyTokens - 1 : 0) : !($0.verify || $0.draft) ? 0 : $0.secondDraft && maxVerifyTokens >= 3 ? 2 : 1) }
         encodeAhead(rows, kinds, l, number: steps, running: running)
         do { try batch.finish(running) } catch { ahead = []; throw error }
 
@@ -787,6 +793,7 @@ public final class StepRunner {
 
         var results: [EntryResult] = []
         var again: [(result: Int, head: Batch.MTPEntry, draft: Int)] = []
+        var redo: [(entry: Batch.Entry, keep: Int)] = []
         for (k, e) in es.enumerated() {
             var r = EntryResult(requestID: e.requestID)
             guard let sm = e.sample else { results.append(r); continue }
@@ -811,7 +818,9 @@ public final class StepRunner {
                 while kept < n - 1, r.tokens[kept] == e.tokens[kept + 1] { kept += 1; keep(kept) }
                 r.accepted = kept
                 if kept < n - 1 {
-                    s.rollBack(from: be.from, to: be.to, mid: kept == 0 ? be.mid : be.mid2, tokens: n, keep: kept + 1)
+                    s.rollBack(from: be.from, to: be.to, mid: kept == 0 || be.redo ? be.mid : be.mid2, tokens: n, keep: kept + 1,
+                               redo: be.redo)
+                    if be.redo { redo.append((be, kept + 1)) }
                 }
                 if speculative { headDraft(draftIndex[k]! + kept) }
             } else if e.draft {
@@ -829,6 +838,7 @@ public final class StepRunner {
             tracks[e.requestID] = track
             results.append(r)
         }
+        try batch.redo(redo)
         if !again.isEmpty {
             try batch.draftAgain(again.map(\.head), drafts: again.map(\.draft), vocabulary: config.draftVocabulary)
             for (i, a) in again.enumerated() {

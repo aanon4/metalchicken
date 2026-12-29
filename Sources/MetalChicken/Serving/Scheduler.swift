@@ -41,8 +41,9 @@ import Foundation
 ///
 /// - Models without a head check drafts copied from the request's own
 ///   tokens (`Config.copiedDrafts`, `CopiedDrafts`), chosen the same way, by
-///   how long the match is (`CopyConfidence`): as many as the engine can
-///   roll back (`StepRunner.maxVerifyTokens`), none where a match is short.
+///   how long the match is (`CopyConfidence`): up to 7
+///   (`StepRunner.maxVerifyTokens`), none where a match is short. With a head,
+///   requests take whichever drafts promise more (`offer`).
 ///
 /// - With `Config.preemption`, requests carry a priority (lower first).
 ///   Waiting requests are admitted best priority first, then longest
@@ -155,6 +156,8 @@ public final class Scheduler: @unchecked Sendable {
     /// Whether requests check drafts copied from their own tokens.
     public let copiesDrafts: Bool
     private(set) var copyConfidence = CopyConfidence()
+    /// Copied drafts checked where the head had its own, and those right.
+    private(set) var copiedStats = SpeculativeStats()
     private let speculateUpTo: Int
     private let secondDraftsUpTo: Int
     /// Step times by rows (nil: check every draft).
@@ -177,6 +180,8 @@ public final class Scheduler: @unchecked Sendable {
     /// tokens so far, the guess for the next one; the head still runs; asked
     /// again with that guess added where there are more), and copied ones.
     var draftOverride: ((Int, [Int]) -> Int)? = nil
+    /// Tests: `draftOverride` gives copied drafts beside a head's too, and they are taken.
+    var copyOverride = false
     /// Tests: each request's drafts from the head (before `draftOverride`),
     /// by the index of the token drafted (as `Session.lastSpeculativeDrafts`).
     private(set) var draftLog: [Int: [Int: DraftRecord]] = [:]
@@ -222,7 +227,9 @@ public final class Scheduler: @unchecked Sendable {
         /// The head's probabilities of them (`byConfidence`).
         var sure: [Double] = []
         var pending = PendingDrafts()
-        /// Finds its drafts (`copiesDrafts`, from the prompt's end on).
+        /// Copied drafts of the tokens after out.last (`copiesDrafts`).
+        var copied: [Int] = []
+        /// Finds them (from the prompt's end on).
         var copy: CopiedDrafts? = nil
         /// Tokens in the request's session.
         var position: Int { fed < prompt.count ? fed : prompt.count + out.count - 1 }
@@ -255,7 +262,8 @@ public final class Scheduler: @unchecked Sendable {
                                    speculative: config.speculative, draftVocabulary: config.draftVocabulary,
                                    prefixCache: config.prefixCache, chunkTokens: chunkTokens,
                                    pauseStore: config.preemption?.store)
-        rc.callerDrafts = config.speculative && config.copiedDrafts && timed
+        // Beside a head's drafts only where step times choose between them.
+        rc.callerDrafts = config.speculative && config.copiedDrafts && timed && (model.mtp == nil || config.decodeStepCosts != [])
             && (config.speculativeMaxDecoding ?? model.context.tuning.performance.speculativeMaxDecoding) > 0
         rc.memory = config.memory
         rc.sessionBytes = config.sessionBytes
@@ -263,7 +271,7 @@ public final class Scheduler: @unchecked Sendable {
         rc.growBy = config.growBy
         runner = try StepRunner(model: model, config: rc)
         speculative = runner.speculative
-        copiesDrafts = runner.verifies && !runner.speculative
+        copiesDrafts = runner.verifies && rc.callerDrafts
         secondDraftsUpTo = runner.maxVerifyTokens < 3 ? 0
             : config.secondDraftMaxDecoding ?? runner.defaultSecondDraftMaxDecoding
         stepCosts = config.decodeStepCosts.flatMap { $0.isEmpty ? nil : StepCosts($0) }
@@ -374,23 +382,22 @@ public final class Scheduler: @unchecked Sendable {
         // token, two or more tokens to go (three for a second draft), and its
         // constraint still allows something after it (constrained requests
         // take one draft).
-        func verifiable(_ r: Request) -> [Int] {
-            if copiesDrafts {
-                let g = Array(r.guesses.prefix(r.maxNewTokens - r.out.count - 1).prefix { !r.stops.contains($0) })
-                guard let c = r.constraint else { return g }
-                return Array(g.prefix(1).filter { c.allows($0) })
-            }
-            guard let g = r.guesses.first, !r.stops.contains(g),
-                  r.maxNewTokens - r.out.count >= 2, r.constraint?.allows(g) ?? true else { return [] }
-            guard r.guesses.count == 2, r.constraint == nil,
-                  !r.stops.contains(r.guesses[1]), r.maxNewTokens - r.out.count >= 3 else { return [g] }
-            return r.guesses
+        func verifiable(_ r: Request, _ drafts: [Int]) -> [Int] {
+            let g = Array(drafts.prefix(max(0, r.maxNewTokens - r.out.count - 1)).prefix { !r.stops.contains($0) })
+            guard let c = r.constraint else { return g }
+            return Array(g.prefix(1).filter { c.allows($0) })
         }
-        let checks = draftPlan(decoding) { verifiable($0).count }
+        let seconds = secondDraftsUpTo > 0 && (decoding.count <= secondDraftsUpTo || favours(decoding))
+        var offers: [Int: Offer] = [:]
+        for i in decoding {
+            let r = active[i]
+            offers[i] = offer(r, head: verifiable(r, Array(r.guesses.prefix(seconds ? 2 : 1))), copied: verifiable(r, r.copied))
+        }
+        let checks = draftPlan(decoding) { offers[$0]!.chances }
         // Masks of decoding constrained requests (and after their drafts):
         // requests concurrently, one request's in turn.
         var decodeMasks = computeMasks(decoding.filter { active[$0].constraint != nil }) { i, r, c in
-            [c.mask()] + verifiable(r).prefix(checks[i] ?? 0).map { c.mask(after: $0) }
+            [c.mask()] + offers[i]!.drafts.prefix(checks[i] ?? 0).map { c.mask(after: $0) }
         }
         var take = [Int](repeating: 0, count: active.count)
         var rows = 0
@@ -413,30 +420,34 @@ public final class Scheduler: @unchecked Sendable {
             take[i] = n
             rows += n
         }
-        let order = active.indices.filter { take[$0] > 0 }
+        // Long verify entries of models with recurrent state must come first.
+        let running = Set(runner.model.midTokens < runner.maxVerifyTokens ? decoding : [])
+        let order = active.indices.filter { take[$0] > 0 && running.contains($0) }
+            + active.indices.filter { take[$0] > 0 && !running.contains($0) }
         func isLast(_ i: Int) -> Bool { active[i].fed + take[i] >= active[i].prompt.count }
         func isVerify(_ i: Int) -> Bool { take[i] > 1 && active[i].fed == active[i].prompt.count }
         let promptMasks = computeMasks(order.filter { active[$0].constraint != nil && active[$0].fed < active[$0].prompt.count
                                                       && isLast($0) }) { _, _, c in [c.mask()] }
         // Drafts to make for the next step: all it may check, as only making
         // one tells how good it is.
-        let wanted = !speculative ? [:] : draftPlan(order.filter(isLast), all: true) { $0.constraint == nil ? 2 : 1 }
-
+        let wanted = !speculative ? [:] : draftPlan(order.filter(isLast), all: true) { Array(repeating: 1, count: active[$0].constraint == nil ? 2 : 1) }
 
         var entries: [StepManifest.Entry] = []
         for i in order {
             let r = active[i]
             let prompting = r.fed < r.prompt.count
             let tokens = prompting ? Array(r.prompt[r.fed..<(r.fed + take[i])])
-                : [r.out.last!] + r.guesses.prefix(take[i] - 1)
+                : [r.out.last!] + offers[i]!.drafts.prefix(take[i] - 1)
             let last = isLast(i), verify = isVerify(i)
             let sample = last ? StepManifest.Entry.Sample(params: r.sampling, logprobs: r.logprobs,
                                                          masks: (decodeMasks[i] ?? promptMasks[i]) ?? []) : nil
             // A draft for a verify row next step: 2 or more tokens to go after this one.
             let make = wanted[i] ?? 0
             let draft = !verify && make >= 1 && r.maxNewTokens - r.out.count >= 3
-            // A second one: 3 or more to go after this step.
+            // A second one: 3 or more to go after this step (a copy being
+            // checked mostly goes on).
             let second = (verify || draft) && make >= 2 && secondDraftsUpTo > 0 && r.constraint == nil
+                && !(verify && offers[i]!.copied)
                 && r.maxNewTokens - r.out.count >= 4
             let next = prompting && !last ? r.prompt[r.fed + take[i]] : nil
             // Save the prompt's state at its last chunk boundary.
@@ -494,10 +505,15 @@ public final class Scheduler: @unchecked Sendable {
                 speculativeStats.cycles += 1
                 speculativeStats.drafted += take[i] - 1
                 speculativeStats.accepted += accepted
+                if offers[i]!.copied {
+                    copiedStats.cycles += 1
+                    copiedStats.drafted += take[i] - 1
+                    copiedStats.accepted += accepted
+                }
                 if recordDrafts { verifyLog.append((r.id, take[i] - 1, accepted)) }
             }
-            active[i].guesses = reason != nil ? [] : copiesDrafts ? active[i].copy!.drafts(runner.maxVerifyTokens - 1)
-                : [res.draft, res.secondDraft].compactMap { $0 }
+            active[i].copied = reason != nil || !copiesDrafts ? [] : active[i].copy!.drafts(runner.maxVerifyTokens - 1)
+            active[i].guesses = reason != nil ? [] : [res.draft, res.secondDraft].compactMap { $0 }
             active[i].sure = [res.confidence, res.secondConfidence].compactMap { $0 }
             if recordDrafts {
                 if let c = res.confidence { confidenceLog[r.id, default: [:]][active[i].out.count] = c }
@@ -510,12 +526,14 @@ public final class Scheduler: @unchecked Sendable {
                 secondDraftLog[r.id, default: [:]][active[i].out.count + 1] = DraftRecord(token: t, logits: h)
             }
             if let o = draftOverride {
-                if copiesDrafts && reason == nil {
-                    active[i].guesses = Array(repeating: 0, count: runner.maxVerifyTokens - 1)   // found or not
-                }
-                for j in active[i].guesses.indices {
-                    active[i].guesses[j] = o(r.id, active[i].out + active[i].guesses[..<j])
-                }
+                func fill(_ g: inout [Int]) { for j in g.indices { g[j] = o(r.id, active[i].out + g[..<j]) } }
+                var copied = copiesDrafts && reason == nil && (!speculative || copyOverride)
+                    ? Array(repeating: 0, count: runner.maxVerifyTokens - 1) : []                   // found or not
+                fill(&copied)
+                active[i].copied = copied
+                var guesses = active[i].guesses
+                fill(&guesses)
+                active[i].guesses = guesses
             }
             guard speculative else {
                 if let reason { ended.append((i, reason)) }
@@ -531,33 +549,63 @@ public final class Scheduler: @unchecked Sendable {
         return true
     }
 
+    /// A request's drafts to check from one source, with the chance of each
+    /// being right after right ones before it.
+    private struct Offer {
+        var drafts: [Int] = [], chances: [Double] = []
+        var copied = false
+        /// Tokens per step to expect of checking them all.
+        var expected: Double { chances.reduce((1.0, 1.0)) { ($0.0 + $0.1 * $1, $0.1 * $1) }.0 }
+    }
+
+    /// The head's drafts or copied ones, whichever promise more. Where both
+    /// have a first draft they are weighed together: alike, the surer of the
+    /// two counts; else a copy is right at most as often as the head is wrong.
+    private func offer(_ r: Request, head: [Int], copied: [Int]) -> Offer {
+        // Without the head's word (all are checked) every chance is 1: first drafts before later ones.
+        let h = Offer(drafts: head, chances: head.indices.map { j in
+            guard byConfidence, j < r.sure.count else { return 1 }
+            return confidence.chance(r.sure[j], second: j == 1, sampled: r.sampling != nil)
+        })
+        guard !copied.isEmpty, !speculative || copyOverride || (r.copy?.length ?? 0) >= CopiedDrafts.leastBesideHead else { return h }
+        var c = Offer(drafts: copied, chances: copied.indices.map { copyConfidence.chance((r.copy?.length ?? 0) + $0) }, copied: true)
+        if copyOverride { return c }
+        if let p = h.chances.first {
+            c.chances[0] = head[0] == copied[0] ? max(c.chances[0], p) : min(c.chances[0], 1 - p)
+        }
+        return c.expected > h.expected ? c : h
+    }
+
+    /// Whether only the requests of the best priority draft among these.
+    private func favours(_ requests: [Int]) -> Bool {
+        guard let best = requests.map({ active[$0].priority }).min() else { return false }
+        let top = requests.filter { active[$0].priority == best }.count
+        return requests.count >= favouredFrom && top < requests.count && top <= favouredUpTo
+    }
+
     /// How many drafts each of `requests` (active indices, all decoding)
-    /// should have checked in one step, given how many it has (`drafts`).
+    /// should have checked in one step, given the `chances` of those it has.
     /// Where priorities differ, at least
     /// `favouredFrom` are decoding and at most `favouredUpTo` have the best
     /// one, only those draft: the others' plain rows make shorter steps,
     /// which speeds the favoured ones up at the others' expense. Otherwise
     /// all may while they are few. The rows leave room for a whole prompt
     /// chunk. `all`: every draft the pool may have, whatever its worth.
-    private func draftPlan(_ requests: [Int], all: Bool = false, drafts: (Request) -> Int) -> [Int: Int] {
+    private func draftPlan(_ requests: [Int], all: Bool = false, chances: (Int) -> [Double]) -> [Int: Int] {
         guard runner.verifies, speculateUpTo > 0, !requests.isEmpty else { return [:] }
         let n = requests.count, room = stepTokens - chunkTokens
         let best = requests.map { active[$0].priority }.min()!
         let top = requests.filter { active[$0].priority == best }
-        let favoured = n >= favouredFrom && top.count < n && top.count <= favouredUpTo
+        let favoured = favours(requests)
         let pool = favoured ? top : n <= speculateUpTo && (2 * n <= room || stepCosts != nil) ? requests : []
-        let most = copiesDrafts ? runner.maxVerifyTokens - 1 : secondDraftsUpTo > 0 && (favoured || n <= secondDraftsUpTo) ? 2 : 1
         var gains: [(request: Int, gain: Double)] = []
         for i in pool {
-            let r = active[i], has = min(most, drafts(r))
-            if all { gains += Array(repeating: (i, 0), count: has); continue }
-            // Without the head's word (all are checked) every chance is 1: first drafts before later ones.
-            func chance(_ j: Int) -> Double {
-                if copiesDrafts { return copyConfidence.chance((r.copy?.length ?? 0) + j) }
-                guard byConfidence, j < r.sure.count else { return 1 }
-                return confidence.chance(r.sure[j], second: j == 1, sampled: r.sampling != nil)
+            if all {
+                let most = secondDraftsUpTo > 0 && (favoured || n <= secondDraftsUpTo) ? 2 : 1
+                gains += Array(repeating: (i, 0), count: min(most, chances(i).count))
+                continue
             }
-            for g in DraftPlanner.gains((0..<has).map(chance)) {
+            for g in DraftPlanner.gains(chances(i)) {
                 gains.append((i, g))
             }
         }
@@ -568,6 +616,9 @@ public final class Scheduler: @unchecked Sendable {
         let k = DraftPlanner.count(gains.map(\.gain), rows: n, requests: favoured ? top.count : n, costs: stepTimes)
         var plan = Dictionary(uniqueKeysWithValues: pool.map { ($0, 0) })
         for c in gains.prefix(k) { plan[c.request]! += 1 }
+        // Longer steps of models with recurrent state only among the first rows.
+        let short = runner.model.midTokens
+        if short < runner.maxVerifyTokens, n + k > Batch.keptRows { plan = plan.mapValues { min($0, short - 1) } }
         return plan
     }
 

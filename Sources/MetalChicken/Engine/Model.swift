@@ -512,6 +512,7 @@ public final class Session: @unchecked Sendable {
     }
 
     public func reset() {
+        batch.settle()
         position = 0
         stateIndex = 0
         stateFromOverride = nil
@@ -654,6 +655,7 @@ public final class Session: @unchecked Sendable {
     func stepEntry(row: Int = 0, tokens n: Int, headRows: Int, logitRow: Int = 0, sample: SampleTarget?,
                    mid: Int? = nil, rollback: Bool = false) -> Batch.Entry {
         var from = 0, to = 0, mid = mid, mid2: Int? = nil
+        let redo = rollback && n > model.midTokens
         if let r = hybrid {
             let copies = r.slots + r.midSlots.count, next = (stateIndex + 1) % r.slots
             from = stateFromOverride ?? stateIndex % r.slots
@@ -661,16 +663,15 @@ public final class Session: @unchecked Sendable {
             to = next != from ? next : (0..<copies).first { $0 != from }!
             stateFromOverride = to == next ? nil : to
             if rollback && model.keepsRecurrentState {
-                precondition(n == 2 || n == 3, "these verify steps have 2 or 3 tokens")
                 let free = (0..<copies).filter { $0 != from && $0 != to }
                 mid = free[0]
-                mid2 = n == 3 ? free[1] : nil
+                mid2 = n == 3 && !redo ? free[1] : nil
             }
         } else {
             precondition(mid == nil, "mid states are for hybrid models")
         }
         return Batch.Entry(session: self, row: row, tokens: n, start: position, headRows: headRows,
-                           logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2)
+                           logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2, redo: redo)
     }
 
     /// One chunk of this session alone (see `Batch.buildSegments`).

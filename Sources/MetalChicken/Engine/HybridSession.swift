@@ -19,6 +19,9 @@ final class HybridScratch: @unchecked Sendable {
     let attn: AttentionScratch?
     let ngram: NGramScratch?
     let mtpA, mtpB: MTLBuffer?   // [maxRows, streams * hidden]
+    /// Recurrence inputs of a step's first rows, by layer (`Batch.keepInputs`).
+    var kept: [Int: Ops.RecurrentInputs] = [:]
+    var keptNGram: MTLBuffer? = nil
 
     init(model m: Model, maxContext: Int, maxRows t: Int) throws {
         let a = m.arch, ctx = m.context, h = a.hiddenSize
@@ -259,7 +262,8 @@ extension Batch {
                         }
                         try run.ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streamRows(run.row0),
                                                 tokens: run.tokens, hidden: h, count: sN, norm: norm, sequences: sequences,
-                                                embeddingRow: run.row0, scratch: r.ngram!)
+                                                embeddingRow: run.row0, scratch: r.ngram!,
+                                                keep: !run.keeps ? nil : BufferSlice(r.keptNGram!, offset: run.row0 * sN * h * 4))
                     }
                 }
             } else if layer.index != m.layers.first!.index {
@@ -294,6 +298,11 @@ extension Batch {
             }
             // One mixer, reading `input` and writing `output` (rows of the step).
             func addMixer(_ mixer: Model.Mixer, input: BufferSlice, output: BufferSlice) {
+                func keep(_ run: Run) -> Ops.RecurrentInputs? {
+                    guard run.keeps, var k = r.kept[layer.index] else { return nil }
+                    k.row = run.row0
+                    return k
+                }
                 switch mixer {
                 case .gatedDeltaNet(let w):
                     cur.add("DeltaNet", bytes: w.byteCount * runs.count) { enc in
@@ -301,10 +310,10 @@ extension Batch {
                             let sequences = run.entries.map {
                                 Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
                                                      state: $0.session.hybrid!.deltaStates[layer.index]!,
-                                                     from: $0.from, to: $0.to, mid: $0.mid, mid2: $0.mid2)
+                                                     from: $0.from, to: $0.to, mid: $0.redo ? nil : $0.mid, mid2: $0.mid2)
                             }
                             try run.ops.deltaNet(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0), tokens: run.tokens,
-                                                 sequences: sequences, eps: eps, scratch: r.delta!)
+                                                 sequences: sequences, eps: eps, scratch: r.delta!, keep: keep(run))
                         }
                     }
                 case .deltaProduct(let w):
@@ -313,10 +322,11 @@ extension Batch {
                             let sequences = run.entries.map {
                                 Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
                                                      state: $0.session.hybrid!.deltaStates[layer.index]!,
-                                                     from: $0.from, to: $0.to, mid: $0.mid, mid2: $0.mid2)
+                                                     from: $0.from, to: $0.to, mid: $0.redo ? nil : $0.mid, mid2: $0.mid2)
                             }
                             try run.ops.deltaProduct(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0),
-                                                     tokens: run.tokens, sequences: sequences, eps: eps, scratch: r.product!)
+                                                     tokens: run.tokens, sequences: sequences, eps: eps, scratch: r.product!,
+                                                     keep: keep(run))
                         }
                     }
                 case .mamba2(let w):
@@ -325,10 +335,10 @@ extension Batch {
                             let sequences = run.entries.map {
                                 Ops.DeltaNetSequence(row: $0.row, tokens: $0.tokens,
                                                      state: $0.session.hybrid!.deltaStates[layer.index]!,
-                                                     from: $0.from, to: $0.to, mid: $0.mid, mid2: $0.mid2)
+                                                     from: $0.from, to: $0.to, mid: $0.redo ? nil : $0.mid, mid2: $0.mid2)
                             }
                             try run.ops.mamba2(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0), tokens: run.tokens,
-                                               sequences: sequences, scratch: r.mamba!)
+                                               sequences: sequences, scratch: r.mamba!, keep: keep(run))
                         }
                     }
                 case .attention(let w):
