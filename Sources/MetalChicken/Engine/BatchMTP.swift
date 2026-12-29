@@ -68,6 +68,7 @@ extension Batch {
         for (i, d) in drafts.enumerated() { ids[i] = Int32(d) }
         try ensureLogitRows(es.count)
         let work = try buildMTPWork(es, firstLogitRow: 0, vocabulary: vocabulary, chained: true)
+        writeMTPPositions(es)
         guard let cmd = model.context.queue.makeCommandBuffer(), let enc = model.stepEncoder(cmd, tokens: 1) else {
             throw MetalChickenError.commandBufferFailed("could not create command buffer")
         }
@@ -79,7 +80,15 @@ extension Batch {
         if let e = cmd.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
     }
 
-    /// The head's work over `es`, logits from row `firstLogitRow`. Empty when
+    /// The positions of the head's rows. Not while a step that reads them runs.
+    func writeMTPPositions(_ es: [MTPEntry]) {
+        guard !es.isEmpty, let mb = mtp else { return }
+        let p = mb.positions.contents().bindMemory(to: Int32.self, capacity: maxRows)
+        var row = 0
+        for e in es { for i in 0..<e.tokens { p[row] = Int32(e.start + i); row += 1 } }
+    }
+
+    /// The head's work over `es` (its positions: `writeMTPPositions`), logits from row `firstLogitRow`. Empty when
     /// `es` is. `chained`: the entries' rows are the head's own output rows
     /// (its streams of the last run) instead of the main step's.
     func buildMTPWork(_ es: [MTPEntry], firstLogitRow: Int, vocabulary: Int?, chained: Bool = false) throws -> [Session.Work] {
@@ -102,8 +111,6 @@ extension Batch {
             // As main-step entries (rows, logit rows) so `runs` can group them.
             mains.append(Entry(session: e.session, row: row, tokens: e.tokens, start: e.start, headRows: e.headRows,
                                logitRow: heads, sample: nil, from: 0, to: 0, mid: nil))
-            let p = (mb.positions.contents() + row * 4).bindMemory(to: Int32.self, capacity: e.tokens)
-            for i in 0..<e.tokens { p[i] = Int32(e.start + i) }
             row += e.tokens
             heads += e.headRows
         }

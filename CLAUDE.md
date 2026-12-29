@@ -2086,7 +2086,25 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   queue has 64, and `makeCommandBuffer` waits forever without one): hence the
   autoreleasepool around it; without it the thread sanitizer build hung
   (`SpeculativeTests.droppedStepsGiveTheirBuffersBack`: only that build shows
-  it). Not done: the scheduler's steps ahead.
+  it).
+  The server's steps (`StepRunner.encodeAhead`; the scheduler knows nothing of
+  it): while a step runs, up to `stepsAhead` (4) likely next ones are encoded:
+  per entry, how many drafts are kept and how many the scheduler then has
+  checked, by how often each came up lately, combinations at least 5% likely.
+  The next step uses one only if all its encoding depends on is equal (`Row`:
+  session, position, tokens, sampling, ...; state slots), else it is encoded as
+  before. Never with token masks (copied while encoding). The head's positions
+  are written at the commit (`writeMTPPositions`), as the running step reads
+  them. Held steps take at most 32 of the queue's 64 command buffers. Qwen4
+  int4-linears, M5 Max, two servers of each build, tok/s at 1 / 2 / 4 requests:
+  142.4 / 190.2 / 231.5 -> 146.9 / 191.9 / 234.2, same text; the server's CPU time
+  over that run (loading included) 5.2 -> 11.2 s. Decision (Tim): keep it for
+  any number of requests, the CPU time is affordable. Steps found ready, with no
+  least likelihood: 95 / 83 / 40% (3 requests 23%, 8 19%). Alternating in one
+  server had shown more (1 request 137.5 -> 144.8, 2 169.9 -> 189.8): not
+  explained, trust the builds. gpt-oss (no drafts, one possible step, always
+  ready): 88.3 -> 90.1, 4 requests 196.3 -> 199.3 (one server only).
+  `StepsAheadTests`.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

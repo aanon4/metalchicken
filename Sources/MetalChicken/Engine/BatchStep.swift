@@ -112,7 +112,9 @@ extension Batch {
         }
         fileprivate let buffers: [MTLCommandBuffer]
         fileprivate let gates: [Gate]
+        var bufferCount: Int { buffers.count }
         fileprivate let entries: [Entry]
+        fileprivate let mtp: [MTPEntry]
         fileprivate let segments: Int
         /// The batch's event values the step was encoded after, and leaves.
         fileprivate let firstValue, lastValue: UInt64
@@ -211,7 +213,7 @@ extension Batch {
                 waitFor = ready
             }
         }
-        return Prepared(buffers: buffers, gates: gates, entries: es, segments: segments.count,
+        return Prepared(buffers: buffers, gates: gates, entries: es, mtp: mtp, segments: segments.count,
                         firstValue: firstValue, lastValue: value, lastReady: chained ? waitFor : lastReady)
     }
 
@@ -219,6 +221,7 @@ extension Batch {
     /// may have been committed since it was prepared.
     func commit(_ p: Prepared) -> Session.InFlight {
         precondition(p.firstValue == eventValue, "a step was committed after this one was prepared")
+        writeMTPPositions(p.mtp)
         let state = Session.GatedRunState()
         eventValue = p.lastValue
         let syncQueue = self.syncQueue, collective = self.collective, event = self.event

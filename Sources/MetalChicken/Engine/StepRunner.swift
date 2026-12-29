@@ -381,60 +381,210 @@ public final class StepRunner {
         }
     }
 
-    private func step(_ es: [StepManifest.Entry]) throws -> [EntryResult] {
-        let ss = es.map { sessions[$0.requestID]! }
+    /// What encoding a step depends on, per entry. Token ids and positions
+    /// are not here: the GPU reads them from the step's input slot.
+    private struct Row: Equatable {
+        let session: Session
+        let id: Int
+        var tokens: Int
+        var start: Int
+        /// Tokens the session has generated (where its samples go).
+        var generated: Int
+        var sampled = true
+        var sampling: SamplingParams? = nil
+        var logprobs: Int? = nil
+        var masks: [[UInt32]?] = []
+        var verify = false
+        var draft = false
 
-        // The MTP head's rows (speculative sessions: every entry): drafting
-        // entries first (verify entries draft every outcome), then the
-        // rest, which only fill its cache.
-        func drafts(_ e: StepManifest.Entry) -> Int { e.verify ? e.tokens.count : e.draft ? 1 : 0 }
-        let idx = Array(es.indices)
-        let mtpOrder = speculative ? idx.filter { drafts(es[$0]) > 0 } + idx.filter { drafts(es[$0]) == 0 } : []
-        var mtpRow: [Int: Int] = [:], draftIndex: [Int: Int] = [:]
-        var mtpRows = 0, draftCount = 0
-        for k in mtpOrder {
-            mtpRow[k] = mtpRows
-            mtpRows += es[k].tokens.count
-            if drafts(es[k]) > 0 { draftIndex[k] = draftCount; draftCount += drafts(es[k]) }
+        /// Drafts the head makes: verify entries one for every outcome.
+        var drafts: Int { verify ? tokens : draft ? 1 : 0 }
+        var sampleRows: Int { !sampled ? 0 : verify ? tokens : 1 }
+
+        static func == (a: Row, b: Row) -> Bool {
+            a.session === b.session && a.id == b.id && a.tokens == b.tokens && a.start == b.start
+                && a.generated == b.generated && a.sampled == b.sampled && a.sampling == b.sampling
+                && a.logprobs == b.logprobs && a.masks == b.masks && a.verify == b.verify && a.draft == b.draft
         }
+    }
 
-        let slot = steps % 2, nextSlot = (steps + 1) % 2
+    /// A step's layout: the batch's entries and the MTP head's.
+    private struct Layout {
         var entries: [Batch.Entry] = []
         var heads: [Batch.MTPEntry] = []
+        /// By entry: its first row of the head's, and its first draft.
+        var mtpRow: [Int: Int] = [:], draftIndex: [Int: Int] = [:]
+        var logitRows = 0
+        /// Recurrent state slots, by entry.
+        var slots: [[Int?]] { entries.map { [$0.from, $0.to, $0.mid, $0.mid2] } }
+    }
+
+    /// Lays out a step number `number` (takes the sessions' state slots).
+    private func layout(_ rows: [Row], number: Int) -> Layout {
+        var l = Layout()
+        // The MTP head's rows (speculative sessions: every entry): drafting
+        // entries first, then the rest, which only fill its cache.
+        let idx = Array(rows.indices)
+        let order = speculative ? idx.filter { rows[$0].drafts > 0 } + idx.filter { rows[$0].drafts == 0 } : []
+        var mtpRows = 0, draftCount = 0
+        for k in order {
+            l.mtpRow[k] = mtpRows
+            mtpRows += rows[k].tokens
+            if rows[k].drafts > 0 { l.draftIndex[k] = draftCount; draftCount += rows[k].drafts }
+        }
         var headByIndex: [Int: Batch.MTPEntry] = [:]
-        var row = 0, logitRow = 0
-        for (k, e) in es.enumerated() {
-            let s = ss[k], track = tracks[e.requestID]!
-            let n = e.tokens.count
-            let sampleRows = e.sample == nil ? 0 : e.verify ? n : 1
-            s.writeInputs(slot: slot, row: row, tokens: e.tokens, startPosition: s.position)
+        var row = 0
+        for (k, r) in rows.enumerated() {
             var target: Session.SampleTarget? = nil
-            if let sm = e.sample {
-                target = Session.SampleTarget(nextSlot: nextSlot, outIndex: track.generated, nextRow: row,
-                                              sampling: sm.params, rows: sampleRows, logprobs: sm.logprobs,
-                                              masks: sm.masks)
+            if r.sampled {
+                target = Session.SampleTarget(nextSlot: (number + 1) % 2, outIndex: r.generated, nextRow: row,
+                                              sampling: r.sampling, rows: r.sampleRows, logprobs: r.logprobs, masks: r.masks)
             }
+            if let m = l.mtpRow[k] {
+                target?.nextIDs = batch.mtpInput(row: m + r.tokens - r.sampleRows)
+                headByIndex[k] = Batch.MTPEntry(session: r.session, row: row, tokens: r.tokens, start: r.start,
+                                                headRows: r.drafts, draftIndex: l.draftIndex[k] ?? 0, sampling: r.sampling)
+            }
+            l.entries.append(r.session.stepEntry(row: row, tokens: r.tokens, headRows: r.sampleRows, logitRow: l.logitRows,
+                                                 sample: target, rollback: r.verify))
+            l.logitRows += r.sampleRows
+            row += r.tokens
+        }
+        l.heads = order.map { headByIndex[$0]! }
+        return l
+    }
+
+    // MARK: Steps encoded ahead
+
+    /// While a step runs on the GPU, up to this many likely next ones are
+    /// encoded (which drafts are kept, how many drafts the caller has checked
+    /// next); if the next one is among them it only has to be committed.
+    /// Results do not depend on it. 0: none.
+    var stepsAhead = 4
+    /// ... each at least this likely: with many requests few guesses are right.
+    var leastLikely = 0.05
+    /// Tests: go on when the running step has ended.
+    var encodesAheadAlways = false
+    /// Steps since the start that could have been encoded ahead (all their
+    /// entries follow sampled ones), those that were, and all encoded ahead.
+    private(set) var aheadStats = (steps: 0, hits: 0, encoded: 0)
+
+    private struct Ahead {
+        let rows: [Row]
+        let slots: [[Int?]]
+        let confidence: Bool
+        let step: Batch.Prepared
+    }
+    private var ahead: [Ahead] = []
+
+    /// What an entry's step was (tokens, most drafts to check after it), and
+    /// what came of it: tokens dropped, then the next entry's tokens.
+    private struct Kind: Hashable { let tokens: Int, most: Int }
+    private struct Outcome: Hashable { let dropped: Int, next: Int }
+    private var outcomes: [Kind: [Outcome: Double]] = [:]
+    private var lastOutcome: [Int: (kind: Kind, dropped: Int)] = [:]
+
+    /// Learns from what the caller asks for now, given the last step.
+    private func learn(_ rows: [Row]) {
+        for r in rows where r.sampled {
+            guard let l = lastOutcome[r.id] else { continue }
+            var seen = outcomes[l.kind] ?? [:]
+            for k in seen.keys { seen[k]! *= 0.97 }
+            seen[Outcome(dropped: l.dropped, next: r.tokens), default: 0] += 1
+            outcomes[l.kind] = seen
+        }
+        if !rows.isEmpty, rows.allSatisfy({ lastOutcome[$0.id] != nil }) { aheadStats.steps += 1 }
+        lastOutcome = [:]
+    }
+
+    /// Encodes the likeliest steps after the running step `number - 1` of
+    /// `rows`, until it ends.
+    private func encodeAhead(_ rows: [Row], _ kinds: [Kind], _ l: Layout, number: Int, running: Session.InFlight) {
+        guard stepsAhead > 0, rows.allSatisfy({ $0.sampled && $0.masks.isEmpty }) else { return }
+        // Per entry: the next one and the state slot it reads (nil: as the
+        // step left it). The likeliest combinations, best first.
+        typealias Choice = (row: Row, override: Int?, weight: Double)
+        var combined: [(choices: [Choice], weight: Double)] = [([], 1)]
+        for (k, r) in rows.enumerated() {
+            let seen = outcomes[kinds[k]] ?? [:], total = seen.values.reduce(0, +)
+            var choices: [Choice] = []
+            for dropped in 0..<(r.verify ? r.tokens : 1) {
+                let kept = r.tokens - dropped
+                for next in 1...(1 + kinds[k].most) where r.start + kept + next <= config.maxContext {
+                    var n = r
+                    n.start += kept
+                    n.generated += r.verify ? kept : 1
+                    n.tokens = next
+                    n.verify = next > 1
+                    n.draft = next == 1 && r.drafts > 0
+                    let override = dropped == 0 ? nil : kept == 1 ? l.entries[k].mid : l.entries[k].mid2
+                    choices.append((n, override, ((seen[Outcome(dropped: dropped, next: next)] ?? 0) + 0.1) / (total + 1)))
+                }
+            }
+            combined = combined.flatMap { c in choices.map { (c.choices + [$0], c.weight * $0.weight) } }
+                .sorted { $0.weight > $1.weight }
+            combined = Array(combined.prefix(stepsAhead))
+        }
+        for c in combined where c.weight >= leastLikely {
+            guard encodesAheadAlways || running.buffers.last!.status.rawValue < MTLCommandBufferStatus.completed.rawValue else { return }
+            // A queue has 64 command buffers and waits for one without end:
+            // the steps held here never take more than half.
+            guard ahead.reduce(0, { $0 + $1.step.bufferCount }) < 32 else { return }
+            let next = c.choices.map(\.row)
+            guard next.reduce(0, { $0 + $1.tokens }) <= config.maxRows,
+                  batch.holdsLogitRows(next.reduce(0) { $0 + $1.sampleRows + $1.drafts }) else { continue }
+            // The sessions as they will be then.
+            let now = rows.map { ($0.session.position, $0.session.stateFromOverride) }
+            for x in c.choices {
+                x.row.session.position = x.row.start
+                if let o = x.override { x.row.session.stateFromOverride = o }
+            }
+            defer { for (r, n) in zip(rows, now) { (r.session.position, r.session.stateFromOverride) = n } }
+            let nl = layout(next, number: number)
+            // See `generateSpeculative` about the pool. Should this fail, the
+            // step is encoded when it is due, and reports its error then.
+            guard let step = try? autoreleasepool(invoking: {
+                try batch.prepareStep(nl.entries, slot: number % 2, mtp: nl.heads, draftVocabulary: config.draftVocabulary,
+                                      idsKnown: true)
+            }) else { return }
+            ahead.append(Ahead(rows: next, slots: nl.slots, confidence: draftConfidence, step: step))
+            aheadStats.encoded += 1
+        }
+    }
+
+    private func step(_ es: [StepManifest.Entry]) throws -> [EntryResult] {
+        let ss = es.map { sessions[$0.requestID]! }
+        let rows = zip(es, ss).map { e, s in
+            Row(session: s, id: e.requestID, tokens: e.tokens.count, start: s.position,
+                generated: tracks[e.requestID]!.generated, sampled: e.sample != nil, sampling: e.sample?.params,
+                logprobs: e.sample?.logprobs, masks: e.sample?.masks ?? [], verify: e.verify, draft: e.draft)
+        }
+        let slot = steps % 2
+        let l = layout(rows, number: steps)
+        let entries = l.entries, mtpRow = l.mtpRow, draftIndex = l.draftIndex, logitRow = l.logitRows
+        for (k, e) in es.enumerated() {
+            let n = e.tokens.count
+            ss[k].writeInputs(slot: slot, row: entries[k].row, tokens: e.tokens, startPosition: ss[k].position)
             if let m = mtpRow[k] {
                 // The head's next tokens: the entry's own, then `next` where
                 // known; the samplers write the rest.
-                var known = Array(e.tokens.dropFirst().prefix(n - max(sampleRows, 1)))
-                if sampleRows == 0 { known.append(e.next!) }
+                var known = Array(e.tokens.dropFirst().prefix(n - max(rows[k].sampleRows, 1)))
+                if e.sample == nil { known.append(e.next!) }
                 let p = (batch.mtp!.ids.contents() + m * 4).bindMemory(to: Int32.self, capacity: max(1, known.count))
                 for (j, t) in known.enumerated() { p[j] = Int32(t) }
-                target?.nextIDs = batch.mtpInput(row: m + n - sampleRows)
-                headByIndex[k] = Batch.MTPEntry(session: s, row: row, tokens: n, start: s.position, headRows: drafts(e),
-                                                draftIndex: draftIndex[k] ?? 0, sampling: e.sample?.params)
             }
-            let be = s.stepEntry(row: row, tokens: n, headRows: sampleRows, logitRow: logitRow, sample: target,
-                                 rollback: e.verify)
-            logitRow += be.headRows
-            entries.append(be)
-            row += n
         }
-        heads = mtpOrder.map { headByIndex[$0]! }
-        try batch.finish(try batch.encodeStep(entries, slot: slot, mtp: heads, draftVocabulary: config.draftVocabulary,
-                                              idsKnown: true))
+        learn(rows)
+        let ready = ahead.first { $0.rows == rows && $0.slots == l.slots && $0.confidence == draftConfidence }
+        ahead = []
+        if ready != nil { aheadStats.hits += 1 }
+        let running = batch.commit(try ready?.step ?? batch.prepareStep(entries, slot: slot, mtp: l.heads,
+                                                                        draftVocabulary: config.draftVocabulary, idsKnown: true))
         steps += 1
+        let kinds = es.map { Kind(tokens: $0.verify ? $0.tokens.count : 1,
+                                  most: !($0.verify || $0.draft) ? 0 : $0.secondDraft && maxVerifyTokens >= 3 ? 2 : 1) }
+        encodeAhead(rows, kinds, l, number: steps, running: running)
+        do { try batch.finish(running) } catch { ahead = []; throw error }
 
         // Prompt tokens for snapshot keys, and the snapshots.
         for (k, e) in es.enumerated() where e.sample == nil {
@@ -483,6 +633,7 @@ public final class StepRunner {
                 again.append((results.count, Batch.MTPEntry(session: s, row: last, tokens: 1, start: s.position, headRows: 1,
                                                             draftIndex: again.count, sampling: sm.params), r.draft!))
             }
+            lastOutcome[e.requestID] = (kinds[k], e.verify ? e.tokens.count - r.tokens.count : 0)
             track.generated += r.tokens.count
             tracks[e.requestID] = track
             results.append(r)

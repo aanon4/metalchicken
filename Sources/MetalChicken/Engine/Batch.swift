@@ -111,6 +111,9 @@ public final class Batch: @unchecked Sendable {
         if logits.length < rows * v * 4 { logits = try model.context.floatBuffer(count: rows * v) }
     }
 
+    /// Whether that would keep the buffer.
+    func holdsLogitRows(_ rows: Int) -> Bool { logits.length >= rows * model.arch.vocabSize * 4 }
+
     func idsSlot(_ s: Int) -> BufferSlice { BufferSlice(ids, offset: (s % slotCount) * maxRows * 4) }
     func positionsSlot(_ s: Int) -> BufferSlice { BufferSlice(positions, offset: (s % slotCount) * maxRows * 4) }
 }
