@@ -104,7 +104,8 @@ final class HybridResources: @unchecked Sendable {
     let history: UnsafeMutablePointer<Int32>
     let maxContext: Int
 
-    init(model m: Model, scratch: HybridScratch, maxContext: Int, slots: Int, speculative: Bool) throws {
+    /// `capacity`: positions the caches hold at first (`Session.resize`).
+    init(model m: Model, scratch: HybridScratch, maxContext: Int, capacity: Int, slots: Int, speculative: Bool) throws {
         let a = m.arch, ctx = m.context, h = a.hiddenSize
         let n = a.residual.streams
         self.scratch = scratch
@@ -119,7 +120,7 @@ final class HybridResources: @unchecked Sendable {
             switch b.mixer {
             case .gatedDeltaNet(let d): states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: copies)
             case .mamba2(let m): states[l.index] = try DeltaNetState(context: ctx, spec: m, slots: copies)
-            case .attention(let s): caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: maxContext)
+            case .attention(let s): caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: capacity)
             case .mla: throw ConfigError.unsupported("MLA layers on the general path")
             }
         } }
@@ -130,7 +131,7 @@ final class HybridResources: @unchecked Sendable {
         } else {
             ngramConv = []
         }
-        mtp = try (speculative ? m.mtp : nil).map { try MTPResources(model: m, head: $0, maxContext: maxContext, scratch: scratch) }
+        mtp = try (speculative ? m.mtp : nil).map { try MTPResources(model: m, head: $0, capacity: capacity, scratch: scratch) }
         history = .allocate(capacity: max(maxContext, 1))
         history.initialize(repeating: 0, count: max(maxContext, 1))
         for s in 0..<slots { clear(slot: s) }

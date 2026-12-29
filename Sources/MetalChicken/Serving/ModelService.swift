@@ -166,13 +166,15 @@ public final class ModelService: @unchecked Sendable {
             let chat = try ChatTemplate.load(directory: directory)
             let tok = try tokenizer ?? loadTokenizer(directory: directory)
             var scheduler: Scheduler!
-            let schedulerConfig = config.scheduler
+            var schedulerConfig = config.scheduler
+            schedulerConfig.memory = memory
             let server = try CompletionServer(
-                backend: { [weak self] onEvent in
+                backend: { [weak self, schedulerConfig] onEvent in
                     scheduler = try Scheduler(model: model, config: schedulerConfig, onEvent: { event in
                         self?.observe(event)
                         onEvent(event)
                     })
+                    try scheduler.makeFirstSession()
                     return scheduler
                 },
                 tokenizer: tok, chatTemplate: chat,

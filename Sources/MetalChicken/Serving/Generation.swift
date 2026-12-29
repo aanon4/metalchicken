@@ -13,6 +13,8 @@ public enum FinishReason: Sendable, Hashable {
     /// Generated maxNewTokens tokens.
     case length
     case cancelled
+    /// The Mac has no memory for a longer sequence, and pausing others did not help.
+    case outOfMemory
 }
 
 /// What a backend reports, from its stepping thread.

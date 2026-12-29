@@ -63,9 +63,9 @@ final class MTPResources: @unchecked Sendable {
     let cache: AttentionCache
     let a, b: MTLBuffer   // [maxRows, streams * hidden]
 
-    init(model m: Model, head: MTPHead, maxContext: Int, scratch: HybridScratch) throws {
+    init(model m: Model, head: MTPHead, capacity: Int, scratch: HybridScratch) throws {
         guard case .attention(let w) = head.layer.mixer else { throw ConfigError.unsupported("MTP mixer") }
-        cache = try AttentionCache(context: m.context, spec: w.spec, maxPositions: maxContext)
+        cache = try AttentionCache(context: m.context, spec: w.spec, maxPositions: capacity)
         a = scratch.mtpA!
         b = scratch.mtpB!
     }

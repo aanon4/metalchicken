@@ -38,6 +38,17 @@ public final class StepRunner {
         /// (nil: then pausing is off; with prefix caching on, its store).
         public var pauseStore: PrefixCache.Config?
 
+        /// The Mac's memory, asked before each session is made.
+        public var memory = SystemMemory.current
+        /// Sessions hold this many positions at first, or what their request
+        /// needs, and grow by this many or a quarter when full. Same results
+        /// for every value.
+        public var growBy = 4096
+        /// Tests: a session's size without its caches, not measured (and no
+        /// other buffers counted), and per position.
+        var sessionBytes: Int?
+        var positionBytes: Int?
+
         public init(maxContext: Int, maxRows: Int, maxSessions: Int? = nil, speculative: Bool = true,
                     draftVocabulary: Int? = Session.defaultDraftVocabulary, prefixCache: PrefixCache.Config? = nil,
                     chunkTokens: Int = 0, pauseStore: PrefixCache.Config? = nil) {
@@ -102,9 +113,19 @@ public final class StepRunner {
     public let maxVerifyTokens: Int
     private var pool: [Session] = []
     private var sessions: [Int: Session] = [:]
-    private var reserved = 0
-    private var sessionCount = 0
-    private var perSessionBytes: Int? = nil
+    /// Free sessions held for coming starts (`reserve`), in order.
+    private var ready: [Session] = []
+    private var allSessions: [Session] = []
+    /// A session's bytes without its positional caches.
+    private var baseBytes = 0
+    /// See `shortage`: sessions that have run nothing, the size of the batch's
+    /// buffers until they are used, and what was wired before both.
+    private var untouched: Set<ObjectIdentifier> = []
+    private var untouchedBatchBytes = 0
+    private var wiredAtStart: Int? = nil
+    private var wiredBeside: (bytes: Int, at: Date)? = nil
+    /// When memory was last let go: macOS's count shows it later.
+    private var freedAt = Date.distantPast
     private struct Track {
         var generated = 0
         /// The sequence's tokens while it is fed unsampled entries (the
@@ -128,7 +149,9 @@ public final class StepRunner {
         let v = model.arch.vocabSize
         maxVerifyTokens = model.maxVerifyTokens
         draftVocabulary = min(config.draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
+        let allocated = model.context.device.currentAllocatedSize
         batch = try model.makeBatch(maxRows: config.maxRows, maxContext: config.maxContext, maxWindow: 1)
+        untouchedBatchBytes = config.sessionBytes != nil ? 0 : max(0, model.context.device.currentAllocatedSize - allocated)
         if let pc = config.prefixCache ?? config.pauseStore {
             precondition(config.chunkTokens >= 1, "the store needs the chunk size")
             // What a snapshot's bits depend on: the model's files and
@@ -188,27 +211,140 @@ public final class StepRunner {
     /// The device's default for how many requests may get second drafts.
     public var defaultSecondDraftMaxDecoding: Int { model.context.tuning.performance.secondDraftMaxDecoding }
 
-    /// Makes room for one more request (a manifest's `starts` then binds
-    /// it): false if none fits (`maxSessions`, or GPU memory: measured on
-    /// the first session).
-    public func reserve() throws -> Bool {
-        if pool.count > reserved { reserved += 1; return true }
-        if let max = config.maxSessions {
-            guard sessionCount < max else { return false }
+    /// Makes room for one more request of `positions` tokens so far and soon
+    /// (a manifest's `starts` then binds it): false if it does not fit
+    /// (`maxSessions`, or memory: the GPU's for this program and what the
+    /// whole Mac has wired). Throws if not even an empty session fits.
+    public func reserve(positions: Int = 0) throws -> Bool {
+        if allSessions.isEmpty { try makeFirstSession() }
+        let want = Session.wholeBlocks(max(positions, config.growBy), maxContext: config.maxContext)
+        if let i = bestFit(want) {
+            let s = pool[i]
+            if s.capacity < want || s.capacity > 2 * want {
+                pool.remove(at: i)
+                let room = fits(cacheBytes(want) - cacheBytes(s.capacity))
+                pool.append(s)
+                guard room else { return false }
+                try resize(s, to: want, keeping: 0)
+                ready.append(pool.removeLast())
+            } else {
+                ready.append(pool.remove(at: i))
+            }
+            return true
         }
-        store?.makeRoom(perSessionBytes ?? 0)
-        if config.maxSessions == nil, let per = perSessionBytes {
-            let d = model.context.device
-            guard d.currentAllocatedSize + per <= Int(d.recommendedMaxWorkingSetSize) else { return false }
-        }
-        let before = model.context.device.currentAllocatedSize
-        let s = try model.makeSession(maxContext: config.maxContext, requestID: sessionCount, maxWindow: 1,
-                                      speculative: verifies, batch: batch)
-        if perSessionBytes == nil { perSessionBytes = max(1, model.context.device.currentAllocatedSize - before) }
-        sessionCount += 1
-        pool.append(s)
-        reserved += 1
+        if let max = config.maxSessions, allSessions.count >= max { return false }
+        guard fits(baseBytes + cacheBytes(want)) else { return false }
+        ready.append(try makeSession(want))
         return true
+    }
+
+    /// The free session (index in `pool`) for `want` positions: the smallest
+    /// that holds them, else the largest.
+    private func bestFit(_ want: Int) -> Int? {
+        pool.indices.filter { pool[$0].capacity >= want }.min { pool[$0].capacity < pool[$1].capacity }
+            ?? pool.indices.max { pool[$0].capacity < pool[$1].capacity }
+    }
+
+    /// Makes a running request's session hold `positions` tokens, with some
+    /// to spare if they fit; false (nothing changed) if there is no memory.
+    public func grow(_ id: Int, to positions: Int) throws -> Bool {
+        guard let s = sessions[id] else { return false }
+        return try grow(s, to: positions, keeping: min(s.position + 1, s.capacity))
+    }
+
+    private func grow(_ s: Session, to positions: Int, keeping rows: Int) throws -> Bool {
+        let least = Session.wholeBlocks(positions, maxContext: config.maxContext)
+        if s.capacity >= least { return true }
+        let spare = Session.wholeBlocks(max(least, s.capacity + max(config.growBy, s.capacity / 4)), maxContext: config.maxContext)
+        for n in spare > least ? [spare, least] : [least] where fits(cacheBytes(n) - cacheBytes(s.capacity)) {
+            try resize(s, to: n, keeping: rows)
+            grown += 1
+            return true
+        }
+        return false
+    }
+
+    /// Sessions grown while they ran (diagnostics and tests).
+    private(set) var grown = 0
+    /// Positions each session holds (tests).
+    var capacities: [Int] { allSessions.map(\.capacity) }
+
+    private func resize(_ s: Session, to positions: Int, keeping rows: Int) throws {
+        ahead = []                    // they use the old buffers
+        if positions < s.capacity { freedAt = Date() }
+        try s.resize(to: positions, keeping: rows)
+    }
+
+    /// Whether `bytes` more fit. If not, free sessions are made small first.
+    private func fits(_ bytes: Int) -> Bool {
+        guard bytes > 0 else { return true }
+        store?.makeRoom(bytes)
+        func room(waiting seconds: Double) -> Bool {
+            let d = model.context.device
+            if config.maxSessions == nil, d.currentAllocatedSize + bytes > Int(d.recommendedMaxWorkingSetSize) { return false }
+            return shortage(adding: bytes, waiting: seconds) == nil
+        }
+        if room(waiting: 0) { return true }
+        let small = Session.wholeBlocks(config.growBy, maxContext: config.maxContext)
+        for s in pool where s.capacity > small { try? resize(s, to: small, keeping: 0) }
+        // Memory just let go shows late.
+        return Date().timeIntervalSince(freedAt) < 2 && room(waiting: config.sessionBytes == nil ? 2 : 0)
+    }
+
+    private func cacheBytes(_ positions: Int) -> Int {
+        let n = Session.wholeBlocks(positions, maxContext: config.maxContext)
+        if config.sessionBytes != nil { return n * (config.positionBytes ?? 0) }
+        return allSessions.first?.cacheBytes(n) ?? 0
+    }
+
+    private func bytes(_ ss: some Sequence<Session>) -> Int { ss.reduce(0) { $0 + baseBytes + cacheBytes($1.capacity) } }
+
+    /// Why another `bytes` would leave the Mac too little memory. macOS's
+    /// count of wired memory is up to a second or so late, and memory is wired
+    /// only when the GPU first uses it (and may be let go when idle), so our
+    /// sessions count in full beside the rest of what is wired.
+    private func shortage(adding bytes: Int, waiting seconds: Double = 0) -> String? {
+        var m = config.memory
+        m.ignoreBelow = min(m.ignoreBelow, 10_000_000)   // many small ones add up
+        noteWired()
+        guard let now = m.wiredBytes() else { return nil }
+        let rest = max(wiredAtStart ?? now, wiredBeside?.bytes ?? 0) + untouchedBatchBytes
+        return m.shortage(adding: max(rest + self.bytes(allSessions), now) - now + bytes, waiting: seconds)
+    }
+
+    /// What is wired beside our sessions: the most seen in the last minute.
+    private func noteWired() {
+        guard let now = config.memory.wiredBytes() else { return }
+        if wiredAtStart == nil { wiredAtStart = now }
+        let t = Date()
+        guard t.timeIntervalSince(freedAt) > 2 else { return }
+        let beside = now - bytes(allSessions.filter { !untouched.contains(ObjectIdentifier($0)) })
+        if let w = wiredBeside, w.bytes > beside, t.timeIntervalSince(w.at) < 60 { return }
+        wiredBeside = (beside, t)
+    }
+
+    /// Makes the first session, if there is none: throws if it does not fit,
+    /// so that a model that cannot answer fails when it is loaded.
+    func makeFirstSession() throws {
+        guard allSessions.isEmpty else { return }
+        pool.append(try makeSession(Session.wholeBlocks(config.growBy, maxContext: config.maxContext)))
+        guard let why = shortage(adding: 0) else { return }
+        pool = []; allSessions = []; untouched = []
+        throw MetalChickenError.outOfMemory(why)
+    }
+
+    private func makeSession(_ positions: Int) throws -> Session {
+        noteWired()
+        let before = model.context.device.currentAllocatedSize
+        let s = try model.makeSession(maxContext: config.maxContext, requestID: allSessions.count, maxWindow: 1,
+                                      speculative: verifies, batch: batch, capacity: positions)
+        if allSessions.isEmpty {
+            baseBytes = config.sessionBytes
+                ?? max(0, model.context.device.currentAllocatedSize - before - s.cacheBytes(s.capacity))
+        }
+        allSessions.append(s)
+        untouched.insert(ObjectIdentifier(s))
+        return s
     }
 
     /// The step sizes `measureStepTimes` measures.
@@ -258,6 +394,9 @@ public final class StepRunner {
         return best
     }
 
+    /// Sessions made that have run something.
+    var usedSessions: Int { allSessions.count - untouched.count }
+
     /// Requests holding a session.
     public var running: Int { sessions.count }
 
@@ -290,8 +429,8 @@ public final class StepRunner {
                                                 : "request \(st.requestID) started twice")
             }
         }
-        guard m.starts.count <= reserved + m.pauses.count else {
-            throw ManifestError.unsupported("\(m.starts.count) starts with \(reserved) sessions reserved")
+        guard m.starts.count <= ready.count + m.pauses.count else {
+            throw ManifestError.unsupported("\(m.starts.count) starts with \(ready.count) sessions reserved")
         }
         for st in m.starts where !st.prefix.isEmpty || st.resume {
             guard st.resume || (prefixCache != nil && st.prefix.count >= 2) else {
@@ -306,7 +445,10 @@ public final class StepRunner {
         try check(m.entries) { id in
             started.contains(id) ? 0 : released.contains(id) || pausing.contains(id) ? nil : self.sessions[id]?.position
         }
-        let reservedBefore = reserved
+        for e in m.entries {
+            guard let s = sessions[e.requestID] else { continue }
+            try hold(s, e.startPosition + e.tokens.count, keeping: s.position)
+        }
         for id in m.releases {
             if paused.removeValue(forKey: id) != nil {
                 store!.remove(Self.pauseKey(id))
@@ -328,10 +470,14 @@ public final class StepRunner {
             pool.append(s)
         }
         for st in m.starts {
-            // Free sessions are the reserved ones and those just paused: take the newest.
-            let s = pool.removeLast()
-            var t = Track()
+            // The reserved ones in order, then those just paused.
             let tokens = Array(st.prefix.dropLast())
+            let need = max(paused[st.requestID]?.history.count ?? tokens.count,
+                           m.entries.first { $0.requestID == st.requestID }?.tokens.count ?? 0)
+            let s = ready.isEmpty ? pool[bestFit(need)!] : ready[0]
+            try hold(s, need, keeping: 0)
+            if ready.isEmpty { pool.removeAll { $0 === s } } else { ready.removeFirst() }
+            var t = Track()
             if st.resume {
                 let p = paused.removeValue(forKey: st.requestID)!
                 let key = Self.pauseKey(st.requestID)
@@ -349,11 +495,22 @@ public final class StepRunner {
             sessions[st.requestID] = s
             tracks[st.requestID] = t
         }
-        // Starts take the sessions paused here first, then reserved ones;
-        // paused sessions not taken are free.
-        reserved = reservedBefore - max(0, m.starts.count - m.pauses.count)
         guard !m.entries.isEmpty else { return [] }
-        return try step(m.entries)
+        let results = try step(m.entries)
+        // The GPU has used, and so wired, these now.
+        for e in m.entries { if let s = sessions[e.requestID] { untouched.remove(ObjectIdentifier(s)) } }
+        untouchedBatchBytes = 0
+        noteWired()
+        return results
+    }
+
+    /// Makes `s` hold a step's `positions` and the one after (second drafts
+    /// write it); callers that `reserve` and `grow` first never see it fail.
+    private func hold(_ s: Session, _ positions: Int, keeping rows: Int) throws {
+        guard try grow(s, to: positions + 1, keeping: rows) else {
+            throw MetalChickenError.outOfMemory(shortage(adding: cacheBytes(positions + 1) - cacheBytes(s.capacity))
+                ?? "not enough GPU memory for \(positions) tokens")
+        }
     }
 
     /// Refuses entries this runner cannot run; `position(id)`: the
@@ -563,6 +720,8 @@ public final class StepRunner {
             // the steps held here never take more than half.
             guard ahead.reduce(0, { $0 + $1.step.bufferCount }) < 32 else { return }
             let next = c.choices.map(\.row)
+            // One that has to grow first is encoded then.
+            guard next.allSatisfy({ min($0.start + $0.tokens + 1, config.maxContext) <= $0.session.capacity }) else { continue }
             guard next.reduce(0, { $0 + $1.tokens }) <= config.maxRows,
                   batch.holdsLogitRows(next.reduce(0) { $0 + $1.sampleRows + $1.drafts }) else { continue }
             // The sessions as they will be then.

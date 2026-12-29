@@ -17,6 +17,7 @@ import Testing
             wired = gb * 1_000_000_000
             later = then.map { ($0.after, $0.gb * 1_000_000_000) }
         }
+        var count: Int { lock.withLock { reads } }
         func set(_ gb: Int) { lock.withLock { wired = gb * 1_000_000_000; later = nil } }
         func read() -> Int {
             lock.withLock {
@@ -91,6 +92,71 @@ import Testing
             #expect(service.status.phase == .failed && service.status.error?.contains("not enough free memory") == true)
             #expect(service.loaded == nil)
         }
+    }
+
+    /// Sessions beyond the first are made only while the Mac has room, counting
+    /// those made but not yet used; the other requests wait their turn and get
+    /// the same tokens. Without room for the first, nothing is made.
+    @Test func sessionsWaitForMemory() throws {
+        let model = try MetalChicken.Model(directory: Self.model, context: MetalContext())
+        let ids = try ReferenceFixture("synthetic-mla").inputIDs
+        let prompts = (0..<5).map { SchedulerTests.prompt(ids, $0, 9 + $0) }
+        let truth = try prompts.map { try SchedulerTests.solo(model, $0, 12, stopAtEOS: false) }
+        let gb = 1_000_000_000
+        /// Most requests at once, with `room` bytes free.
+        /// `wires`: used sessions show as wired. `others`: wired by another program after the first session.
+        func most(room: Int, fails: Bool = false, wires: Bool = false, others: Int = 0) throws -> Int {
+            final class Used: @unchecked Sendable { private(set) var bytes = 0; func set(_ b: Int) { bytes = b } }
+            let used = Used()
+            var c = Scheduler.Config(maxContext: 64, chunkTokens: 8, stepTokens: 40)
+            c.speculative = false
+            c.memory = SystemMemory(physicalBytes: 100_000_000_000, wiredBytes: { 93_750_000_000 - room + used.bytes })
+            c.memory.ignoreBelow = 0
+            c.sessionBytes = gb
+            let log = SchedulerTests.Log()
+            let s = try Scheduler(model: model, config: c, onEvent: { log.record($0) })
+            if fails {
+                #expect(throws: MetalChickenError.self) { try s.makeFirstSession() }
+                #expect(throws: MetalChickenError.self) { _ = try s.runner.reserve() }
+                return 0
+            }
+            try s.makeFirstSession()
+            for p in prompts { _ = try s.submit(prompt: p, maxNewTokens: 12, stopAtEOS: false) }
+            used.set(others)
+            var n = 0
+            while try s.step() {
+                n = max(n, s.counts.running)
+                if wires { used.set(s.runner.usedSessions * gb + others) }
+            }
+            for i in prompts.indices { #expect(log.tokens[i] == truth[i], "request \(i)") }
+            return n
+        }
+        #expect(try most(room: 50 * gb) == 5)
+        #expect(try most(room: gb - 1, fails: true) == 0)
+        #expect(try most(room: gb) == 1)
+        // Whether or not macOS shows our sessions as wired.
+        #expect(try most(room: 3 * gb) == 3)
+        #expect(try most(room: 3 * gb, wires: true) == 3)
+        // Something else takes 2 GB once we run.
+        #expect(try most(room: 4 * gb, wires: true, others: 2 * gb) == 2)
+    }
+
+    /// The first session is made at load: no room for it fails the load.
+    @Test func serviceLoadCountsTheFirstSession() throws {
+        func load(_ fake: Fake) throws -> ModelService {
+            var config = ModelServiceTests.config(idle: nil)
+            config.scheduler.speculative = false    // no steps timed (they read it too)
+            let service = ModelService(config: config)
+            service.memory = fake.memory
+            defer { service.unload() }
+            try service.load(directory: Self.model, tokenizer: S.ByteTokenizer())
+            return service
+        }
+        let roomy = Fake(10)
+        _ = try load(roomy)
+        // The last check of a load is the session's.
+        #expect(throws: MetalChickenError.self) { _ = try load(Fake(10, then: (after: roomy.count - 1, gb: 99))) }
+        _ = try load(Fake(10, then: (after: roomy.count, gb: 99)))
     }
 
     /// Idle weights are not locked again beside another program's model: the

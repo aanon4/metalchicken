@@ -702,14 +702,13 @@ final class AttentionCache: @unchecked Sendable {
     /// [paddedPositions(maxPositions), kvHeads * headDim]: whole key blocks,
     /// so the prefill matrix kernel may read 8-key tiles past the last
     /// position. BF16 (`numerics.kvCacheBF16`) or float32 elements.
-    let keys, values: MTLBuffer
+    private(set) var keys, values: MTLBuffer
     let bf16: Bool
     /// Bytes per key / value element.
     var elementBytes: Int { bf16 ? 2 : 4 }
     /// The kernels' name suffix for the element format.
     var format: String { bf16 ? "bf16" : "f32" }
-    let rawIndexKeys, indexKeys: MTLBuffer?   // [maxPositions, d], [maxGroups, d]
-    let maxGroups: Int
+    private(set) var rawIndexKeys, indexKeys: MTLBuffer?   // [maxPositions, d], [maxPositions / compressRatio, d]
     /// Bytes per position of keys / values, of raw index keys, and
     /// positions per compressed index key (0: no indexer).
     let keyRowBytes, indexRowBytes, compressRatio: Int
@@ -723,19 +722,44 @@ final class AttentionCache: @unchecked Sendable {
         keyRowBytes = a.numKVHeads * a.headDim * e
         indexRowBytes = (a.indexer?.headDim ?? 0) * 4
         compressRatio = a.indexer?.compressRatio ?? 0
-        let bytes = Self.paddedPositions(maxPositions) * a.numKVHeads * a.headDim * e
-        guard let k = c.device.makeBuffer(length: bytes, options: .storageModeShared),
-              let v = c.device.makeBuffer(length: bytes, options: .storageModeShared) else {
+        let n = Self.sizes(maxPositions, keyRow: keyRowBytes, indexRow: indexRowBytes, ratio: compressRatio)
+        keys = try c.cacheBuffer(n.keys)
+        values = try c.cacheBuffer(n.keys)
+        rawIndexKeys = a.indexer == nil ? nil : try c.cacheBuffer(n.raw)
+        indexKeys = a.indexer == nil ? nil : try c.cacheBuffer(n.groups)
+    }
+
+    private static func sizes(_ positions: Int, keyRow: Int, indexRow: Int, ratio: Int) -> (keys: Int, raw: Int, groups: Int) {
+        (paddedPositions(positions) * keyRow, positions * indexRow, ratio == 0 ? 0 : max(positions / ratio, 1) * indexRow)
+    }
+
+    /// Bytes of a cache for `positions`.
+    func byteCount(_ positions: Int) -> Int {
+        let n = Self.sizes(positions, keyRow: keyRowBytes, indexRow: indexRowBytes, ratio: compressRatio)
+        return 2 * n.keys + n.raw + n.groups
+    }
+
+    /// Moves the cache to buffers for `positions`, keeping its first `rows`.
+    /// No encoded step may still use the old ones.
+    func resize(_ c: MetalContext, to positions: Int, keeping rows: Int) throws {
+        let n = Self.sizes(positions, keyRow: keyRowBytes, indexRow: indexRowBytes, ratio: compressRatio)
+        keys = try c.cacheBuffer(n.keys, copying: keys, bytes: rows * keyRowBytes)
+        values = try c.cacheBuffer(n.keys, copying: values, bytes: rows * keyRowBytes)
+        if let raw = rawIndexKeys, let ik = indexKeys {
+            rawIndexKeys = try c.cacheBuffer(n.raw, copying: raw, bytes: rows * indexRowBytes)
+            indexKeys = try c.cacheBuffer(n.groups, copying: ik, bytes: rows / compressRatio * indexRowBytes)
+        }
+    }
+}
+
+extension MetalContext {
+    /// A zeroed buffer for a positional cache, starting with `bytes` of `old`.
+    func cacheBuffer(_ length: Int, copying old: MTLBuffer? = nil, bytes: Int = 0) throws -> MTLBuffer {
+        guard let b = device.makeBuffer(length: length, options: .storageModeShared) else {
             throw EngineError.bufferCreationFailed("attention cache")
         }
-        keys = k; values = v
-        if let ix = a.indexer {
-            maxGroups = maxPositions / ix.compressRatio
-            rawIndexKeys = try c.floatBuffer(count: maxPositions * ix.headDim)
-            indexKeys = try c.floatBuffer(count: max(maxGroups, 1) * ix.headDim)
-        } else {
-            maxGroups = 0; rawIndexKeys = nil; indexKeys = nil
-        }
+        if let old, bytes > 0 { memcpy(b.contents(), old.contents(), bytes) }
+        return b
     }
 }
 

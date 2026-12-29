@@ -756,8 +756,15 @@ final class Completion: @unchecked Sendable {
     func finished(_ reason: FinishReason) {
         queue.async { [self] in
             guard !done else { return }
+            if reason == .outOfMemory {
+                log?("\(id): no memory to go on after \(tokens.count) tokens")
+                fail("not enough free memory on this Mac to continue after \(tokens.count) tokens: "
+                     + "close other programs or start a shorter conversation", status: 503)
+                return
+            }
             done = true
             switch reason {
+            case .outOfMemory: break
             case .stop: respond(visible()[...], finish: "stop", stopToken: true)
             case .length: respond(visible()[...], finish: "length")
             case .cancelled:

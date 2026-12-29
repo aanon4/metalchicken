@@ -618,8 +618,31 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   uses), by `lockGPUFiles` before each file (`LockResult.shortage`: callers
   must not run the model then), so also when an idle server locks again: open
   requests get a 503, the model stays loaded and unlocked, the status shows
-  the error until a request succeeds. Not covered: sessions, caches and
-  scratch growing after the load.
+  the error until a request succeeds.
+  Sessions (2026-12-29): `StepRunner.reserve` asks before each further session
+  (else the request waits its turn), and the first is made while loading, so no
+  room for it fails the load. Its own tally, not just the reading: macOS's wired
+  count is a second or so late, and buffers are wired at first use. Wired when
+  the first session is made (or the most seen beside our sessions in the last
+  minute) + our sessions' bytes + the new ones. 8 requests at once, peak wired
+  GB at context 4096 / 32768: Qwen4 31.9 / 32.1, gpt-oss 23.8 / 24.3 (the line is
+  32.7; before, stopped by a guard at 31.5 to 33).
+- Sessions grow (2026-12-29; `Session.capacity`, `resize`; the runner's only:
+  solo sessions hold maxContext at once): the positional caches start at the
+  prompt + `growBy` (4096) positions and grow by that or a quarter
+  (`StepRunner.grow`), a layer at a time, rows copied by the CPU. Same bits for
+  every size (whole key blocks; longrope and the prefix cache's identity go by
+  maxContext). Growing drops the steps encoded ahead (they hold the old
+  buffers), and none is encoded past the capacity. Free sessions keep their
+  size until memory is needed; macOS shows memory let go up to 2 s late, so
+  `fits` waits for it. No room while running (`Scheduler.growSessions`): worse
+  requests (priority, then later ones) are paused; without pausing the request
+  waits for others to end; if nothing can run, the worst ends with
+  `FinishReason.outOfMemory` (server: 503, or an error event in a stream).
+  Context 32768, M5 Max: one chat's wired GB Qwen4 30.1 -> 29.0, gpt-oss 24.0 ->
+  21.4; the pause when growing at ~4000 tokens 92 / 63 ms. The rest of a larger
+  context's cost is the batch's scratch. `GrowingSessionsTests` (5 of 5 mutations
+  caught); the whole suite also passes with growBy 1.
 - Overlapping launches (2026-12-28, `Engine/Overlap.swift`,
   `performance.overlappingLaunches`: M5 Max on, off elsewhere (not
   measured)): decode steps (`Model.stepEncoder`: every session below

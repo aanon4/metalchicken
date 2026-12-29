@@ -350,11 +350,13 @@ public final class Model: @unchecked Sendable {
     /// need only 1. `speculative: false` leaves out the rollback copies and
     /// the MTP cache (`generateSpeculative` and `mtpAcceptance` then throw).
     /// On Qwen4 a copy of the DeltaNet state is 60 MB.
+    /// `capacity`: positions to hold at first (nil: maxContext; see `Session.resize`).
     public func makeSession(maxContext: Int, maxChunk: Int? = nil, requestID: Int = 0, maxWindow: Int? = nil,
                             speculative: Bool = true, collective: Collective? = nil,
-                            batch: Batch? = nil) throws -> Session {
+                            batch: Batch? = nil, capacity: Int? = nil) throws -> Session {
         try Session(model: self, maxContext: maxContext, maxChunk: maxChunk ?? context.tuning.numerics.prefillChunk,
-                    requestID: requestID, collective: collective, maxWindow: maxWindow, speculative: speculative, batch: batch)
+                    requestID: requestID, collective: collective, maxWindow: maxWindow, speculative: speculative, batch: batch,
+                    capacity: capacity)
     }
 }
 
@@ -444,11 +446,13 @@ public final class Session: @unchecked Sendable {
     var ids: MTLBuffer { batch.ids }
     var positions: MTLBuffer { batch.positions }
     var slotCount: Int { batch.slotCount }
+    /// Positions the caches hold now, at most maxContext: a step's must fit (`resize`).
+    public private(set) var capacity: Int
     /// Tokens sampled on the GPU by `generateGreedy`, Int32 [maxContext].
     let generated: MTLBuffer
 
     init(model: Model, maxContext: Int, maxChunk: Int, requestID: Int, collective: Collective?,
-         maxWindow: Int? = nil, speculative: Bool = true, batch: Batch? = nil) throws {
+         maxWindow: Int? = nil, speculative: Bool = true, batch: Batch? = nil, capacity: Int? = nil) throws {
         precondition((maxWindow ?? 1) >= 1, "window must be at least 1")
         if let batch {
             precondition((maxWindow ?? 1) <= batch.maxWindow, "window beyond the batch's \(batch.maxWindow)")
@@ -465,16 +469,46 @@ public final class Session: @unchecked Sendable {
         self.requestID = requestID
         self.maxContext = maxContext
         let ctx = model.context, a = model.arch
+        let capacity = Self.wholeBlocks(capacity ?? maxContext, maxContext: maxContext)
+        self.capacity = capacity
         if model.isHybrid {
             cache = nil
             // Up to maxWindow steps are dropped past a stop: keep one more copy.
-            hybrid = try HybridResources(model: model, scratch: b.hybrid!, maxContext: maxContext,
+            hybrid = try HybridResources(model: model, scratch: b.hybrid!, maxContext: maxContext, capacity: capacity,
                                          slots: self.maxWindow + 1, speculative: speculative)
         } else {
-            cache = try KVCache(context: ctx, spec: model.mla, numLayers: a.numLayers, maxPositions: maxContext)
+            cache = try KVCache(context: ctx, spec: model.mla, numLayers: a.numLayers, maxPositions: capacity)
             hybrid = nil
         }
         generated = try ctx.floatBuffer(count: maxContext)
+    }
+
+    /// `positions` rounded up to whole key blocks, at most maxContext.
+    static func wholeBlocks(_ positions: Int, maxContext: Int) -> Int {
+        min(maxContext, AttentionCache.paddedPositions(max(positions, 1)))
+    }
+
+    private var caches: [AttentionCache] {
+        guard let r = hybrid else { return [] }
+        return r.attnCaches.sorted { $0.key < $1.key }.map(\.value) + [r.mtp?.cache].compactMap { $0 }
+    }
+
+    /// Bytes of the positional caches for `positions`.
+    func cacheBytes(_ positions: Int) -> Int {
+        caches.reduce(cache?.byteCount(positions) ?? 0) { $0 + $1.byteCount(positions) }
+    }
+
+    /// Makes the caches hold `positions` (rounded up), a layer at a time,
+    /// keeping their first `rows` rows. Results do not depend on the size.
+    /// Steps encoded before (and not finished) must not be used afterwards.
+    func resize(to positions: Int, keeping rows: Int) throws {
+        let new = Self.wholeBlocks(positions, maxContext: maxContext)
+        guard new != capacity else { return }
+        precondition(rows <= min(new, capacity), "rows beyond the cache")
+        capacity = min(capacity, new)       // should a layer fail
+        try cache.map { c in try autoreleasepool { try c.resize(model.context, to: new, keeping: rows) } }
+        for c in caches { try autoreleasepool { try c.resize(model.context, to: new, keeping: rows) } }
+        capacity = new
     }
 
     public func reset() {
@@ -518,6 +552,7 @@ public final class Session: @unchecked Sendable {
         guard position + e.tokens.count <= maxContext else {
             throw EngineError.contextFull(position + e.tokens.count, maxContext)
         }
+        precondition(position + e.tokens.count <= capacity, "the session must grow first")
     }
 
     /// Runs one step. The manifest must describe this session's request at its

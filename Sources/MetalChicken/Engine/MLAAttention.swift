@@ -35,16 +35,30 @@ public struct MLAWeights: Sendable {
 /// [kvLora normed latent | rope key, rotated], float32.
 public final class KVCache: @unchecked Sendable {
     public let spec: MLASpec
-    public let maxPositions: Int
-    public let layers: [MTLBuffer]
+    public private(set) var maxPositions: Int
+    public private(set) var layers: [MTLBuffer]
 
     public init(context: MetalContext, spec: MLASpec, numLayers: Int, maxPositions: Int) throws {
         self.spec = spec
         self.maxPositions = maxPositions
-        // Padded to whole split-key blocks (floatBuffer zero-fills): head-batched
+        // Padded to whole split-key blocks (zero-filled): head-batched
         // attention reads a block's rows past the last position (masked).
-        let rows = (maxPositions + MLAAttention.splitKeys - 1) / MLAAttention.splitKeys * MLAAttention.splitKeys
-        layers = try (0..<numLayers).map { _ in try context.floatBuffer(count: rows * spec.kvCacheEntryWidth) }
+        let bytes = Self.layerBytes(maxPositions, spec)
+        layers = try (0..<numLayers).map { _ in try context.cacheBuffer(bytes) }
+    }
+
+    private static func layerBytes(_ positions: Int, _ spec: MLASpec) -> Int {
+        (positions + MLAAttention.splitKeys - 1) / MLAAttention.splitKeys * MLAAttention.splitKeys * spec.kvCacheEntryWidth * 4
+    }
+
+    /// Bytes of a cache for `positions`.
+    func byteCount(_ positions: Int) -> Int { layers.count * Self.layerBytes(positions, spec) }
+
+    /// See `AttentionCache.resize`.
+    func resize(_ c: MetalContext, to positions: Int, keeping rows: Int) throws {
+        let bytes = Self.layerBytes(positions, spec)
+        for i in layers.indices { layers[i] = try c.cacheBuffer(bytes, copying: layers[i], bytes: rowOffset(rows)) }
+        maxPositions = positions
     }
 
     /// Byte offset of a position's row.

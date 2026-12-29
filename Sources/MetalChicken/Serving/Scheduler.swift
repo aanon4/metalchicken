@@ -92,6 +92,11 @@ public final class Scheduler: @unchecked Sendable {
         /// Where measured step times are remembered for the next load (nil:
         /// measured every time).
         public var stepTimesDirectory: URL?
+        /// The Mac's memory, asked before each session is made.
+        public var memory = SystemMemory.current
+        /// See `StepRunner.Config.growBy`.
+        public var growBy = 4096
+        var sessionBytes: Int?, positionBytes: Int?      // tests
         /// The head drafts from the first this many token ids (nil or 0: all).
         public var draftVocabulary: Int?
 
@@ -249,6 +254,10 @@ public final class Scheduler: @unchecked Sendable {
                                    pauseStore: config.preemption?.store)
         rc.callerDrafts = config.speculative && config.copiedDrafts && timed
             && (config.speculativeMaxDecoding ?? model.context.tuning.performance.speculativeMaxDecoding) > 0
+        rc.memory = config.memory
+        rc.sessionBytes = config.sessionBytes
+        rc.positionBytes = config.positionBytes
+        rc.growBy = config.growBy
         runner = try StepRunner(model: model, config: rc)
         speculative = runner.speculative
         copiesDrafts = runner.verifies && !runner.speculative
@@ -313,6 +322,10 @@ public final class Scheduler: @unchecked Sendable {
         while try step() {}
     }
 
+    /// Makes the first session: throws if the Mac has too little memory for
+    /// it. Otherwise the first request does.
+    public func makeFirstSession() throws { try runner.makeFirstSession() }
+
     /// Measures the model's step times on this machine, if drafts depend on
     /// them (~2 s for Qwen4 on M5 Max). The first `step` does it otherwise.
     public func prepare() throws {
@@ -345,13 +358,14 @@ public final class Scheduler: @unchecked Sendable {
             finish(i, .cancelled)
         }
         try admit()
-        guard !active.isEmpty else { return false }
+        let stalled = try growSessions()
+        guard !active.isEmpty else { return !stalled.isEmpty }
 
         // Decode rows first (every decoding request; verify rows of 2 or 3
         // where it speculates), then prompt chunks in arrival order while they fit;
         // each chunk ends at the next multiple of chunkTokens or the
         // prompt's end.
-        let decoding = active.indices.filter { active[$0].fed == active[$0].prompt.count }
+        let decoding = active.indices.filter { active[$0].fed == active[$0].prompt.count && !stalled.contains(active[$0].id) }
         // A draft is verified only if keeping it cannot end the request
         // (the runner keeps a matching draft unconditionally): not a stop
         // token, two or more tokens to go (three for a second draft), and its
@@ -611,6 +625,12 @@ public final class Scheduler: @unchecked Sendable {
         guard config.preemption != nil else { return }
         let victims = chooseVictims()
         guard !victims.isEmpty else { return }
+        try pause(victims)
+        try startWaiting()
+    }
+
+    /// Pauses running requests (active indices): they wait again.
+    private func pause(_ victims: [Int]) throws {
         _ = try runner.run(StepManifest(step: steps, entries: [], pauses: victims.map { active[$0].id }))
         let t = now()
         var back: [Request] = []
@@ -625,7 +645,6 @@ public final class Scheduler: @unchecked Sendable {
         waiting += back
         running = active.count
         lock.unlock()
-        try startWaiting()
     }
 
     /// The waiting request to admit next: best priority, then waiting longest.
@@ -643,8 +662,18 @@ public final class Scheduler: @unchecked Sendable {
         while active.count < sessionLimit {
             lock.lock()
             guard let w = nextWaiting() else { lock.unlock(); break }
+            let next = waiting[w]
             lock.unlock()
-            guard try runner.reserve() else { break }
+            guard try reserve(for: next, alone: active.isEmpty) else {
+                guard active.isEmpty else { break }
+                // Nothing is left to end or pause: it cannot run here.
+                lock.lock()
+                let r = waiting.remove(at: w)
+                lock.unlock()
+                if r.paused { releases.append(r.id) }
+                onEvent(.finished(request: r.id, reason: .outOfMemory))
+                continue
+            }
             lock.lock()
             var r = waiting.remove(at: w)
             running = active.count + 1
@@ -666,6 +695,45 @@ public final class Scheduler: @unchecked Sendable {
         for i in active.indices where fresh.contains(active[i].id) {
             active[i].fed = runner.position(of: active[i].id) ?? 0
         }
+    }
+
+    /// Reserves a session for a waiting request: its tokens so far and room
+    /// to go on; `alone`: if need be only the next step's.
+    private func reserve(for r: Request, alone: Bool) throws -> Bool {
+        let so = max(r.prompt.count, r.position) + runner.maxVerifyTokens + 1
+        return try runner.reserve(positions: so + min(r.maxNewTokens - r.out.count, config.growBy))
+            || (alone && runner.reserve(positions: so))
+    }
+
+    /// Makes room for the next step of every decoding request, best first:
+    /// where memory is short, by pausing worse ones. Returns the requests
+    /// that must wait for others to end; if nothing else can run, the worst
+    /// of them ends (.outOfMemory) and frees its memory.
+    private func growSessions() throws -> Set<Int> {
+        var stalled = Set<Int>(), ended = false
+        while true {
+            stalled = []
+            let ids = active.filter { $0.fed == $0.prompt.count }.sorted { ($0.priority, $0.id) < ($1.priority, $1.id) }.map(\.id)
+            for id in ids {
+                guard let r = active.first(where: { $0.id == id }) else { continue }    // paused below
+                let need = r.position + runner.maxVerifyTokens + 1
+                while try !runner.grow(id, to: need) {
+                    guard config.preemption != nil,
+                          let v = active.indices.filter({ (active[$0].priority, active[$0].id) > (r.priority, id) && runner.canPause(active[$0].id) })
+                              .max(by: { (active[$0].priority, active[$0].id) < (active[$1].priority, active[$1].id) })
+                    else { stalled.insert(id); break }
+                    try pause([v])
+                }
+            }
+            guard !stalled.isEmpty, active.allSatisfy({ stalled.contains($0.id) }) else { break }
+            let worst = active.indices.max { (active[$0].priority, active[$0].id) < (active[$1].priority, active[$1].id) }!
+            finish(worst, .outOfMemory)
+            _ = try runner.run(StepManifest(step: steps, entries: [], releases: releases))
+            releases = []
+            ended = true
+        }
+        // Nothing left running, but others may be waiting: step again.
+        return active.isEmpty && ended ? [-1] : stalled
     }
 
     /// Running requests to pause for the waiting ones (active indices).
