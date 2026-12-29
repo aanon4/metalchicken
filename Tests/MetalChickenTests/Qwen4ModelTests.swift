@@ -6,9 +6,9 @@ import Testing
 /// (tools/reference/qwen4_reference.py), each converted copy against its
 /// own reference (transformers on that copy's weights dequantised): `int4`
 /// (int4 experts, int8 n-gram table; Models/qwen4-35b-a3b/reference) and
-/// `int4-linears` (`metalchicken convert .../int4 .../int4-linears --linears
-/// --head`: also attention, shared experts, DeltaNet, hyper reads, MTP and
-/// head int4; reference-linears). Slow and needs ~45 GB of weights, so
+/// `int4-linears` (`metalchicken get qwen4-35b-a3b --format int4-linears`:
+/// also attention, shared experts, DeltaNet, MTP and head int4, fitted
+/// scales; reference-linears). Slow and needs ~45 GB of weights, so
 /// opt-in: METALCHICKEN_SLOW_TESTS=1, plus the copies and references.
 @Suite(.serialized) struct Qwen4ModelTests {
     struct Copy: Sendable, CustomTestStringConvertible {
@@ -132,8 +132,8 @@ import Testing
         let range = (prompt.count - 1)..<main.count
         let rate = Double(range.filter { main[$0] == draft[$0] }.count) / Double(range.count)
         print("MTP Qwen4 \(c.folder): draft agreement \(rate)")
-        // int4-linears (2026-12-27): 68.4%, its head and main model both
-        // quantised further; the wiring check is the int4 copy's bar.
+        // int4-linears: 68.4% with the largest value's scales, 72.6% fitted
+        // (2026-12-29); the wiring check is the int4 copy's bar.
         #expect(rate >= (c.folder == "int4" ? 0.7 : 0.65), "MTP draft agreement \(rate)")
     }
 

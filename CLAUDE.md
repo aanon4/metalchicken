@@ -254,7 +254,7 @@ read it before making structural decisions.
   conversions. `metalchicken convert SRC DST [--linears] [--head] [--fitted] [--floats]
   [--source ORG/NAME@REV] [--chat-template NAME]`.
   Fitted scales (2026-12-28; `ConversionOptions.fitted`, `--fitted`, an int4
-  format's "fitted": true; Tim: per model, only Dory2 uses it, so checked copies
+  format's "fitted": true; Tim: per model; Dory2 and, since 2026-12-29, Qwen4's int4-linears, so other copies
   stay as they are): each group's scale is the one of BF16(+-max|w| / d), d =
   6.75, 7, ... 12.5, with the least squared error (`Quantize.fittedScale`), not
   max|w| / 7.5: about a quarter less squared error at the same size and speed.
@@ -1848,6 +1848,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   greedy text; MTP draft agreement 68.4% (int4 72.6%; bar 0.65 for this
   copy). `metalchicken generate` with speculation, 64 tokens: 13.8 -> 25.9
   tok/s (the int4 copy now misses 2.5 GB of the wire limit and pages).
+  Fitted scales for int4-linears (2026-12-29; Tim: replaces the copy above;
+  same size and speed): logits 2.96e-5 from transformers, draft agreement
+  72.6%. Quality against the published BF16 weights (transformers float32, a
+  layer at a time, n-gram table int8; 8 texts x 320 tokens; mean KL in nats, same
+  top token), largest-value scales -> fitted: routed experts only 0.078 -> 0.068
+  (91.4 -> 92.5%), experts + linears + head 0.217 -> 0.167 (84.9 -> 86.0%; +-0.02
+  to 0.035 over the texts, one code sample worse). So the linears cost more than
+  the experts. One group back in BF16 (fitted, BF16 head: 0.157): DeltaNet qkv
+  0.125, attention 0.142, DeltaNet out 0.144, shared experts 0.146, DeltaNet z
+  0.159 (nothing); shared experts + qkv 0.123 with the int4 head. Decode (M5 Max,
+  profiler): int4-linears 9.6 ms GPU (92 tok/s), + BF16 shared experts 10.2 (88;
+  since lanes and one-output SwiGLU they no longer gain from BF16), + qkv 11.8
+  (76), int4 15.6 (59). Not made: a format with chosen linears in BF16 needs a
+  converter option. Only the 23 shards without n-gram rows are needed (75 of 114
+  GB); qwen4_reference.py --guess checks a greedy continuation in one pass.
   Not yet: int4 embedding, int4 in the MLA kernels. DeepSeek-shaped models run
   the MLA step unchanged (bit-identical); others (`Model.isHybrid`) run
   `HybridSession.swift` with blocks from `HybridBlocks.swift` and reference

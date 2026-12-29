@@ -23,7 +23,9 @@ Writes to Models/qwen4-35b-a3b/reference/ (git-ignored, like the weights;
                                         conventions; logits of the last token)
   greedy.json                           greedy continuation with margins
 
-Usage: .venv/bin/python -I tools/reference/qwen4_reference.py [--steps N] [--model DIR] [--out DIR]
+Usage: .venv/bin/python -I tools/reference/qwen4_reference.py [--steps N] [--model DIR] [--out DIR] [--guess GREEDY_JSON]
+  --guess: another copy's greedy.json; its tokens are checked in one pass, and only what follows the first
+  wrong one is computed again (the same tokens as without it)
 """
 import json
 import re
@@ -216,15 +218,21 @@ def main():
           f"{sum(t.rows_read for t in tables.values())}; top token {top1} {enc.decode([top1])!r}", flush=True)
 
     # Greedy continuation by full recomputation (no cache), as make_fixtures.
+    guess = json.loads(Path(sys.argv[sys.argv.index("--guess") + 1]).read_text())["generated"] if "--guess" in sys.argv else []
     seq, gen, margins = list(ids), [], []
-    for s in range(steps):
-        logits = model(input_ids=torch.tensor([seq]), use_cache=False).logits[0, -1].float()
-        top = torch.topk(logits, 2)
-        nxt = int(top.indices[0])
-        gen.append(nxt)
-        margins.append(float(top.values[0] - top.values[1]))
-        seq.append(nxt)
-        print(f"step {s + 1}/{steps} ({time.time() - t0:.0f}s): {enc.decode(gen)!r}", flush=True)
+    while len(gen) < steps:
+        # Every token of `ahead` that is the greedy one keeps the next row good.
+        ahead = guess[len(gen):steps - 1]
+        logits = model(input_ids=torch.tensor([seq + ahead]), use_cache=False).logits[0, len(seq) - 1:].float()
+        for k in range(len(ahead) + 1):
+            top = torch.topk(logits[k], 2)
+            gen.append(int(top.indices[0]))
+            margins.append(float(top.values[0] - top.values[1]))
+            seq.append(gen[-1])
+            if k < len(ahead) and gen[-1] != ahead[k]:
+                guess = []
+                break
+        print(f"step {len(gen)}/{steps} ({time.time() - t0:.0f}s): {enc.decode(gen)!r}", flush=True)
     (OUT / "greedy.json").write_text(json.dumps(
         {"prompt_ids": ids, "generated": gen, "margins": margins, "text": enc.decode(gen)}, indent=1,
         ensure_ascii=False) + "\n")

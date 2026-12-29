@@ -15,7 +15,8 @@
     "int4": {},
     "int4-linears": {
       "linears": true,
-      "head": true
+      "head": true,
+      "fitted": true
     }
   },
   "chatTemplate": "qwen4",
@@ -34,13 +35,13 @@
     {
       "format": "int4-linears",
       "against": "transformers 5.x float32, every int4 matrix dequantised, deterministic indexer (tools/reference/qwen4_reference.py --model .../int4-linears)",
-      "date": "2026-12-27",
+      "date": "2026-12-29",
       "test": "Qwen4ModelTests",
       "logits": {
         "short": 2.96e-05
       },
       "greedyTokens": 16,
-      "notes": "Attention, shared experts, DeltaNet qkv / z / out, MTP and head int4 too (hyper-connections float). Against the int4 copy's reference: KL 0.031 nats, same greedy text. MTP draft agreement 68.4% (int4: 72.6%)."
+      "notes": "Attention, shared experts, DeltaNet qkv / z / out, MTP and head int4 too (hyper-connections float), scales of the least rounding error. Against the published BF16 weights on 2,560 tokens: KL 0.167 nats, 86.0% same top token (largest-value scales: 0.217, 84.9%; the int4 format: 0.078, 91.4%). MTP draft agreement 72.6% (int4: 72.6%)."
     }
   ]
 }
