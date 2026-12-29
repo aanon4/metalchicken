@@ -2223,6 +2223,31 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   explained, trust the builds. gpt-oss (no drafts, one possible step, always
   ready): 88.3 -> 90.1, 4 requests 196.3 -> 199.3 (one server only).
   `StepsAheadTests`.
+- Copied drafts (2026-12-29; same tokens; models without an MTP head):
+  `CopiedDrafts` finds the longest earlier match of a request's last tokens
+  (prompt and output) and offers what followed it; `CopyConfidence` gives the
+  chance of each by match length (learned over all requests), `DraftPlanner`
+  picks how many to check, as for the head's drafts. Only where step times are
+  measured (M5 Max) or given; off with `--no-speculative`,
+  `Scheduler.Config.copiedDrafts` false. `StepRunner.Config.callerDrafts`:
+  verify entries without a head. `Model.maxVerifyTokens`: 8 for models without
+  recurrent state (rollback is only the position), 3 with DeltaNet /
+  DeltaProduct (two state copies more per session), 2 with Mamba2.
+  Constrained requests take one draft. `metalchicken generate` runs such models
+  through a one-session Scheduler. Served on M5 Max, 12 tasks x up to 400 greedy
+  tokens, one request, tok/s without -> with (chat / new code / editing code /
+  summaries / JSON): Qwen3.5-0.8B 217 -> 236 / 312 / 569 / 349 / 369, Gemma 3
+  1B 164 -> 175 / 201 / 922 / 196 / 312, Dory2 int4 77 -> 79 / 86 / 187 / 139 /
+  121, gpt-oss 93 -> 94 / 94 / 145 / 115 / 119. Four at once, total: Gemma 442 ->
+  612, Dory2 187 -> 205, gpt-oss 182 -> 188: requests that copy gain, others may
+  lose (gpt-oss new code 51 -> 44 beside edits 50 -> 62). Same text everywhere.
+  Timing the steps delays the first answer after loading (gpt-oss 5.4 -> 7.4 s,
+  Dory2 1.9 -> 3.2).
+  `CopiedDraftsTests` (45 fixtures); 6 of 8 mutations caught, the others change
+  no result (a disallowed draft is dropped again by its mask; a step encoded
+  ahead with the wrong state slot is not used).
+  Swift 6.4.4 bug found: `var a = x.map { .. }, b = x.map { .. }` as stored
+  properties in one declaration gives b the first closure: declare them apart.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

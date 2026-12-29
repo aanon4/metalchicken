@@ -61,11 +61,16 @@ struct DraftConfidence {
 /// Which drafts to check in a step. A checked draft is one more row for every
 /// request of the step to wait for, and a token more if it is right.
 enum DraftPlanner {
-    /// What checking a request's first and second draft adds to the log of
-    /// its expected tokens per step, given the chances of a right first
-    /// draft and of a right second after it. The second always adds less.
-    static func gains(first: Double, second: Double) -> [Double] {
-        [log(1 + first), log(1 + first * second / (1 + first))]
+    /// What checking each of a request's drafts adds to the log of its
+    /// expected tokens per step, given the chance of each being right after
+    /// right ones before it. Each adds less than the one before.
+    static func gains(_ chances: [Double]) -> [Double] {
+        var expected = 1.0, right = 1.0
+        return chances.map {
+            right *= $0
+            defer { expected += right }
+            return log(1 + right / expected)
+        }
     }
 
     /// How many of the drafts with these `gains` (largest first) to check in

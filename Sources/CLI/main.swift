@@ -56,8 +56,9 @@ func usage() -> Never {
                                  default, seed random unless given; not speculative);
                                  weights are locked in memory unless --no-lock;
                                  models with an MTP head draft with it (same
-                                 tokens, fewer steps) unless --no-speculative,
-                                 from the first K token ids (default 65536,
+                                 tokens, fewer steps), others copy drafts from
+                                 the text so far, unless --no-speculative;
+                                 a head drafts from the first K token ids (default 65536,
                                  0: all); models that run layers in a loop
                                  (Dory2) make N passes per token (default:
                                  the model's; also for serve and profile);
@@ -447,7 +448,7 @@ do {
         }
         FileHandle.standardError.write(Data(("serving \(name) on http://\(host):\(server.port)/v1 "
             + "(context \(context), chunks of \(scheduler.chunkTokens), sessions: \(limit)"
-            + (scheduler.speculative
+            + (scheduler.runner.verifies
                ? ", speculative up to \(speculateUpTo ?? model.context.tuning.performance.speculativeMaxDecoding) decoding"
                : "")
             + (chat == nil ? "; no chat template" : "") + cacheNote
@@ -512,7 +513,18 @@ do {
         let speculative = allowSpeculative && model.mtp != nil && sampling == nil
         let tok = try loadTokenizer(directory: dir)
         let prompt = try tok.encode(text, addBOS: true)
-        let session = try model.makeSession(maxContext: prompt.count + maxTokens + 1)
+        let context = prompt.count + maxTokens + 1
+        // Models without a head: drafts copied from the text so far, where
+        // the scheduler can tell which are worth checking.
+        var copying: Scheduler? = nil
+        var emit: (Int) -> Void = { _ in }
+        if allowSpeculative && model.mtp == nil && maxTokens > 0 && model.context.tuning.performance.measuresStepTimes {
+            let s = try Scheduler(model: model, config: .init(
+                maxContext: context, chunkTokens: min(model.context.tuning.numerics.prefillChunk, context), maxSessions: 1)) {
+                    if case .token(_, let t, _) = $0 { emit(t) }
+                }
+            if s.copiesDrafts { copying = s; try s.prepare() }
+        }
         // Stream: re-decode the generated ids and print only the new suffix,
         // so multi-byte characters split across tokens print correctly.
         var generated: [Int] = []
@@ -528,18 +540,23 @@ do {
                 printed = s
             }
         }
-        if speculative {
+        var stats = SpeculativeStats()
+        if let copying {
+            emit = onToken
+            _ = try copying.submit(prompt: prompt, maxNewTokens: maxTokens, sampling: sampling)
+            try copying.runUntilIdle()
+            stats = copying.speculativeStats
+        } else if speculative {
+            let session = try model.makeSession(maxContext: context)
             _ = try session.generateSpeculative(prompt: prompt, maxNewTokens: maxTokens, draftVocabulary: draftVocab,
                                                 onToken: onToken)
+            stats = session.lastSpeculativeStats
         } else {
-            _ = try session.generate(prompt: prompt, maxNewTokens: maxTokens, sampling: sampling, onToken: onToken)
+            _ = try model.makeSession(maxContext: context).generate(prompt: prompt, maxNewTokens: maxTokens, sampling: sampling, onToken: onToken)
         }
         let secs = Date().timeIntervalSince(start)
         var note = sampling.map { ", seed \($0.seed)" } ?? ""
-        if speculative {
-            let st = session.lastSpeculativeStats
-            note = ", \(st.accepted) of \(st.cycles) drafts accepted"
-        }
+        if stats.drafted > 0 { note += ", \(stats.accepted) of \(stats.drafted) drafts accepted" }
         print("\n[\(prompt.count) prompt + \(generated.count) generated tokens in "
               + String(format: "%.2f s, %.1f tok/s", secs, Double(generated.count) / secs) + note + "]")
     default:

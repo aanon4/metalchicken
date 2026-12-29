@@ -613,8 +613,9 @@ public final class Session: @unchecked Sendable {
     /// This session's part of a step: `tokens` rows from `row` of the step,
     /// at the session's position, its logits from `logitRow`. Takes the
     /// recurrent state slots (and a pending rollback override). `rollback`:
-    /// a verify step of 2 or 3 tokens, which also keeps the state after each
-    /// token but the last, in copies not in use (`rollBack` picks one).
+    /// a verify step (`Model.maxVerifyTokens`), which also keeps the
+    /// recurrent state, if any, after each token but the last, in copies not
+    /// in use (`rollBack` picks one).
     func stepEntry(row: Int = 0, tokens n: Int, headRows: Int, logitRow: Int = 0, sample: SampleTarget?,
                    mid: Int? = nil, rollback: Bool = false) -> Batch.Entry {
         var from = 0, to = 0, mid = mid, mid2: Int? = nil
@@ -624,14 +625,14 @@ public final class Session: @unchecked Sendable {
             // After a rollback the state may be in the slot this step would write.
             to = next != from ? next : (0..<copies).first { $0 != from }!
             stateFromOverride = to == next ? nil : to
-            if rollback {
-                precondition(n == 2 || n == 3, "verify steps have 2 or 3 tokens")
+            if rollback && model.keepsRecurrentState {
+                precondition(n == 2 || n == 3, "these verify steps have 2 or 3 tokens")
                 let free = (0..<copies).filter { $0 != from && $0 != to }
                 mid = free[0]
                 mid2 = n == 3 ? free[1] : nil
             }
         } else {
-            precondition(mid == nil && !rollback, "mid states are for hybrid models")
+            precondition(mid == nil, "mid states are for hybrid models")
         }
         return Batch.Entry(session: self, row: row, tokens: n, start: position, headRows: headRows,
                            logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2)

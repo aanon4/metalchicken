@@ -381,7 +381,7 @@ import Testing
         func k(_ gains: [Double], _ rows: Int, _ requests: Int? = nil) -> Int {
             DraftPlanner.count(gains.sorted(by: >), rows: rows, requests: requests ?? rows, costs: costs)
         }
-        func g(_ first: Double, _ second: Double) -> [Double] { DraftPlanner.gains(first: first, second: second) }
+        func g(_ first: Double, _ second: Double) -> [Double] { DraftPlanner.gains([first, second]) }
         func one(_ p: Double) -> Double { g(p, 0)[0] }
         #expect(k(g(0.9, 0.8), 1) == 2 && k(g(0.9, 0.1), 1) == 1 && k(g(0.1, 0.5), 1) == 0)
         #expect(k([one(0.8), one(0.8), one(0.8)], 3) == 1)        // fills the block

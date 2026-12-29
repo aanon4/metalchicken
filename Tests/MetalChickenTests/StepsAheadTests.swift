@@ -19,10 +19,10 @@ import Testing
         -> (Outcome, steps: Int, hits: Int) {
         let v = model.arch.vocabSize
         var out = Outcome()
-        let sched = try Scheduler(model: model,
-                                  config: .init(maxContext: 96, chunkTokens: 16, stepTokens: 40, maxSessions: 3,
-                                                speculativeMaxDecoding: 100, secondDraftMaxDecoding: 100, decodeStepCosts: []),
-                                  onEvent: { e in
+        var config = Scheduler.Config(maxContext: 96, chunkTokens: 16, stepTokens: 40, maxSessions: 3,
+                                      speculativeMaxDecoding: 100, secondDraftMaxDecoding: 100, decodeStepCosts: [])
+        config.copiedDrafts = false              // CopiedDraftsTests: with them
+        let sched = try Scheduler(model: model, config: config, onEvent: { e in
             if case .token(let r, let t, let lp) = e {
                 out.tokens[r, default: []].append(t)
                 if let lp { out.logprobs[r, default: []].append(lp) }

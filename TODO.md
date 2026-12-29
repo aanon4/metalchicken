@@ -31,6 +31,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
       -> 76 tok/s): needs a converter option for which linears; or int8 there.
 - [ ] Int4 in the MLA kernels (Moonlight, DeepSeek, Kimi) and for the token
       embedding.
+- [ ] Copied drafts (done: models without a head, M5 Max): up to 7 for models
+      with recurrent state (Qwen3.5, Dory2: replayed, edits 2.2 -> 3.7 and 2.3
+      -> 4.0 times as fast as without; needs more state copies or replaying the
+      kept tokens), and beside Qwen4's own drafts.
 - [ ] Batched generation: queue steps on the GPU ahead, as single-sequence
       decode does (the server encodes likely ones ahead, but commits each only
       once the one before is read).

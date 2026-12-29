@@ -25,6 +25,9 @@ public final class StepRunner {
         /// Speculative sessions (rollback copies and the MTP head's cache)
         /// if the model has a head.
         public var speculative: Bool
+        /// Verify entries for a model without a head, whose drafts are the
+        /// caller's (sessions with recurrent state then hold rollback copies).
+        public var callerDrafts = false
         /// The head drafts from the first this many token ids (nil or 0: all).
         public var draftVocabulary: Int?
         /// Prefix caching (nil: off), with snapshots at multiples of
@@ -78,6 +81,9 @@ public final class StepRunner {
     /// Whether sessions are speculative (model with an MTP head and
     /// `Config.speculative`).
     public let speculative: Bool
+    /// Whether entries may be verify entries: with the head's drafts
+    /// (`speculative`) or the caller's (`Config.callerDrafts`).
+    public let verifies: Bool
     /// Tests: report `EntryResult.draftLogits`.
     public var recordDraftLogits = false
     /// Tests: fill released sessions with junk (`Session.scrub`).
@@ -118,6 +124,7 @@ public final class StepRunner {
         self.model = model
         self.config = config
         speculative = config.speculative && model.mtp != nil
+        verifies = speculative || (config.callerDrafts && model.mtp == nil && model.maxVerifyTokens >= 2)
         let v = model.arch.vocabSize
         maxVerifyTokens = model.maxVerifyTokens
         draftVocabulary = min(config.draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
@@ -196,7 +203,7 @@ public final class StepRunner {
         }
         let before = model.context.device.currentAllocatedSize
         let s = try model.makeSession(maxContext: config.maxContext, requestID: sessionCount, maxWindow: 1,
-                                      speculative: speculative, batch: batch)
+                                      speculative: verifies, batch: batch)
         if perSessionBytes == nil { perSessionBytes = max(1, model.context.device.currentAllocatedSize - before) }
         sessionCount += 1
         pool.append(s)
@@ -349,8 +356,8 @@ public final class StepRunner {
                 throw ManifestError.unsupported("StepRunner samples; it does not return logits")
             }
             if e.verify {
-                guard (2...max(2, maxVerifyTokens)).contains(e.tokens.count), e.sample != nil, speculative else {
-                    throw ManifestError.unsupported("a verify entry is [last, draft] or [last, draft, second draft], sampled, in a speculative session")
+                guard (2...max(2, maxVerifyTokens)).contains(e.tokens.count), e.sample != nil, verifies else {
+                    throw ManifestError.unsupported("a verify entry is [last, draft, ...] of at most \(maxVerifyTokens) tokens, sampled, in a session that can roll back")
                 }
             }
             if e.draft && (!speculative || e.sample == nil) {
@@ -398,9 +405,11 @@ public final class StepRunner {
         var masks: [[UInt32]?] = []
         var verify = false
         var draft = false
+        /// The model has a head that drafts.
+        var headed = true
 
         /// Drafts the head makes: verify entries one for every outcome.
-        var drafts: Int { verify ? tokens : draft ? 1 : 0 }
+        var drafts: Int { !headed ? 0 : verify ? tokens : draft ? 1 : 0 }
         var sampleRows: Int { !sampled ? 0 : verify ? tokens : 1 }
 
         static func == (a: Row, b: Row) -> Bool {
@@ -519,7 +528,7 @@ public final class StepRunner {
                     n.tokens = next
                     n.verify = next > 1
                     n.draft = next == 1 && r.drafts > 0
-                    let override = dropped == 0 ? nil : kept == 1 ? l.entries[k].mid : l.entries[k].mid2
+                    let override = dropped == 0 || !model.keepsRecurrentState ? nil : kept == 1 ? l.entries[k].mid : l.entries[k].mid2
                     choices.append((n, override, ((seen[Outcome(dropped: dropped, next: next)] ?? 0) + 0.1) / (total + 1)))
                 }
             }
@@ -559,7 +568,7 @@ public final class StepRunner {
         let rows = zip(es, ss).map { e, s in
             Row(session: s, id: e.requestID, tokens: e.tokens.count, start: s.position,
                 generated: tracks[e.requestID]!.generated, sampled: e.sample != nil, sampling: e.sample?.params,
-                logprobs: e.sample?.logprobs, masks: e.sample?.masks ?? [], verify: e.verify, draft: e.draft)
+                logprobs: e.sample?.logprobs, masks: e.sample?.masks ?? [], verify: e.verify, draft: e.draft, headed: speculative)
         }
         let slot = steps % 2
         let l = layout(rows, number: steps)
@@ -584,7 +593,7 @@ public final class StepRunner {
                                                                         draftVocabulary: config.draftVocabulary, idsKnown: true))
         steps += 1
         let kinds = es.map { Kind(tokens: $0.verify ? $0.tokens.count : 1,
-                                  most: !($0.verify || $0.draft) ? 0 : $0.secondDraft && maxVerifyTokens >= 3 ? 2 : 1) }
+                                  most: !speculative ? (verifies ? maxVerifyTokens - 1 : 0) : !($0.verify || $0.draft) ? 0 : $0.secondDraft && maxVerifyTokens >= 3 ? 2 : 1) }
         encodeAhead(rows, kinds, l, number: steps, running: running)
         do { try batch.finish(running) } catch { ahead = []; throw error }
 
@@ -622,9 +631,9 @@ public final class StepRunner {
                 while kept < n - 1, r.tokens[kept] == e.tokens[kept + 1] { kept += 1; keep(kept) }
                 r.accepted = kept
                 if kept < n - 1 {
-                    s.rollBack(from: be.from, to: be.to, mid: kept == 0 ? be.mid! : be.mid2!, tokens: n, keep: kept + 1)
+                    s.rollBack(from: be.from, to: be.to, mid: kept == 0 ? be.mid : be.mid2, tokens: n, keep: kept + 1)
                 }
-                headDraft(draftIndex[k]! + kept)
+                if speculative { headDraft(draftIndex[k]! + kept) }
             } else if e.draft {
                 headDraft(draftIndex[k]!)
             }

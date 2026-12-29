@@ -4,9 +4,10 @@ import Metal
 /// Speculative decoding counts (`Session.lastSpeculativeStats`,
 /// `Scheduler.speculativeStats`).
 public struct SpeculativeStats: Sendable, Equatable {
-    /// Verify steps run, the drafts they checked (one or two each) and
+    /// Verify steps run, the drafts they checked (one or more each) and
     /// those kept.
     public var cycles = 0, drafted = 0, accepted = 0
+    public init() {}
 }
 
 extension Session {
@@ -230,9 +231,11 @@ extension Session {
     /// histories are the last R >= n inputs, so mid = from[k...] + the step's
     /// first k inputs, to[R - n ..< R - n + k]) and the next step reads it.
     /// The step must have finished.
-    func rollBack(from: Int, to: Int, mid: Int, tokens n: Int = 2, keep k: Int = 1) {
-        guard let r = hybrid else { return }
+    func rollBack(from: Int, to: Int, mid: Int?, tokens n: Int = 2, keep k: Int = 1) {
         precondition(k >= 1 && k < n, "a rollback keeps some of the step's tokens")
+        // Caches are positional: without recurrent state that is all.
+        guard let r = hybrid, model.keepsRecurrentState else { position -= n - k; return }
+        let mid = mid!
         func shift(_ f: MTLBuffer, _ t: MTLBuffer, _ m: MTLBuffer, rows: Int) {
             let row = f.length / rows
             precondition(rows >= n && row * rows == f.length, "convolution history layout")
@@ -259,11 +262,24 @@ extension Session {
 }
 
 extension Model {
+    /// Whether sessions hold state other than caches by position, which a
+    /// rejected draft must not leave changed.
+    var keepsRecurrentState: Bool {
+        ngram != nil || layers.contains { $0.mixers.contains {
+            switch $0.mixer {
+            case .gatedDeltaNet, .deltaProduct, .mamba2: true
+            default: false
+            }
+        } }
+    }
 
     /// Tokens a verify step may have: [last, draft] or [last, draft, second
     /// draft] where every convolution history holds that many inputs
     /// (`Session.rollBack`) and the layers can keep both middle states.
+    /// Models with neither recurrent state nor a head: up to 7 drafts (a row
+    /// block of the decode kernels).
     var maxVerifyTokens: Int {
+        guard keepsRecurrentState || mtp != nil else { return 8 }
         var most = 3
         for l in layers { for b in l.mixers {
             switch b.mixer {
