@@ -783,6 +783,8 @@ final class AttentionScratch: @unchecked Sendable {
     static let mmTokens = 4
     /// Budget for the split-key partials.
     static let splitBudgetBytes = 64 << 20
+    /// Budget for the whole-key kernels' scores (`performance.attentionScoreTokens`).
+    static let scoreBudgetBytes = 256 << 20
 
     /// Whether the split-key kernels take this shape (their fixed-size arrays).
     static func splitSupported(_ a: AttentionSpec) -> Bool {
@@ -832,10 +834,13 @@ final class AttentionScratch: @unchecked Sendable {
             maxBlocks = (maxPositions + Self.splitKeys - 1) / Self.splitKeys
             let perToken = a.numHeads * maxBlocks * (a.headDim + 2) * 4
             splitTokens = max(1, min(t, group ?? Self.splitBudgetBytes / perToken))
-            // Also the whole-key kernels' scores: at least wholeMinTokens rows, their keys from
-            // an aligned position (one block more at most).
-            partO = try c.floatBuffer(count: a.numHeads * max(splitTokens * maxBlocks * a.headDim,
-                                                              min(t, Ops.wholeMinTokens) * (maxBlocks + 1) * Self.splitKeys))
+            // Also the whole-key kernels' scores: `attentionScoreTokens` rows if they fit their
+            // budget, at least wholeMinTokens; their keys from an aligned position (one block
+            // more at most).
+            let perRow = a.numHeads * (maxBlocks + 1) * Self.splitKeys
+            let fit = min(c.tuning.performance.attentionScoreTokens, Self.scoreBudgetBytes / (a.numHeads * maxBlocks * Self.splitKeys * 4))
+            partO = try c.floatBuffer(count: max(a.numHeads * splitTokens * maxBlocks * a.headDim,
+                                                 min(t, max(fit, Ops.wholeMinTokens)) * perRow))
             partML = try c.floatBuffer(count: splitTokens * a.numHeads * maxBlocks * 2)
         } else {
             maxBlocks = 0; splitTokens = 0; partO = nil; partML = nil
@@ -1066,12 +1071,9 @@ extension Ops {
                                          groups: UInt32(groups), startPos: UInt32(start),
                                          scale: 1 / Float(d).squareRoot()), index: 3)
                     simdgroups(enc, groups, t)
-                    let psel = try hybridPipeline("qsa_select")
-                    enc.setComputePipelineState(psel)
-                    bind(enc, BufferSlice(scores), 0); bind(enc, BufferSlice(sel, offset: q.row * s.maxGroups), 1)
-                    set(enc, SelectParams(tokens: UInt32(t), groups: UInt32(groups), budgetGroups: UInt32(ix.budget / ratio),
-                                          startPos: UInt32(start), ratio: UInt32(ratio)), index: 2)
-                    grid(enc, psel, groups, t)
+                    try selectGroups(enc, scores: scores, selected: BufferSlice(sel, offset: q.row * s.maxGroups), tokens: t,
+                                     groups: groups, budget: ix.budget / ratio, start: start, ratio: ratio,
+                                     fast: s.kernels != .reference)
                 }
             }
             selections.append((ratio, indexer != nil ? groups : 0))
@@ -1098,6 +1100,29 @@ extension Ops {
         }
         try linear(enc, x: BufferSlice(s.out), weight: w.o, out: out, rows: n)
         if let b = w.oBias { try addBias(enc, x: out, bias: b, rows: n) }
+    }
+
+    /// selected[t, g] = 1 for the `budget` best of each token's complete
+    /// indexer groups, the lowest index first among equals. `fast` or not,
+    /// and any number of simdgroups per token, give the same selection.
+    func selectGroups(_ enc: MTLComputeCommandEncoder, scores: MTLBuffer, selected: BufferSlice, tokens t: Int, groups: Int,
+                      budget: Int, start: Int, ratio: Int, fast: Bool, simdgroups: Int? = nil) throws {
+        let fast = fast && groups >= 4   // its loads
+        let ps = try hybridPipeline(fast ? "qsa_select_fast" : "qsa_select")
+        enc.setComputePipelineState(ps)
+        bind(enc, BufferSlice(scores), 0); bind(enc, selected, 1)
+        set(enc, SelectParams(tokens: UInt32(t), groups: UInt32(groups), budgetGroups: UInt32(budget),
+                              startPos: UInt32(start), ratio: UInt32(ratio)), index: 2)
+        guard fast else { return grid(enc, ps, groups, t) }
+        let sgs = min(simdgroups ?? Self.selectSimdgroups(tokens: t, groups: groups), ps.maxTotalThreadsPerThreadgroup / 32, 32)
+        enc.launchThreadgroups(MTLSize(width: t, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 32 * sgs, height: 1, depth: 1))
+    }
+
+    /// Simdgroups per token: enough to fill the GPU with few tokens, each
+    /// with a few rows of 128 groups.
+    static func selectSimdgroups(tokens: Int, groups: Int) -> Int {
+        max(1, min(16, 256 / max(tokens, 1), groups / 128))
     }
 
     /// Attention of `tokens` queries (`q`: [tokens, heads, headDim], roped)

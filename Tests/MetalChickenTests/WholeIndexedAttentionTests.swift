@@ -90,7 +90,7 @@ import Testing
             #expect(p.first!.lowerBound == 0 && p.last!.upperBound == t)
             #expect(zip(p, p.dropFirst()).allSatisfy { $0.upperBound == $1.lowerBound })
             let sizes = p.map(\.count)
-            #expect(sizes.max()! <= room && sizes.min()! >= min(t, room / 2))
+            #expect(sizes.max()! <= room && sizes.min()! >= min(t, room / 2, Ops.wholeMinTokens))
         } }
     }
 }

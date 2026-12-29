@@ -154,6 +154,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// GPU's cores (core/sample_split) instead of one threadgroup per
         /// row. 0: never.
         public var sampleSplitFrom = 0
+        /// Tokens whose scores the whole-key attention kernels should hold at
+        /// once, however long the context (within their budget): with less than
+        /// a tile's 32 rows they waste much of each. 0: what fits the split
+        /// kernels' partials.
+        public var attentionScoreTokens = 0
         public init() {}
     }
 
@@ -202,6 +207,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.measuresStepTimes = true
         t.performance.favouredMaxDecoding = 2
         t.performance.sampleSplitFrom = 16384
+        t.performance.attentionScoreTokens = 64
         return t
     }()
 
@@ -292,6 +298,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
                     "normThreads \(n.normThreads): a power of two from 32 to \(device.maxThreadsPerThreadgroup)")
         try require(n.prefillChunk >= 1 && n.serveChunk >= 1, "prefillChunk and serveChunk must be >= 1")
         try require(p.sampleSplitFrom >= 0, "sampleSplitFrom must be >= 0")
+        try require(p.attentionScoreTokens >= 0, "attentionScoreTokens must be >= 0")
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
         try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
         try require(p.speculativeMaxDecoding >= 0, "speculativeMaxDecoding must be >= 0")

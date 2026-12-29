@@ -14,7 +14,13 @@ extension Ops {
 
     /// A chunk of `t` tokens in as few passes of at most `room` as possible,
     /// their sizes at most one apart (so more than room / 2 - 1 each).
+    /// With room for whole tiles: passes of whole tiles where the last one is
+    /// not too small, as a pass's last tile takes a full one's time.
     static func wholePasses(_ t: Int, room: Int) -> [Range<Int>] {
+        let tile = MLAAttention.wholeTileRows, whole = room / tile * tile
+        if whole > 0, t > whole, t % whole == 0 || t % whole >= wholeMinTokens {
+            return stride(from: 0, to: t, by: whole).map { $0..<min($0 + whole, t) }
+        }
         let n = (t + room - 1) / room
         return (0..<n).map { ($0 * t / n)..<(($0 + 1) * t / n) }
     }

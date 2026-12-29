@@ -869,6 +869,19 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   last tile moves back over rows of the tile before, both store them, and it
   left out those rows' first keys (`lastTileMovedBack`; heads of 256 show it
   most). A test that fails once is worth its cause.
+  Long prompts (2026-12-29, measured on this project's code, Qwen4
+  int4-linears, M5 Max, 512-token chunks): reading 4k / 8k / 16k / 32k tokens
+  took 4.0 / 7.4 / 17.4 / 58 s, attention 83% of a chunk at 32k; now 4.0 / 7.0 /
+  14.8 / 36.9 s, same bits. (1) `qsa_select` compared every indexer group with
+  the others (68 ms per layer and chunk at 32k); `qsa_select_fast` finds the
+  cut-off score 4 bits at a time (0.3 ms; one token 0.43 -> 0.03;
+  `IndexerSelectTests`). (2) The whole-key scores were held in 64 MB, 27 tokens
+  at 32k, less than a tile: `performance.attentionScoreTokens` (M5 Max 64, as
+  fast as 128; at most 256 MB) and passes of whole tiles: 71 -> 44 ms per layer
+  at 32k; gpt-oss, 32k tokens 63.6 -> 54.0 s. Left there: attention 44 ms, scores
+  5.6. Any 32 tokens in a row choose about a third of the groups at 32k, so
+  leaving out the keys none of them chose could save up to two thirds.
+  Lean / drafting session at context 32768: 2.2 / 2.5 GB.
   `metalchicken info` prints the device, its resolved tuning and the numerics
   fingerprint. `metalchicken tune <model-dir> [--dry-run] [--output FILE]`
   (`Tuner`) sweeps the performance settings with the model's shapes (expert
