@@ -5,12 +5,12 @@ name: MetalChicken
 options:
   bundleIdPrefix: dev.metalchicken
   deploymentTarget:
-    macOS: "26.0"
+    macOS: "27.0"
   createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MACOSX_DEPLOYMENT_TARGET: "26.0"
+    MACOSX_DEPLOYMENT_TARGET: "27.0"
     CODE_SIGN_STYLE: Automatic
     # The team's Apple Development certificate (a Personal Team works).
     # DEVELOPMENT_TEAM= (empty) to xcodebuild / install.sh signs ad hoc.

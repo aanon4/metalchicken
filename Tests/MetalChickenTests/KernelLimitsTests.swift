@@ -47,12 +47,13 @@ extension KernelLimitsTests {
         }
         for rows in MoEFFN.tensorRowChoices {
             for base in ["moe_gate_up", "moe_up", "moe_down"] {
-                for d in ["int4", "fp4"] {
-                    let p = try ctx.pipeline(file: "moe/experts_tensor", function: "\(base)_tensor_r\(rows)_\(d)")
-                    #expect(p.maxTotalThreadsPerThreadgroup >= 4 * rows, "\(base) r\(rows) \(d)")
-                    #expect(p.threadExecutionWidth == 32)
-                }
+                let p = try ctx.pipeline(file: "moe/experts_tensor", function: "\(base)_tensor_r\(rows)_int4")
+                #expect(p.maxTotalThreadsPerThreadgroup >= 4 * rows, "\(base) r\(rows)")
+                #expect(p.threadExecutionWidth == 32)
             }
+        }
+        for name in ["moe_split_rows", "moe_gate_up_direct_fp4", "moe_down_direct_fp4"] {
+            #expect(try ctx.pipeline(function: name).threadExecutionWidth == 32, "\(name)")
         }
     }
 

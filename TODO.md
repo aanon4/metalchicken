@@ -5,12 +5,11 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Speed
 
-- [ ] Expert and linear kernels that split activations once and let the M5's
-      matrix units read 4-bit and BF16 weights directly (measured outside the
-      engine 2026-12-28, see "Formats of the matrix units" in `CLAUDE.md`):
-      gpt-oss's expert products 2.37 -> 1.64 ms, Moonlight's 1.33 -> 1.11, not
-      Qwen4's (16 rows per expert). Int4 weights are stored q + 8, int4b wants
-      q: try uint4b with a correction by the activations' sums.
+- [ ] Linear kernels that split activations once and let the M5's matrix units
+      read the weights in place (done for gpt-oss's experts; no gain for int4
+      experts). BF16 alone: Moonlight's shared experts 0.32 -> 0.27 ms, dense
+      MLP 1.20 -> 1.00. Int4 needs a correction for q + 8 by the activations'
+      sums; without it, int4 experts gained 9% at 192 rows per expert.
 - [ ] Qwen4 decode on M5 Max after MoE and DeltaNet (step 9.7 ms GPU):
       lanes for the attention indexer (~9 us per layer, independent of
       q / k / v), hyper reads (2.4 ms), ~1.3 ms per token outside the GPU.
@@ -32,7 +31,8 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Models
 
-- [ ] Mistral Small 4: FP8 weights in the converter, and queries scaled by
+- [ ] Mistral Small 4: FP8 weights in the converter (Metal 4.1 can
+      multiply e4m3 weights as stored, see "Metal 4.1" in `CLAUDE.md`), and queries scaled by
       position past 8192 tokens (llama_4_scaling_beta; the context stops there now).
 - [ ] Mistral 5 Nano (NemoChonk 95B-A7B): Mistral's params.json, no transformers
       class yet; new maths (three residual streams, shortcut experts, its own

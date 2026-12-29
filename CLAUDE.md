@@ -19,7 +19,8 @@ read it before making structural decisions.
 
 ## Package layout
 
-- `Package.swift` — Swift package `MetalChicken`
+- `Package.swift` — Swift package `MetalChicken`. Decision 2026-12-28: macOS 27
+  and Metal 4.1 always (package, app, every kernel library).
 - `Sources/MetalChicken/` — library (Swift) + `Kernels/` (Metal sources,
   compiled at runtime) as resources: `core/` (embedding, norms, per-row
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
@@ -749,7 +750,29 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   stored q + 8 and int4b wants q: the benchmark used a converted copy.
   BF16 linears with activations split once: Moonlight's shared experts 0.32
   -> 0.27 ms, dense MLP 1.20 -> 1.00, Qwen3.5-0.8B's MLP 0.30 -> 0.18, same
-  error. None of this is in the engine yet.
+  error. In the engine: fp4 experts only (next entry).
+  FP4 experts read in place (2026-12-28, `moe/experts_direct.metal`; replaces
+  the staged `.tensor` fp4 kernels): `moe_split_rows` writes each slot's row
+  once as hi / lo halves, by expert (x into y's buffer, h in place), then one
+  simdgroup per 32 x 32 tile multiplies them with the stored words
+  (`metal_fp4_e2m1_format`), one scale group (32) per k step, scales applied to
+  the float products. Error 3e-7 (staged 1e-6). gate and up in loops of their
+  own (together 6% slower); 64 outputs per simdgroup much slower. gpt-oss-20b,
+  M5 Max, prompt chunk ms at 128 / 256 / 512 / 1024 / 2048 tokens: 88 / 135 /
+  234 / 452 / 913 -> 88 / 130 / 218 / 411 / 834. Less than the products alone
+  had promised: the staged gate / up kernel already shares its activations. It
+  runs near the arithmetic limit (all operands cached: 10% faster).
+  Int4 likewise, without the q + 8 correction it would need (standalone,
+  Moonlight's shape, ms for all products): 16 rows per expert 1.71 -> 1.94, 48
+  3.64 -> 3.63, 192 12.2 -> 11.1: not done.
+  Metal 4.1 (2026-12-28): against 4.0 the same bits (every end-to-end fixture
+  and kernel setting) and speed (Qwen4, Moonlight, gpt-oss). `this` is a
+  generic pointer there: write member functions as `void f(...) thread`.
+  Reviewed for further use: its `unpack` of 4-bit words instead of
+  `int4_value` / `fp4_value2` is no faster (Qwen4 prompt 317 -> 319 ms);
+  matmul2d also reads fp8 (e4m3) weights in place, for Mistral Small 4's; not
+  tried: int4 linears read in place. Float atomics would make sums depend on
+  order.
   General attention likewise (2026-12-27, `attention/whole.metal`,
   `Engine/AttentionWhole.swift`, same setting; tile products shared with
   MLA's in `include/whole.h`): instead of `qsa_attention_mm`, every option

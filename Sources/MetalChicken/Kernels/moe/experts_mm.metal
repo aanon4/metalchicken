@@ -73,7 +73,7 @@ struct EmmStager {
     float v[perThread][8];
 
     void init(uint tid, uint n, uint o0, uint outDim, uint inDim, uint topK, bool rowsAreTokens,
-              device const int *slots) {
+              device const int *slots) thread {
         for (uint i = 0; i < perThread; ++i) {
             uint w = tid + i * kEMMThreads;
             if (w >= total) { kind[i] = 255; ok[i] = false; continue; }
@@ -94,7 +94,7 @@ struct EmmStager {
         }
     }
     void fetch(uint k0, uint inDim, device const float *act, thread const ExpertPtrs<typename W::storage> &e,
-               uint groupShift, bool down) {
+               uint groupShift, bool down) thread {
         for (uint i = 0; i < perThread; ++i) {
             uint k = k0 + kw[i];
             if (!ok[i] || k >= inDim) { for (uint j = 0; j < 8; ++j) v[i][j] = 0.0f; continue; }
@@ -104,7 +104,7 @@ struct EmmStager {
             else W::load8(e.up, e.upScale, base[i] + k, groupShift, v[i]);
         }
     }
-    void store(threadgroup float *staging) {
+    void store(threadgroup float *staging) thread {
         for (uint i = 0; i < perThread; ++i)
             if (kind[i] != 255) for (uint j = 0; j < 8; ++j) staging[dst[i] + j] = v[i][j];
     }

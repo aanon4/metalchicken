@@ -89,12 +89,12 @@ struct TensorExpertTests {
         guard let l = try Self.layers(s).first else { return }
         let before = s.ops.pipelineNames
         _ = try Self.run(l, s, BatchedExpertTests.input(20, s.hidden, seed: 1), .tensor)
-        let used = s.ops.pipelineNames.subtracting(before).filter { MetalContext.kernelIndex[$0] == ["moe/experts_tensor"] }
+        let used = s.ops.pipelineNames.subtracting(before).filter { MetalContext.tensorKernelFiles.contains(MetalContext.kernelIndex[$0]?.first ?? "") }
         #expect(used == (l.tensor ? Set(l.moe.tensorPipelines(l.w.expertFormat)) : []), "\(model.name)")
     }
 
     /// Slots of experts another rank owns add zero.
-    @Test(arguments: ["synthetic-int4"])
+    @Test(arguments: ["synthetic-int4", "synthetic-gpt-oss-mxfp4"])
     func partitionedRanksMatch(_ name: String) throws {
         let model = try #require(GPUOpsTests.moeModels.first { $0.name == name })
         let s = try GPUOpsTests.Setup(model)
@@ -110,8 +110,9 @@ struct TensorExpertTests {
     /// One relative tolerance everywhere: `x` rows and weight rows of any size
     /// go through half without overflow or lost precision, at every scale
     /// group size (one-layer checkpoint; SiLU keeps outputs in proportion).
-    @Test(arguments: [8, 16, 32, 64, 128])
-    func extremeMagnitudes(group: Int) throws {
+    @Test(arguments: [8, 16, 32, 64, 128].map { (WeightQuantization.int4Grouped(groupSize: $0, ignore: []), $0) }
+        + [(.int4Grouped(groupSize: 32, ignore: [], fp4: true), 32)])
+    func extremeMagnitudes(quantization: WeightQuantization, group: Int) throws {
         let hidden = 256, inter = 128, experts = 4
         var rng = SplitMix(seed: UInt64(group))
         func rowSize(_ o: Int) -> Float { Float(sign: .plus, exponent: 2 * (o % 20) - 24, significand: 1) }   // 2^-24 to 2^14
@@ -142,7 +143,7 @@ struct TensorExpertTests {
                                               routedScalingFactor: 1, numGroups: 1, topKGroups: 1))
         let moe = try MoEFFN(spec: spec, hidden: hidden)
         let w = try MoEWeights(weights: weights, layer: 0, spec: spec, hidden: hidden,
-                               quantization: .int4Grouped(groupSize: group, ignore: []))
+                               quantization: quantization)
         // Rows from 1e-4 to 1e5, one with a single large outlier, one zero.
         let sizes: [Float] = [1e-4, 1e-2, 1, 30, 1e3, 1e5, 1, 0]
         let t = 40

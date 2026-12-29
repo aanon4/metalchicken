@@ -6,7 +6,7 @@
 // The same work and buffers as moe/experts_mm.metal (tiles from moe_worklist,
 // h and y per slot), with the products done by Metal's matmul2d, which runs
 // on the GPU's neural accelerators (Apple10, M5) for 16-bit operands. For
-// 4-bit experts (int4, fp4), whose values fit half exactly.
+// int4 experts, whose values fit half exactly (fp4: moe/experts_direct.metal).
 //
 // Number format, products and staging: include/tensor.h. Each output is
 // computed from its own row in a fixed k order by a product of one fixed
@@ -164,5 +164,3 @@ template [[host_name("moe_down_tensor_" SUFFIX)]] kernel void moe_down_tensor<RO
 
 INSTANTIATE_XT("r16_int4", 16, Load8Int4)
 INSTANTIATE_XT("r32_int4", 32, Load8Int4)
-INSTANTIATE_XT("r16_fp4", 16, Load8FP4)
-INSTANTIATE_XT("r32_fp4", 32, Load8FP4)

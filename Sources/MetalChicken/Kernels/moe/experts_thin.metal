@@ -43,7 +43,7 @@ struct EtStager {
     typename F::Raw wv[weightPer];
 
     void init(uint tid, uint n, uint o0, uint outDim, uint inDim, uint topK, bool rowsAreTokens,
-              device const int *slots) {
+              device const int *slots) thread {
         for (uint i = 0; i < actPer; ++i) {
             uint w = tid + i * Threads;
             uint line = w / lineWords;
@@ -63,7 +63,7 @@ struct EtStager {
         }
     }
     void fetch(uint k0, uint inDim, device const float *act, thread const ExpertPtrs<typename F::storage> &e,
-               uint groupShift, bool down) {
+               uint groupShift, bool down) thread {
         for (uint i = 0; i < actPer; ++i) {
             uint k = k0 + akw[i];
             bool ok = aok[i] && k < inDim;
@@ -80,7 +80,7 @@ struct EtStager {
             else wv[i] = F::fetch(e.up, e.upScale, wbase[i] + k, groupShift);
         }
     }
-    void store(threadgroup float *acts, threadgroup BT *weights) {
+    void store(threadgroup float *acts, threadgroup BT *weights) thread {
         for (uint i = 0; i < actPer; ++i)
             if (adst[i] != ~0u) for (uint j = 0; j < 8; ++j) acts[adst[i] + j] = av[i][j];
         for (uint i = 0; i < weightPer; ++i) {

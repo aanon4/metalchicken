@@ -12,7 +12,7 @@ extension Model {
         let format = layers.lazy.compactMap { layer -> ExpertFormat? in
             if case .moe(let w) = layer.ffn { w.expertFormat } else { nil }
         }.first
-        if let moe, moe.expertKernels == .tensor, let format, format.groupSize != nil {
+        if let moe, moe.expertKernels == .tensor, let format, moe.runsTensor(format) {
             names += moe.tensorPipelines(format)
         }
         // By file, through the context: `Ops.pipeline` would hold its cache's

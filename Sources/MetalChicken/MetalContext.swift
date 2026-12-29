@@ -101,6 +101,7 @@ public final class MetalContext: @unchecked Sendable {
         let options = MTLCompileOptions()
         options.mathMode = .safe
         options.preprocessorMacros = tuning.kernelMacros
+        options.languageVersion = .version4_1
         let lib = try device.makeLibrary(source: try Self.kernelSource(name), options: options)
         lock.withLock { libraries[name] = lib }
         return lib
@@ -136,7 +137,7 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Files using Metal 4 TensorOps: compiled only for `KernelFamily.tensor`,
     /// which `KernelTuning.validate(for:)` allows on GPUs with neural accelerators.
-    static let tensorKernelFiles: Set<String> = ["core/linear_tensor", "moe/experts_tensor"]
+    static let tensorKernelFiles: Set<String> = ["core/linear_tensor", "moe/experts_tensor", "moe/experts_direct"]
 
     /// The engine kernel files this device can use.
     static func kernelFiles(for device: DeviceInfo) -> [String] {
