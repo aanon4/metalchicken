@@ -1427,7 +1427,8 @@ public final class NGramTable: @unchecked Sendable {
                 }
             }
         }
-        let items = work
+        // Read only; each destination belongs to one item, each item to one lane.
+        nonisolated(unsafe) let items = work
         DispatchQueue.concurrentPerform(iterations: min(items.count, 32)) { lane in
             var k = lane
             while k < items.count {

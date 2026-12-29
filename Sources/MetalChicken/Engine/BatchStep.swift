@@ -226,7 +226,9 @@ extension Batch {
         eventValue = p.lastValue
         let syncQueue = self.syncQueue, collective = self.collective, event = self.event
         for g in p.gates {
-            let run = {
+            // Runs on the sync queue only, one gate after another.
+            nonisolated(unsafe) let g = g
+            let run: @Sendable () -> Void = {
                 if state.error == nil {
                     do {
                         try g.host?()

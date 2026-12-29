@@ -67,7 +67,7 @@ import Testing
         let ids = try ReferenceFixture(name).inputIDs
         let lengths = [37, 7, 18, 12, 5], maxNew = [9, 14, 6, 11, 10]
         let prompts = lengths.indices.map { SchedulerTests.prompt(ids, $0, lengths[$0]) }
-        var log = SchedulerTests.Log()
+        let log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40,
                                                 maxSessions: 4, speculativeMaxDecoding: 100, secondDraftMaxDecoding: 0, decodeStepCosts: []),
@@ -101,7 +101,7 @@ import Testing
         let ids = try ReferenceFixture(name).inputIDs
         let lengths = [45, 7, 30, 12, 21, 3], maxNew = [9, 14, 6, 11, 12, 16]
         let prompts = lengths.indices.map { SchedulerTests.prompt(ids, $0, lengths[$0]) }
-        var log = SchedulerTests.Log()
+        let log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 24,
                                                 maxSessions: 3, speculativeMaxDecoding: 2, secondDraftMaxDecoding: 0, decodeStepCosts: []),
@@ -149,7 +149,7 @@ import Testing
             try SchedulerTests.solo(model, prompts[$0], maxNew[$0], sampling: SchedulerTests.sampling($0, sampled))
         }
         let v = model.arch.vocabSize
-        var log = SchedulerTests.Log()
+        let log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 24,
                                                 maxSessions: 3, speculativeMaxDecoding: 2, secondDraftMaxDecoding: two ? 2 : 0,
@@ -271,7 +271,7 @@ import Testing
         let prompts = (0..<4).map { SchedulerTests.prompt(ids, $0, 7 + $0) }
         let truth = try prompts.map { try SchedulerTests.solo(model, $0, 14, stopAtEOS: false) }
         func run(_ priorities: [Int], upTo: Int = 2, seconds: Int = 1, favour: Int = 2) throws -> [(request: Int, drafts: Int, kept: Int)] {
-            var log = SchedulerTests.Log()
+            let log = SchedulerTests.Log()
             let sched = try Scheduler(model: model,
                                       config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: stepTokens,
                                                     maxSessions: 4, speculativeMaxDecoding: upTo,
@@ -359,7 +359,7 @@ import Testing
         let truth = try (0..<3).map { try SchedulerTests.solo(model, prompts[$0], 30, sampling: sampling[$0], stopAtEOS: false) }
         // Extra rows almost free, so that some of the random head's drafts are worth it; then dear.
         for costs in [[1, 1.001, 1.002, 1.003, 1.004, 1.005, 1.006, 1.007, 1.008], [1, 9, 17, 25, 33, 41, 49, 57, 65]] {
-            var log = SchedulerTests.Log()
+            let log = SchedulerTests.Log()
             let s = try Scheduler(model: model, config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40, maxSessions: 3,
                                                               speculativeMaxDecoding: 3, secondDraftMaxDecoding: 3,
                                                               decodeStepCosts: costs),
@@ -421,7 +421,7 @@ import Testing
         let ids = try ReferenceFixture(name).inputIDs
         let prompts = (0..<3).map { SchedulerTests.prompt(ids, $0, 9 + $0) }
         let truth = try prompts.map { try SchedulerTests.solo(model, $0, 20, stopAtEOS: false) }
-        var log = SchedulerTests.Log()
+        let log = SchedulerTests.Log()
         let s = try Scheduler(model: model, config: .init(maxContext: Self.context, chunkTokens: Self.chunk, stepTokens: 40, maxSessions: 3,
                                                           speculativeMaxDecoding: 3, secondDraftMaxDecoding: 3),
                               onEvent: { log.record($0) })
@@ -452,7 +452,7 @@ import Testing
             // at an odd index (a verify's first token) seen there first.
             guard let f = stride(from: 3, to: free.count - 1, by: 2).first(where: { !free[..<$0].contains(free[$0]) })
             else { Issue.record("no stop candidate"); continue }
-            var log = SchedulerTests.Log()
+            let log = SchedulerTests.Log()
             let sched = try Scheduler(model: model,
                                       config: .init(maxContext: Self.context, chunkTokens: Self.chunk, maxSessions: 1,
                                                     speculativeMaxDecoding: 1, secondDraftMaxDecoding: 0, decodeStepCosts: []),
@@ -477,7 +477,7 @@ import Testing
         let model = try Self.load(name)
         let ids = try ReferenceFixture(name).inputIDs
         let prompts = [SchedulerTests.prompt(ids, 0, 25), SchedulerTests.prompt(ids, 1, 9)], maxNew = [8, 8]
-        var log = SchedulerTests.Log()
+        let log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: Self.context, chunkTokens: Self.chunk, maxSessions: 2,
                                                 speculative: limitZero, speculativeMaxDecoding: limitZero ? 0 : nil),

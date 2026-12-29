@@ -80,7 +80,7 @@ import Testing
         let truth = try prompts.indices.map {
             try SchedulerTests.solo(model, prompts[$0], maxNew[$0], sampling: sampling[$0], stopAtEOS: false)
         }
-        var log = SchedulerTests.Log()
+        let log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: SchedulerTests.context, chunkTokens: SchedulerTests.chunk,
                                                 maxSessions: 3, speculativeMaxDecoding: 3, secondDraftMaxDecoding: 3, decodeStepCosts: []),

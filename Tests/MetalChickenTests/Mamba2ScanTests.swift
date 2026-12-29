@@ -38,7 +38,7 @@ import Testing
     static func run(_ m: Mamba2Spec, chunks: [Int], midChunk: Int, kernels: KernelFamily,
                     chunkFrom: Int = 0) throws -> [Float] {
         let ctx = try MetalContext()
-        var ops = Ops(context: ctx)
+        let ops = Ops(context: ctx)
         ops.mamba2Kernels = kernels
         ops.mamba2ChunkFrom = chunkFrom
         let scratch = try ctx.floatBuffer(count: Ops.mamba2ChunkScratchFloats(m, tokens: chunks.max()!))

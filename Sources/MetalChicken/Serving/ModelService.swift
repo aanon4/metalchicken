@@ -93,7 +93,8 @@ public final class ModelService: @unchecked Sendable {
     }
     public var loaded: Loaded? { lock.withLock { current?.loaded } }
 
-    private final class Current {
+    /// What changes is guarded by the service's `lock`.
+    private final class Current: @unchecked Sendable {
         let loaded: Loaded
         let thread: Thread
         let finished: DispatchSemaphore

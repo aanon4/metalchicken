@@ -79,7 +79,7 @@ import Testing
     /// one scheduler.
     static func run(_ model: MetalChicken.Model, _ requests: [(prompt: [Int], maxNew: Int, sampling: SamplingParams?, grammar: Int?)],
                     speculative: Bool = true, draftOverride: ((Int, [Int]) -> Int)? = nil) throws -> Run {
-        var log = SchedulerTests.Log()
+        let log = SchedulerTests.Log()
         let sched = try Scheduler(model: model,
                                   config: .init(maxContext: SchedulerTests.context, chunkTokens: SchedulerTests.chunk,
                                                 maxSessions: requests.count, speculative: speculative,
@@ -172,7 +172,7 @@ import Testing
         let model = try SchedulerTests.model(m)
         let ids = try ReferenceFixture(m.name).inputIDs
         let v = Self.vocabulary(model)
-        var log = SchedulerTests.Log()
+        let log = SchedulerTests.Log()
         let sched = try Scheduler(model: model, config: .init(maxContext: SchedulerTests.context,
                                                               chunkTokens: SchedulerTests.chunk, maxSessions: 2),
                                   onEvent: { log.record($0) })

@@ -35,7 +35,7 @@ import Testing
                     kernels: KernelFamily = .fast, chunkFrom: Int = 0) throws
         -> (out: [Float], recurrent: [Float], conv: [Float], mid: [Float]) {
         let m = l.weights.spec, h = s.hidden
-        var ops = s.ops
+        let ops = s.ops
         ops.mamba2Kernels = kernels
         ops.mamba2ChunkFrom = chunkFrom
         let tokens = chunks.reduce(0, +)

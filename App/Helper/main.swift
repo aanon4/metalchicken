@@ -89,7 +89,8 @@ final class Pusher: @unchecked Sendable {
         let key = ObjectIdentifier(c)
         guard let proxy = c.remoteObjectProxyWithErrorHandler({ [weak self] _ in self?.remove(key) }) as? ChickenClient
         else { return }
-        queue.async { self.clients[key] = proxy }
+        nonisolated(unsafe) let client = proxy      // used on `queue` only from here
+        queue.async { self.clients[key] = client }
     }
 
     func remove(_ key: ObjectIdentifier) { queue.async { self.clients[key] = nil } }

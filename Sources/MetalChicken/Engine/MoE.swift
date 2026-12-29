@@ -656,7 +656,7 @@ public final class MoEFFN: @unchecked Sendable {
                                                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
                     }
                 }
-                routedLane.append { [self] in
+                routedLane.append {
                     let pm = try ops.pipeline(name + suffix)
                     enc.setComputePipelineState(pm)
                     if tensor { ops.bind(enc, BufferSlice(s.rowScale), 6) }

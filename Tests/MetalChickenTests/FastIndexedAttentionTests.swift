@@ -52,7 +52,7 @@ import Testing
         if let simdgroups { scratch.splitSimdgroups = simdgroups }
         if let minThreadgroups { scratch.splitMinThreadgroups = minThreadgroups }
         let (kv, vv, qAll) = inputs(sh, positions: positions)
-        let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim
+        let qRow = sh.heads * sh.headDim
         func buffer(_ a: [Float]) throws -> MTLBuffer {
             switch cache {
             case .f32: return try ctx.floatBuffer(a)

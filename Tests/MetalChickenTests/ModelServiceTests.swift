@@ -126,7 +126,7 @@ import Testing
             }
         }
 
-        weak var second = service.loaded?.model
+        weak let second = service.loaded?.model
         service.unload()
         #expect(second == nil)
         #expect(service.status == ModelService.Status())

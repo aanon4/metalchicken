@@ -13,7 +13,7 @@ import Testing
         // Two unrelated prompts: the fixture's, and a reversed copy.
         let prompts = [ids, Array(ids.reversed())]
         let speculative = model.isHybrid
-        func generate(_ i: Int) throws -> [Int] {
+        @Sendable func generate(_ i: Int) throws -> [Int] {
             let s = try model.makeSession(maxContext: 96)
             let greedy = try s.generateGreedy(prompt: prompts[i], maxNewTokens: 24, stopAtEOS: false)
             guard speculative else { return greedy }
@@ -29,9 +29,9 @@ import Testing
         let alone = try (0..<2).map(generate)
         if speculative { for a in alone { #expect(Array(a[..<24]) == Array(a[24...])) } }
         for round in 0..<3 {
-            var together: [[Int]?] = [nil, nil]
-            var errors: [Error] = []
-            let lock = NSLock()
+            let lock = NSLock()                              // guards both
+            nonisolated(unsafe) var together: [[Int]?] = [nil, nil]
+            nonisolated(unsafe) var errors: [Error] = []
             DispatchQueue.concurrentPerform(iterations: 2) { i in
                 do {
                     let r = try generate(i)

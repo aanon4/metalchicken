@@ -426,7 +426,7 @@ public final class Session: @unchecked Sendable {
     let hybrid: HybridResources?
     /// Recurrent-state transitions so far (one per encoded chunk): a chunk
     /// reads slot stateIndex % slots and writes the next one.
-    internal(set) var stateIndex = 0
+    var stateIndex = 0
     /// If set, the next chunk reads its recurrent state from this slot
     /// instead of stateIndex % slots (a rolled-back speculative step).
     var stateFromOverride: Int? = nil

@@ -207,11 +207,11 @@ public final class Converter {
             let to = dst.appendingPathComponent(prefix + base)
             if convertedSource, unchanged, byGroup.count == 1,
                SafeTensorsWriter.layout(tensors, metadata: ["format": "pt"]) == src.headerData,
-               src.fileSize == 8 + src.headerData.count + tensors.reduce(0) { $0 + $1.byteCount } {
+               src.fileSize == 8 + src.headerData.count + tensors.reduce(0, { $0 + $1.byteCount }) {
                 if fm.fileExists(atPath: to.path) { try fm.removeItem(at: to) }
                 if clonefile(file.resolvingSymlinksInPath().path, to.path, 0) == 0 { stats.clonedFiles += 1; continue }
             }
-            try withExtendedLifetime(src) { try SafeTensorsWriter.write(tensors, to: to) }
+            _ = try withExtendedLifetime(src) { try SafeTensorsWriter.write(tensors, to: to) }
         }
         return stats
     }

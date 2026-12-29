@@ -545,6 +545,8 @@ public final class Scheduler: @unchecked Sendable {
         let rs = active
         withoutActuallyEscaping(f) { f in
             out.withUnsafeMutableBufferPointer { o in
+                // Each k writes its own element and uses its own request's constraint.
+                nonisolated(unsafe) let o = o, f = f, rs = rs
                 DispatchQueue.concurrentPerform(iterations: idx.count) { k in o[k] = f(idx[k], rs[idx[k]], rs[idx[k]].constraint!) }
             }
         }

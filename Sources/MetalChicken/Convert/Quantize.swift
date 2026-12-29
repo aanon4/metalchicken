@@ -83,13 +83,17 @@ enum Quantize {
 
     @inline(__always) static func float(bf16 h: UInt16) -> Float { Float(bitPattern: UInt32(h) << 16) }
 
-    /// Rows in parallel blocks.
+    /// Rows in parallel blocks: `body` runs on several threads at once and
+    /// must write only what belongs to its rows.
     static func eachRow(_ rows: Int, _ body: (Range<Int>) -> Void) {
         let blocks = max(1, min(rows, ProcessInfo.processInfo.activeProcessorCount * 4))
         let per = (rows + blocks - 1) / blocks
-        DispatchQueue.concurrentPerform(iterations: blocks) { b in
-            let lo = b * per, hi = min(rows, lo + per)
-            if lo < hi { body(lo..<hi) }
+        withoutActuallyEscaping(body) { body in
+            nonisolated(unsafe) let body = body
+            DispatchQueue.concurrentPerform(iterations: blocks) { b in
+                let lo = b * per, hi = min(rows, lo + per)
+                if lo < hi { body(lo..<hi) }
+            }
         }
     }
 
