@@ -53,6 +53,9 @@ public struct ModelCatalog: Sendable {
         public let gated: Bool
         /// Formats offered for download (verified ones), in order.
         public let formats: [String]
+        /// What its chat template lets one choose about thinking (least first).
+        /// The default sets nothing.
+        public let thinking: [ThinkingMode]
         /// Copies here, in format order.
         public let copies: [Copy]
 
@@ -133,7 +136,7 @@ public struct ModelCatalog: Sendable {
         entries = book.instances.map { i in
             let order = i.formats.keys.sorted()
             return Entry(id: i.name, repo: i.repo, revision: i.revision, recipe: i.recipe, description: i.description,
-                         license: i.license, gated: i.gated, formats: i.offeredFormats,
+                         license: i.license, gated: i.gated, formats: i.offeredFormats, thinking: i.thinking,
                          copies: (found[i.name] ?? []).sorted { (order.firstIndex(of: $0.format) ?? 99) < (order.firstIndex(of: $1.format) ?? 99) })
         }.sorted { $0.id < $1.id }
     }

@@ -5,6 +5,12 @@
   "recipe": "qwen4_moe_text",
   "description": "Qwen4-35B-A3B text: Gated DeltaNet + sparse attention, hyper-connections, n-gram embedding, MTP head (vision encoder dropped).",
   "license": "Apache-2.0",
+  "thinking": [
+    {"name": "Off", "set": {"reasoning_effort": "off"}},
+    {"name": "Low", "set": {"reasoning_effort": "low"}},
+    {"name": "Medium"},
+    {"name": "High", "set": {"reasoning_effort": "xhigh"}}
+  ],
   "formats": {
     "int4": {},
     "int4-linears": {

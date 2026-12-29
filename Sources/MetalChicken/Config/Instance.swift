@@ -30,6 +30,11 @@ import Foundation
 //                every verified format must be one
 //   chatTemplate a bundled chat template (ChatTemplates/NAME.jinja)
 //                written into a converted folder whose source has none
+//   thinking     how much the model may think, for chat front ends: [{"name",
+//                "set": {chat template variable: value}}], least first
+//                (Off, Low, Medium, High, whatever the
+//                template calls them; Off, On for a switch); the one without "set" is what
+//                it does by default; only modes its own template has
 //   config       values merged over config.json (its text config when
 //                nested) before the recipe reads it: what transformers'
 //                config class derives that the file leaves out (written
@@ -37,6 +42,15 @@ import Foundation
 //   overrides    {"let", "checks", "architecture"} as in a recipe
 //   verified     [{format, against, date, test, logits {prompt: max abs
 //                error}, greedyTokens, tokenizer, notes}]
+
+/// One of the choices a model's chat template gives about thinking.
+public struct ThinkingMode: Sendable, Hashable, Codable {
+    /// "Off", "Low", "Medium", "High", ...
+    public let name: String
+    /// Template variables (`chat_template_kwargs`) that choose it; empty: the default.
+    public let set: [String: ModelOption.Value]
+    public init(name: String, set: [String: ModelOption.Value] = [:]) { self.name = name; self.set = set }
+}
 
 /// A check of an instance against a reference.
 public struct InstanceVerification: Sendable, Equatable {
@@ -74,6 +88,8 @@ public struct ModelInstance: Sendable {
     public let formats: [String: ConversionOptions]
     /// A bundled chat template for a source without one.
     public let chatTemplate: String?
+    /// Least first; the default is the one that sets nothing. Empty: nothing to choose.
+    public let thinking: [ThinkingMode]
     public let verified: [InstanceVerification]
     /// Changes for this model only, as an extending recipe (nil: none).
     let overrides: Recipe.File?
@@ -123,7 +139,7 @@ public struct ModelInstance: Sendable {
             if let extra = o.keys.sorted().first(where: { !keys.contains($0) }) { throw bad("unknown key '\(at)\(extra)'") }
         }
         try only(top, ["instance", "repo", "revision", "recipe", "description", "license", "gated", "formats",
-                       "chatTemplate", "config", "overrides", "verified"], "")
+                       "chatTemplate", "thinking", "config", "overrides", "verified"], "")
         guard top["instance"] as? Int == Self.format else { throw bad("\"instance\" must be \(Self.format)") }
         func string(_ o: [String: Any], _ k: String, required: Bool = false) throws -> String? {
             guard let v = o[k] else {
@@ -142,6 +158,23 @@ public struct ModelInstance: Sendable {
         description = try string(top, "description")
         license = try string(top, "license")
         chatTemplate = try string(top, "chatTemplate")
+        guard top["thinking"] == nil || top["thinking"] is [[String: Any]] else { throw bad("thinking: a list of objects") }
+        thinking = try (top["thinking"] as? [[String: Any]] ?? []).map { m in
+            try only(m, ["name", "set"], "thinking.")
+            let name = try string(m, "name", required: true)!
+            guard m["set"] == nil || m["set"] is [String: Any] else { throw bad("thinking.set: an object") }
+            let set = try (m["set"] as? [String: Any] ?? [:]).mapValues { v in
+                guard let value = ModelOption.Value(RValue(v)) else { throw bad("thinking.set: true, false, integers or strings") }
+                return value
+            }
+            return ThinkingMode(name: name, set: set)
+        }
+        guard thinking.isEmpty || thinking.filter(\.set.isEmpty).count == 1 else {
+            throw bad("thinking: one mode, the default, has no \"set\"")
+        }
+        guard thinking.count != 1, Set(thinking.map(\.name)).count == thinking.count else {
+            throw bad("thinking: two or more, with names of their own")
+        }
         guard let fs = top["formats"] as? [String: Any], !fs.isEmpty else { throw bad("formats: an object naming at least one format") }
         var formats: [String: ConversionOptions] = [:]
         for (f, v) in fs {

@@ -4,6 +4,11 @@
   "revision": "6cee5e81ee83917806bbde320786a8fb61efebee",
   "recipe": "gpt_oss",
   "license": "Apache-2.0",
+  "thinking": [
+    {"name": "Low", "set": {"reasoning_effort": "low"}},
+    {"name": "Medium"},
+    {"name": "High", "set": {"reasoning_effort": "high"}}
+  ],
   "formats": {
     "mxfp4": {}
   },

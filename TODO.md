@@ -57,6 +57,8 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## App
 
+- [ ] Thinking modes (an instance's "thinking") for Qwen3, SmolLM3 and Muse
+      Glimmer: read their chat templates first.
 - [ ] Remote access to the server (local only now).
 
 ## Tests

@@ -42,6 +42,9 @@ targets:
       path: MenuApp/Info.plist
       properties:
         LSUIElement: true
+        # The chat window talks to the helper's server over plain HTTP on this Mac.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         CFBundleDisplayName: MetalChicken
         CFBundleShortVersionString: "0.1"
     settings:

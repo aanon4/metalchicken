@@ -144,6 +144,11 @@ import Testing
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16": {}}, "fetch": "x"}"#,
             // int4 variants: lower case letters, digits and "-"; no two alike; options only for int4.
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4-": {}}}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}}, "thinking": [{"name": "Normal"}]}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}}, "thinking": [{"name": "A", "set": {"x": 1}}, {"name": "B", "set": {"x": 2}}]}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}}, "thinking": [{"name": "A"}, {"name": "B"}]}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}}, "thinking": [{"name": "A"}, {"name": "A", "set": {"x": 1}}]}"#,
+            #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4": {}}, "thinking": [{"name": "A"}, {"name": "B", "set": {"x": [1]}}]}"#,
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4-Big": {}}}"#,
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"int4x": {}}}"#,
             #"{"instance": 1, "repo": "a/b", "revision": "\#(rev)", "recipe": "llama", "formats": {"bf16-x": {}}}"#,

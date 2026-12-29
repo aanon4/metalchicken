@@ -191,6 +191,26 @@ read it before making structural decisions.
   model or options) opens a popover with a control per option. First use:
   Dory2's loops. `RecipeTests.recordedOptionsRead` lists every option there
   is: add new ones to it. Headless: `--options ID [KEY=VALUE ...]`.
+  Chat window (2026-12-29, `App/MenuApp/Chat.swift`; the speech bubbles beside
+  the cog, grey without a model): a plain client of the helper's HTTP server
+  through the library's `ChatClient` (`Serving/ChatClient.swift`: streams
+  /v1/chat/completions, temperature 0.7 and top-p 0.95; leaving the stream
+  cancels the request) and `ChatTurn` (turns without an answer are left out of
+  the next request). Conversations live in memory only; closing the window
+  stops the reply. Thinking is folded (its whole line opens it) with a running
+  clock and token count: `stream_options` {"continuous_usage_stats": true}
+  (vLLM's name) puts `usage` into every chat chunk; without it streams are as
+  before. `FollowingScroll`: the view stays at the end until the user scrolls
+  up, and a new question returns there (`defaultScrollAnchor(.bottom)` stops
+  for good after any scroll). Thinking modes: an instance's "thinking" lists
+  what its chat template offers, by template variable, least first; the one
+  without "set" is the default. Labels (Tim): Off, Low, Medium, High whatever
+  the template calls them (Qwen4's "high" is Medium, "xhigh" High), Off / On
+  for a switch. Declared for Dory2, gpt-oss, Qwen4, Qwen3.5-0.8B; Qwen3,
+  SmolLM3 and Muse Glimmer not yet (templates not on this Mac).
+  `ChatClientTests`; the window itself has no tests. Headless: `--chat TEXT
+  [MODE]`. The circle beside the served model's name unloads it; without a
+  model it is empty and grey but still there.
   The helper pushes changes, nothing polls (2026-12-27): the app's
   connection exports `ChickenClient` and calls `subscribe`; the helper's
   `Pusher` sends the snapshot to every subscriber on each host change,

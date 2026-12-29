@@ -10,7 +10,9 @@ import SwiftUI
 // --snapshot | --catalog | --select ID | --download ID | --cancel ID |
 // --delete ID | --unload | --free (IDs: instance:format) | --options ID [KEY=VALUE ...]
 // (sets the model's options, those not named to their defaults) | --watch SECONDS
-// (prints each pushed snapshot's phase, downloads and catalog version)
+// | --chat TEXT [MODE] (the served model's reply, as the chat
+// window asks for it, in a thinking mode)
+// (--watch prints each pushed snapshot's phase, downloads and catalog version)
 
 final class ReplyBox<T>: @unchecked Sendable { var value: T? }
 
@@ -292,12 +294,13 @@ func size(_ b: Int) -> String { ModelCatalog.size(b) }
 struct StatusView: View {
     let snapshot: ModelHost.Snapshot?
     let helperState: String
+    let unload: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let s = snapshot {
                 let st = s.status
-                Text(st.model ?? "No model loaded").font(.headline)
+                title(st.model ?? "No model loaded", loaded: s.modelID != nil)
                 Text(phaseText(s)).foregroundStyle(st.phase == .failed ? .red : .secondary)
                 if let e = st.error { Text(e).font(.caption).foregroundStyle(.red).lineLimit(3) }
                 if let endpoint = s.endpoint {
@@ -306,10 +309,23 @@ struct StatusView: View {
                     placeholderRow
                 }
             } else {
-                Text("Helper not reachable").font(.headline)
+                title("Helper not reachable", loaded: false)
                 Text("Helper: \(helperState)").font(.caption).foregroundStyle(.secondary)
                 placeholderRow
             }
+        }
+    }
+
+    /// The model's name after its circle, as in the list: filled when loaded
+    /// (click to unload), else empty and grey, so the name stays in place.
+    func title(_ name: String, loaded: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Button(action: unload) {
+                Image(systemName: loaded ? "checkmark.circle.fill" : "circle").foregroundStyle(loaded ? Color.accentColor : .secondary)
+            }
+            .buttonStyle(.borderless).disabled(!loaded)
+            .help(loaded ? "Stop serving (unload)" : "No model loaded").accessibilityLabel("Unload the model")
+            Text(name).font(.headline)
         }
     }
 
@@ -589,12 +605,27 @@ struct Panel: View {
     @ObservedObject var model: Model
     @Environment(\.openWindow) private var openWindow
 
+    private func open(_ window: String) {
+        // Close the menu panel first: it floats above normal windows, so
+        // the window would open behind it.
+        NSApplication.shared.keyWindow?.close()
+        openWindow(id: window)
+        NSApplication.shared.activate()     // no Dock icon: bring the window forward
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
-                StatusView(snapshot: model.snapshot, helperState: model.helperState)
+                StatusView(snapshot: model.snapshot, helperState: model.helperState) {
+                    model.run { $0.unload() ? nil : "The helper did not answer" }
+                }
                 Spacer(minLength: 8)
                 let served = model.served
+                Button { open(ChatWindow.id) } label: { Image(systemName: "bubble.left.and.bubble.right") }
+                    .buttonStyle(.borderless)
+                    .disabled(model.snapshot?.endpoint == nil)
+                    .help(model.snapshot?.endpoint == nil ? "No model loaded" : "Chat with this model")
+                    .accessibilityLabel("Chat")
                 ModelOptionsButton(model: served?.id, options: served?.options ?? [],
                                    chosen: served.flatMap { model.snapshot?.settings.modelOptions[$0.instance] } ?? [:]) { values in
                     if let id = served?.id { model.run { $0.setOptions(id, values) } }
@@ -626,13 +657,7 @@ struct Panel: View {
             .frame(height: 420)
             Divider()
             HStack {
-                Button("Settings…") {
-                    // Close the menu panel first: it floats above normal
-                    // windows, so the settings would open behind it.
-                    NSApplication.shared.keyWindow?.close()
-                    openWindow(id: SettingsWindow.id)
-                    NSApplication.shared.activate()     // no Dock icon: bring the window forward
-                }
+                Button("Settings…") { open(SettingsWindow.id) }
                 Spacer()
                 Button("Free Memory") {
                     model.run { $0.freeMemory() ? nil : "Nothing to release (or a request is running)" }
@@ -649,6 +674,7 @@ struct Panel: View {
 @main
 struct MetalChickenApp: App {
     @StateObject private var model = Model()
+    @StateObject private var chat = Chat()
 
     init() {
         let args = Array(CommandLine.arguments.dropFirst())
@@ -704,6 +730,25 @@ struct MetalChickenApp: App {
             print("subscribed " + line(first)); fflush(stdout)
             while Date() < until { RunLoop.current.run(until: min(until, Date().addingTimeInterval(0.2))) }
             return "done"
+        case "--chat":
+            guard let text = arg else { return "--chat needs a message" }
+            guard let e = link.snapshot()?.endpoint, let url = URL(string: e) else { return "no model loaded" }
+            let instance = link.snapshot()?.modelID?.split(separator: ":").first.map(String.init)
+            let modes = link.catalog()?.first { $0.id == instance }?.thinking ?? []
+            let mode = more.first.map { name in modes.first { $0.name.lowercased() == name.lowercased() } }
+            if case .some(.none) = mode { return "modes: " + modes.map(\.name).joined(separator: ", ") }
+            let set = (mode ?? nil)?.set ?? [:]
+            let done = DispatchSemaphore(value: 0)
+            Task.detached {
+                var turn = ChatTurn(user: text)
+                do { for try await e in ChatClient(endpoint: url).reply(to: ChatTurn.messages([turn]), template: set) { turn.add(e) } } catch {
+                    turn.end(.failed(error.localizedDescription))
+                }
+                print("thinking: \(turn.reasoning.count) characters, \(turn.thinkingTokens) tokens, \(String(format: "%.1f", turn.wait())) s\nanswer: \(turn.answer)\nstate: \(turn.state)")
+                done.signal()
+            }
+            done.wait()
+            return "done"
         case "--unload": return link.unload() ? "unloaded" : "no answer from the helper"
         case "--free": return link.freeMemory() ? "released" : "nothing released"
         default: return "unknown option \(cmd)"
@@ -722,5 +767,12 @@ struct MetalChickenApp: App {
             SettingsWindow(model: model)
         }
         .windowResizability(.contentSize)
+
+        Window("Chat", id: ChatWindow.id) {
+            ChatWindow(model: model, chat: chat)
+        }
+        .defaultSize(width: 560, height: 640)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
     }
 }

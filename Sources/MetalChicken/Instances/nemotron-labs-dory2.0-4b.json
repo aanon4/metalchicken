@@ -5,6 +5,11 @@
   "recipe": "dory2",
   "description": "Nemotron-Labs-Dory2.0 4B: 52 one-block layers (Gated DeltaProduct, NoPE attention, relu2 MLP), 24 of them run in a loop; 2 passes per token, as NVIDIA recommends (its config.json says 4; --loops 1 to 4)",
   "license": "OpenMDW-1.1",
+  "thinking": [
+    {"name": "Off", "set": {"enable_thinking": false}},
+    {"name": "Medium", "set": {"medium_effort": true}},
+    {"name": "High"}
+  ],
   "formats": {
     "bf16": {},
     "int4": {

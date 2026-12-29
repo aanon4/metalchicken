@@ -27,7 +27,8 @@ import Network
 ///   `top_logprobs` (0-20; `logprobs.content`: the content's tokens).
 ///   Reasoning (from `<think>` to `</think>`, or from a prompt ending in
 ///   `<think>`) comes back as `reasoning_content`, streamed as its own
-///   deltas.
+///   deltas. `stream_options` {"continuous_usage_stats": true} (vLLM's
+///   name) puts the token counts so far into every chunk as `usage`.
 /// - Log-probabilities are the raw model's (log softmax of the logits:
 ///   no temperature or filters), for the tokens whose text the response
 ///   holds (not reasoning, tool calls or a final stop token); -inf is
@@ -223,6 +224,8 @@ public final class CompletionServer: @unchecked Sendable {
         /// Chat: generation starts inside reasoning (the prompt ends in <think>).
         var chat = false
         var startsInReasoning = false
+        /// Chat streams: every chunk carries the token counts so far.
+        var streamUsage = false
         /// Chat with tools: the model's calls become tool_calls.
         var tools = false
         /// Log-probabilities with this many alternatives (nil: none).
@@ -489,6 +492,16 @@ public final class CompletionServer: @unchecked Sendable {
             guard let b = o["enable_thinking"] as? Bool else { return .failure(.badRequest("enable_thinking must be a boolean")) }
             options["enable_thinking"] = b
         }
+        var streamUsage = false
+        if !absent("stream_options") {
+            guard let s = o["stream_options"] as? [String: Any] else { return .failure(.badRequest("stream_options must be an object")) }
+            if let v = s["continuous_usage_stats"], !(v is NSNull) {
+                guard isJSONBool(v), let b = v as? Bool else {
+                    return .failure(.badRequest("stream_options.continuous_usage_stats must be a boolean"))
+                }
+                streamUsage = b
+            }
+        }
         let prompt: [Int]
         do {
             prompt = try template.encode(messages: messages, tools: tools, tokenizer: tokenizer, options: options)
@@ -530,6 +543,7 @@ public final class CompletionServer: @unchecked Sendable {
             r.tools = tools != nil
             r.logprobs = logprobs
             r.startsInReasoning = startsInReasoning
+            r.streamUsage = streamUsage
             r.grammar = grammar
             return r
         }
@@ -643,6 +657,8 @@ final class Completion: @unchecked Sendable {
     let chat: Bool
     let parser: ChatOutputParser?
     let promptTokens: Int
+    /// Every chat chunk carries `usage`.
+    let streamUsage: Bool
     let seed: UInt64?
     let created = Int(Date().timeIntervalSince1970)
     let log: (@Sendable (String) -> Void)?
@@ -676,7 +692,7 @@ final class Completion: @unchecked Sendable {
     init(id: String, conn: NWConnection, queue: DispatchQueue, stream: Bool, tokenizer: any Tokenizer,
          modelName: String, chat: Bool = false, output: ChatOutputFormat? = nil, startsInReasoning: Bool = false,
          tools: Bool = false,
-         promptTokens: Int, seed: UInt64?, stops: [String], logprobs: Int? = nil,
+         promptTokens: Int, streamUsage: Bool = false, seed: UInt64?, stops: [String], logprobs: Int? = nil,
          log: (@Sendable (String) -> Void)?) {
         self.id = id
         logprobTop = logprobs
@@ -689,6 +705,7 @@ final class Completion: @unchecked Sendable {
         self.tokenizer = tokenizer
         self.modelName = modelName
         self.promptTokens = promptTokens
+        self.streamUsage = streamUsage
         self.seed = seed
         self.stops = stops.map { Array($0.unicodeScalars) }
         longestStop = self.stops.map(\.count).max() ?? 0
@@ -976,6 +993,11 @@ final class Completion: @unchecked Sendable {
             "id": id, "object": "chat.completion.chunk", "created": created, "model": modelName,
             "choices": [["index": 0, "delta": delta, "logprobs": logprobs ?? NSNull(),
                          "finish_reason": finish.map { $0 as Any } ?? NSNull()]]]
+        if streamUsage {
+            o["usage"] = ["prompt_tokens": promptTokens, "completion_tokens": tokens.count,
+                          "total_tokens": promptTokens + tokens.count,
+                          "completion_tokens_details": ["reasoning_tokens": reasoningTokens.count]] as [String: Any]
+        }
         if finish != nil, let seed { o["seed"] = seed }
         return json(o)
     }
@@ -1073,7 +1095,7 @@ final class Connection: @unchecked Sendable {
                         Completion(id: id, conn: conn, queue: queue, stream: req.stream, tokenizer: server.tokenizer,
                                    modelName: server.config.modelName, chat: req.chat, output: server.output,
                                    startsInReasoning: req.startsInReasoning,
-                                   tools: req.tools, promptTokens: req.prompt.count,
+                                   tools: req.tools, promptTokens: req.prompt.count, streamUsage: req.streamUsage,
                                    seed: req.sampling?.seed, stops: req.stops, logprobs: req.logprobs,
                                    log: server.log)
                     }

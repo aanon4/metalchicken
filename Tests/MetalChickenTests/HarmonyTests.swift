@@ -127,6 +127,9 @@ import Testing
         private var live: [Int: (request: GenerationRequest, emitted: Int, cancelled: Bool)] = [:]
         private var nextID = 0
         private(set) var prompts: [[Int]] = []
+        /// Seconds each step takes; requests cancelled before their end.
+        var pace = 0.0
+        private(set) var cancelled: [Int] = []
         private(set) var rejected: [Int] = []   // scripted tokens a constraint refused
         init(script: [Int], onEvent: @escaping (GenerationEvent) -> Void) {
             self.script = script
@@ -142,9 +145,10 @@ import Testing
             prompts.append(r.prompt)
             return nextID
         }
-        func cancel(_ id: Int) { lock.lock(); live[id]?.cancelled = true; lock.unlock() }
+        func cancel(_ id: Int) { lock.lock(); if live[id] != nil { live[id]!.cancelled = true; cancelled.append(id) }; lock.unlock() }
         var counts: (waiting: Int, running: Int) { lock.lock(); defer { lock.unlock() }; return (0, live.count) }
         func step() throws -> Bool {
+            if pace > 0 { Thread.sleep(forTimeInterval: pace) }
             lock.lock()
             let ids = live.keys.sorted()
             lock.unlock()
