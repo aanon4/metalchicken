@@ -146,6 +146,7 @@ import Testing
         numerics.tensorLinearMinRows = 9
         numerics.tensorLinearMinWork = 20480
         numerics.tensorLinearMinWorkWide = 6144
+        numerics.tensorLinearTallFrom = 1 << 20
         numerics.normThreads = 512
         numerics.prefillChunk = 2048
         numerics.serveChunk = 512

@@ -33,6 +33,8 @@ public final class Ops: @unchecked Sendable {
     public var tensorLinearMinRows: Int
     public var tensorLinearMinWork: Int
     public var tensorLinearMinWorkWide: Int
+    /// ... and when int4 ones take tiles of 64 rows (0: never).
+    var tensorLinearTallFrom: Int
     /// Use fused decode kernels (`linear_swiglu_fast`, ...) where they
     /// apply; `false` runs the separate dispatches they replace (tests
     /// compare the two: results are bit-identical).
@@ -101,6 +103,7 @@ public final class Ops: @unchecked Sendable {
         v.tensorLinearMinRows = tensorLinearMinRows
         v.tensorLinearMinWork = tensorLinearMinWork
         v.tensorLinearMinWorkWide = tensorLinearMinWorkWide
+        v.tensorLinearTallFrom = tensorLinearTallFrom
         v.fusedDecode = fusedDecode
         v.linearWideRatio = linearWideRatio
         v.matmulWideMaxOutputs = matmulWideMaxOutputs
@@ -131,6 +134,7 @@ public final class Ops: @unchecked Sendable {
         tensorLinearMinRows = t.numerics.tensorLinearMinRows
         tensorLinearMinWork = t.numerics.tensorLinearMinWork
         tensorLinearMinWorkWide = t.numerics.tensorLinearMinWorkWide
+        tensorLinearTallFrom = t.numerics.tensorLinearTallFrom
         fusedDecode = t.performance.fusedDecode
         linearWideRatio = t.numerics.linearWideRatio
         matmulWideMaxOutputs = t.numerics.matmulWideMaxOutputs

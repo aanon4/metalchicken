@@ -1,10 +1,12 @@
 import Metal
 
 /// Prefill linears on the GPU's neural accelerators (core/linear_tensor.metal;
-/// int4 weights: core/linear_lanes.metal).
+/// int4 weights: core/linear_lanes.metal and linear_tall.metal).
 extension Ops {
     /// kXLTile in core/linear_tensor.metal: a threadgroup's rows and outputs.
     static let tensorLinearTile = 32
+    /// Rows a tile may read, whatever is past the call's (kTallRows in core/linear_tall.metal).
+    static let tensorTileRows = 64
 
     /// Whether `linear_tensor` can run on this weight: the accelerators take
     /// 16-bit weights (F32 ones keep `linear_mm`), and the kernel whole
@@ -57,7 +59,7 @@ extension Ops {
         }
 
         /// A tile reads whole, whatever is past the rows.
-        private static func held(_ rows: Int) -> Int { max(rows, Ops.tensorLinearTile) }
+        private static func held(_ rows: Int) -> Int { max(rows, Ops.tensorTileRows) }
         static func bytes(rows: Int, inDim: Int, halves n: Int) -> Int { held(rows) * (inDim * 2 * n + 4 + inDim / Ops.tensorLinearTile * 4) }
 
         /// The rows from `row` on.
@@ -139,11 +141,20 @@ extension Ops {
         return rows <= 16 ? ("linear_lanes_r16_int4", 16) : ("linear_lanes_r32_int4", 32)
     }
 
+    /// Whether an int4 product takes tiles of 64 rows: from enough rows x outputs
+    /// to keep the GPU busy with them, by the sequences' class of rows (as `usesTensorLinear`),
+    /// since these sum in another order.
+    func usesTallTiles(_ w: GPUTensor, rows: Int) -> Bool {
+        tensorLinearTallFrom > 0 && w.int4 != nil && linearClass(rows: rows).tensorRows * w.shape[0] >= tensorLinearTallFrom
+    }
+
     /// Split rows times w (`kernel`: for tests).
     func tensorProduct(_ enc: MTLComputeCommandEncoder, _ s: SplitRows, weight w: GPUTensor, out: BufferSlice,
                        params p: LinearParams, kernel chosen: (name: String, tileRows: Int)? = nil) throws {
         let rows = Int(p.rows)
-        let kernel = chosen ?? Self.tensorProductKernel(int4: w.int4 != nil, rows: rows, context)
+        let tall = chosen == nil && usesTallTiles(w, rows: rows)
+        let kernel = chosen ?? (tall ? (rows < Self.tensorTileRows ? "linear_tall_short_int4" : "linear_tall_int4", Self.tensorTileRows)
+            : Self.tensorProductKernel(int4: w.int4 != nil, rows: rows, context))
         enc.setComputePipelineState(try pipeline(kernel.name))
         bind(enc, s.halves, 0)
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
@@ -154,6 +165,6 @@ extension Ops {
         bind(enc, s.sums, 6)
         let tile = Self.tensorLinearTile
         enc.launchThreadgroups(MTLSize(width: (Int(p.outDim) + tile - 1) / tile, height: (rows + kernel.tileRows - 1) / kernel.tileRows, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))   // kXLParts, kLLRuns simdgroups
+                               threadsPerThreadgroup: MTLSize(width: tall ? 32 : 128, height: 1, depth: 1))   // kXLParts, kLLRuns simdgroups
     }
 }

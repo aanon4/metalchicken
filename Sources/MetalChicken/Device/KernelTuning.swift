@@ -41,6 +41,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var tensorLinearMinRows = 9
         public var tensorLinearMinWork = 20480
         public var tensorLinearMinWorkWide = 6144
+        /// Rows x outputs (rows as above) from which int4 linears take tiles of
+        /// 64 rows (core/linear_tall; 0: never).
+        public var tensorLinearTallFrom = 0
         /// Decode linears with outputs x ratio <= inputs use `linear_wide`
         /// (0: never).
         public var linearWideRatio = 8
@@ -213,6 +216,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.hyperKernels = .tensor
         t.numerics.deltaNetKernels = .tensor
         t.numerics.tensorHalves = 1
+        t.numerics.tensorLinearTallFrom = 1 << 20
         t.numerics.attentionWholeFrom = 16
         t.numerics.attentionTensorFrom = 24
         t.performance.expertTileRows = 16
@@ -312,6 +316,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.tensorLinearMinRows > 8, "tensorLinearMinRows must be > 8")
         try require(n.tensorHalves == 1 || n.tensorHalves == 2, "tensorHalves \(n.tensorHalves): 1 or 2")
         try require(n.tensorLinearMinWork >= 1 && n.tensorLinearMinWorkWide >= 1, "tensorLinearMinWork(Wide) must be >= 1")
+        try require(n.tensorLinearTallFrom >= 0, "tensorLinearTallFrom must be >= 0")
         try require(n.batchedExpertMinTokens >= 1 && n.batchedExpertMinTokensFP4 >= 1, "batchedExpertMinTokens(FP4) must be >= 1")
         try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")
         try require(n.matmulWideMaxOutputs >= 0, "matmulWideMaxOutputs must be >= 0")

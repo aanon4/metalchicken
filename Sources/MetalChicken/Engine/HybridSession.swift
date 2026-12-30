@@ -34,7 +34,7 @@ final class HybridScratch: @unchecked Sendable {
         blockOut = try ctx.floatBuffer(count: t * h)
         let tile = Ops.tensorLinearTile
         inputSplit = m.ops.linearKernels == .tensor && h % tile == 0
-            ? try Ops.SplitRows(ctx, rows: t + tile, inDim: h) : nil   // the last rows' tile reads whole
+            ? try Ops.SplitRows(ctx, rows: t + Ops.tensorTileRows, inDim: h) : nil   // the last rows' tile reads whole
         if case .hyper(_, let rank) = a.residual {
             streams = try ctx.floatBuffer(count: t * n * h)
             hyper = try HyperScratch(context: ctx, maxTokens: t, hidden: h, streams: n, rank: rank)

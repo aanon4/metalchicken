@@ -22,7 +22,8 @@
     "tensorHalves" : 2,
     "tensorLinearMinRows" : 9,
     "tensorLinearMinWork" : 20480,
-    "tensorLinearMinWorkWide" : 6144
+    "tensorLinearMinWorkWide" : 6144,
+    "tensorLinearTallFrom" : 0
   },
   "performance" : {
     "attentionNarrowFrom" : 64,

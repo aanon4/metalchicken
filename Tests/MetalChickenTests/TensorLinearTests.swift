@@ -47,13 +47,14 @@ struct TensorLinearTests {
         let inDim = w.shape[1], out = w.shape[0]
         var padded = [Float](repeating: .nan, count: rows * (inDim + gap))
         for r in 0..<rows { padded.replaceSubrange((r * (inDim + gap))..<(r * (inDim + gap) + inDim), with: x[(r * inDim)..<((r + 1) * inDim)]) }
-        let y = try o.context.floatBuffer([Float](repeating: -7, count: rows * (out + gap)))
+        let y = try o.context.floatBuffer([Float](repeating: -7, count: (rows + 64) * (out + gap)))
         let xb = try o.context.floatBuffer(padded)
         try o.context.run { enc in
             try o.linear(enc, x: BufferSlice(xb), weight: w, out: BufferSlice(y), rows: rows,
                          inStride: inDim + gap, outStride: out + gap)
         }
-        let all = y.floats(count: rows * (out + gap))
+        let all = y.floats(count: (rows + 64) * (out + gap))
+        #expect(all[(rows * (out + gap))...].allSatisfy { $0 == -7 }, "wrote past the last row")
         for r in 0..<rows { #expect(all[(r * (out + gap) + out)..<((r + 1) * (out + gap))].allSatisfy { $0 == -7 }, "wrote past row \(r)") }
         return (0..<rows).flatMap { all[($0 * (out + gap))..<($0 * (out + gap) + out)] }
     }
@@ -104,6 +105,27 @@ struct TensorLinearTests {
         #expect(try high == product("linear_lanes_r16_int4", tile: 16))
         let c = Comparison(high, try product("linear_tensor_int4", tile: 32), atol: 1e-5, rtol: 1e-4)
         #expect(c.passed, "\(c)")
+    }
+
+    /// Int4 products in tiles of 64 rows: as the reference, a row's bits the same
+    /// among fewer rows than a tile, and only for enough rows x outputs of the sequence.
+    @Test(arguments: shapes.filter { $0.group != nil } + [.init(out: 96, inDim: 256, rows: 150, group: 32)])
+    func tallTiles(_ s: Shape) throws {
+        let ctx = try MetalContext.accurate(), o = Self.ops(ctx, .tensor)
+        var w = try Int4LinearTests.weights(ctx, out: s.out, inDim: s.inDim, group: 32, seed: 3).int4
+        if let r = s.rowView { w = w.rows(r) }
+        if let c = s.columns { w = w.columns(c) }
+        let h = w.shape[1], v = w.shape[0], x = BatchedExpertTests.input(s.rows, h, seed: 4), tall = o.view(linears: o.linearClass(rows: 256))
+        tall.tensorLinearTallFrom = 256 * v
+        let all = try Self.run(tall, w, x, rows: s.rows, gap: 8)
+        #expect(o.pipelineNames == ["linear_split_rows", s.rows < 64 ? "linear_tall_short_int4" : "linear_tall_int4"])
+        let c = Comparison(all, try Self.run(Self.ops(ctx, .reference), w, x, rows: s.rows), atol: 1e-5, rtol: 1e-4)
+        #expect(c.passed, "\(c)")
+        for (first, n) in [(0, 1), (s.rows / 3, max(1, s.rows / 2)), (s.rows - 5, 5)] {
+            #expect(try Self.run(tall, w, Array(x[(first * h)..<((first + n) * h)]), rows: n) == Array(all[(first * v)..<((first + n) * v)]))
+        }
+        tall.tensorLinearTallFrom += 1
+        #expect(!tall.usesTallTiles(w, rows: s.rows))
     }
 
     /// One product per activation (`tensorHalves` 1) gives exactly the bits

@@ -37,8 +37,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       Experts in fewer passes, shared expert among them: done (2026-12-30): MoE 58 -> 49 / 168 -> 138 ms (Splash
       39 / 109), a chunk now 118 / 426, the 33K prompt 9.6 s.
       Rows in 16 bits from one step to the next: done (2026-12-30): a chunk now 115 / 409 ms, the 33K prompt
-      9.5 s. Next: linears in tiles of 64 rows for long chunks (~13 ms of 2048 tokens, measured alone); the
-      hyper-connections' down product takes 407 us in the model, 223 alone (not explained; up to 15 ms).
+      9.5 s. Linears in tiles of 64 rows: done (2026-12-30, `core/linear_tall`): 114 / 399 ms, 9.3 s.
+      Next: BF16 hyper-connection products with one simdgroup summing all of k, at 2048 tokens only (~9 ms, measured
+      alone); their down product takes 407 us in the model, 223 alone (not explained; up to 15 ms).
       Not run yet since: real models other than Qwen4 (Tim's decision, for now), and what the
       last layer's shortcut gains there.
       Next: the indexer's scores and selection (0.8 ms per layer at 32k); tiles split by

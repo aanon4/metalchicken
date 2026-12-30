@@ -937,6 +937,16 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   2.29 / 9.46 s. References met (2.9e-5 to 5.1e-5). Quality from full accuracy (10 texts, one product): KL 0.0114 ->
   0.0107, loss change -0.0060 -> -0.0045 (+- 0.005): as before. Only Qwen4 was run, as above. `SharedRowsTests`,
   `LaneExpertTests.rowsBoundByLength`: 20 of 20 mutations caught.
+- Int4 linears in tiles of 64 rows (2026-12-30, `core/linear_tall`, `numerics.tensorLinearTallFrom` rows x outputs: M5
+  Max 2^20, others 0 = never): where there are enough tiles for every core, a simdgroup takes 64 rows x 32 outputs
+  and sums all of k, weights staged as halves: 43-44 -> 49 TFLOPS (limit ~50). Too few tiles lose up to half the speed
+  (the numbers are in the file). Not linear_lanes' bits, so chosen by the sequence's class of rows, as
+  `usesTensorLinear`; fewer than 64 rows of such a class take `linear_tall_short_int4`. Split rows hold at least 64.
+  Trap, again: `if (r < rows)` around the stores, even in a loop that does not run, keeps the compiler from
+  joining neighbouring stores (40 TFLOPS): a kernel of its own for the case.
+  Qwen4 int4-linears, ms per chunk of 512 / 2048 tokens 115 / 409 -> 114 / 399 (4483 / 5128 tok/s; 256 tokens the
+  same). Served, first token of 2K / 8K / 33K tokens 0.60 / 2.28 / 9.28 s. References met; KL against the kernels
+  before 0.0004 (two products), from full accuracy 0.0123 (one). Only Qwen4 was run. 7 of 7 mutations caught.
 - Prompt attention on the neural accelerators (2026-12-29; `numerics.attentionTensorFrom`
   tokens, M5 Max 24, others 0 = never; only with `tensorHalves` 1; `attention/attend_tensor.metal`,
   `Engine/AttentionTensor.swift`; the design is Splash's, the code ours). Scores, softmax and
