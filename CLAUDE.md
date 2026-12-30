@@ -872,6 +872,31 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   0.0126, loss change +0.0025 -> 0.0000 (+- 0.005): no measurable difference.
   References met as before (Qwen4, Qwen3.5, Dory2). `TensorDeltaNetTests`: 12 of 12
   mutations caught.
+- Int4 experts' rows in 16 bits (2026-12-29, M5 Max; `moe/experts_lanes.metal`,
+  `Engine/LaneExperts.swift`; the idea from Splash): a tile reads its rows once per 32
+  outputs, so float32 rows were 4 times the bytes of the weights. Now x is read as
+  `linear_split_rows` writes it (split once: the router and shared expert read the
+  same rows, `Ops.linear(split:)`), h and y are halves with a power of two per 32
+  values and lie by expert (`slotRow` from `moe_worklist_slots`: where a slot's row
+  is), and `moe_combine_lanes` adds them up. Worklist reads 4 slots per load (every
+  chip, same lists: 54 -> 13 us). Formats without lanes keep their kernels.
+  Whole chunks of 32 / 128 / 512 / 2048 tokens, ms: Qwen4 int4-linears 40 / 63 / 148 / 556 ->
+  38 / 60 / 136 / 509 (3464 / 3669 -> 3766 / 4023 tok/s; MoE 71 -> 58 of 512), Moonlight
+  29 / 41 / 116 / 558 -> 28 / 38 / 103 / 518. Served, first token of 2K / 8K / 33K tokens
+  0.74 / 3.36 / 19.3 -> 0.69 / 3.16 / 18.5 s (chunks of 1024: 0.62 / 2.88 / 17.8).
+  Quality, one product from full accuracy (10 texts): KL 0.0126 -> 0.0115, loss
+  change +0.0017 +- 0.004: as before. References met on six models. With two products
+  the experts alone are 3% slower than before.
+  Traps: powers of two laid out by row had 16 threadgroups writing one cache line
+  (+0.3 ms per layer at 2048 tokens): by segment first; a segment of zeros must not
+  set the row's scale (`LaneExpertTests`). Time experts with real choices (invented
+  ones pad too little or too much): at 512 tokens ~170 of 256 are used, 40 of them
+  by 1-2 tokens.
+  What is left is reading weights: 32 rows side by side come at 320-350 GB/s,
+  whole lines row after row at 445. Splash stores its weights so that a tile reads
+  in order; ours are in the published layout. No help: staging whole lines, larger
+  threadgroups, gate and up in one simdgroup, prefetching, other tile orders.
+  14 of 15 mutations caught (the other leaves registers unset that happen to be 0).
 - Several long conversations (2026-12-29; coding agents, prompts of 4k to 16k
   tokens, on Qwen4 int4-linears, M5 Max; before: 4 agents 63 tok/s with failed
   requests, 8 agents 53 and 7 of them failed, once the server was killed by

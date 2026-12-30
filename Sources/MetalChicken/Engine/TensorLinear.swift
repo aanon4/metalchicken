@@ -26,23 +26,41 @@ extension Ops {
     }
 
     /// Two launches: the rows of x as halves, then the product. `p` is the
-    /// call's parameters as the other linear kernels take them.
+    /// call's parameters as the other linear kernels take them. Only the
+    /// product with `ready`: x's rows, split before.
     func tensorLinear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
-                      params p: LinearParams) throws {
+                      params p: LinearParams, ready: SplitRows? = nil) throws {
+        if let ready { return try tensorProduct(enc, ready, weight: w, out: out, params: p) }
         let split = try splitRows(rows: Int(p.rows), inDim: Int(p.inDim))
         try encodeSplit(enc, x: x, into: split, params: p)
         try tensorProduct(enc, split, weight: w, out: out, params: p)
     }
 
-    /// Where a call's split rows go (in the model's `tensorScratch`: until the next call).
-    struct SplitRows { let halves, scale, sums: BufferSlice }
+    /// Split rows: the halves, each row's power of two and its groups' sums.
+    struct SplitRows {
+        let halves, scale, sums: BufferSlice
 
+        /// A tile reads whole, whatever is past the rows.
+        private static func held(_ rows: Int) -> Int { max(rows, Ops.tensorLinearTile) }
+        static func bytes(rows: Int, inDim: Int) -> Int { held(rows) * (inDim * 4 + 4 + inDim / Ops.tensorLinearTile * 4) }
+
+        init(_ buffer: MTLBuffer, rows: Int, inDim: Int) {
+            halves = BufferSlice(buffer)
+            scale = halves.advanced(byBytes: Self.held(rows) * inDim * 4)
+            sums = scale.advanced(byBytes: Self.held(rows) * 4)
+        }
+    }
+
+    /// Where a call's split rows go (in the model's `tensorScratch`: until the next call).
     func splitRows(rows: Int, inDim: Int) throws -> SplitRows {
-        let held = max(rows, Self.tensorLinearTile)      // a tile reads whole, whatever is past the rows
-        let splitBytes = held * inDim * 4, scaleBytes = held * 4
-        let scratch = try tensorScratch(bytes: splitBytes + scaleBytes + held * (inDim / Self.tensorLinearTile) * 4)
-        let halves = BufferSlice(scratch), scale = halves.advanced(byBytes: splitBytes)
-        return SplitRows(halves: halves, scale: scale, sums: scale.advanced(byBytes: scaleBytes))
+        SplitRows(try tensorScratch(bytes: SplitRows.bytes(rows: rows, inDim: inDim)), rows: rows, inDim: inDim)
+    }
+
+    /// x's rows [rows, width], side by side, as halves.
+    func encodeSplit(_ enc: MTLComputeCommandEncoder, x: BufferSlice, into s: SplitRows, rows: Int, width: Int) throws {
+        let n = UInt32(width)
+        try encodeSplit(enc, x: x, into: s, params: LinearParams(rows: UInt32(rows), inDim: n, outDim: n, inStride: n,
+                                                                 outStride: n, wStride: n, groupShift: 0))
     }
 
     /// x's rows as halves.

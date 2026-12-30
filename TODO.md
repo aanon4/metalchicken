@@ -27,8 +27,12 @@ measurements) on 2026-12-27. Remove an item when it is done.
       and read per layer).
       DeltaNet: done (2026-12-29, `recurrent/deltanet_tensor`): the layers 52 -> 39 /
       220 -> 153 ms, a chunk now 148 / 558.
-      Next, in order: experts (outputs in 16 bits: ~4 ms of a chunk); attention at
-      chunks of 2048; the large linears. Not done: writing the streams only every
+      Experts: done (2026-12-29, 16-bit rows in `moe/experts_lanes`): MoE 71 -> 58 /
+      226 -> 171 ms, a chunk now 136 / 509.
+      Next, in order: attention at chunks of 2048 (86 ms, Splash's rest of attention
+      11); the large linears; int4 experts stored so that a tile reads its weights in
+      order (445 instead of 320-350 GB/s; copies would have to be converted again).
+      Not done: writing the streams only every
       second block, as Splash does (~1 ms). What it does (docs/internals.md): chunks of 2048; experts
       16 rows x 32 columns a simdgroup reading rows in place, only live tiles
       launched; DeltaNet in blocks of 16 rows on the neural accelerators; int8 KV

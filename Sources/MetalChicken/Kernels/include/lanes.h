@@ -27,19 +27,20 @@ static inline ushort2 lane_at(ushort lane) {
     return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
 }
 
-// Four int4 values (q + 8 as stored) as the floats q, as int4_value.
-static inline float4 lane_int4(uint w) {
-    return as_type<float4>(0x4B000000u | ((uint4(w) >> uint4(0, 4, 8, 12)) & 0xFu)) - 8388616.0f;
+// Four int4 values (q + 8 as stored) as the halves q.
+static inline half4 lane_int4(ushort w) {
+    return as_type<half4>(ushort4(0x6400) | ((ushort4(w) >> ushort4(0, 4, 8, 12)) & ushort4(15))) - 1032.0h;
 }
 
 // a0 (rows 0-15), a1 (rows 16-31, if PARTS is 2) += rows x 32 int4 weight rows
 // over all cols (a multiple of 32) values of k, in one fixed order, so a
-// row's sums do not depend on PARTS or the other rows. row(r), scale(r): a row
-// and its power of two (xt_row_scale); each activation is split into two
-// halves, both multiplied (tensor.h; one if XT_HALVES is 1). w, s: the first weight row and its
-// scales (groups of 2^shift >= 32 values); ws: this lane's outputs' powers of two.
-template <ushort PARTS, typename Row, typename Scale>
-static inline void lane_walk(Row row, Scale scale, device const uint *w, device const ushort *s, uint cols, uint shift,
+// row's sums do not depend on PARTS or the other rows. load(i, z, k): halves
+// k .. k + 3 from this lane's first k of its row i (0-3: rows y + 8 i), plane z
+// (tensor.h: rounded, then what rounding left if XT_HALVES is 2). w, s: the
+// first weight row and its scales (groups of 2^shift >= 32 values); ws: this
+// lane's outputs' powers of two.
+template <ushort PARTS, typename Load>
+static inline void lane_walk(Load load, device const uint *w, device const ushort *s, uint cols, uint shift,
                              float4 ws, ushort lane, thread LaneAcc &a0, thread LaneAcc &a1)
 {
     LaneOp op;
@@ -47,36 +48,24 @@ static inline void lane_walk(Row row, Scale scale, device const uint *w, device 
     auto r0 = op.template get_right_input_cooperative_tensor<half, half, float>();
     auto r1 = op.template get_right_input_cooperative_tensor<half, half, float>();
     ushort2 at = lane_at(lane);
-    device const float *x[2 * PARTS];
-    float xs[2 * PARTS];
-    #pragma clang loop unroll(full)
-    for (ushort i = 0; i < 2 * PARTS; ++i) {
-        x[i] = row(at.y + 8 * i) + at.x;
-        xs[i] = scale(at.y + 8 * i);
-    }
     uint words = cols / 4, groups = cols >> shift;          // ushorts and scales per weight row
     device const ushort *wp = (device const ushort *)w + at.y * words + at.x / 4;
     device const ushort *sp = s + at.y * groups;
     auto mul = [&](ushort part, uint k, thread LaneWeights &r, thread LaneAcc &acc) {
-        float4 v0 = *(device const float4 *)(x[2 * part] + k) * xs[2 * part];
-        float4 v1 = *(device const float4 *)(x[2 * part + 1] + k) * xs[2 * part + 1];
-        half4 h0 = half4(v0), h1 = half4(v1);
         #pragma clang loop unroll(full)
-        for (ushort i = 0; i < 4; ++i) { l[i] = h0[i]; l[4 + i] = h1[i]; }
-        op.run(l, r, acc);
-        if (kXTHalves == 1) return;
-        h0 = half4(v0 - float4(h0));
-        h1 = half4(v1 - float4(h1));
-        #pragma clang loop unroll(full)
-        for (ushort i = 0; i < 4; ++i) { l[i] = h0[i]; l[4 + i] = h1[i]; }
-        op.run(l, r, acc);
+        for (ushort z = 0; z < kXTHalves; ++z) {
+            half4 h0 = load(2 * part, z, k), h1 = load(2 * part + 1, z, k);
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < 4; ++i) { l[i] = h0[i]; l[4 + i] = h1[i]; }
+            op.run(l, r, acc);
+        }
     };
     for (uint k = 0; k < cols; k += 32) {
         #pragma clang loop unroll(full)
         for (ushort j = 0; j < 4; ++j) {
             device const ushort *p = wp + 8 * j * words + k / 4;
-            float q = bf16(sp[8 * j * groups + (k >> shift)]) * ws[j];
-            half4 u = half4(lane_int4(p[0]) * q), v = half4(lane_int4(p[4]) * q);
+            half q = half(bf16(sp[8 * j * groups + (k >> shift)]) * ws[j]);     // exact, as the products are
+            half4 u = lane_int4(p[0]) * q, v = lane_int4(p[4]) * q;
             #pragma clang loop unroll(full)
             for (ushort i = 0; i < 4; ++i) { r0[4 * j + i] = u[i]; r1[4 * j + i] = v[i]; }
         }
@@ -89,10 +78,10 @@ static inline void lane_walk(Row row, Scale scale, device const uint *w, device 
     }
 }
 
-// The same for n (1 to 32) live rows; row and scale are asked for up to 31.
+// The same for n (1 to 32) live rows; load is asked for all it may hold.
 // Returns the powers of two of all 32 outputs, each in the lane of its number.
-template <typename Row, typename Scale>
-static inline float lane_products(Row row, Scale scale, uint n, device const uint *w, device const ushort *s, uint cols,
+template <typename Load>
+static inline float lane_products(Load load, uint n, device const uint *w, device const ushort *s, uint cols,
                                   uint shift, ushort lane, thread LaneAcc &a0, thread LaneAcc &a1)
 {
     xt_clear(a0);
@@ -102,27 +91,64 @@ static inline float lane_products(Row row, Scale scale, uint n, device const uin
     ushort y = lane_at(lane).y;
     #pragma clang loop unroll(full)
     for (ushort j = 0; j < 4; ++j) ws[j] = simd_shuffle(mine, ushort(y + 8 * j));
-    if (n <= 16) lane_walk<1>(row, scale, w, s, cols, shift, ws, lane, a0, a1);
-    else lane_walk<2>(row, scale, w, s, cols, shift, ws, lane, a0, a1);
+    if (n <= 16) lane_walk<1>(load, w, s, cols, shift, ws, lane, a0, a1);
+    else lane_walk<2>(load, w, s, cols, shift, ws, lane, a0, a1);
     return mine;
 }
 
-// fn(row, output, sums) for each four outputs (from `output`) of a row this
-// lane holds, the weights' powers of two undone: stored as one float4 (left to
-// the compiler, whether it joins four stores depends on trifles: 12% slower).
+// fn(row, v0, v1) for each row under n rounded up to 16 this lane holds: its sums of
+// outputs x .. x + 3 and x + 16 .. x + 19 (x of lane_at), the weights' powers
+// of two undone.
 template <typename Fn>
-static inline void lane_sums(thread LaneAcc &a0, thread LaneAcc &a1, float mine, Fn fn) {
+static inline void lane_sums(thread LaneAcc &a0, thread LaneAcc &a1, float mine, ushort lane, uint n, Fn fn) {
+    ushort2 c = lane_at(lane);
+    float4 w0, w1;
     #pragma clang loop unroll(full)
-    for (ushort i = 0; i < a0.get_capacity(); i += 4) {
-        auto at = a0.get_multidimensional_index(i);
-        float4 ws, v0, v1;
+    for (ushort j = 0; j < 4; ++j) {
+        w0[j] = simd_shuffle(mine, ushort(c.x + j));
+        w1[j] = simd_shuffle(mine, ushort(c.x + 16 + j));
+    }
+    w0 = 1.0f / w0;
+    w1 = 1.0f / w1;
+    #pragma clang loop unroll(full)
+    for (ushort q = 0; q < 4; ++q) {
+        if (q >= 2 && n <= 16) return;
+        float4 v0, v1;
         #pragma clang loop unroll(full)
         for (ushort j = 0; j < 4; ++j) {
-            ws[j] = simd_shuffle(mine, ushort(at[0] + j));
-            v0[j] = a0[i + j];
-            v1[j] = a1[i + j];
+            v0[j] = q < 2 ? a0[4 * (q % 2) + j] : a1[4 * (q % 2) + j];
+            v1[j] = q < 2 ? a0[8 + 4 * (q % 2) + j] : a1[8 + 4 * (q % 2) + j];
         }
-        fn(uint(at[1]), uint(at[0]), v0 / ws);
-        fn(uint(at[1]) + 16, uint(at[0]), v1 / ws);
+        fn(uint(c.y + 8 * q), v0 * w0, v1 * w1);
     }
+}
+
+// Rows of 16-bit results: every 32 values ("segment") times a power of two of
+// their own, kept in `scales` by segment first, so that the threadgroup that
+// computes a segment for consecutive rows writes neighbours. (By row first,
+// 16 threadgroups wrote into each cache line: 20% of moe_gate_up_lanes.)
+static inline ulong lane_segment(ulong row, uint k, uint rows) { return ulong(k / 32) * rows + row; }
+
+// Stores one row's segment o0 .. o0 + 31, of which this lane holds v0 and v1
+// as lane_sums gives them: halves in planes of cols values. Every lane calls it, live or not.
+static inline void lane_store(device half *to, device float *scale, uint cols, uint o0, ushort lane, bool live,
+                              float4 v0, float4 v1)
+{
+    ushort2 c = lane_at(lane);
+    float4 a = max(abs(v0), abs(v1));
+    float m = max(max(a.x, a.y), max(a.z, a.w));
+    m = max(m, simd_shuffle_xor(m, 1));         // the four lanes that share the row
+    m = max(m, simd_shuffle_xor(m, 8));
+    if (!live) return;
+    float s = m == 0.0f ? 0x1p126f : xt_scale(m, 14);       // zeros leave the row's own scale to the others
+    if (c.x == 0) *scale = s;
+    v0 *= s;
+    v1 *= s;
+    half4 h0 = half4(v0), h1 = half4(v1);
+    to += o0 + c.x;
+    *(device half4 *)to = h0;
+    *(device half4 *)(to + 16) = h1;
+    if (kXTHalves == 1) return;
+    *(device half4 *)(to + cols) = half4(v0 - float4(h0));
+    *(device half4 *)(to + cols + 16) = half4(v1 - float4(h1));
 }

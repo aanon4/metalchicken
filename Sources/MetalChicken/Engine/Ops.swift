@@ -413,6 +413,12 @@ public final class Ops: @unchecked Sendable {
     /// y = x @ w^T with w of shape [outDim, inDim].
     public func linear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
                        rows: Int, inStride: Int? = nil, outStride: Int? = nil) throws {
+        try linear(enc, x: x, weight: w, out: out, rows: rows, inStride: inStride, outStride: outStride, split: nil)
+    }
+
+    /// `split`: x's rows, already split for `linear_tensor` (used if that is the kernel).
+    func linear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
+                rows: Int, inStride: Int? = nil, outStride: Int? = nil, split: SplitRows?) throws {
         let outDim = w.shape[0], inDim = w.shape[1]
         let kernel = linearKernel(w, rows: rows)
         let mm = kernel == .matrix, wide = kernel == .wide, fast = kernel == .perRow
@@ -421,7 +427,7 @@ public final class Ops: @unchecked Sendable {
         let params = LinearParams(rows: UInt32(rows), inDim: UInt32(inDim), outDim: UInt32(outDim),
                                   inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
                                   wStride: UInt32(w.rowStride), groupShift: shift)
-        if kernel == .tensor { return try tensorLinear(enc, x: x, weight: w, out: out, params: params) }
+        if kernel == .tensor { return try tensorLinear(enc, x: x, weight: w, out: out, params: params, ready: split) }
         let fastRows = Ops.linearFastBlockRows(rows)
         let p = try weightPipeline(large ? "linear_mm64" : mm ? "linear_mm" : wide ? "linear_wide"
                                    : fast ? "linear_fast_r\(fastRows)" : "linear", w)

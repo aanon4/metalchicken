@@ -63,8 +63,11 @@ static inline float xt_weight_scale(device const ushort *scales, uint o, uint ou
     if (o >= outDim) return 1.0f;
     device const ushort *s = scales + ulong(o) * (rowStride >> groupShift);
     ushort m = 0;                                   // BF16 magnitudes order as integers
-    for (uint g = 0; g < inDim >> groupShift; ++g) m = max(m, ushort(s[g] & 0x7FFF));
-    return xt_scale(bf16(m), 11);
+    uint n = inDim >> groupShift, g = 0;
+    ushort4 v = 0;
+    for (; g + 4 <= n; g += 4) v = max(v, ushort4(*(device const packed_ushort4 *)(s + g)) & 0x7FFF);
+    for (; g < n; ++g) m = max(m, ushort(s[g] & 0x7FFF));
+    return xt_scale(bf16(max(m, max(max(v.x, v.y), max(v.z, v.w)))), 11);
 }
 
 struct XTRow { device const float *x; float scale; };

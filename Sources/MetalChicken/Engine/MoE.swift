@@ -75,7 +75,7 @@ extension Ops {
     func swiGLUSteps(_ enc: MTLComputeCommandEncoder, weights w: SwiGLUWeights, x: BufferSlice,
                      out: BufferSlice, rows: Int, scratch s: SwiGLUScratch,
                      intermediate range: Range<Int>? = nil, activation: Activation = .silu,
-                     gateScale: Float? = nil, outputScale: Float? = nil) -> [LaunchStep] {
+                     gateScale: Float? = nil, outputScale: Float? = nil, split: SplitRows? = nil) -> [LaunchStep] {
         let r = range ?? 0..<w.intermediate
         precondition(r.lowerBound >= 0 && r.upperBound <= w.intermediate, "intermediate range out of bounds")
         precondition(rows <= s.maxTokens && r.count <= s.intermediate, "MLP scratch too small")
@@ -88,8 +88,8 @@ extension Ops {
         func bias(_ b: GPUTensor?, _ y: BufferSlice) {
             if let b { steps.append { try self.addBias(enc, x: y, bias: b, rows: rows) } }
         }
-        func project(_ x: BufferSlice, _ w: GPUTensor, _ y: BufferSlice) {
-            steps.append { try self.linear(enc, x: x, weight: w, out: y, rows: rows) }
+        func project(_ x: BufferSlice, _ w: GPUTensor, _ y: BufferSlice, split: SplitRows? = nil) {
+            steps.append { try self.linear(enc, x: x, weight: w, out: y, rows: rows, split: split) }
         }
         let act = BufferSlice(s.act)
         if let fullGate = w.gate {
@@ -99,15 +99,15 @@ extension Ops {
                 steps.append { try self.linearSwiGLU(enc, x: x, gate: gate, up: up, out: act, rows: rows, activation: activation) }
             } else {
                 let g = BufferSlice(s.gate), u = BufferSlice(s.up)
-                project(x, gate, g)
+                project(x, gate, g, split: split)
                 bias(w.gateBias, g)
                 if let f = gateScale { steps.append { try self.scale(enc, x: g, by: f, count: rows * r.count) } }
-                project(x, up, u)
+                project(x, up, u, split: split)
                 bias(w.upBias, u)
                 steps.append { try self.swiglu(enc, gate: g, up: u, out: act, count: rows * r.count, activation: activation) }
             }
         } else {   // ungated: down(act(up x))
-            project(x, w.up.rows(r), act)
+            project(x, w.up.rows(r), act, split: split)
             bias(w.upBias, act)
             steps.append { try self.activate(enc, act, count: rows * r.count, activation: activation) }
         }
@@ -416,13 +416,17 @@ public final class MoEScratch: @unchecked Sendable {
     let latentX, latentSum: MTLBuffer?
     /// Batched (prefill) path: slots by expert, each expert's range of them,
     /// tiles, indirect dispatch sizes.
-    let slotList, slotRanges, tiles, dispatchArgs: MTLBuffer
+    let slotList, slotRow, slotRanges, tiles, dispatchArgs: MTLBuffer
     /// TensorOps tiles: the power of two of each input row (tokens, then slots).
     let rowScale: MTLBuffer
     let shared: SwiGLUScratch?
+    /// What only `moe_*_lanes` need: made at their first use.
+    let lanes: LaneExpertScratch
 
     public init(context: MetalContext, spec: MoESpec, hidden: Int, maxTokens: Int) throws {
         self.maxTokens = maxTokens
+        lanes = LaneExpertScratch(slots: maxTokens * spec.topK, inter: spec.expertIntermediateSize,
+                                  hidden: hidden, expertDim: spec.expertDim(hidden: hidden), tokens: maxTokens)
         let t = maxTokens, k = spec.topK
         logits = try context.floatBuffer(count: t * spec.numRoutedExperts)
         indices = try context.floatBuffer(count: t * k)   // Int32 storage, same size
@@ -440,6 +444,7 @@ public final class MoEScratch: @unchecked Sendable {
         sharedOut = try context.floatBuffer(count: t * hidden)
         sharedGate = try context.floatBuffer(count: t)
         slotList = try context.floatBuffer(count: t * k)
+        slotRow = try context.floatBuffer(count: t * k)
         slotRanges = try context.floatBuffer(count: 2 * spec.numRoutedExperts)
         let rows = min(MoEFFN.batchRows(context), MoEFFN.thinRows)   // the most tiles either shape cuts
         tiles = try context.floatBuffer(count: 4 * ((t * k + rows - 1) / rows + spec.numRoutedExperts))
@@ -529,7 +534,7 @@ public final class MoEFFN: @unchecked Sendable {
         if case .fp4 = format { return ["moe_split_rows", "moe_gate_up_direct_fp4", "moe_down_direct_fp4"] }
         let gateUp = !spec.gatedExperts && ungatedKernels ? "moe_up_" : "moe_gate_up_"
         let kind = runsLanes(format, context) ? "lanes" : "tensor_r\(tensorRows)"
-        return ["moe_row_scale"] + [gateUp, "moe_down_"].map { "\($0)\(kind)_\(format.kernelSuffix)" }
+        return (kind == "lanes" ? ["linear_split_rows", "moe_combine_lanes"] : ["moe_row_scale"]) + [gateUp, "moe_down_"].map { "\($0)\(kind)_\(format.kernelSuffix)" }
     }
     /// Batched chunks whose average slots per expert (tokens x topK / experts)
     /// are below this use thin tiles; 0: never. Bit-identical either way.
@@ -576,11 +581,28 @@ public final class MoEFFN: @unchecked Sendable {
     public func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MoEWeights, x: BufferSlice,
                        out: BufferSlice, tokens: Int, scratch s: MoEScratch) throws {
         precondition(tokens <= s.maxTokens, "MoE scratch too small")
+        let ed = spec.expertDim(hidden: hidden)
+        let fast: Bool
+        switch expertKernels {
+        case .reference: fast = false
+        case .fast, .tensor: fast = fastSupported(w.expertFormat, inter: w.localExpertIntermediate) && ed % 8 == 0
+        }
+        let batched = fast && !ops.perTokenExperts && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
+        // TensorOps tiles: 4-bit experts only (their values are exact in half).
+        let tensor = batched && expertKernels == .tensor && runsTensor(w.expertFormat)
+        let direct = tensor && w.expertFormat.kernelSuffix == "fp4"
+        let lanes = tensor && !direct && runsLanes(w.expertFormat, ops.context)
+        // moe_*_lanes read x as 16-bit rows, which the router and the shared
+        // expert's linears can read too (not LatentMoE: its experts read fc1(x)).
+        let laneBuffers = lanes ? try s.lanes.buffers(ops.context) : nil
+        let split = w.latentIn == nil ? laneBuffers?.x : nil
+        if let split { try ops.encodeSplit(enc, x: x, into: split, rows: tokens, width: hidden) }
+
         // Three independent lanes: router and routed experts, the shared
         // expert, its gate. They only read x and meet in the combine; aligned
         // at their ends, so the shared expert runs beside the routed ones.
         var routedLane: [LaunchStep] = [], sharedLane: [LaunchStep] = [], gateLane: [LaunchStep] = []
-        routedLane.append { try ops.linear(enc, x: x, weight: w.router, out: BufferSlice(s.logits), rows: tokens) }
+        routedLane.append { try ops.linear(enc, x: x, weight: w.router, out: BufferSlice(s.logits), rows: tokens, split: split) }
         if let b = w.routerBias { routedLane.append { try ops.addBias(enc, x: BufferSlice(s.logits), bias: b, rows: tokens) } }
         routedLane.append { [self] in
             try encodeSelect(enc, ops: ops, logits: BufferSlice(s.logits), bias: w.bias,
@@ -588,10 +610,10 @@ public final class MoEFFN: @unchecked Sendable {
         }
 
         // LatentMoE: the experts read fc1(x) and work in the latent width.
-        let ed = spec.expertDim(hidden: hidden)
         let expertX = w.latentIn != nil && s.latentX != nil ? BufferSlice(s.latentX!) : x
         if let fc1 = w.latentIn, s.latentX != nil {
             routedLane.append { try ops.linear(enc, x: x, weight: fc1, out: expertX, rows: tokens) }
+            if let b = laneBuffers { routedLane.append { try ops.encodeSplit(enc, x: expertX, into: b.x, rows: tokens, width: ed) } }
         }
         let ep = ExpertParams(tokens: UInt32(tokens), topK: UInt32(spec.topK), hidden: UInt32(hidden),
                               inter: UInt32(w.localExpertIntermediate), group: 0)
@@ -606,20 +628,9 @@ public final class MoEFFN: @unchecked Sendable {
         let ungated = ungatedKernels && !spec.gatedExperts
         var gateUp = ungated ? "moe_up_" : "moe_gate_up_"
         enc.useResources(w.expertBuffers, usage: .read)
-        let fast: Bool
-        switch expertKernels {
-        case .reference: fast = false
-        case .fast, .tensor: fast = fastSupported(w.expertFormat, inter: w.localExpertIntermediate) && ed % 8 == 0
-        }
-
-        let batched = fast && !ops.perTokenExperts && tokens >= batchMinTokens && spec.numRoutedExperts <= Self.worklistMaxExperts
         if batched {
             struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX, tileRows: UInt32 }
-            // TensorOps tiles: 4-bit experts only (their values are exact in half).
-            let tensor = expertKernels == .tensor && runsTensor(w.expertFormat)
             let thin = !tensor && tokens * spec.topK < thinBelow * spec.numRoutedExperts
-            let direct = tensor && w.expertFormat.kernelSuffix == "fp4"
-            let lanes = tensor && !direct && runsLanes(w.expertFormat, ops.context)
             if direct { gateUp = "moe_gate_up_" }   // ungated experts: gate = up
             let rows = direct ? Self.directRows : lanes ? Self.laneRows : tensor ? tensorRows : thin ? Self.thinRows : Self.batchRows(ops.context)
             let gateUpOuts = direct ? Self.directOuts : lanes ? (ungated ? 2 : 1) * Self.laneOuts : tensor ? Self.tensorOuts
@@ -635,6 +646,7 @@ public final class MoEFFN: @unchecked Sendable {
                 ops.bind(enc, BufferSlice(s.slotList), 1)
                 ops.bind(enc, BufferSlice(s.slotRanges), 2)
                 ops.set(enc, worklist, index: 3)
+                ops.bind(enc, BufferSlice(s.slotRow), 4)
                 enc.launchThreadgroups(MTLSize(width: spec.numRoutedExperts, height: 1, depth: 1),
                                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
             }
@@ -654,14 +666,14 @@ public final class MoEFFN: @unchecked Sendable {
             let kind = direct ? "direct_" : lanes ? "lanes_" : tensor ? "tensor_r\(rows)_" : !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
             for (name, input, output, argOffset) in [(gateUp + kind, expertX, BufferSlice(s.h), 0),
                                                       ("moe_down_" + kind, BufferSlice(s.h), BufferSlice(s.y), 12)] {
-                let split = argOffset != 0 ? BufferSlice(s.h) : BufferSlice(s.y)
+                let rowHalves = argOffset != 0 ? BufferSlice(s.h) : BufferSlice(s.y)
                 if direct {   // each slot's input row as halves, by expert: x into y's buffer, h in place
                     routedLane.append { [self] in
                         struct SplitParams { var cols, topK: UInt32 }
                         let slots = argOffset != 0
                         enc.setComputePipelineState(try ops.pipeline("moe_split_rows"))
                         ops.bind(enc, input, 0)
-                        ops.bind(enc, split, 1)
+                        ops.bind(enc, rowHalves, 1)
                         ops.bind(enc, BufferSlice(s.rowScale), 2)
                         ops.bind(enc, BufferSlice(s.slotList), 3)
                         ops.set(enc, SplitParams(cols: UInt32(slots ? w.localExpertIntermediate : ed),
@@ -669,7 +681,7 @@ public final class MoEFFN: @unchecked Sendable {
                         enc.launchThreadgroups(MTLSize(width: tokens * spec.topK, height: 1, depth: 1),
                                                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
                     }
-                } else if tensor {   // each input row's power of two: x per token, h per slot
+                } else if tensor && !lanes {   // each input row's power of two: x per token, h per slot
                     routedLane.append { [self] in
                         let slots = argOffset != 0
                         let ps = try ops.pipeline("moe_row_scale")
@@ -684,8 +696,13 @@ public final class MoEFFN: @unchecked Sendable {
                 routedLane.append {
                     let pm = try ops.pipeline(name + suffix)
                     enc.setComputePipelineState(pm)
-                    if tensor { ops.bind(enc, BufferSlice(s.rowScale), 6) }
-                    ops.bind(enc, direct ? split : input, 0)
+                    if let b = laneBuffers {   // powers of two of what is read and of what is written
+                        ops.bind(enc, argOffset == 0 ? b.x.scale : BufferSlice(b.hScale), 6)
+                        ops.bind(enc, BufferSlice(argOffset == 0 ? b.hScale : b.yScale), 7)
+                    } else if tensor {
+                        ops.bind(enc, BufferSlice(s.rowScale), 6)
+                    }
+                    ops.bind(enc, direct ? rowHalves : argOffset == 0 ? laneBuffers?.x.halves ?? input : input, 0)
                     enc.setBuffer(w.expertTable, offset: 0, index: 1)
                     ops.bind(enc, BufferSlice(s.slotList), 2)
                     ops.bind(enc, BufferSlice(s.tiles), 3)
@@ -746,7 +763,7 @@ public final class MoEFFN: @unchecked Sendable {
         if let shared = w.shared, let ss = s.shared {
             sharedLane = ops.swiGLUSteps(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss,
                                          intermediate: w.sharedIntermediate,
-                                         activation: spec.gatedExperts ? .silu : .relu2)
+                                         activation: spec.gatedExperts ? .silu : .relu2, split: split)
         }
         if let g = w.sharedGate {
             gateLane.append { try ops.linear(enc, x: x, weight: g, out: BufferSlice(s.sharedGate), rows: tokens) }
@@ -756,18 +773,7 @@ public final class MoEFFN: @unchecked Sendable {
         try enc.launchLanes(gateLane, sharedLane, routedLane)
         // LatentMoE: out = fc2(sum of the routed experts) + shared (transformers' order).
         if let fc2 = w.latentOut, let sum = s.latentSum {
-            var lp = ep
-            lp.hidden = UInt32(ed)
-            let pc = try ops.pipeline("moe_combine")
-            enc.setComputePipelineState(pc)
-            ops.bind(enc, BufferSlice(s.y), 0)
-            ops.bind(enc, BufferSlice(s.weights), 1)
-            ops.bind(enc, BufferSlice(s.sharedOut), 2)
-            ops.bind(enc, BufferSlice(sum), 3)
-            ops.set(enc, lp, index: 4)
-            ops.set(enc, SIMD2<UInt32>(0, 0), index: 5)
-            ops.bind(enc, BufferSlice(s.sharedGate), 6)
-            dispatch3D(enc, pc, ed, tokens, 1)
+            try combine(enc, ops: ops, weights: w, out: BufferSlice(sum), width: ed, tokens: tokens, shared: false, lanes: laneBuffers, scratch: s)
             try ops.linear(enc, x: BufferSlice(sum), weight: fc2, out: out, rows: tokens)
             if w.shared != nil {
                 try ops.add(enc, out, BufferSlice(s.sharedOut), out: out, count: tokens * hidden)
@@ -776,16 +782,27 @@ public final class MoEFFN: @unchecked Sendable {
             return
         }
 
-        let pc = try ops.pipeline("moe_combine")
+        try combine(enc, ops: ops, weights: w, out: out, width: hidden, tokens: tokens, shared: true, lanes: laneBuffers, scratch: s)
+    }
+
+    /// out = the routed experts' rows by their weights, plus the shared expert's.
+    private func combine(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MoEWeights, out: BufferSlice, width: Int,
+                         tokens: Int, shared: Bool, lanes: LaneExpertScratch.Buffers?, scratch s: MoEScratch) throws {
+        let pc = try ops.pipeline(lanes != nil ? "moe_combine_lanes" : "moe_combine")
         enc.setComputePipelineState(pc)
         ops.bind(enc, BufferSlice(s.y), 0)
         ops.bind(enc, BufferSlice(s.weights), 1)
         ops.bind(enc, BufferSlice(s.sharedOut), 2)
         ops.bind(enc, out, 3)
-        ops.set(enc, ep, index: 4)
-        ops.set(enc, SIMD2<UInt32>(w.shared != nil ? 1 : 0, w.sharedGate != nil ? 1 : 0), index: 5)
+        ops.set(enc, ExpertParams(tokens: UInt32(tokens), topK: UInt32(spec.topK), hidden: UInt32(width),
+                                  inter: UInt32(w.localExpertIntermediate), group: 0), index: 4)
+        ops.set(enc, SIMD2<UInt32>(shared && w.shared != nil ? 1 : 0, shared && w.sharedGate != nil ? 1 : 0), index: 5)
         ops.bind(enc, BufferSlice(s.sharedGate), 6)
-        dispatch3D(enc, pc, hidden, tokens, 1)
+        guard let lanes else { return dispatch3D(enc, pc, width, tokens, 1) }
+        ops.bind(enc, BufferSlice(lanes.yScale), 7)
+        ops.bind(enc, BufferSlice(s.slotRow), 8)
+        enc.launchThreadgroups(MTLSize(width: (width + 127) / 128, height: tokens, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
     /// Router selection from precomputed logits [tokens, experts]. Writes

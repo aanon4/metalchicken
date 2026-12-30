@@ -190,10 +190,18 @@ struct TensorExpertTests {
         moe.laneWideDownFrom = 1        // 4 output tiles by one threadgroup
         #expect(try BatchedExpertTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .tensor, batchMin: 16) == out)
         for r in 0..<t {
-            // Each output relative to its own weight row's size.
+            // Each output relative to its own weight row's size; in registers 32
+            // outputs share a power of two, so nothing is lost but what is
+            // under 2^-35 of the largest of them (include/tensor.h).
             let a = (0..<hidden).map { out[r * hidden + $0] / rowSize($0) }
             let b = (0..<hidden).map { ref[r * hidden + $0] / rowSize($0) }
-            let size = b.map(abs).max()!, err = zip(a, b).map { abs($0 - $1) }.max()!
+            let size = b.map(abs).max()!
+            let lost = (0..<hidden).map { o -> Float in
+                guard moe.runsLanes(w.expertFormat, ctx) else { return 0 }
+                let first = r * hidden + o / 32 * 32
+                return Float(spec.topK) * ref[first..<(first + 32)].map(abs).max()! * 0x1p-35 / rowSize(o)
+            }
+            let err = (0..<hidden).map { max(0, abs(a[$0] - b[$0]) - lost[$0]) }.max()!
             #expect(b.allSatisfy(\.isFinite) && err <= 2e-5 * size, "group \(group) row \(r): error \(err) of \(size)")
         }
     }

@@ -17,30 +17,51 @@ struct WorklistParams {
 
 // Expert e's slots, in order, after those of the experts below it, whose
 // number it counts itself: experts do not wait for each other. One simdgroup
-// per expert; ranges[e] = (start in slotList, slots).
+// per expert, 4 slots per lane at a time (one: 4 times slower); ranges[e] =
+// (start in slotList, slots), and slotRow[s] = where slot s is in slotList.
 kernel void moe_worklist_slots(device const int *indices  [[buffer(0)]],
                                device int *slotList       [[buffer(1)]],
                                device uint2 *ranges       [[buffer(2)]],
                                constant WorklistParams &p [[buffer(3)]],
+                               device int *slotRow        [[buffer(4)]],
                                uint e     [[threadgroup_position_in_grid]],
                                uint lane  [[thread_index_in_simdgroup]])
 {
-    uint below = 0, count = 0;
-    for (uint s = lane; s < p.slots; s += 32) {
-        uint i = uint(indices[s]);
-        below += i < e;
-        count += i == e;
+    constexpr uint kWide = 2;                       // loads ahead
+    uint quads = (p.slots + 3) / 4;
+    // Slots 4 q .. 4 q + 3's experts; past the end none (~0).
+    auto quad = [&](uint q) {
+        if (q >= quads) return uint4(~0u);
+        uint4 at = 4 * q + uint4(0, 1, 2, 3), v;
+        if (at.w < p.slots) return uint4(*(device const packed_uint4 *)(indices + 4 * q));
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < 4; ++i) v[i] = at[i] < p.slots ? uint(indices[at[i]]) : ~0u;
+        return v;
+    };
+    uint4 below = 0, count = 0;
+    for (uint q = lane; q < quads; q += 32 * kWide) {
+        #pragma clang loop unroll(full)
+        for (uint z = 0; z < kWide; ++z) {
+            uint4 v = quad(q + 32 * z);
+            below += uint4(v < e);
+            count += uint4(v == e);
+        }
     }
-    uint start = simd_sum(below), total = simd_sum(count);
-    if (lane == 0) ranges[e] = uint2(start, total);
-    if (total == 0) return;
-    uint at = start;
-    for (uint base = 0; base < p.slots; base += 32) {
-        uint s = base + lane;
-        uint mine = s < p.slots && uint(indices[s]) == e;
-        uint before = simd_prefix_exclusive_sum(mine);
-        if (mine) slotList[at + before] = int(s);
-        at += simd_sum(mine);
+    uint2 total = simd_sum(uint2(below.x + below.y + below.z + below.w, count.x + count.y + count.z + count.w));
+    if (lane == 0) ranges[e] = total;
+    if (total.y == 0) return;
+    uint start = total.x;
+    for (uint base = 0; base < quads; base += 32) {
+        uint q = base + lane;
+        bool4 mine = quad(q) == e;
+        uint n = uint(mine.x) + uint(mine.y) + uint(mine.z) + uint(mine.w);
+        uint at = start + simd_prefix_exclusive_sum(n);
+        for (ushort i = 0; n > 0 && i < 4; ++i) {
+            if (!mine[i]) continue;
+            slotList[at] = int(4 * q + i);
+            slotRow[4 * q + i] = int(at++);
+        }
+        start += simd_sum(n);
     }
 }
 

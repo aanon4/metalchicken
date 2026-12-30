@@ -7,7 +7,7 @@ import Testing
 @Suite struct WorklistTests {
     struct Params { var slots, experts, gateUpTilesX, downTilesX, tileRows: UInt32 }
 
-    @Test(arguments: [(1, 4, 32), (31, 8, 16), (32, 8, 32), (70, 1, 32), (333, 64, 32), (4096, 256, 32), (4096, 1024, 16), (12288, 384, 64)])
+    @Test(arguments: [(1, 4, 32), (3, 4, 32), (31, 8, 16), (129, 8, 32), (32, 8, 32), (70, 1, 32), (333, 64, 32), (4096, 256, 32), (4096, 1024, 16), (12288, 384, 64)])
     func listsEverySlotOnce(slots: Int, experts: Int, tileRows: Int) throws {
         let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var rng = SplitMix(seed: UInt64(slots + experts))
@@ -17,7 +17,7 @@ import Testing
                 return Int32(uneven && rng.next() % 4 != 0 ? e % max(1, experts / 16) : e)
             }
             let indices = try ctx.int32Buffer(picks), list = try ctx.int32Buffer([Int32](repeating: -1, count: slots + 1))
-            let ranges = try ctx.int32Buffer([Int32](repeating: -1, count: 2 * experts))
+            let ranges = try ctx.int32Buffer([Int32](repeating: -1, count: 2 * experts)), rows = try ctx.int32Buffer([Int32](repeating: -1, count: slots + 1))
             let most = (slots + tileRows - 1) / tileRows + experts
             let tiles = try ctx.int32Buffer([Int32](repeating: -1, count: 4 * (most + 1))), args = try ctx.int32Buffer([Int32](repeating: -1, count: 6))
             var p = Params(slots: UInt32(slots), experts: UInt32(experts), gateUpTilesX: 7, downTilesX: 9, tileRows: UInt32(tileRows))
@@ -25,6 +25,7 @@ import Testing
                 enc.setComputePipelineState(try ops.pipeline("moe_worklist_slots"))
                 for (i, b) in [indices, list, ranges].enumerated() { enc.setBuffer(b, offset: 0, index: i) }
                 enc.setBytes(&p, length: MemoryLayout<Params>.stride, index: 3)
+                enc.setBuffer(rows, offset: 0, index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: experts, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
                 enc.setComputePipelineState(try ops.pipeline("moe_worklist_tiles"))
                 for (i, b) in [ranges, tiles, args].enumerated() { enc.setBuffer(b, offset: 0, index: i) }
@@ -41,6 +42,9 @@ import Testing
             let n = expectedTiles.count / 4
             func ints(_ b: MTLBuffer) -> [Int32] { Array(UnsafeBufferPointer(start: b.contents().assumingMemoryBound(to: Int32.self), count: b.length / 4)) }
             #expect(ints(list) == expectedList + [-1], "slots")
+            var expectedRows = [Int32](repeating: -1, count: slots + 1)
+            for (row, slot) in expectedList.enumerated() { expectedRows[Int(slot)] = Int32(row) }
+            #expect(ints(rows) == expectedRows, "rows of slots")
             #expect(Array(ints(tiles)[0..<(4 * n)]) == expectedTiles, "tiles")
             #expect(ints(tiles)[(4 * n)...].allSatisfy { $0 == -1 }, "wrote past the tiles")
             #expect(ints(args) == [7, Int32(n), 1, 9, Int32(n), 1])
