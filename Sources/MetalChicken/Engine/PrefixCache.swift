@@ -2,16 +2,25 @@ import CryptoKit
 import Foundation
 import Metal
 
-/// Saved sequence states at chunk boundaries, so a request whose prompt
-/// starts with a saved prefix runs only the rest (`StepRunner`).
+/// Saved sequence states, so a request whose prompt starts with a saved
+/// prefix runs only the rest (`StepRunner`).
 ///
 /// An entry is the state of a sequence after its first `length` tokens
 /// (attention and index-key rows up to there, the recurrent, convolution
 /// and n-gram state at that point, the MTP head's cache), keyed by those
 /// tokens and the one after them (the head's row for the last token
-/// depends on it). Snapshots are taken only at multiples of the chunk size
-/// from the prompt's start, so the rest of a prompt runs in the same chunks
-/// as without the cache and its tokens are bit-identical.
+/// depends on it). One is taken when a request ends, after its reply, for the
+/// conversation's next turn. It can also be restored to earlier points
+/// (`cuts`): attention rows are positional, so only the recurrent state is
+/// there more than once. They are where the reply started, for prompts that do
+/// not repeat it (reasoning left out, an edited or new reply), and the last
+/// chunk boundary of a new prompt, for others that start alike. While the
+/// request still runs those get a copy of their own from its session.
+///
+/// A request continuing at a chunk boundary of its prompt gets the bits of
+/// one that read it all. One continuing after a reply may round differently:
+/// the reply was run token by token, not in chunks (Tim's decision,
+/// 2026-12-30). It never depends on what else runs.
 ///
 /// Two tiers, each least-recently-used: memory (a byte budget, or by
 /// default whatever memory is free, less a margin) and disk (evicted
@@ -37,9 +46,13 @@ public final class PrefixCache: @unchecked Sendable {
         public var directory: URL?
         /// Disk budget; nil: 25% of the volume's free space, at most 32 GB.
         public var diskBytes: Int?
+        /// Conversations shorter than this are not saved when they end:
+        /// reading them again takes no longer than fetching their state.
+        public var minTokens: Int
 
         public init(memoryBytes: Int? = nil, memoryMargin: Int = PrefixCache.defaultMemoryMargin, directory: URL? = PrefixCache.defaultDirectory,
-                    diskBytes: Int? = nil) {
+                    diskBytes: Int? = nil, minTokens: Int = 256) {
+            self.minTokens = minTokens
             self.memoryBytes = memoryBytes
             self.memoryMargin = memoryMargin
             self.directory = directory
@@ -66,13 +79,17 @@ public final class PrefixCache: @unchecked Sendable {
 
     final class Entry {
         let key: [Int]            // the first `length` tokens and the next one
+        /// Shorter lengths it can be restored to (their keys: the first
+        /// cut + 1 of `key`).
+        let cuts: [Int]
         var data: Data?           // in memory, or nil (on disk only)
         var onDisk: URL?
         var bytes: Int
         var lastUse: UInt64
         let pinned: Bool
         var length: Int { key.count - 1 }
-        init(key: [Int], data: Data?, onDisk: URL?, bytes: Int, lastUse: UInt64, pinned: Bool = false) {
+        init(key: [Int], cuts: [Int] = [], data: Data?, onDisk: URL?, bytes: Int, lastUse: UInt64, pinned: Bool = false) {
+            self.cuts = cuts
             self.key = key; self.data = data; self.onDisk = onDisk; self.bytes = bytes; self.lastUse = lastUse
             self.pinned = pinned
         }
@@ -84,7 +101,6 @@ public final class PrefixCache: @unchecked Sendable {
     public let diskDirectory: URL?
     public let diskBudget: Int
     private var entries: [[Int]: Entry] = [:]
-    private var lengths: [Int: Int] = [:]          // key length -> entries
     private var memoryUsed = 0
     private var diskUsed = 0
     private var clock: UInt64 = 0
@@ -119,50 +135,64 @@ public final class PrefixCache: @unchecked Sendable {
     /// The longest key that `prompt` starts with whose prefix length is at
     /// most `maxLength`, or nil.
     func longestKey(in prompt: [Int], maxLength: Int) -> [Int]? {
-        for n in lengths.keys.sorted(by: >) where n - 1 <= maxLength && n <= prompt.count {
-            let k = Array(prompt[0..<n])
-            if entries[k] != nil { return k }
+        var best = 0
+        for e in entries.values where !e.pinned {
+            let longest = min(prompt.count, maxLength + 1)
+            for n in [e.key.count] + e.cuts.map({ $0 + 1 }) where n > best && n <= longest && prompt.starts(with: e.key[..<n]) { best = n }
         }
-        return nil
+        return best == 0 ? nil : Array(prompt[0..<best])
+    }
+
+    /// The entry that can be restored to `key`: its own, else the last used
+    /// of those with a cut there.
+    private func holder(_ key: [Int]) -> Entry? {
+        entries[key] ?? entries.values.filter { $0.cuts.contains(key.count - 1) && $0.key.starts(with: key) }
+            .max { $0.lastUse < $1.lastUse }
+    }
+
+    /// A saved state: `data` as `Session.captureState` lays it out for
+    /// `length` tokens and `cuts`.
+    struct Saved {
+        let data: Data, length: Int, cuts: [Int]
     }
 
     /// The state saved under `key` (read from disk if needed; then kept in
     /// memory as the most recently used entry), or nil.
-    func take(_ key: [Int]) throws -> Data? {
-        guard let e = entries[key] else { stats.misses += 1; return nil }
+    func take(_ key: [Int]) throws -> Saved? {
+        guard let e = holder(key) else { stats.misses += 1; return nil }
         clock += 1
         e.lastUse = clock
         if let d = e.data {
-            if !e.pinned { stats.hits += 1; stats.tokensReused += e.length }
-            return d
+            if !e.pinned { stats.hits += 1; stats.tokensReused += key.count - 1 }
+            return Saved(data: d, length: e.length, cuts: e.cuts)
         }
         guard let url = e.onDisk else { return nil }
         writer.sync {}                                     // a pending write of it
-        guard let d = try? readFile(url, key: key) else {
+        guard let d = try? readFile(url, key: e.key) else {
             remove(e)
             stats.misses += 1
             return nil
         }
-        if e.pinned { return d }                           // the caller removes it
+        let saved = Saved(data: d, length: e.length, cuts: e.cuts)
+        if e.pinned { return saved }                       // the caller removes it
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         e.data = d
         memoryUsed += e.bytes
         stats.hits += 1
         stats.diskHits += 1
-        stats.tokensReused += e.length
+        stats.tokensReused += key.count - 1
         evictMemory(keep: e)
-        return d
+        return saved
     }
 
     /// Saves a state under `key` (replacing one there); `pinned`: never
     /// dropped (see the type).
-    func insert(key: [Int], data: Data, pinned: Bool = false) {
+    func insert(key: [Int], cuts: [Int] = [], data: Data, pinned: Bool = false) {
         precondition(pinned == (key.first ?? 0 < 0), "pinned keys start with a negative number")
         if let old = entries[key] { remove(old) }
         clock += 1
-        let e = Entry(key: key, data: data, onDisk: nil, bytes: data.count, lastUse: clock, pinned: pinned)
+        let e = Entry(key: key, cuts: cuts, data: data, onDisk: nil, bytes: data.count, lastUse: clock, pinned: pinned)
         entries[key] = e
-        lengths[key.count, default: 0] += 1
         memoryUsed += data.count
         stats.stored += 1
         evictMemory(keep: e)
@@ -175,7 +205,7 @@ public final class PrefixCache: @unchecked Sendable {
     }
 
     /// Whether `key` is saved (in memory or on disk).
-    func contains(_ key: [Int]) -> Bool { entries[key] != nil }
+    func contains(_ key: [Int]) -> Bool { holder(key) != nil }
 
     /// Deletes an entry (a resumed or cancelled pinned state).
     func remove(_ key: [Int]) {
@@ -254,11 +284,11 @@ public final class PrefixCache: @unchecked Sendable {
         e.onDisk = url
         diskUsed += e.bytes
         stats.writtenToDisk += 1
-        let key = e.key, id = identity
+        let key = e.key, cuts = e.cuts, id = identity
         // One write at a time: a queued one keeps its bytes in memory, which
         // no longer count here.
         writer.sync {}
-        writer.async { autoreleasepool { try? Self.writeFile(url, key: key, identity: id, data: d) } }
+        writer.async { autoreleasepool { try? Self.writeFile(url, key: key, cuts: cuts, identity: id, data: d) } }
         return true
     }
 
@@ -274,17 +304,16 @@ public final class PrefixCache: @unchecked Sendable {
             writer.async { try? FileManager.default.removeItem(at: url) }
         }
         entries[e.key] = nil
-        lengths[e.key.count]! -= 1
-        if lengths[e.key.count] == 0 { lengths[e.key.count] = nil }
     }
 
     // MARK: files
 
-    private static let magic = Data("MCPREFX1".utf8)
+    private static let magic = Data("MCPREFX2".utf8)
 
     private struct Header: Codable {
         let identity: String
         let key: [Int]
+        let cuts: [Int]
         let bytes: Int
     }
 
@@ -294,8 +323,8 @@ public final class PrefixCache: @unchecked Sendable {
         return h.finalize().map { String(format: "%02x", $0) }.joined() + ".prefix"
     }
 
-    private static func writeFile(_ url: URL, key: [Int], identity: String, data: Data) throws {
-        let header = try JSONEncoder().encode(Header(identity: identity, key: key, bytes: data.count))
+    private static func writeFile(_ url: URL, key: [Int], cuts: [Int], identity: String, data: Data) throws {
+        let header = try JSONEncoder().encode(Header(identity: identity, key: key, cuts: cuts, bytes: data.count))
         var out = magic
         withUnsafeBytes(of: UInt64(header.count).littleEndian) { out.append(contentsOf: $0) }
         out.append(header)
@@ -314,7 +343,7 @@ public final class PrefixCache: @unchecked Sendable {
         let n = Int(UInt64(littleEndian: m.suffix(8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }))
         guard n > 0, n < 64 << 20, let hd = try h.read(upToCount: n), hd.count == n else { return nil }
         guard let header = try? JSONDecoder().decode(Header.self, from: hd), header.identity == identity,
-              header.key.count >= 2 else { return nil }
+              header.key.count >= 2, header.cuts.allSatisfy({ 1..<(header.key.count - 1) ~= $0 }) else { return nil }
         return header
     }
 
@@ -349,13 +378,12 @@ public final class PrefixCache: @unchecked Sendable {
                 continue
             }
             let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            found.append((date, Entry(key: header.key, data: nil, onDisk: url, bytes: header.bytes, lastUse: 0)))
+            found.append((date, Entry(key: header.key, cuts: header.cuts, data: nil, onDisk: url, bytes: header.bytes, lastUse: 0)))
         }
         for (_, e) in found.sorted(by: { $0.0 < $1.0 }) {
             clock += 1
             e.lastUse = clock
             entries[e.key] = e
-            lengths[e.key.count, default: 0] += 1
             diskUsed += e.bytes
         }
         while diskUsed > diskBudget, let old = entries.values.min(by: { $0.lastUse < $1.lastUse }) { remove(old) }
@@ -399,36 +427,58 @@ extension Model {
     }
 }
 
+/// Copies of a state's parts, run over several cores: one takes 50 to 100 ms
+/// for a long conversation's half GB, before its first token.
+struct StateCopies: @unchecked Sendable {
+    private var slices: [(to: UnsafeMutableRawPointer, from: UnsafeRawPointer, bytes: Int)] = []
+    mutating func add(_ to: UnsafeMutableRawPointer, _ from: UnsafeRawPointer, _ bytes: Int) {
+        for o in stride(from: 0, to: bytes, by: 4 << 20) { slices.append((to + o, from + o, min(4 << 20, bytes - o))) }
+    }
+    func run() {
+        DispatchQueue.concurrentPerform(iterations: slices.count) { memcpy(slices[$0].to, slices[$0].from, slices[$0].bytes) }
+    }
+}
+
 extension Session {
+    struct StateRegion {
+        let buffer: MTLBuffer, bytes: Int
+        /// Overwritten by every token (else rows by position).
+        var recurrent = false
+    }
+
     /// The parts of this session's state after its first `length` tokens,
     /// in a fixed order: rows [0, length) of every positional cache and the
     /// recurrent state in `slot`.
-    func prefixRegions(length p: Int, slot: Int) -> [(buffer: MTLBuffer, offset: Int, bytes: Int)] {
-        var out: [(MTLBuffer, Int, Int)] = []
+    func stateRegions(length p: Int, slot: Int) -> [StateRegion] {
+        var out: [StateRegion] = []
         if let c = cache {
-            for b in c.layers { out.append((b, 0, c.rowOffset(p))) }
+            for b in c.layers { out.append(.init(buffer: b, bytes: c.rowOffset(p))) }
         }
         func attention(_ c: AttentionCache) {
-            out.append((c.keys, 0, p * c.keyRowBytes))
-            out.append((c.values, 0, p * c.keyRowBytes))
+            out.append(.init(buffer: c.keys, bytes: p * c.keyRowBytes))
+            out.append(.init(buffer: c.values, bytes: p * c.keyRowBytes))
             if let raw = c.rawIndexKeys, let ik = c.indexKeys {
-                out.append((raw, 0, p * c.indexRowBytes))
-                out.append((ik, 0, p / c.compressRatio * c.indexRowBytes))
+                out.append(.init(buffer: raw, bytes: p * c.indexRowBytes))
+                out.append(.init(buffer: ik, bytes: p / c.compressRatio * c.indexRowBytes))
             }
         }
         if let r = hybrid {
             for l in model.arch.layers {
                 if let d = r.deltaStates[l.index] {
-                    out.append((d.recurrent[slot], 0, d.recurrent[slot].length))
-                    out.append((d.conv[slot], 0, d.conv[slot].length))
+                    for b in [d.recurrent[slot], d.conv[slot]] { out.append(.init(buffer: b, bytes: b.length, recurrent: true)) }
                 }
                 if let c = r.attnCaches[l.index] { attention(c) }
             }
-            if slot < r.ngramConv.count { out.append((r.ngramConv[slot], 0, r.ngramConv[slot].length)) }
+            if slot < r.ngramConv.count { out.append(.init(buffer: r.ngramConv[slot], bytes: r.ngramConv[slot].length, recurrent: true)) }
             if let m = r.mtp { attention(m.cache) }
         }
         return out
     }
+
+    private var currentSlot: Int { stateFromOverride ?? stateIndex % (hybrid?.slots ?? 1) }
+
+    /// Bytes of a state after `length` tokens.
+    func stateBytes(length: Int) -> Int { stateRegions(length: length, slot: 0).reduce(0) { $0 + $1.bytes } }
 
     /// Tests: fills every positional cache and every recurrent state copy
     /// with a finite junk pattern (so state a restore misses shows).
@@ -447,39 +497,72 @@ extension Session {
         for b in buffers { memset(b.contents(), 0x3E, b.length) }   // 0.186 as float
     }
 
-    /// This session's state after its first `position` tokens (at the
-    /// current recurrent slot), as one block of bytes.
-    func capturePrefix() -> Data {
+    /// The recurrent state now (what `captureState` needs of a cut).
+    func captureRecurrent() -> Data {
         batch.settle()
-        let regions = prefixRegions(length: position, slot: stateFromOverride ?? stateIndex % (hybrid?.slots ?? 1))
+        let regions = stateRegions(length: position, slot: currentSlot).filter(\.recurrent)
         var d = Data(count: regions.reduce(0) { $0 + $1.bytes })
         d.withUnsafeMutableBytes { out in
             var o = 0
-            for r in regions {
-                memcpy(out.baseAddress! + o, r.buffer.contents() + r.offset, r.bytes)
-                o += r.bytes
-            }
+            for r in regions { memcpy(out.baseAddress! + o, r.buffer.contents(), r.bytes); o += r.bytes }
         }
         return d
     }
 
-    /// Resets the session to the state captured after `tokens` (its first
-    /// tokens.count tokens), or returns false if `data` does not fit it.
-    func restorePrefix(tokens: [Int], data: Data) -> Bool {
-        reset()
-        let regions = prefixRegions(length: tokens.count, slot: 0)
-        guard data.count == regions.reduce(0, { $0 + $1.bytes }) else { return false }
-        data.withUnsafeBytes { src in
-            var o = 0
-            for r in regions {
-                memcpy(r.buffer.contents() + r.offset, src.baseAddress! + o, r.bytes)
+    /// This session's state after its first `length` tokens as one block of
+    /// bytes: every region in order, then the recurrent state of each of
+    /// `cuts`. `recurrent`: that of `length`; nil: the session's now
+    /// (`length` is then its position).
+    func captureState(length: Int, recurrent: Data? = nil, cuts: [Data] = []) -> Data {
+        precondition(recurrent != nil ? length <= position : length == position, "the recurrent state of \(length) tokens is gone")
+        batch.settle()
+        let regions = stateRegions(length: length, slot: currentSlot)
+        var d = Data(count: regions.reduce(0) { $0 + $1.bytes } + cuts.reduce(0) { $0 + $1.count })
+        d.withUnsafeMutableBytes { out in
+            var o = 0, taken = 0, copies = StateCopies()
+            for r in regions where r.bytes > 0 {
+                if r.recurrent, let recurrent {
+                    recurrent.withUnsafeBytes { _ = memcpy(out.baseAddress! + o, $0.baseAddress! + taken, r.bytes) }
+                    taken += r.bytes
+                } else {
+                    copies.add(out.baseAddress! + o, r.buffer.contents(), r.bytes)
+                }
                 o += r.bytes
             }
+            copies.run()
+            for c in cuts where !c.isEmpty { c.withUnsafeBytes { _ = memcpy(out.baseAddress! + o, $0.baseAddress!, c.count) }; o += c.count }
+        }
+        return d
+    }
+
+    /// Resets the session to the state after `tokens`: all that `saved`
+    /// covers or one of its cuts. False if it does not fit this session.
+    func restore(tokens: [Int], from saved: PrefixCache.Saved) -> Bool {
+        reset()
+        let n = tokens.count
+        let source = stateRegions(length: saved.length, slot: 0), target = stateRegions(length: n, slot: 0)
+        let whole = source.reduce(0) { $0 + $1.bytes }
+        let recurrent = source.reduce(0) { $0 + ($1.recurrent ? $1.bytes : 0) }
+        guard saved.data.count == whole + saved.cuts.count * recurrent else { return false }
+        let cut = saved.cuts.firstIndex(of: n)
+        guard n == saved.length || cut != nil else { return false }
+        saved.data.withUnsafeBytes { src in
+            var o = 0, fromCut = whole + (cut ?? 0) * recurrent, copies = StateCopies()
+            for (s, t) in zip(source, target) {
+                if s.recurrent && n != saved.length {
+                    copies.add(t.buffer.contents(), src.baseAddress! + fromCut, t.bytes)
+                    fromCut += t.bytes
+                } else {
+                    copies.add(t.buffer.contents(), src.baseAddress! + o, t.bytes)
+                }
+                o += s.bytes
+            }
+            copies.run()
         }
         if let r = hybrid {
             for (i, t) in tokens.enumerated() { r.history[i] = Int32(t) }
         }
-        position = tokens.count
+        position = n
         return true
     }
 }

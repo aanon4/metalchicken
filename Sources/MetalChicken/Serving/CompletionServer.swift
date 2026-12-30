@@ -234,6 +234,8 @@ public final class CompletionServer: @unchecked Sendable {
         var grammar: Grammar? = nil
         /// Lower runs first (a backend may pause worse requests for it).
         var priority = 0
+        /// See `GenerationRequest.replyStart`.
+        var replyStart: Int? = nil
     }
 
     public static let maxStopStrings = 16
@@ -502,9 +504,9 @@ public final class CompletionServer: @unchecked Sendable {
                 streamUsage = b
             }
         }
-        let prompt: [Int]
+        let prompt: [Int], replyStart: Int?
         do {
-            prompt = try template.encode(messages: messages, tools: tools, tokenizer: tokenizer, options: options)
+            (prompt, replyStart) = try template.prompt(messages: messages, tools: tools, tokenizer: tokenizer, options: options)
         } catch let e as JinjaError {
             return .failure(.badRequest("chat template: \(e)"))
         } catch {
@@ -540,6 +542,7 @@ public final class CompletionServer: @unchecked Sendable {
                             defaultMaxTokens: room).map { r in
             var r = r
             r.chat = true
+            r.replyStart = replyStart
             r.tools = tools != nil
             r.logprobs = logprobs
             r.startsInReasoning = startsInReasoning
@@ -567,7 +570,7 @@ public final class CompletionServer: @unchecked Sendable {
         }
         let id = try backend.submit(GenerationRequest(prompt: r.prompt, maxNewTokens: r.maxTokens, sampling: r.sampling,
                                                       stopAtEOS: !r.ignoreEOS, logprobs: r.logprobs,
-                                                      constraint: constraint, priority: r.priority))
+                                                      constraint: constraint, priority: r.priority, replyStart: r.replyStart))
         c.requestID = id
         router.handlers[id] = c
         defer { wake() }

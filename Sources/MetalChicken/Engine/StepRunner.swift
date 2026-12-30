@@ -30,8 +30,8 @@ public final class StepRunner {
         public var callerDrafts = false
         /// The head drafts from the first this many token ids (nil or 0: all).
         public var draftVocabulary: Int?
-        /// Prefix caching (nil: off), with snapshots at multiples of
-        /// `chunkTokens` (the caller's prompt chunks: see `PrefixCache`).
+        /// Prefix caching (nil: off). What is saved depends on `chunkTokens`,
+        /// the caller's prompt chunks (see `PrefixCache`).
         public var prefixCache: PrefixCache.Config?
         public var chunkTokens: Int
         /// Where paused requests' states go when prefix caching is off
@@ -130,13 +130,20 @@ public final class StepRunner {
     private var freedAt = Date.distantPast
     private struct Track {
         var generated = 0
-        /// The sequence's tokens while it is fed unsampled entries (the
-        /// prompt), for snapshot keys.
+        /// The tokens in the session and the one after them (once known),
+        /// for the keys of saved states.
         var tokens: [Int] = []
+        var next: Int? = nil
+        /// The recurrent states after the marked entries, in order.
+        var marks: [(length: Int, state: Data)] = []
+        /// The key of the state after `length` tokens.
+        func key(_ length: Int) -> [Int]? {
+            length < tokens.count ? Array(tokens[...length]) : length == tokens.count ? next.map { tokens + [$0] } : nil
+        }
     }
     /// A paused request: its position and token history (the state is in
     /// the store under `pauseKey`).
-    private struct Paused { let history: [Int]; let track: Track }
+    private struct Paused { let history: [Int]; let track: Track; var marks: [(length: Int, bytes: Int)] = [] }
     private var paused: [Int: Paused] = [:]
     private static func pauseKey(_ id: Int) -> [Int] { [-1, id] }
     private var tracks: [Int: Track] = [:]
@@ -160,7 +167,7 @@ public final class StepRunner {
             // What a snapshot's bits depend on: the model's files and
             // numerics, the chunking, the context and the session layout.
             var h = SHA256()
-            h.update(data: Data("prefix-cache v1".utf8))
+            h.update(data: Data("prefix-cache v2".utf8))
             h.update(data: try model.fileIdentity)
             h.update(data: Data(try model.context.numericsFingerprint.utf8))
             h.update(data: Data("chunk \(config.chunkTokens) context \(config.maxContext) speculative \(speculative)".utf8))
@@ -172,11 +179,22 @@ public final class StepRunner {
         }
     }
 
-    /// The longest saved prefix that `prompt` starts with, leaving at least
+    /// The longest saved prefix (a running request's marks among them: that
+    /// state is then saved for it) that `prompt` starts with, leaving at least
     /// one token to run: a key for `StepManifest.Start` (the restored
     /// session holds key.count - 1 tokens), or nil.
     public func cachedPrefix(of prompt: [Int]) -> [Int]? {
-        prefixCache?.longestKey(in: prompt, maxLength: prompt.count - 1)
+        guard let pc = prefixCache else { return nil }
+        let saved = pc.longestKey(in: prompt, maxLength: prompt.count - 1)
+        var best: (id: Int, mark: (length: Int, state: Data), key: [Int])? = nil
+        for (id, t) in tracks where sessions[id] != nil {
+            for m in t.marks where m.length + 1 > max(saved?.count ?? 0, best?.key.count ?? 0) && m.length < prompt.count {
+                if let k = t.key(m.length), prompt.starts(with: k) { best = (id, m, k) }
+            }
+        }
+        guard let b = best else { return saved }
+        pc.insert(key: b.key, data: captured(sessions[b.id]!, length: b.mark.length, recurrent: b.mark.state))
+        return b.key
     }
 
     /// Tokens in a running request's session (after a start: those restored).
@@ -195,7 +213,7 @@ public final class StepRunner {
     /// What a running request's saved state would take.
     func stateBytes(_ id: Int) -> Int {
         guard let s = sessions[id] else { return 0 }
-        return s.prefixRegions(length: s.position, slot: 0).reduce(0) { $0 + $1.bytes }
+        return s.stateBytes(length: s.position) + (tracks[id]?.marks.reduce(0) { $0 + $1.state.count } ?? 0)
     }
 
     /// Requests paused (state saved, no session).
@@ -329,10 +347,20 @@ public final class StepRunner {
     }
 
     /// A session's state for the store; notes its size (`savingBytes`).
-    private func captured(_ s: Session) -> Data {
-        let d = s.capturePrefix()
+    private func captured(_ s: Session, length: Int? = nil, recurrent: Data? = nil, cuts: [Data] = []) -> Data {
+        let d = s.captureState(length: length ?? s.position, recurrent: recurrent, cuts: cuts)
         largestState = max(largestState, d.count)
         return d
+    }
+
+    /// Keeps an ending request's state in the prefix cache (`StepManifest.Save`).
+    private func save(_ s: Session, _ t: Track, whole: Bool) {
+        guard let pc = prefixCache, t.tokens.count == s.position else { return }
+        let length = whole ? s.position : t.marks.last?.length ?? 0
+        guard length >= max(1, pc.config.minTokens), let key = t.key(length), !pc.contains(key) else { return }
+        let cuts = t.marks.filter { $0.length < length }
+        pc.insert(key: key, cuts: cuts.map(\.length),
+                  data: captured(s, length: length, recurrent: whole ? nil : t.marks.last!.state, cuts: cuts.map(\.state)))
     }
 
     /// Memory for states on their way to and from the disk: one just copied,
@@ -444,6 +472,11 @@ public final class StepRunner {
               Set(m.pauses).count == m.pauses.count else {
             throw ManifestError.unsupported("a request started, released or paused twice")
         }
+        for v in m.saves {
+            guard prefixCache != nil, sessions[v.requestID] != nil, m.releases.contains(v.requestID) else {
+                throw ManifestError.unsupported("save of request \(v.requestID), which does not end here (or prefix caching is off)")
+            }
+        }
         for id in m.pauses {
             guard sessions[id] != nil, !m.releases.contains(id), store != nil else {
                 throw ManifestError.unsupported("pause of request \(id), which is not running (or pausing is off)")
@@ -483,6 +516,7 @@ public final class StepRunner {
                 store!.remove(Self.pauseKey(id))
                 continue
             }
+            if let v = m.saves.first(where: { $0.requestID == id }) { save(sessions[id]!, tracks[id]!, whole: v.whole) }
             if scrubReleased { sessions[id]!.scrub() }
             pool.append(sessions.removeValue(forKey: id)!)
             tracks[id] = nil
@@ -491,10 +525,13 @@ public final class StepRunner {
             // The state at the session's position, then the session is free
             // (a start in this manifest may take it).
             let s = sessions.removeValue(forKey: id)!
-            store!.insert(key: Self.pauseKey(id), data: captured(s), pinned: true)
+            store!.insert(key: Self.pauseKey(id), data: captured(s, cuts: tracks[id]!.marks.map(\.state)), pinned: true)
             let history = s.hybrid.map { r in (0..<s.position).map { Int(r.history[$0]) } }
                 ?? Array(repeating: 0, count: s.position)
-            paused[id] = Paused(history: history, track: tracks.removeValue(forKey: id)!)
+            var t = tracks.removeValue(forKey: id)!
+            let marks = t.marks.map { ($0.length, $0.state.count) }
+            t.marks = []                                   // their bytes are in the store
+            paused[id] = Paused(history: history, track: t, marks: marks)
             if scrubReleased { s.scrub() }
             pool.append(s)
         }
@@ -510,13 +547,19 @@ public final class StepRunner {
             if st.resume {
                 let p = paused.removeValue(forKey: st.requestID)!
                 let key = Self.pauseKey(st.requestID)
-                guard let d = try store!.take(key), s.restorePrefix(tokens: p.history, data: d) else {
+                guard let d = try store!.take(key), s.restore(tokens: p.history, from: .init(
+                    data: d.data, length: p.history.count, cuts: p.marks.map(\.length))) else {
                     throw ManifestError.unsupported("paused state of request \(st.requestID) lost")
                 }
                 store!.remove(key)
                 t = p.track
                 t.generated = 0
-            } else if !st.prefix.isEmpty, let d = try prefixCache!.take(st.prefix), s.restorePrefix(tokens: tokens, data: d) {
+                var from = d.data.endIndex - p.marks.reduce(0) { $0 + $1.bytes }
+                for m in p.marks {                         // copies: a slice would keep the whole state
+                    t.marks.append((m.length, Data(d.data[from..<(from + m.bytes)])))
+                    from += m.bytes
+                }
+            } else if !st.prefix.isEmpty, let d = try prefixCache!.take(st.prefix), s.restore(tokens: tokens, from: d) {
                 t.tokens = tokens
             } else {
                 s.reset()
@@ -593,9 +636,9 @@ public final class StepRunner {
             if speculative && e.sample == nil && e.next == nil {
                 throw ManifestError.unsupported("request \(e.requestID): an unsampled entry of a speculative session needs `next`")
             }
-            if e.snapshot {
-                guard prefixCache != nil, e.sample == nil, e.next != nil, (p + e.tokens.count) % config.chunkTokens == 0 else {
-                    throw ManifestError.unsupported("a snapshot is an unsampled entry ending at a chunk boundary, with `next`")
+            if e.mark {
+                guard prefixCache != nil, e.sample == nil, e.next != nil else {
+                    throw ManifestError.unsupported("a mark is an unsampled entry with `next`, and needs prefix caching")
                 }
             }
         }
@@ -810,12 +853,11 @@ public final class StepRunner {
         encodeAhead(rows, kinds, l, number: steps, running: running)
         do { try batch.finish(running) } catch { ahead = []; throw error }
 
-        // Prompt tokens for snapshot keys, and the snapshots.
+        // Prompt tokens for the keys of saved states, and the marks.
         for (k, e) in es.enumerated() where e.sample == nil {
             tracks[e.requestID]!.tokens += e.tokens
-            guard e.snapshot, let pc = prefixCache, tracks[e.requestID]!.tokens.count == ss[k].position else { continue }
-            let key = tracks[e.requestID]!.tokens + [e.next!]
-            if !pc.contains(key) { pc.insert(key: key, data: captured(ss[k])) }
+            tracks[e.requestID]!.next = e.next
+            if e.mark { tracks[e.requestID]!.marks.append((ss[k].position, ss[k].captureRecurrent())) }
         }
 
         var results: [EntryResult] = []
@@ -862,6 +904,8 @@ public final class StepRunner {
             }
             lastOutcome[e.requestID] = (kinds[k], e.verify ? e.tokens.count - r.tokens.count : 0)
             track.generated += r.tokens.count
+            track.tokens += e.verify ? e.tokens.prefix(r.tokens.count) : e.tokens[...]
+            track.next = r.tokens.last
             tracks[e.requestID] = track
             results.append(r)
         }

@@ -180,7 +180,7 @@ import Testing
         disk.insert(key: [7, 8], data: Data(repeating: 3, count: 100))
         disk.flush()
         #expect(disk.onDisk([-1, 1]) && !disk.contains([5, 6]) && disk.onDisk([7, 8]))
-        #expect(try disk.take([-1, 1]) == Data(repeating: 1, count: 100))
+        #expect(try disk.take([-1, 1])?.data == Data(repeating: 1, count: 100))
         // Not room for another pinned state on disk beside the first.
         #expect(disk.canPin(100) && !disk.canPin(200))
     }

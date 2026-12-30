@@ -53,6 +53,20 @@ measurements) on 2026-12-27. Remove an item when it is done.
       16 rows x 32 columns a simdgroup reading rows in place, only live tiles
       launched; DeltaNet in blocks of 16 rows on the neural accelerators; int8 KV
       and scores.
+      Side by side again 2026-12-30 (same files and speed.py; Splash / ours): new prompts of
+      2K / 8K / 33K tokens, first token 0.30 / 1.11 / 4.31 s : 0.60 / 2.20 / 9.05; the same again 32 /
+      27 / 24 ms : 88-110 / 60 / 235 (626-2349 with memory full of saved states); writing code 325 :
+      175 tok/s, 4 requests 595 : 237; follow-up turns 41-63 ms (one 103) : 106-285, 298-366 after
+      a pause of 1.5 s.
+- [ ] The first GPU step after a pause takes ~200 ms longer (Qwen4: 21 tokens 245 ms
+      after 1.5 s, 65-80 after 0.15 s; a 512-token chunk 408 for 105). Splash shows none of
+      it. Probably the weights' GPU mapping, which macOS gives up when idle (not
+      confirmed); to try: a residency set, renewed while a chat is likely to go on.
+- [ ] Saved states are 0.6 GB at 8K tokens and 1.8 GB at 33K: beside Qwen4 memory soon fills,
+      and then storing one holds up the stepping thread (every running reply) for up to ~2 s
+      while older ones are written (`PrefixCache.spill` waits, so that no more than one
+      write's bytes are held uncounted). Smaller states (int8), not keeping every turn,
+      or counting the queued bytes and waiting only when they are too many.
 - [ ] Then from Splash too: saved states of 19 MiB (int8; ours are 0.5 GB and
       more: disk writes, agents' turns), decode steps of 16 rows (16 ms; ours
       41), DFlash2 drafts.

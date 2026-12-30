@@ -69,6 +69,29 @@ public struct ChatTemplate: Sendable {
         return try template.render(context, now: now)
     }
 
+    /// The token ids of a prompt that asks for a reply, and where its lead-in
+    /// to the reply starts ("<|im_start|>assistant..."; the prompt without
+    /// `add_generation_prompt` ends there), or nil if that is not on a token's
+    /// edge or the template writes no such lead-in.
+    public func prompt(messages: [Any], tools: [Any]? = nil, tokenizer: any Tokenizer,
+                       options: [String: Any] = [:]) throws -> (tokens: [Int], replyStart: Int?) {
+        let now = Date()
+        func encode(_ s: JinjaTemplate.Segment, _ text: String) throws -> [Int] {
+            try tokenizer.encode(text, addBOS: false, allowSpecial: s.allowSpecial)
+        }
+        let all = try render(messages: messages, tools: tools, options: options, now: now)
+        let tokens = try all.flatMap { try encode($0, $0.text) }
+        guard let without = try? render(messages: messages, tools: tools, addGenerationPrompt: false, options: options, now: now),
+              !without.isEmpty, without.count <= all.count,
+              zip(without.dropLast(), all).allSatisfy({ $0.text == $1.text && $0.allowSpecial == $1.allowSpecial }) else { return (tokens, nil) }
+        let i = without.count - 1, same = without[i], full = all[i]
+        guard same.allowSpecial == full.allowSpecial, full.text.utf8.starts(with: same.text.utf8) else { return (tokens, nil) }
+        var lead = try encode(full, String(decoding: full.text.utf8.dropFirst(same.text.utf8.count), as: UTF8.self))
+        for s in all[(i + 1)...] { lead += try encode(s, s.text) }
+        guard !lead.isEmpty, lead.count < tokens.count, tokens.suffix(lead.count) == lead[...] else { return (tokens, nil) }
+        return (tokens, tokens.count - lead.count)
+    }
+
     /// The prompt's token ids.
     public func encode(messages: [Any], tools: [Any]? = nil, tokenizer: any Tokenizer, addGenerationPrompt: Bool = true,
                        options: [String: Any] = [:]) throws -> [Int] {

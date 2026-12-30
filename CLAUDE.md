@@ -2912,6 +2912,39 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the 2 GB margin, so entries go straight to disk and hits read them back
   (also after a restart: 2.2 s for the first request). Only the last
   boundary of each prompt is saved (entries do not share rows).
+- Resumed chats (2026-12-30; Tim's decision: save where a reply starts and where it
+  ends, and let a resumed chat round differently from one read again; replaces the
+  copy made at a prompt's last chunk boundary above): a conversation is stored once,
+  when its request ends (`StepManifest.saves`), up to the last token run (key: those
+  tokens and the last one sampled). It can also be restored to its marks
+  (`Entry.mark`, `PrefixCache.Entry.cuts`): attention rows are positional, so only the
+  recurrent state is held again for each (`Track.marks`, copied while the prompt is
+  read). Marks: where the reply starts, for prompts that do not repeat it (reasoning not
+  sent back, edited or new replies), and a new prompt's last chunk boundary, for others
+  that start alike. While the request still runs, `cachedPrefix` makes those a copy from
+  its session. A cancelled reply (client gone, stop string) is kept only up to its last
+  mark. Not saved: under `PrefixCache.Config.minTokens` (256).
+  The reply's start is `GenerationRequest.replyStart`, from `ChatTemplate.prompt` (what
+  add_generation_prompt adds; nil if that is not whole tokens: then the last chunk
+  boundary). A chunk ends there, and chunks count from where the request was
+  restored (`Scheduler.Request.chunkEnd`). So tokens do not depend on what else runs,
+  but may on whether the chat was resumed: a reply was run token by token.
+  Without other work the scheduler releases, and so saves, at the end of the step, not
+  when the next request comes. States are copied over several cores (`StateCopies`).
+  `ResumedChatTests`: the saved bytes and tokens of three turns are those of a session
+  that ran the same pieces, on every fixture; 20 of 20 mutations caught. Many mutations
+  at once: one build of a worktree with each behind an environment variable, then the
+  tests four at a time; run it without any first (a worktree has no Models/:
+  METALCHICKEN_MODELS).
+  Qwen4 answers as its template writes them back (3 of 3 tried), reasoning included if
+  the client returns `reasoning_content`.
+  Qwen4 int4-linears, M5 Max, first text of a follow-up turn, 7-12K tokens of
+  conversation, ms: after replies of 1200 tokens 435-661 -> 106-285, of 200 163-329 ->
+  115-148. With 1.5 s between turns 322-432 -> 298-322: the first GPU step after a pause
+  takes ~200 ms longer (see `TODO.md`). New prompts as before; an 8K prompt again 106-119
+  -> 59-66. Trap: a 33K prompt again at once 264-496 -> 626-2349 when memory is full of
+  saved states (221 -> 235 when not): storing waits for older ones to be written. That
+  wait was in the first prompt before (both together: 32.4 -> 32.3 s for three).
 - Preemption (2026-12-25, decisions: priorities plus equal-priority time
   slices; priority a request field, lower first, default 0, as vLLM's).
   Manifests carry `pauses` (the runner saves the session's state at its

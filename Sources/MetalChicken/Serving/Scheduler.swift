@@ -18,6 +18,11 @@ import Foundation
 ///   steps give each sequence its solo bits, so a request's tokens are
 ///   exactly `Session.generate`'s with `maxChunk: chunkTokens` (and the
 ///   same sampling parameters and seed), no matter what else runs.
+///   With the prefix cache a prompt may continue a saved conversation
+///   instead: its chunks then count from there, and its reply may round
+///   differently from one that read everything again (`PrefixCache`). With
+///   `GenerationRequest.replyStart` a chunk also ends there, to save the
+///   state. Neither depends on what else runs.
 /// - Decode rows go first, then prompt chunks in arrival order; a chunk
 ///   that does not fit waits for the next step. At most `stepTokens -
 ///   chunkTokens` requests run at once, so the oldest waiting chunk always
@@ -105,8 +110,9 @@ public final class Scheduler: @unchecked Sendable {
         public var draftVocabulary: Int?
 
         /// Prefix caching (nil: off): a request whose prompt starts with a
-        /// saved prefix runs only the rest; each prompt's state at its last
-        /// chunk boundary is saved (see `PrefixCache`). Same tokens.
+        /// saved prefix runs only the rest. A conversation is saved when it
+        /// ends, to be continued where its last reply starts or ends, or at
+        /// a new prompt's last chunk boundary (see `PrefixCache`).
         public var prefixCache: PrefixCache.Config?
         /// Pausing requests for others (nil: off; see the type).
         public var preemption: Preemption?
@@ -203,6 +209,7 @@ public final class Scheduler: @unchecked Sendable {
     private let onEvent: (Event) -> Void
     private let eos: [Int]
     private var releases: [Int] = []           // for the next manifest
+    private var saves: [StepManifest.Save] = []
 
     private struct Request {
         let id: Int
@@ -221,6 +228,19 @@ public final class Scheduler: @unchecked Sendable {
         /// Paused: its state is with the runner.
         var paused = false
         var fed = 0                    // prompt tokens run
+        /// `GenerationRequest.replyStart`.
+        let replyStart: Int?
+        /// Prompt tokens restored from the prefix cache.
+        var base = 0
+        /// The prompt's chunks also end here (the reply's start, if saved).
+        var split: Int? = nil
+        /// Where the prompt chunk that starts at `from` ends: whole chunks
+        /// from `base`, and from `split` on from there.
+        func chunkEnd(_ from: Int, _ size: Int) -> Int {
+            let start = split.map { from >= $0 ? $0 : base } ?? base
+            let end = min(start + ((from - start) / size + 1) * size, prompt.count)
+            return split.map { from < $0 ? min(end, $0) : end } ?? end
+        }
         var out: [Int] = []
         /// The head's drafts of the tokens after out.last (speculative
         /// only): none, one or two.
@@ -299,7 +319,8 @@ public final class Scheduler: @unchecked Sendable {
     /// where the model's own choice was allowed at every step.
     public func submit(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
                        stopTokens: Set<Int> = [], logprobs: Int? = nil,
-                       constraint: (any TokenConstraint)? = nil, priority: Int = 0) throws -> Int {
+                       constraint: (any TokenConstraint)? = nil, priority: Int = 0, replyStart: Int? = nil) throws -> Int {
+        precondition(replyStart.map { (0...prompt.count).contains($0) } ?? true, "replyStart is not in the prompt")
         precondition(!prompt.isEmpty, "empty prompt")
         precondition((0...TokenLogprobs.maxTop).contains(logprobs ?? 0), "logprobs out of range")
         precondition(maxNewTokens >= 1, "maxNewTokens must be at least 1")
@@ -311,14 +332,15 @@ public final class Scheduler: @unchecked Sendable {
         nextID += 1
         waiting.append(Request(id: id, prompt: prompt, maxNewTokens: maxNewTokens, stops: stops, sampling: sampling,
                                logprobs: logprobs, constraint: constraint, priority: priority,
-                               since: now()))
+                               since: now(), replyStart: replyStart))
         return id
     }
 
     /// Queues a request (see the other `submit`).
     public func submit(_ r: GenerationRequest) throws -> Int {
         try submit(prompt: r.prompt, maxNewTokens: r.maxNewTokens, sampling: r.sampling, stopAtEOS: r.stopAtEOS,
-                   stopTokens: r.stopTokens, logprobs: r.logprobs, constraint: r.constraint, priority: r.priority)
+                   stopTokens: r.stopTokens, logprobs: r.logprobs, constraint: r.constraint, priority: r.priority,
+                   replyStart: r.replyStart)
     }
 
     /// Cancels a request (waiting or running) at the next step boundary;
@@ -386,8 +408,7 @@ public final class Scheduler: @unchecked Sendable {
 
         // Decode rows first (every decoding request; verify rows of 2 or 3
         // where it speculates), then prompt chunks in arrival order while they fit;
-        // each chunk ends at the next multiple of chunkTokens or the
-        // prompt's end.
+        // each chunk ends where `Request.chunkEnd` says.
         let decoding = active.indices.filter { active[$0].fed == active[$0].prompt.count && !stalled.contains(active[$0].id) }
         // A draft is verified only if keeping it cannot end the request
         // (the runner keeps a matching draft unconditionally): not a stop
@@ -427,7 +448,7 @@ public final class Scheduler: @unchecked Sendable {
             .sorted { (active[$0].priority, $0) < (active[$1].priority, $1) }
         for i in prompting {
             let r = active[i]
-            let n = min(chunkTokens - r.fed % chunkTokens, r.prompt.count - r.fed)
+            let n = r.chunkEnd(r.fed, chunkTokens) - r.fed
             guard rows + n <= stepTokens else { break }
             take[i] = n
             rows += n
@@ -462,19 +483,22 @@ public final class Scheduler: @unchecked Sendable {
                 && !(verify && offers[i]!.copied)
                 && r.maxNewTokens - r.out.count >= 4
             let next = prompting && !last ? r.prompt[r.fed + take[i]] : nil
-            // Save the prompt's state at its last chunk boundary.
-            let snapshot = prefixCaching && next != nil
-                && r.fed + take[i] == (r.prompt.count - 1) / chunkTokens * chunkTokens
+            // What can be continued from: where the reply starts (not known:
+            // the last chunk boundary), for this conversation's next turn, and
+            // a new prompt's last boundary, for others that start alike.
+            let end = r.fed + take[i], boundary = r.base + ((r.split ?? r.prompt.count - 1) - r.base) / chunkTokens * chunkTokens
+            let mark = prefixCaching && next != nil && (end == r.split ?? boundary || (r.base == 0 && end == boundary))
             entries.append(StepManifest.Entry(requestID: r.id, tokens: tokens, startPosition: r.position,
                                               logits: last ? .last : .none, sample: sample, verify: verify,
-                                              draft: draft, next: next, snapshot: snapshot, secondDraft: second,
+                                              draft: draft, next: next, secondDraft: second,
                                               secondDraftFrom: second && byConfidence && stepCosts != nil
-                                                  ? confidence.secondFrom(sampled: r.sampling != nil) : 0))
+                                                  ? confidence.secondFrom(sampled: r.sampling != nil) : 0,
+                                              mark: mark))
         }
         // The prompt chunk that comes after this step.
         if let i = prompting.first(where: { active[$0].fed + take[$0] < active[$0].prompt.count }) {
             let r = active[i], from = r.fed + take[i]
-            runner.readAhead(prompt: r.prompt, range: from..<min(from + chunkTokens - from % chunkTokens, r.prompt.count))
+            runner.readAhead(prompt: r.prompt, range: from..<r.chunkEnd(from, chunkTokens))
         }
         runner.recordDraftLogits = recordDrafts
         runner.draftConfidence = byConfidence || recordDrafts
@@ -558,6 +582,9 @@ public final class Scheduler: @unchecked Sendable {
             if let reason { ended.append((i, reason)) }
         }
         for (i, reason) in ended.sorted(by: { $0.0 > $1.0 }) { finish(i, reason) }
+        // Without other work no step may follow until the next request: save
+        // what ended now, not while that one waits.
+        if active.isEmpty && !releases.isEmpty { try release() }
         return true
     }
 
@@ -674,6 +701,9 @@ public final class Scheduler: @unchecked Sendable {
     private func finish(_ i: Int, _ reason: FinishReason) {
         let r = active.remove(at: i)
         releases.append(r.id)
+        // A reply cut short (stopped, or at a stop string) is not what the
+        // next prompt says: then only up to its start.
+        if prefixCaching && reason != .outOfMemory { saves.append(.init(requestID: r.id, whole: reason != .cancelled)) }
         lock.lock(); running = active.count; lock.unlock()
         onEvent(.finished(request: r.id, reason: reason))
     }
@@ -683,8 +713,7 @@ public final class Scheduler: @unchecked Sendable {
     private func admit() throws {
         if !releases.isEmpty {
             // Free finished requests' sessions first, so new ones can take them.
-            _ = try runner.run(StepManifest(step: steps, entries: [], releases: releases))
-            releases = []
+            try release()
         }
         try startWaiting()
         // Requests still waiting: pause running ones for them (see the type).
@@ -693,6 +722,12 @@ public final class Scheduler: @unchecked Sendable {
         guard !victims.isEmpty else { return }
         try pause(victims)
         try startWaiting()
+    }
+
+    private func release() throws {
+        _ = try runner.run(StepManifest(step: steps, entries: [], releases: releases, saves: saves))
+        releases = []
+        saves = []
     }
 
     /// Pauses running requests (active indices): they wait again.
@@ -756,10 +791,14 @@ public final class Scheduler: @unchecked Sendable {
         }
         guard !starts.isEmpty else { return }
         _ = try runner.run(StepManifest(step: steps, entries: [], starts: starts))
-        // Restored requests continue their prompt from the saved position
-        // (a chunk boundary).
+        // Restored requests continue their prompt from the saved position.
         for i in active.indices where fresh.contains(active[i].id) {
-            active[i].fed = runner.position(of: active[i].id) ?? 0
+            let base = runner.position(of: active[i].id) ?? 0
+            active[i].fed = base
+            active[i].base = base
+            if let pc = runner.prefixCache, let s = active[i].replyStart, s > base, s < active[i].prompt.count, s >= pc.config.minTokens {
+                active[i].split = s
+            }
         }
     }
 
@@ -794,8 +833,7 @@ public final class Scheduler: @unchecked Sendable {
             guard !stalled.isEmpty, active.allSatisfy({ stalled.contains($0.id) }) else { break }
             let worst = active.indices.max { (active[$0].priority, active[$0].id) < (active[$1].priority, active[$1].id) }!
             finish(worst, .outOfMemory)
-            _ = try runner.run(StepManifest(step: steps, entries: [], releases: releases))
-            releases = []
+            try release()
             ended = true
         }
         // Nothing left running, but others may be waiting: step again.

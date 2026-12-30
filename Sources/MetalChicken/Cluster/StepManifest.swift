@@ -51,14 +51,16 @@ public struct StepManifest: Sendable, Equatable, Codable {
         /// The token after `tokens`, when the caller knows it (a prompt's
         /// next chunk): the MTP head's input for the last row.
         public var next: Int?
-        /// Save the sequence's state after this entry in the prefix cache,
-        /// keyed by its tokens so far and `next` (an unsampled entry ending
-        /// at a chunk boundary).
-        public var snapshot: Bool
+        /// Keep the recurrent state after this entry (unsampled, with
+        /// `next`) while the request runs: others whose prompts start with
+        /// its tokens can then continue from here, and what is saved of it
+        /// when it ends (`saves`) can also be restored to here.
+        public var mark: Bool
 
         public init(requestID: Int, tokens: [Int], startPosition: Int, logits: Logits = .last,
                     sample: Sample? = nil, verify: Bool = false, draft: Bool = false, next: Int? = nil,
-                    snapshot: Bool = false, secondDraft: Bool = false, secondDraftFrom: Double = 0) {
+                    secondDraft: Bool = false, secondDraftFrom: Double = 0, mark: Bool = false) {
+            self.mark = mark
             self.secondDraftFrom = secondDraftFrom
             self.secondDraft = secondDraft
             self.requestID = requestID
@@ -69,12 +71,11 @@ public struct StepManifest: Sendable, Equatable, Codable {
             self.verify = verify
             self.draft = draft
             self.next = next
-            self.snapshot = snapshot
         }
 
         public var positions: Range<Int> { startPosition..<(startPosition + tokens.count) }
 
-        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next, snapshot, secondDraft, secondDraftFrom }
+        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next, secondDraft, secondDraftFrom, mark }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -86,9 +87,9 @@ public struct StepManifest: Sendable, Equatable, Codable {
             verify = try c.decodeIfPresent(Bool.self, forKey: .verify) ?? false
             draft = try c.decodeIfPresent(Bool.self, forKey: .draft) ?? false
             next = try c.decodeIfPresent(Int.self, forKey: .next)
-            snapshot = try c.decodeIfPresent(Bool.self, forKey: .snapshot) ?? false
             secondDraft = try c.decodeIfPresent(Bool.self, forKey: .secondDraft) ?? false
             secondDraftFrom = try c.decodeIfPresent(Double.self, forKey: .secondDraftFrom) ?? 0
+            mark = try c.decodeIfPresent(Bool.self, forKey: .mark) ?? false
         }
     }
 
@@ -115,6 +116,18 @@ public struct StepManifest: Sendable, Equatable, Codable {
         }
     }
 
+    /// What to keep of a request that ends, in the prefix cache: its
+    /// sequence up to the last token run (`whole`) or only up to its last `mark`
+    /// (a reply cut short, which no prompt will repeat).
+    public struct Save: Sendable, Equatable, Codable {
+        public let requestID: Int
+        public let whole: Bool
+        public init(requestID: Int, whole: Bool) {
+            self.requestID = requestID
+            self.whole = whole
+        }
+    }
+
     public let step: Int
     public let entries: [Entry]
     /// Requests that begin here (before the entries run; `StepRunner.reserve`
@@ -123,11 +136,15 @@ public struct StepManifest: Sendable, Equatable, Codable {
     /// Requests that end here (before the entries run): their sessions
     /// (or paused states) are freed.
     public var releases: [Int]
+    /// Released requests whose state is saved first.
+    public var saves: [Save]
     /// Running requests paused here (after releases, before starts): their
     /// state is saved and their sessions freed, until a start resumes them.
     public var pauses: [Int]
 
-    public init(step: Int, entries: [Entry], starts: [Start] = [], releases: [Int] = [], pauses: [Int] = []) {
+    public init(step: Int, entries: [Entry], starts: [Start] = [], releases: [Int] = [], pauses: [Int] = [],
+                saves: [Save] = []) {
+        self.saves = saves
         self.step = step
         self.entries = entries
         self.starts = starts
@@ -137,7 +154,7 @@ public struct StepManifest: Sendable, Equatable, Codable {
 
     public var tokenCount: Int { entries.reduce(0) { $0 + $1.tokens.count } }
 
-    enum CodingKeys: String, CodingKey { case step, entries, starts, releases, pauses }
+    enum CodingKeys: String, CodingKey { case step, entries, starts, releases, pauses, saves }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -146,6 +163,7 @@ public struct StepManifest: Sendable, Equatable, Codable {
         starts = try c.decodeIfPresent([Start].self, forKey: .starts) ?? []
         releases = try c.decodeIfPresent([Int].self, forKey: .releases) ?? []
         pauses = try c.decodeIfPresent([Int].self, forKey: .pauses) ?? []
+        saves = try c.decodeIfPresent([Save].self, forKey: .saves) ?? []
     }
 }
 

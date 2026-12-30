@@ -60,10 +60,16 @@ public struct GenerationRequest: @unchecked Sendable {   // constraint: handed o
     public var constraint: (any TokenConstraint)?
     /// Lower runs first (backends that pause requests for better ones).
     public var priority: Int
+    /// Where the prompt's lead-in to the reply starts (a token index; chat
+    /// templates: "<|im_start|>assistant..."): a later prompt that continues
+    /// the conversation repeats the tokens before it, whatever it makes of the
+    /// reply. A backend that saves states saves one there. nil: not known.
+    public var replyStart: Int?
 
     public init(prompt: [Int], maxNewTokens: Int, sampling: SamplingParams? = nil, stopAtEOS: Bool = true,
                 stopTokens: Set<Int> = [], logprobs: Int? = nil, constraint: (any TokenConstraint)? = nil,
-                priority: Int = 0) {
+                priority: Int = 0, replyStart: Int? = nil) {
+        self.replyStart = replyStart
         self.priority = priority
         self.prompt = prompt
         self.maxNewTokens = maxNewTokens

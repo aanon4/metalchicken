@@ -29,7 +29,7 @@ import Testing
         try Scheduler(model: model,
                       config: .init(maxContext: context, chunkTokens: chunk, maxSessions: 2,
                                     prefixCache: .init(memoryBytes: memory ?? (1 << 30), directory: dir,
-                                                       diskBytes: 1 << 30)),
+                                                       diskBytes: 1 << 30, minTokens: 1)),
                       onEvent: { log.record($0) }).scrubbing()
     }
 
@@ -106,7 +106,7 @@ import Testing
             let log = SchedulerTests.Log()
             let s = try Scheduler(model: model,
                                   config: .init(maxContext: Self.context, chunkTokens: Self.chunk, maxSessions: 2,
-                                                prefixCache: cached ? .init(memoryBytes: 1 << 30, directory: nil) : nil,
+                                                prefixCache: cached ? .init(memoryBytes: 1 << 30, directory: nil, minTokens: 1) : nil,
                                                 decodeStepCosts: costs),
                                   onEvent: { log.record($0) }).scrubbing()
             #expect(s.speculative)
@@ -142,11 +142,12 @@ import Testing
             s.runner.prefixCache!.flush()
             #expect(try Self.run(s, log, b, 8) == truth)
             #expect(s.prefixCacheStats?.diskHits == 1)
+            #expect(s.prefixCacheStats?.stored == 2)
             s.runner.prefixCache!.flush()
         }
         let log = SchedulerTests.Log()
         let restarted = try Self.scheduler(model, dir, memory: 0, log: log)
-        #expect(restarted.runner.prefixCache!.count == 1)
+        #expect(restarted.runner.prefixCache!.count == 2)
         #expect(try Self.run(restarted, log, b, 8) == truth, "\(name)")
         #expect(restarted.prefixCacheStats?.diskHits == 1)
         let other = try Self.scheduler(model, dir, memory: 0, chunk: 10, log: SchedulerTests.Log())
@@ -176,10 +177,11 @@ import Testing
         _ = try Self.run(s, log, a, 3)
         s.runner.prefixCache!.flush()
         let sub = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)[0]
-        let file = try FileManager.default.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil)[0]
-        let h = try FileHandle(forWritingTo: file)
-        try h.truncate(atOffset: 100)
-        try h.close()
+        for file in try FileManager.default.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil) {
+            let h = try FileHandle(forWritingTo: file)
+            try h.truncate(atOffset: 100)
+            try h.close()
+        }
         #expect(try Self.run(s, log, b, 8) == SchedulerTests.solo(model, b, 8, stopAtEOS: false))
         #expect(s.prefixCacheStats?.hits == 0 && s.prefixCacheStats?.misses == 1)
     }
@@ -200,11 +202,11 @@ import Testing
         #expect(c.onDisk(key(2)) && c.onDisk(key(1)) && !c.contains(key(0)))
         #expect(c.memoryBytes == 200 && c.diskBytes == 200 && c.stats.dropped == 0)
         // A disk hit returns into memory; the oldest in memory (3) moves out.
-        #expect(try c.take(key(1)) == data(1))
+        #expect(try c.take(key(1))?.data == data(1))
         #expect(c.inMemory(key(1)) && !c.inMemory(key(3)) && c.contains(key(3)))
         #expect(c.stats.diskHits == 1)
         // A memory hit makes an entry the most recent: 1 stays, 4 moves out.
-        #expect(try c.take(key(1)) == data(1))
+        #expect(try c.take(key(1))?.data == data(1))
         c.insert(key: key(5), data: data(5))
         #expect(c.inMemory(key(1)) && c.inMemory(key(5)) && !c.inMemory(key(4)))
         // Lookups: the longest key that the prompt starts with.
@@ -237,7 +239,7 @@ import Testing
                 c.insert(key: [i, i], data: Data(repeating: UInt8(i + 1), count: bytes))
                 g.writes = max(g.writes, Self.footprint() - start)
             }
-            for i in 0..<8 where (try? c.take([i, i]))?.count != bytes { g.failed = true }
+            for i in 0..<8 where (try? c.take([i, i]))?.data.count != bytes { g.failed = true }
             c.flush()
             g.reads = Self.footprint() - start
             done.signal()
@@ -303,9 +305,7 @@ import Testing
         }
         let ten = Array(repeating: 3, count: 10)
         refused(StepManifest(step: 0, entries: [.init(requestID: 1, tokens: ten, startPosition: 0, logits: .none,
-                                                      next: 4, snapshot: true)], starts: [1]), "chunk boundary")
-        refused(StepManifest(step: 0, entries: [.init(requestID: 1, tokens: ten + ten, startPosition: 0, logits: .none,
-                                                      snapshot: true)], starts: [1]), "chunk boundary")
+                                                      mark: true)], starts: [1]), "a mark is")
         refused(StepManifest(step: 0, entries: [.init(requestID: 1, tokens: [3], startPosition: 5, sample: .init())],
                              starts: [.init(requestID: 1, prefix: [1, 2, 3, 4, 5, 6])]), "later manifest")
         // An unknown prefix starts empty.
