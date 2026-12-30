@@ -1,6 +1,7 @@
 {
   "numerics" : {
     "attentionKernels" : "fast",
+    "attentionTensorFrom" : 0,
     "attentionWholeFrom" : 0,
     "batchedExpertMinTokens" : 16,
     "batchedExpertMinTokensFP4" : 16,

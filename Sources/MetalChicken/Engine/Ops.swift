@@ -25,6 +25,8 @@ public final class Ops: @unchecked Sendable {
     public var matmulMinRows: Int
     /// General attention over all keys at once (`usesWholeAttention`).
     var attentionWholeFrom: Int
+    /// Tokens from which general attention runs on the neural accelerators (tests set it).
+    var attentionTensorFrom: Int
     /// ... over only the keys someone picked, from this context on (0: never; same bits).
     var attentionPickedFrom: Int
     /// `linearKernels` `.tensor`: when `linear_tensor` runs (`usesTensorLinear`).
@@ -94,6 +96,7 @@ public final class Ops: @unchecked Sendable {
         v.linearKernels = linearKernels
         v.matmulMinRows = matmulMinRows
         v.attentionWholeFrom = attentionWholeFrom
+        v.attentionTensorFrom = attentionTensorFrom
         v.attentionPickedFrom = attentionPickedFrom
         v.tensorLinearMinRows = tensorLinearMinRows
         v.tensorLinearMinWork = tensorLinearMinWork
@@ -123,6 +126,7 @@ public final class Ops: @unchecked Sendable {
         linearKernels = t.numerics.linearKernels
         matmulMinRows = t.numerics.matmulMinRows
         attentionWholeFrom = t.numerics.attentionWholeFrom
+        attentionTensorFrom = t.numerics.attentionTensorFrom
         attentionPickedFrom = t.performance.attentionPickedFrom
         tensorLinearMinRows = t.numerics.tensorLinearMinRows
         tensorLinearMinWork = t.numerics.tensorLinearMinWork

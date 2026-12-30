@@ -899,6 +899,36 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   steps: the same (364 -> 376 GB/s, 0-3%). No help in the published order: staging whole
   lines, larger threadgroups, gate and up in one simdgroup, prefetching.
   14 of 15 mutations caught (the other leaves registers unset that happen to be 0).
+- Prompt attention on the neural accelerators (2026-12-29; `numerics.attentionTensorFrom`
+  tokens, M5 Max 24, others 0 = never; only with `tensorHalves` 1; `attention/attend_tensor.metal`,
+  `Engine/AttentionTensor.swift`; the design is Splash's, the code ours). Scores, softmax and
+  output in one kernel: a tile is 32 rows (Qwen4: 4 tokens x 8 query heads of one KV head),
+  walks its keys in steps (of 128 at Qwen4's head size), keeps an online softmax (weights as
+  halves in threadgroup memory, output sums in registers, scaled down when the largest score
+  rises). No scores in device memory. With an indexer each tile has a list of the blocks of 4
+  keys its few tokens picked (`qsa_tile_blocks`): at 32k tokens of context 3,700 keys (a token:
+  2,048), where the 32-token tiles of `whole_picked` needed 9,500. Head sizes 64, 128, 256, up
+  to 32 query heads per KV head, indexer groups of 4; else, and at `tensorHalves` 2, the float32
+  kernels as before. Queries are split once (`linear_split_rows`), keys and values rounded to
+  halves while loading (the cache stays float32; they must be below 65504). A row's bits depend
+  on the chunk (its tile's keys), not on other sequences.
+  Attention per layer and 512-token chunk of Qwen4 int4-linears at 32k tokens of context: the
+  products 21.7 -> ~1.9 ms. Whole attention block, ms per layer at 512 / 2048 tokens from an
+  empty context: Qwen4 1.47 / 8.6 -> 1.27 / 6.2, gpt-oss 1.42 / 7.7 -> 1.08 / 4.9, Qwen3.5-0.8B
+  0.49 / 3.3 -> 0.37 / 1.95, Gemma 3 1B 0.25 / 1.28 -> 0.18 / 0.73; never slower down to 32 tokens
+  (at 16k of context too). Served, Qwen4, first token of 2K / 8K / 33K tokens 0.69 / 3.16 / 18.5
+  -> 0.66 / 2.58 / 10.5 s (chunks of 1024: 0.59 / 2.31; 33K without
+  drafts, for memory: 9.3 against 10.3 at 512).
+  Traps: `cond ? load : 0` around the value loads cost 30% (load key 0 instead: its weight is
+  0). Leaving out single launches while tracing changes what later layers pick: time kernels on
+  recorded inputs. Halved copies of keys and values made
+  per chunk: 0.1 ms less per layer in short contexts, nothing at 32k.
+  Left at 32k: scores of the indexer 0.43 ms per layer, selection 0.34; short chunks in long
+  contexts have few tiles (32 tokens at 16k, Qwen3.5: 1.45 ms), so splitting a tile's keys would
+  help there. `AttendTensorTests`: 20 of 20 mutations caught.
+  Quality against full accuracy (KL in nats, 10 texts each), old attention with one product ->
+  this: texts of 1,024 tokens 0.0115 -> 0.0114, of 5,120 (the indexer picks) 0.0074 -> 0.0075,
+  loss change +0.0048 -> +0.0031 (+- 0.003): no measurable difference.
 - Several long conversations (2026-12-29; coding agents, prompts of 4k to 16k
   tokens, on Qwen4 int4-linears, M5 Max; before: 4 agents 63 tok/s with failed
   requests, 8 agents 53 and 7 of them failed, once the server was killed by

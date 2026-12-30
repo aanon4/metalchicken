@@ -42,7 +42,7 @@ public final class MetalContext: @unchecked Sendable {
     private var libraries: [String: MTLLibrary] = [:]
     private var libraryLocks: [String: NSLock] = [:]
     private let lock = NSLock()
-    private var laneLayout: Bool?
+    private var laneLayouts: [String: Bool] = [:]
     private let laneLock = NSLock()
 
     /// `tuning` nil: `KernelTuning.resolve` (built-in values for this device,
@@ -124,17 +124,21 @@ public final class MetalContext: @unchecked Sendable {
     /// Whether this GPU's matrix registers are laid out as include/lanes.h
     /// assumes (Apple does not document it): asked of the GPU once; without
     /// it `.tensor` stages int4 experts instead.
-    var hasLaneLayout: Bool {
+    var hasLaneLayout: Bool { hasLayout("moe_lane_layout") }
+    /// The same for general attention's (attention/attend_tensor.metal).
+    var hasAttendLayout: Bool { hasLayout("qsa_attend_layout") }
+
+    private func hasLayout(_ kernel: String) -> Bool {
         laneLock.withLock {
-            if let known = laneLayout { return known }
-            let ok = (try? checkLaneLayout()) ?? false
-            laneLayout = ok
+            if let known = laneLayouts[kernel] { return known }
+            let ok = (try? checkLayout(kernel)) ?? false
+            laneLayouts[kernel] = ok
             return ok
         }
     }
-    private func checkLaneLayout() throws -> Bool {
+    private func checkLayout(_ kernel: String) throws -> Bool {
         guard info.supports("apple10") else { return false }
-        let p = try pipeline(function: "moe_lane_layout")
+        let p = try pipeline(function: kernel)
         guard p.threadExecutionWidth == 32, let out = device.makeBuffer(length: 128, options: .storageModeShared),
               let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return false }
         enc.setComputePipelineState(p)
@@ -168,7 +172,7 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Files using Metal 4 TensorOps: compiled only for `KernelFamily.tensor`,
     /// which `KernelTuning.validate(for:)` allows on GPUs with neural accelerators.
-    static let tensorKernelFiles: Set<String> = ["core/linear_tensor", "hyper/hyper_tensor", "moe/experts_tensor", "moe/experts_direct", "moe/experts_lanes",
+    static let tensorKernelFiles: Set<String> = ["attention/attend_tensor", "core/linear_tensor", "hyper/hyper_tensor", "moe/experts_tensor", "moe/experts_direct", "moe/experts_lanes",
                                                   "recurrent/deltanet_gate_tensor", "recurrent/deltanet_tensor"]
 
     /// The engine kernel files this device can use.

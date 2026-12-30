@@ -16,6 +16,15 @@ extension Model {
         // lock while compiling (it finds these compiled later).
         let compile = { @Sendable [context] (names: [String]) in for name in names { _ = try? context.pipeline(function: name) } }
         DispatchQueue.global(qos: .userInitiated).async { [linear] in compile(linear) }
+        let attention = arch.layers.lazy.flatMap(\.mixers).compactMap { b -> AttentionSpec? in
+            if case .attention(let a) = b.mixer { a } else { nil }
+        }.first
+        if let a = attention {
+            // (`hasTensorAttention` asks the GPU: not on this thread.)
+            DispatchQueue.global(qos: .userInitiated).async { [context] in
+                if Ops.hasTensorAttention(a, context) { compile(Ops.attendPipelines(a, bf16: context.tuning.numerics.kvCacheBF16)) }
+            }
+        }
         if let moe, moe.expertKernels == .tensor, let format, moe.runsTensor(format) {
             // Which ones may take a question to the GPU (`hasLaneLayout`).
             DispatchQueue.global(qos: .userInitiated).async { [context] in compile(moe.tensorPipelines(format, context)) }

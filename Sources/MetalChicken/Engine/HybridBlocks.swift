@@ -829,6 +829,8 @@ final class AttentionScratch: @unchecked Sendable {
     let partO, partML: MTLBuffer?
     /// The keys a pass's tiles need (attention/whole_picked; with an indexer; tests set it).
     var picks: MTLBuffer?
+    /// The blocks a tile's tokens picked (attention/attend_tensor; with an indexer).
+    let tileBlocks: MTLBuffer?
     let maxBlocks: Int
     let splitTokens: Int
     /// Simdgroups per split threadgroup (`performance.attentionSplitSimdgroups`;
@@ -913,16 +915,22 @@ final class AttentionScratch: @unchecked Sendable {
             // budget, at least wholeMinTokens; their keys from an aligned position (one block
             // more at most).
             let perRow = a.numHeads * (maxBlocks + 1) * Self.splitKeys
-            let fit = min(c.tuning.performance.attentionScoreTokens, Self.scoreBudgetBytes / (a.numHeads * maxBlocks * Self.splitKeys * 4))
+            // Not where every chunk runs on the accelerators, which keep no scores.
+            let tensor = Ops.hasTensorAttention(a, c) && c.tuning.numerics.attentionTensorFrom <= c.tuning.numerics.matmulMinRows
+            let fit = tensor ? 0 : min(c.tuning.performance.attentionScoreTokens, Self.scoreBudgetBytes / (a.numHeads * maxBlocks * Self.splitKeys * 4))
             partO = try c.floatBuffer(count: max(a.numHeads * splitTokens * maxBlocks * a.headDim,
                                                  min(t, max(fit, Ops.wholeMinTokens)) * perRow))
             partML = try c.floatBuffer(count: splitTokens * a.numHeads * maxBlocks * 2)
             let tiles = min(t, max(fit, splitTokens * a.headDim, Ops.wholeMinTokens)) / MLAAttention.wholeTileRows + 1
-            picks = a.indexer == nil || c.tuning.performance.attentionPickedFrom == 0 ? nil
+            picks = tensor || a.indexer == nil || c.tuning.performance.attentionPickedFrom == 0 ? nil
                 : try c.floatBuffer(count: tiles * Ops.wholePickWords(keys: maxBlocks * Self.splitKeys))
         } else {
             maxBlocks = 0; splitTokens = 0; partO = nil; partML = nil; picks = nil
         }
+        tileBlocks = a.indexer != nil && Ops.hasTensorAttention(a, c)
+            ? try Ops.attendTileTokens(a, ratio: a.indexer?.compressRatio).map {
+                try c.floatBuffer(count: Ops.attendWords(tokens: t, tile: $0, positions: maxPositions))
+            } : nil
         kv = c.tuning.numerics.kvCacheBF16 ? try c.floatBuffer(count: t * 2 * a.numKVHeads * a.headDim) : nil
         qg = try c.floatBuffer(count: t * a.numHeads * a.headDim * 2)
         q = try c.floatBuffer(count: t * a.numHeads * a.headDim)
@@ -1141,7 +1149,7 @@ extension Ops {
                 }
                 if groups > 0 {
                     precondition(groups <= s.maxGroups, "indexer scratch too small")
-                    try groupScores(enc, q: BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), keys: BufferSlice(keys),
+try groupScores(enc, q: BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), keys: BufferSlice(keys),
                                     scores: BufferSlice(scores), tokens: t, heads: ix.numHeads, dim: d, ratio: ratio,
                                     groups: groups, start: start, matrix: s.kernels != .reference && usesWholeAttention(tokens: t))
                     try selectGroups(enc, scores: scores, selected: BufferSlice(sel, offset: q.row * s.maxGroups), tokens: t,
@@ -1228,6 +1236,12 @@ extension Ops {
             precondition(start + n <= s.maxBlocks * AttentionScratch.splitKeys, "attention scratch too small")
             // Dims per lane: the smallest instantiated power of two with 32 R >= headDim.
             let rows = [1, 2, 4, 8, 16].first { 32 * $0 >= hd } ?? 16
+            if usesTensorAttention(a, tokens: n, ratio: useIndexer == 1 ? ratio : nil, scratch: s) {
+                return try encodeTensorAttention(enc, q: q, keys: keys, values: values,
+                                                 selected: useIndexer == 1 ? selected.map { BufferSlice($0, offset: selectedOffset) } : nil,
+                                                 out: BufferSlice(out, offset: outBase), tokens: n, start: start, spec: a,
+                                                 groups: groups, blocks: s.tileBlocks, sinks: sinks, format: fmt)
+            }
             let matrix = n >= matmulMinRows && hd % 8 == 0
             if matrix && usesWholeAttention(tokens: n) {
                 return try encodeWholeAttention(enc, q: q, keys: keys, values: values,

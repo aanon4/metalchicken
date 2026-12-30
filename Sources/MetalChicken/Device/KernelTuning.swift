@@ -55,6 +55,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// at once (mla/attention_whole, attention/whole) rather than in
         /// 64-key blocks, where shapes allow. 0: never.
         public var attentionWholeFrom = 0
+        /// General attention: tokens of one sequence (and at least
+        /// `matmulMinRows`) from which it runs on the neural accelerators
+        /// (attention/attend_tensor), where shapes allow and `tensorHalves` is 1 (queries, keys and values are rounded to
+        /// halves). 0: never.
+        public var attentionTensorFrom = 0
         /// General attention's KV cache (`AttentionCache`) in BF16 (rounded
         /// to nearest even when written; read as float), else float32.
         /// Half the cache memory and the bytes decode reads per key.
@@ -209,6 +214,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.deltaNetKernels = .tensor
         t.numerics.tensorHalves = 1
         t.numerics.attentionWholeFrom = 16
+        t.numerics.attentionTensorFrom = 24
         t.performance.expertTileRows = 16
         t.performance.attentionTokensPerGroup = 1
         t.performance.attentionPairedFrom = 126
@@ -256,6 +262,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         let maxThreads = device.maxThreadsPerThreadgroup / 32 * 32
         if !device.supports("apple10"), t.numerics.expertKernels == .tensor { t.numerics.expertKernels = .fast }
         if !device.supports("apple10"), t.numerics.linearKernels == .tensor { t.numerics.linearKernels = .fast }
+        if !device.supports("apple10") { t.numerics.attentionTensorFrom = 0 }
         if !device.supports("apple10"), t.numerics.hyperKernels == .tensor { t.numerics.hyperKernels = .fast }
         if !device.supports("apple10"), t.numerics.deltaNetKernels == .tensor { t.numerics.deltaNetKernels = .fast }
         t.performance.attentionWideThreads = min(t.performance.attentionWideThreads, maxThreads)
@@ -309,6 +316,8 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")
         try require(n.matmulWideMaxOutputs >= 0, "matmulWideMaxOutputs must be >= 0")
         try require(n.attentionWholeFrom >= 0, "attentionWholeFrom must be >= 0")
+        try require(n.attentionTensorFrom == 0 || n.attentionTensorFrom >= Ops.wholeMinTokens && device.supports("apple10"),
+                    "attentionTensorFrom \(n.attentionTensorFrom): 0, or at least \(Ops.wholeMinTokens) on a GPU with neural accelerators (apple10)")
         try require(n.deltaNetChunkFrom >= 0, "deltaNetChunkFrom must be >= 0")
         try require(n.mamba2ChunkFrom >= 0, "mamba2ChunkFrom must be >= 0")
         try require(p.attentionTokensPerGroup >= 1, "attentionTokensPerGroup must be >= 1")

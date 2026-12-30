@@ -95,6 +95,12 @@ import Testing
             #expect(throws: (any Error).self) { try t.validate(for: DeviceInfoTests.info("Apple M1 Pro")) }
             try t.validate(for: m5)
         }
+        t = .defaults
+        t.numerics.attentionTensorFrom = 64
+        #expect(throws: (any Error).self) { try t.validate(for: DeviceInfoTests.info("Apple M1 Pro")) }
+        try t.validate(for: m5)
+        t.numerics.attentionTensorFrom = 15
+        #expect(throws: (any Error).self) { try t.validate(for: m5) }
         let others: [WritableKeyPath<KernelTuning, KernelFamily>] = [
             \.numerics.attentionKernels, \.numerics.mamba2Kernels, \.performance.routerKernels]
         for path in others {
@@ -118,7 +124,7 @@ import Testing
     /// The M5 Max built-ins are pinned likewise, and are its alone: chips
     /// not measured keep the defaults. Its numerics are the defaults' but for
     /// the routed experts and prefill linears (TensorOps, one product), hyper-connections, DeltaNet, prefill attention
-    /// (whole keys), the row counts these start at, norm threads and chunk size.
+    /// (whole keys, long chunks on TensorOps), the row counts these start at, norm threads and chunk size.
     @Test func m5MaxBuiltInsArePinned() throws {
         let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m5-max.json")
         let pinned = try JSONDecoder().decode(KernelTuning.self, from: Data(contentsOf: file))
@@ -131,6 +137,7 @@ import Testing
         numerics.deltaNetKernels = .tensor
         numerics.tensorHalves = 1
         numerics.attentionWholeFrom = 16
+        numerics.attentionTensorFrom = 24
         numerics.matmulMinRows = 24
         numerics.batchedExpertMinTokens = 24
         numerics.batchedExpertMinTokensFP4 = 13

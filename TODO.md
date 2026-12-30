@@ -29,8 +29,12 @@ measurements) on 2026-12-27. Remove an item when it is done.
       220 -> 153 ms, a chunk now 148 / 558.
       Experts: done (2026-12-29, 16-bit rows in `moe/experts_lanes`): MoE 71 -> 58 /
       226 -> 171 ms, a chunk now 136 / 509.
-      Next, in order: attention at chunks of 2048 (86 ms, Splash's rest of attention
-      11); the large linears. Int4 experts stored in tile order: ~4% of a 512-token chunk,
+      Attention: done (2026-12-29, `attention/attend_tensor`): 14.7 -> 12.7 / 86 -> 62 ms,
+      a chunk now 134 / 488; at 32k tokens of context 217 -> ~40 ms per 512 tokens; the 33K
+      prompt 18.5 -> 10.5 s (Splash 4.3).
+      Next: the large linears (attention's q and o are 3.0 of its 6.2 ms per layer at
+      2048); the indexer's scores and selection (0.8 ms per layer at 32k); tiles split by
+      keys for short chunks in long contexts. Int4 experts stored in tile order: ~4% of a 512-token chunk,
       ~1% of 2048, nothing for generation (measured alone; copies would have to be
       converted again).
       Not done: writing the streams only every
@@ -62,9 +66,7 @@ measurements) on 2026-12-27. Remove an item when it is done.
       -> 76 tok/s): needs a converter option for which linears; or int8 there.
 - [ ] Int4 in the MLA kernels (Moonlight, DeepSeek, Kimi) and for the token
       embedding.
-- [ ] Reading long prompts (32k tokens of code: Qwen4 33.5 s, gpt-oss 54 s, most
-      of it attention): 16-bit keys and values on the matrix units (every
-      model, changes results slightly); more prefix snapshots per prompt, so
+- [ ] Reading long prompts (32k tokens of code: Qwen4 10.5 s): more prefix snapshots per prompt, so
       that a changed file or a second task does not read everything again.
 - [ ] Batched generation: queue steps on the GPU ahead, as single-sequence
       decode does (the server encodes likely ones ahead, but commits each only
