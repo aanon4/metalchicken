@@ -435,7 +435,7 @@ import Testing
             for p in prompts { _ = try s.submit(prompt: p, maxNewTokens: 16, stopAtEOS: false) }
             var most = 0
             while try s.step() { most = max(most, s.lastStep.reduce(0) { $0 + $1.tokens }) }
-            #expect(most <= stepTokens && (!costs.isEmpty || most > Batch.keptRows))
+            #expect(most <= stepTokens && (!costs.isEmpty || most > s.runner.batch.keptRows))
             for i in prompts.indices {
                 #expect(log.tokens[i] == truth[i], "request \(i)")
                 // One per step but the last two; steps that keep a draft make fewer.
@@ -498,7 +498,7 @@ import Testing
         #expect(s.stepTimes.isEmpty)
         try s.prepare()
         let times = s.stepTimes
-        #expect(times.count == min(8, model.ops.matmulMinRows - 1) && times.allSatisfy { $0 > 0 && $0.isFinite })
+        #expect(times.count == min(model.maxVerifyTokens, 40 - Self.chunk) && times.allSatisfy { $0 > 0 && $0.isFinite })
         try s.prepare()
         #expect(s.stepTimes == times)                    // once
         for p in prompts { _ = try s.submit(prompt: p, maxNewTokens: 20, stopAtEOS: false) }
@@ -513,6 +513,7 @@ import Testing
     @Test func stepTimesAreRemembered() throws {
         var t = try MetalContext.accurate().tuning
         t.performance.measuresStepTimes = true
+        t.performance.mostCopiedDrafts = 7               // so that the head's drafts decide the step sizes
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("step-times-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         func files() -> [URL] { (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] }

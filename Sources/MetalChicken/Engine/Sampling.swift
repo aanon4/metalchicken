@@ -154,6 +154,97 @@ extension Ops {
     }
 }
 
+/// One row for `Ops.argmax`.
+public struct ArgmaxRow {
+    /// Row of the logits buffer (of `stride` floats each).
+    public var logitsRow: Int
+    /// Receives the token (Int32): the next step's input...
+    public var nextID: BufferSlice
+    /// ... and `generated[outIndex]`.
+    public var generated: BufferSlice
+    public var outIndex: Int
+    /// Allowed ids, one bit each (`GrammarMatcher.mask`); nil: all.
+    public var mask: BufferSlice?
+
+    public init(logitsRow: Int, nextID: BufferSlice, generated: BufferSlice, outIndex: Int, mask: BufferSlice? = nil) {
+        self.logitsRow = logitsRow
+        self.nextID = nextID
+        self.generated = generated
+        self.outIndex = outIndex
+        self.mask = mask
+    }
+}
+
+extension Ops {
+    /// Greedy sampling on the GPU: each row's largest logit (lowest index
+    /// wins ties, NaN never wins). From `performance.sampleSplitFrom` ids on, all rows in one
+    /// launch over the GPU's cores (core/argmax_split), else a launch per row
+    /// on one core: the same tokens. `stride`: as in `sample`.
+    public func argmax(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int, stride: Int? = nil,
+                       rows: [ArgmaxRow]) throws {
+        let stride = stride ?? vocab, from = context.tuning.performance.sampleSplitFrom
+        guard from > 0 && vocab >= from else {
+            for r in rows {
+                try argmaxOnOneCore(enc, logits: logits.advanced(byBytes: r.logitsRow * stride * 4), vocab: vocab, row: r)
+            }
+            return
+        }
+        struct Row { var nextID, generated, mask: UInt64; var logitsRow, outIndex: UInt32 }
+        struct Params { var vocab, stride, part: UInt32 }
+        let parts = 32, perLaunch = 4096 / MemoryLayout<Row>.stride
+        let scan = try pipeline("argmax_split_scan"), pick = try pipeline("argmax_split_pick")
+        func address(_ s: BufferSlice) -> UInt64 { s.buffer.gpuAddress + UInt64(s.offset) }
+        var start = 0
+        while start < rows.count {
+            let part = rows[start..<min(rows.count, start + perLaunch)]
+            start += part.count
+            let table = part.map { r in
+                Row(nextID: address(r.nextID), generated: address(r.generated), mask: r.mask.map(address) ?? 0,
+                    logitsRow: UInt32(r.logitsRow), outIndex: UInt32(r.outIndex))
+            }
+            // The command buffer keeps it alive.
+            guard let best = context.device.makeBuffer(length: part.count * parts * 8, options: .storageModePrivate) else {
+                throw EngineError.bufferCreationFailed("argmax scratch")
+            }
+            enc.setComputePipelineState(scan)
+            for r in part { if let m = r.mask { enc.useResource(m.buffer, usage: .read) } }
+            bind(enc, logits, 0)
+            table.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
+            set(enc, Params(vocab: UInt32(vocab), stride: UInt32(stride), part: UInt32((vocab + 32 * parts - 1) / (32 * parts) * 32)), index: 2)
+            enc.setBuffer(best, offset: 0, index: 3)
+            let lanes = MTLSize(width: 32, height: 1, depth: 1)
+            enc.launchThreadgroups(MTLSize(width: parts, height: part.count, depth: 1), threadsPerThreadgroup: lanes)
+            enc.setComputePipelineState(pick)
+            for r in part { for b in [r.nextID.buffer, r.generated.buffer] { enc.useResource(b, usage: [.read, .write]) } }
+            table.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+            enc.setBuffer(best, offset: 0, index: 1)
+            enc.launchThreadgroups(MTLSize(width: part.count, height: 1, depth: 1), threadsPerThreadgroup: lanes)
+        }
+    }
+
+    /// `argmax` of the row at `logits` in one threadgroup (`argmax_sample`).
+    private func argmaxOnOneCore(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int, row r: ArgmaxRow) throws {
+        struct ArgmaxParams { var vocab, outIndex, masked: UInt32 }
+        let p = try pipeline("argmax_sample")
+        enc.setComputePipelineState(p)
+        bind(enc, logits, 0); bind(enc, r.nextID, 1); bind(enc, r.generated, 2)
+        bind(enc, r.mask ?? logits, 4)
+        set(enc, ArgmaxParams(vocab: UInt32(vocab), outIndex: UInt32(r.outIndex), masked: r.mask == nil ? 0 : 1), index: 3)
+        // The pipeline limit can be below 1024 (e.g. under shader validation).
+        let threads = max(32, min(1024, p.maxTotalThreadsPerThreadgroup) / 32 * 32)
+        enc.launchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+    }
+
+    /// `argmax` of the one row at `logits`.
+    public func argmaxSample(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int,
+                             nextID: BufferSlice, generated: BufferSlice, outIndex: Int,
+                             mask: BufferSlice? = nil) throws {
+        try argmax(enc, logits: logits, vocab: vocab,
+                   rows: [ArgmaxRow(logitsRow: 0, nextID: nextID, generated: generated, outIndex: outIndex, mask: mask)])
+    }
+}
+
 /// Log-probabilities of a generated token under the model's raw
 /// distribution (log softmax of its logits: no temperature, top-k or
 /// top-p), and the most likely tokens there (larger first, ties to the

@@ -372,6 +372,47 @@ import Testing
         }
     }
 
+    /// Tokens that read an expert they share once (moe/experts_shared) get the
+    /// bits of tokens on their own: any number of them, alike or not, more slots than
+    /// one pass sorts, more work than threadgroups, experts another rank owns.
+    @Test(arguments: GPUOpsTests.moeModels)
+    func sharedReadsKeepTheBits(_ model: ReferenceHarnessTests.Model) throws {
+        try #require(model.available, "model weights not downloaded")
+        let s = try GPUOpsTests.Setup(model)
+        guard let layer = s.arch.layers.first(where: { if case .moe = $0.ffn { true } else { false } }),
+              case .moe(let spec) = layer.ffn else { return }
+        let moe = try MoEFFN(spec: spec, hidden: s.hidden)
+        #expect(moe.sharedFrom == 0)
+        for plan in [PartitionPlan.single, PartitionPlan(rank: 1, worldSize: 2)] {
+            // Refused partitions: `partitionedRanksMatch`.
+            guard let w = try? MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden, plan: plan,
+                                          quantization: s.arch.quantization, prefix: s.moePrefix(layer.index), names: s.arch.names)
+            else { #expect(plan.worldSize == 2); continue }
+            moe.sharedFrom = 1
+            guard moe.sharesReads(w, tokens: 1) else {
+                #expect(w.expertFormat.kernelSuffix != "int4" || !spec.gatedExperts, "\(model.name): shared reads not used")
+                continue
+            }
+            for t in [1, 2, 5, 10, 33, 300] {
+                for alike in [false, true] {
+                    var x = Self.input(t, s.hidden, seed: UInt64(t))
+                    if alike {   // three different rows: every expert chosen many times
+                        for i in x.indices { x[i] = x[i % (3 * s.hidden)] }
+                    }
+                    func out(_ from: Int, groups: Int = 2048) throws -> [UInt32] {
+                        moe.sharedFrom = from
+                        moe.sharedGroups = groups
+                        return try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .fast, batchMin: .max).map(\.bitPattern)
+                    }
+                    let own = try out(0)
+                    #expect(own.contains { $0 != 0 } || plan.worldSize > 1)
+                    #expect(try out(t) == own, "\(model.name) \(t) tokens, alike \(alike)")
+                    #expect(try out(1, groups: 3) == own, "\(model.name) \(t) tokens, alike \(alike), 3 threadgroups")
+                }
+            }
+        }
+    }
+
     /// Under a partition, slots routed to experts this rank does not own add zero.
     @Test(arguments: GPUOpsTests.moeModels)
     func partitionedRanksMatch(_ model: ReferenceHarnessTests.Model) throws {

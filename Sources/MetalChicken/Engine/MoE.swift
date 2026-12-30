@@ -475,9 +475,22 @@ public final class MoEScratch: @unchecked Sendable {
     let shared: SwiGLUScratch?
     /// What only `moe_*_lanes` need: made at their first use.
     let lanes: LaneExpertScratch
+    private let tileLock = NSLock(), tileBytes: Int
+    private var tileBuffer: MTLBuffer?
+
+    /// What only Engine/SharedExperts.swift needs, made at its first use: a tile of 24 bytes per slot, a count per pass.
+    func sharedTiles(_ context: MetalContext) throws -> MTLBuffer {
+        try tileLock.withLock {
+            if let tileBuffer { return tileBuffer }
+            let b = try context.floatBuffer(count: tileBytes / 4)
+            tileBuffer = b
+            return b
+        }
+    }
 
     public init(context: MetalContext, spec: MoESpec, hidden: Int, maxTokens: Int) throws {
         self.maxTokens = maxTokens
+        tileBytes = maxTokens * spec.topK * 24 + (maxTokens * spec.topK / MoEFFN.sharedPass + 1) * 4
         lanes = LaneExpertScratch(slots: maxTokens * (spec.topK + (Self.sharedFits(spec) ? 1 : 0)), hidden: hidden, expertDim: spec.expertDim(hidden: hidden), tokens: maxTokens)
         let t = maxTokens, k = spec.topK, most = k + (Self.sharedFits(spec) ? 1 : 0)   // slots per token
         logits = try context.floatBuffer(count: t * spec.numRoutedExperts)
@@ -601,6 +614,11 @@ public final class MoEFFN: @unchecked Sendable {
     /// Batched chunks whose average slots per expert (tokens x topK / experts)
     /// are below this use thin tiles; 0: never. Bit-identical either way.
     public var thinBelow: Int
+    /// Decode-sized steps of at least this many tokens read experts they share
+    /// once (Engine/SharedExperts.swift); 0: never. Bit-identical either way.
+    public var sharedFrom: Int
+    /// ... in at most this many threadgroups per launch; each takes several pieces of work if there are more.
+    var sharedGroups = 2048
     /// Thin tiles stage weights as half when `MoEWeights.halfExactScales`
     /// (bit-identical; tests turn it off to compare).
     public var halfStaging = true
@@ -638,6 +656,7 @@ public final class MoEFFN: @unchecked Sendable {
         routerKernels = tuning.performance.routerKernels
         batchMinTokens = tuning.numerics.batchedExpertMinTokens   // by format: `Model.batchedExpertsFrom`
         thinBelow = tuning.performance.expertThinBelow
+        sharedFrom = tuning.performance.expertSharedFrom
     }
 
     public func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MoEWeights, x: BufferSlice,
@@ -800,6 +819,8 @@ public final class MoEFFN: @unchecked Sendable {
                                            threadsPerThreadgroup: tg)
                 }
             }
+        } else if fast && sharesReads(w, tokens: tokens) {
+            routedLane += try sharedReads(enc, ops: ops, weights: w, x: expertX, tokens: tokens, scratch: s, params: groupParams)
         } else if fast {
             let rows = 4   // kRowsPerGroup in include/moe_fast.h
             let tg = MTLSize(width: 32 * rows, height: 1, depth: 1)

@@ -144,6 +144,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// Batched experts: thin tiles (16 rows) below this many slots per
         /// expert on average (0: never).
         public var expertThinBelow = 24
+        /// Decode-sized steps from this many tokens on read an int4 expert that
+        /// several of them chose once (moe/experts_shared); 0: never.
+        public var expertSharedFrom = 0
         /// Matrix linears: the 64 x 64 tile (linear_mm64) from this many tiles
         /// (M1 Pro: 64; at 16-32 the 32 x 32 tile is faster).
         public var linearLargeTileFrom = 64
@@ -168,6 +171,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// head runs once more for each, which steps with many requests have
         /// little room to use.
         public var thirdDraftMaxDecoding = 0
+        /// Drafts copied from a request's own text (`CopiedDrafts`) to check in
+        /// a step, at most: how many are worth it depends on the step times. Same tokens.
+        public var mostCopiedDrafts = 7
         /// Measure the model's step times by rows on this machine when serving
         /// starts, and check only drafts worth their time (`DraftPlanner`).
         /// Off: all are checked.
@@ -258,9 +264,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.headDrafts = 4
         t.performance.secondDraftMaxDecoding = 10
         t.performance.thirdDraftMaxDecoding = 5      // no gain at 6, -4% at 10
+        t.performance.mostCopiedDrafts = 31          // editing code 319 -> 424 tok/s; replayed, no gain past it
         t.performance.measuresStepTimes = true
         t.performance.favouredMaxDecoding = 2
         t.performance.sampleSplitFrom = 16384
+        t.performance.expertSharedFrom = 10          // one text gains from 8, separate chats from 12
         t.performance.attentionScoreTokens = 64
         t.performance.attentionPickedFrom = 6144
         return t
@@ -329,8 +337,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
                         "\(name) tensor: needs a GPU with neural accelerators (apple10)")
         }
         try require(n.matmulMinRows >= 1, "matmulMinRows must be >= 1")
-        // Steps that check drafts (up to `Model.maxVerifyTokens` tokens of a
-        // session) must give the bits of one token at a time.
+        // Decode steps of a few tokens must give the bits of one at a time.
         try require(n.tensorLinearMinRows > 8, "tensorLinearMinRows must be > 8")
         try require(n.tensorHalves == 1 || n.tensorHalves == 2, "tensorHalves \(n.tensorHalves): 1 or 2")
         try require(n.tensorLinearMinWork >= 1 && n.tensorLinearMinWorkWide >= 1, "tensorLinearMinWork(Wide) must be >= 1")
@@ -358,6 +365,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require([16, 32, 64].contains(p.expertTileRows), "expertTileRows \(p.expertTileRows): 16, 32 or 64")
         try require([8, 16, 32].contains(p.expertTileK), "expertTileK \(p.expertTileK): 8, 16 or 32")
         try require(p.expertThinBelow >= 0, "expertThinBelow must be >= 0")
+        try require(p.expertSharedFrom >= 0, "expertSharedFrom must be >= 0")
         for (name, outs) in [("linearFastOuts", p.linearFastOuts), ("linearSwigluOuts", p.linearSwigluOuts)] {
             try require([1, 2, 4].contains(outs), "\(name) \(outs): 1, 2 or 4")
         }
@@ -373,6 +381,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require((1...7).contains(p.headDrafts), "headDrafts must be in 1...7")
         try require(p.secondDraftMaxDecoding >= 0, "secondDraftMaxDecoding must be >= 0")
         try require(p.thirdDraftMaxDecoding >= 0, "thirdDraftMaxDecoding must be >= 0")
+        try require((1...31).contains(p.mostCopiedDrafts), "mostCopiedDrafts must be in 1...31")
         try require(p.favouredMaxDecoding >= 0, "favouredMaxDecoding must be >= 0")
         try require(p.favouredMinDecoding >= 2, "favouredMinDecoding must be at least 2")
     }

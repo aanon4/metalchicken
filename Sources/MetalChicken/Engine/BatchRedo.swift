@@ -9,12 +9,12 @@ import Metal
 // steps, so the state is the one a step of the kept tokens would leave.
 extension Batch {
     /// Rows from a step's start whose inputs can stay.
-    static let keptRows = 24
+    var keptRows: Int { max(24, model.maxVerifyTokens) }
 
     /// Makes the buffers for entries with `redo`.
     func keepInputs() throws {
         guard let r = hybrid, r.kept.isEmpty, r.keptNGram == nil else { return }
-        let c = model.context, n = min(Self.keptRows, maxRows), a = model.arch
+        let c = model.context, n = min(keptRows, maxRows), a = model.arch
         func make(_ width: Int, _ heads: Int) throws -> Ops.RecurrentInputs {
             .init(x: try c.floatBuffer(count: n * width), a: try c.floatBuffer(count: n * heads), b: try c.floatBuffer(count: n * heads))
         }
@@ -39,7 +39,7 @@ extension Batch {
             throw MetalChickenError.commandBufferFailed("could not create command buffer")
         }
         cmd.label = "redo"
-        let ops = model.ops
+        let ops = es.allSatisfy { model.ops.decodesAlone($0.keep) } ? model.ops : model.ops.decodeView()
         do {
             for (e, keep) in es {
                 let s = e.session.hybrid!

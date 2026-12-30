@@ -24,11 +24,11 @@ read it before making structural decisions.
 - `Sources/MetalChicken/` — library (Swift) + `Kernels/` (Metal sources,
   compiled at runtime) as resources: `core/` (embedding, norms, per-row
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
-  element-wise, `linear_decode` (decode linears on the matrix units), `sample` (samplers), `sample_split` (over many cores), `logprobs`), `attention/` (the
+  element-wise, `linear_decode` (decode linears on the matrix units), `sample` (samplers), `sample_split` and `argmax_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
   (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attention_ref`, `split`
   (split-key decode + merges), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
-  (router and experts, `_ref` / `_fast`, `worklist`, `experts_mm`
+  (router and experts, `_ref` / `_fast`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked / tensor, Mamba2, Mamba2 chunked), `hyper/` (hyper-
   connections, `hyper_tensor` for prompt chunks, `hyper_decode` for decode steps, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
@@ -2633,7 +2633,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   picks how many to check, as for the head's drafts. Only where step times are
   measured (M5 Max) or given; off with `--no-speculative`,
   `Scheduler.Config.copiedDrafts` false. `StepRunner.Config.callerDrafts`:
-  verify entries without a head. Up to 7 for every model since later that day (next entry); first 2 with
+  verify entries without a head. Up to 7 for every model since later that day, 31 on M5 Max (next entries); first 2 with
   DeltaNet / DeltaProduct, 1 with Mamba2.
   Constrained requests take one draft. `metalchicken generate` runs such models
   through a one-session Scheduler. Served on M5 Max, 12 tasks x up to 400 greedy
@@ -2657,15 +2657,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Swift 6.4.4 bug found: `var a = x.map { .. }, b = x.map { .. }` as stored
   properties in one declaration gives b the first closure: declare them apart.
 - Seven copied drafts with recurrent state, and beside Qwen4's head (2026-12-29;
-  same tokens). `Model.maxVerifyTokens` is 8 for all; `midTokens` (2 or 3) is
+  same tokens; since 2026-12-30 up to 31 on M5 Max, next entry). `Model.maxVerifyTokens` is 8 elsewhere; `midTokens` (2 or 3) is
   what the kernels keep states inside of. Longer verify steps (`Entry.redo`)
   leave each recurrent layer's inputs (convolution inputs, beta / decay or dt /
   decay, the n-gram convolution's) in buffers of their own
-  (`HybridScratch.kept`, 24 rows, once per batch); when only some drafts are
+  (`HybridScratch.kept`, `Batch.keptRows`: 24 or 32 rows, once per batch); when only some drafts are
   kept, `Batch.redo` (`BatchRedo.swift`) runs just the convolutions and
   recurrences of the kept tokens again from the untouched `from` slot into
   `mid`, in a command buffer before the next step. No more state copies per
-  session. Such entries must lie in a step's first 24 rows, so decoding
+  session. Such entries must lie in a step's first `keptRows` rows, so decoding
   requests go first there. `Batch.settle` before the CPU touches states.
   Beside a head (`Scheduler.offer`; only with step times): per request the
   head's drafts or copied ones, whichever expect more tokens; matches under 9
@@ -2680,6 +2680,37 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Tests: `CopiedDraftsTests` on every fixture, Qwen4's included, and pauses
   after partly right steps; 6 of 8 mutations caught, the other two change an
   offset that is always 0 today (these entries are in a step's first run).
+- Up to 31 copied drafts, and cheaper long checks (2026-12-30; same tokens; Qwen4
+  int4-linears on M5 Max, only that model was run). `performance.mostCopiedDrafts` (M5 Max 31,
+  others 7); the planner still weighs each against the step times, now measured up to 32
+  rows. Evaluated first: matches from 6, 9 or 13 tokens within ~3% (9 stays); editing code with at
+  most 7 / 15 / 23 / 31 drafts 319 / 404 / 416 / 424 tok/s, other tasks within 2-3%; replayed, no gain past 31.
+  A verify entry must give each row the bits of a step of its own, but the kernels go by row counts
+  (9 linears, 16 DeltaNet and whole attention, 24 experts): `Entry.decode` (every verify entry, the
+  head's too) and `Ops.decodeView()` run the one-token kernels for any number. Whatever picks a
+  kernel by rows must ask them: missed first in the hyper read before the head and MLA's whole attention
+  (`longChecksKeepTheBits`: every fixture, up to 32 rows, beside a prompt chunk).
+  `encodeAhead` first takes the likeliest outcomes of each request (32 x 32 are possible).
+  What made long checks dear, and now does less:
+  (1) Greedy sampling launched once per row, each on one core, one after the other (~0.1 ms a row): `Ops.argmax`,
+  `core/argmax_split`: all rows in one launch over every core, by `sampleSplitFrom` as the other samplers.
+  (2) Tokens that chose the same expert each read it (32 tokens of code: 92 experts for 256 choices per
+  layer, 8 tokens 38 for 64): `moe/experts_shared`, `Engine/SharedExperts.swift`, `performance.expertSharedFrom`
+  tokens (M5 Max 10, others 0 = never; one text breaks even at 6-8, separate chats at 12): tiles of an expert
+  and up to 4 slots, each word of weights loaded once. The same arithmetic, so experts_fast's bits; int4,
+  gated experts only. MoE ms per step at 1 / 8 / 16 / 32 rows 2.93 / 9.87 / 17.4 / 31.2 -> 3.13 / 9.58 / 16.0 / 24.3
+  (so not used at 1). Tried: tiles of 8 slots 25.8, 1 output per simdgroup 27.7, on the matrix units with the decode
+  tile 22.2 (other bits, and 3.9 at one row). Launches have a fixed number of threadgroups that take turns:
+  indirect ones are not allowed on overlapping encoders.
+  Served, ms per step of 32 rows 58 -> 47; tok/s before (1) and (2) -> now: editing 424 -> 495, new code 186 ->
+  192, fixes 187 -> 195, tests 202 -> 209, porting 218 -> 231, chat 137 -> 140, summaries 151 -> 157, JSON 216 -> 219; four at once,
+  per chat, editing 147 -> 172, new code 87 -> 93, the rest +2 to +9%. Same text everywhere. References as before.
+  Left in a 32-row step: experts 24 ms, DeltaNet 9 (its recurrence, once per row), hyper reads 4, attention 3, head 2.4,
+  the draft head over all rows 2.2 (leaving out its experts: +1% at most, not done).
+  Step times measured at load leave out most rows' logits, so long steps look too cheap until real ones correct them.
+  Traps: a failed build left an old binary running and gave plausible numbers: check the build before
+  timing. Repeating a step to time it moves the recurrent state on (`stateIndex`), which looks like different bits.
+  35 of 41 mutations caught; the others change no result.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

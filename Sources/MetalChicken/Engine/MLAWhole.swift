@@ -15,8 +15,8 @@ extension MLAAttention {
 
     /// Whether a sequence with `tokens` rows in the step runs the whole-key
     /// kernels: by its own tokens only, so batched sequences keep their bits.
-    func usesWhole(tokens: Int, heads h: Int) -> Bool {
-        fastKernels && wholeFrom > 0 && tokens >= max(wholeFrom, Self.wholeMinTokens) && h >= 2
+    func usesWhole(tokens: Int, heads h: Int, ops: Ops? = nil) -> Bool {
+        fastKernels && ops?.decodesRows != true && wholeFrom > 0 && tokens >= max(wholeFrom, Self.wholeMinTokens) && h >= 2
             && spec.kvLoraRank % 8 == 0 && spec.qkRopeHeadDim % 8 == 0
     }
 

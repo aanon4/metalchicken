@@ -37,6 +37,14 @@ extension KernelLimitsTests {
         }
     }
 
+    @Test func sharedExpertKernelsAllowTheirThreadgroups() throws {
+        let ctx = try MetalContext.accurate()
+        for (name, threads) in [("moe_shared_tiles", MoEFFN.sharedPass), ("moe_gate_up_shared_int4", 128), ("moe_down_shared_int4", 128)] {
+            let p = try ctx.pipeline(function: name)
+            #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(name)")
+        }
+    }
+
     /// TensorOps tiles allow the threads they are dispatched with (experts: 4 per row).
     @Test func tensorTilesAllowTheirThreadgroups() throws {
         let ctx = try MetalContext.accurate()

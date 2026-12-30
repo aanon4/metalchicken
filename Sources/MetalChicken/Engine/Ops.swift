@@ -79,6 +79,8 @@ public final class Ops: @unchecked Sendable {
     /// Set in `view`: whether MoE batches tokens by expert, whatever their
     /// count (nil: `MoEFFN.batchMinTokens` decides).
     public private(set) var expertBatching: Bool? = nil
+    /// Set in `decodeView`: every block runs the kernels of one token at a time.
+    private(set) var decodesRows = false
 
     /// Whether linears over `rows` rows run the matrix (prefill) kernels.
     func matrixRows(_ rows: Int) -> Bool { linearClass(rows: rows).matrix }
@@ -121,6 +123,27 @@ public final class Ops: @unchecked Sendable {
         v.linearLargeTileFrom = linearLargeTileFrom
         v.fixedLinearClass = linears
         v.expertBatching = batchedExperts ?? expertBatching
+        return v
+    }
+
+    /// Whether `tokens` rows of one sequence run the kernels of one token at
+    /// a time in every block (experts and MLA's attention aside) by these settings.
+    func decodesAlone(_ tokens: Int) -> Bool {
+        func below(_ from: Int) -> Bool { from <= 0 || tokens < from }
+        return decodesRows || linearClass(rows: tokens) == .perRow && tokens < matmulMinRows && below(attentionWholeFrom)
+            && below(attentionTensorFrom) && below(deltaNetChunkFrom) && below(mamba2ChunkFrom)
+    }
+
+    /// These settings with the kernels of one token at a time for any number
+    /// of rows: steps that check many drafts give the bits of single tokens.
+    func decodeView() -> Ops {
+        let v = view(linears: .perRow, batchedExperts: false)
+        v.decodesRows = true
+        v.matmulMinRows = .max
+        v.attentionWholeFrom = 0
+        v.attentionTensorFrom = 0
+        v.deltaNetChunkFrom = 0
+        v.mamba2ChunkFrom = 0
         return v
     }
 
@@ -598,25 +621,6 @@ public final class Ops: @unchecked Sendable {
         set(enc, UInt32(count), index: 3)
         set(enc, activation.kernelCode, index: 4)
         dispatch1D(enc, p, count: count)
-    }
-
-    /// Greedy sampling on the GPU: argmax of `logits` (lowest index wins ties,
-    /// NaN never wins) written as Int32 to `nextID` and to
-    /// `generated[outIndex]`.
-    /// `mask`: allowed ids, one bit each (`GrammarMatcher.mask`); nil: all.
-    public func argmaxSample(_ enc: MTLComputeCommandEncoder, logits: BufferSlice, vocab: Int,
-                             nextID: BufferSlice, generated: BufferSlice, outIndex: Int,
-                             mask: BufferSlice? = nil) throws {
-        struct ArgmaxParams { var vocab, outIndex, masked: UInt32 }
-        let p = try pipeline("argmax_sample")
-        enc.setComputePipelineState(p)
-        bind(enc, logits, 0); bind(enc, nextID, 1); bind(enc, generated, 2)
-        bind(enc, mask ?? logits, 4)
-        set(enc, ArgmaxParams(vocab: UInt32(vocab), outIndex: UInt32(outIndex), masked: mask == nil ? 0 : 1), index: 3)
-        // The pipeline limit can be below 1024 (e.g. under shader validation).
-        let threads = max(32, min(1024, p.maxTotalThreadsPerThreadgroup) / 32 * 32)
-        enc.launchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
     }
 
     /// out = 0 over `count` floats.

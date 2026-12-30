@@ -321,7 +321,7 @@ public final class MLAAttention: @unchecked Sendable {
         // one merge where the head-batched kernels apply, else per sequence.
         let headBatchedAll = fastKernels && h % 8 == 0 && h <= Self.headBatchedMaxRows && m.kvLoraRank % 8 == 0
             && m.qkRopeHeadDim % 8 == 0
-        let anyWhole = sequences.contains { usesWhole(tokens: $0.tokens, heads: h) }
+        let anyWhole = sequences.contains { usesWhole(tokens: $0.tokens, heads: h, ops: ops) }
         if headBatchedAll && !anyWhole && sequences.count > 1 && sequences.count <= Self.maxSequences && t <= scratch.splitGroup {
             try encodeAttentionMulti(enc, ops: ops, sequences: sequences, rows: t, heads: h, q: q,
                                      positions: allPositions, scratch: scratch)
@@ -329,7 +329,7 @@ public final class MLAAttention: @unchecked Sendable {
         for sq in sequences {
         let t = sq.tokens, startPosition = sq.start, cache = sq.cache, positions = rowPositions(sq)
         let latentBase = sq.row * h * m.kvLoraRank * 4, qBase = sq.row * h * m.qkHeadDim * 4
-        if usesWhole(tokens: t, heads: h) {
+        if usesWhole(tokens: t, heads: h, ops: ops) {
             try encodeWhole(enc, ops: ops, tokens: t, start: startPosition, heads: h,
                             qAbs: BufferSlice(scratch.qAbs, offset: latentBase), q: q.advanced(byBytes: qBase),
                             cache: cache, positions: positions,

@@ -176,6 +176,8 @@ public final class Scheduler: @unchecked Sendable {
     private let secondDraftsUpTo: Int
     private let thirdDraftsUpTo: Int
     private let headDrafts: Int
+    /// Copied drafts of a request to check in a step, at most.
+    private let mostCopied: Int
     /// Step times by rows (nil: check every draft).
     private var stepCosts: StepCosts?
     private var measuresStepTimes: Bool
@@ -310,6 +312,7 @@ public final class Scheduler: @unchecked Sendable {
         speculative = runner.speculative
         copiesDrafts = runner.verifies && rc.callerDrafts
         headDrafts = min(rc.headDrafts, runner.maxVerifyTokens - 1)
+        mostCopied = min(model.context.tuning.performance.mostCopiedDrafts, runner.maxVerifyTokens - 1)
         secondDraftsUpTo = headDrafts < 2 ? 0
             : config.secondDraftMaxDecoding ?? runner.defaultSecondDraftMaxDecoding
         thirdDraftsUpTo = config.thirdDraftMaxDecoding ?? runner.defaultThirdDraftMaxDecoding
@@ -384,7 +387,7 @@ public final class Scheduler: @unchecked Sendable {
         guard measuresStepTimes, active.isEmpty else { return }
         measuresStepTimes = false
         guard runner.verifies, speculateUpTo > 0 else { return }
-        let most = runner.measurableRows(upTo: min(24, max(2 * speculateUpTo, runner.maxVerifyTokens),
+        let most = runner.measurableRows(upTo: min(max(24, runner.maxVerifyTokens), max(2 * speculateUpTo, runner.maxVerifyTokens),
                                                    min(sessionLimit, 24) * runner.maxVerifyTokens, stepTokens - chunkTokens))
         remembered = try config.stepTimesDirectory.map { RememberedStepTimes(directory: $0, key: try runner.stepTimesKey(rows: most)) }
         if let t = remembered?.load(count: most) {
@@ -560,7 +563,7 @@ public final class Scheduler: @unchecked Sendable {
                 }
                 if recordDrafts { verifyLog.append((r.id, take[i] - 1, accepted)) }
             }
-            active[i].copied = reason != nil || !copiesDrafts ? [] : active[i].copy!.drafts(runner.maxVerifyTokens - 1)
+            active[i].copied = reason != nil || !copiesDrafts ? [] : active[i].copy!.drafts(mostCopied)
             active[i].guesses = reason != nil ? [] : (res.draft.map { [$0] } ?? []) + res.moreDrafts
             active[i].sure = (res.confidence.map { [$0] } ?? []) + res.moreConfidence
             if recordDrafts {
@@ -576,7 +579,7 @@ public final class Scheduler: @unchecked Sendable {
             if let o = draftOverride {
                 func fill(_ g: inout [Int]) { for j in g.indices { g[j] = o(r.id, active[i].out + g[..<j]) } }
                 var copied = copiesDrafts && reason == nil && (!speculative || copyOverride)
-                    ? Array(repeating: 0, count: runner.maxVerifyTokens - 1) : []                   // found or not
+                    ? Array(repeating: 0, count: mostCopied) : []                   // found or not
                 fill(&copied)
                 active[i].copied = copied
                 var guesses = active[i].guesses
@@ -674,7 +677,7 @@ public final class Scheduler: @unchecked Sendable {
         for c in gains.prefix(k) { plan[c.request]! += 1 }
         // Longer steps of models with recurrent state only among the first rows.
         let short = runner.model.midTokens
-        if short < runner.maxVerifyTokens, n + k > Batch.keptRows { plan = plan.mapValues { min($0, short - 1) } }
+        if short < runner.maxVerifyTokens, n + k > runner.batch.keptRows { plan = plan.mapValues { min($0, short - 1) } }
         return plan
     }
 

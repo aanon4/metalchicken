@@ -673,7 +673,7 @@ public final class Session: @unchecked Sendable {
             precondition(mid == nil, "mid states are for hybrid models")
         }
         return Batch.Entry(session: self, row: row, tokens: n, start: position, headRows: headRows,
-                           logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2, redo: redo)
+                           logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2, redo: redo, decode: rollback)
     }
 
     /// One chunk of this session alone (see `Batch.buildSegments`).

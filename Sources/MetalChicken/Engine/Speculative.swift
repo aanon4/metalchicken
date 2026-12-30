@@ -278,9 +278,9 @@ extension Model {
         } }
     }
 
-    /// Tokens a verify step may have, the last one and its drafts: a row
-    /// block of the decode kernels.
-    var maxVerifyTokens: Int { 8 }
+    /// Tokens a verify step may have, the last one and its drafts (at most 7
+    /// from a head, `performance.mostCopiedDrafts` copied ones).
+    var maxVerifyTokens: Int { 1 + max(7, context.tuning.performance.mostCopiedDrafts) }
 
     /// Tokens of a verify step whose states inside the kernels keep (longer
     /// ones: `Batch.redo`): 2 or 3 where every convolution history holds that

@@ -23,6 +23,8 @@ extension Batch {
         let start: Int
         /// Drafts for the last `headRows` rows (0: fill only).
         let headRows: Int
+        /// Of a verify entry: its rows as in steps of their own (`Entry.decode`).
+        var decode = false
         /// Where the drafts go: `drafts` index of the first, and greedy (nil)
         /// or the draw of the request's sampling parameters at the drafted
         /// token's position (row at position q drafts q + 2), so a draft is
@@ -110,7 +112,7 @@ extension Batch {
             drafting = e.headRows > 0
             // As main-step entries (rows, logit rows) so `runs` can group them.
             mains.append(Entry(session: e.session, row: row, tokens: e.tokens, start: e.start, headRows: e.headRows,
-                               logitRow: heads, sample: nil, from: 0, to: 0, mid: nil))
+                               logitRow: heads, sample: nil, from: 0, to: 0, mid: nil, decode: e.decode))
             row += e.tokens
             heads += e.headRows
         }
@@ -191,6 +193,7 @@ extension Batch {
             }
             try self.encodeHead(enc, draftEntries, weight: headWeight, firstLogitRow: firstLogitRow,
                                 power: head.mixer.rowPower(offset: norm.weightOffset, hidden: h))
+            var greedy: [ArgmaxRow] = []
             var sampled: [SampleRow] = []
             for (e, d) in zip(draftEntries, es) {
                 for j in 0..<e.headRows {
@@ -201,11 +204,11 @@ extension Batch {
                                                  position: e.start + e.tokens - e.headRows + j + 2, nextID: dummy,
                                                  generated: BufferSlice(mb.drafts), outIndex: out))
                     } else {
-                        try ops.argmaxSample(enc, logits: BufferSlice(self.logits, offset: logitRow * v * 4), vocab: k,
-                                             nextID: dummy, generated: BufferSlice(mb.drafts), outIndex: out)
+                        greedy.append(ArgmaxRow(logitsRow: logitRow, nextID: dummy, generated: BufferSlice(mb.drafts), outIndex: out))
                     }
                 }
             }
+            try ops.argmax(enc, logits: BufferSlice(self.logits), vocab: k, stride: v, rows: greedy)
             if !sampled.isEmpty {
                 try ops.sample(enc, logits: BufferSlice(self.logits), vocab: k, stride: v, rows: sampled)
             }

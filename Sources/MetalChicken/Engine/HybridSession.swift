@@ -490,15 +490,16 @@ extension Batch {
                 // as long as their rows add up to the same kind of kernels.
                 var spans: [(first: Int, logitRow: Int, rows: Int, kind: Ops.LinearClass)] = []
                 for e in es where e.headRows > 0 {
-                    let first = e.row + e.tokens - e.headRows, kind = ops.linearClass(rows: e.headRows)
+                    let first = e.row + e.tokens - e.headRows, kind = self.linearClass(e, rows: e.headRows)
                     if let s = spans.last, s.first + s.rows == first, s.kind == kind,
-                       ops.linearClass(rows: s.rows + e.headRows) == kind {
+                       kind == .perRow || ops.linearClass(rows: s.rows + e.headRows) == kind {
                         spans[spans.count - 1].rows += e.headRows
                     } else {
                         spans.append((first, e.logitRow, e.headRows, kind))
                     }
                 }
-                for (first, logitRow, headRows, _) in spans {
+                for (first, logitRow, headRows, kind) in spans {
+                    let ops = self.headOps(kind, rows: headRows)
                     let out = rows(BufferSlice(self.normed), logitRow)
                     if let mixer = m.finalMixer {
                         try ops.hyperRead(enc, w: mixer, streams: streamRows(first), mixed: out, tokens: headRows,

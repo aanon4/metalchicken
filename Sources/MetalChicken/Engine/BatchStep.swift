@@ -29,11 +29,14 @@ extension Batch {
         /// `mid` is not written: should the step keep only some of its tokens,
         /// their states are redone into it (`Batch.redo`).
         var redo = false
+        /// A verify entry: each row gets the bits of a step of its own,
+        /// so the kernels of one token at a time, however many rows it has.
+        var decode = false
 
         /// The same entry with its rows counted from `row0`.
         func rebased(by row0: Int) -> Entry {
             Entry(session: session, row: row - row0, tokens: tokens, start: start, headRows: headRows,
-                  logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2, redo: redo)
+                  logitRow: logitRow, sample: sample, from: from, to: to, mid: mid, mid2: mid2, redo: redo, decode: decode)
         }
     }
 
@@ -49,6 +52,16 @@ extension Batch {
         var linears = Ops.LinearClass.perRow, batched = false
     }
 
+    /// The class of linears `rows` rows of an entry take.
+    func linearClass(_ e: Entry, rows: Int) -> Ops.LinearClass {
+        e.decode || decodeKernels ? .perRow : model.ops.linearClass(rows: rows)
+    }
+
+    /// The Ops for `rows` rows together of entries of the class `kind`.
+    func headOps(_ kind: Ops.LinearClass, rows: Int) -> Ops {
+        kind != model.ops.linearClass(rows: rows) ? model.ops.view(linears: kind) : model.ops
+    }
+
     /// The rows whose logits a step gives, as runs with the kernels (so the
     /// bits) they get among all of `runs`' rows: what is left to do from the
     /// last layer's FFN on, whose other rows nothing reads. nil: all rows are
@@ -62,7 +75,7 @@ extension Batch {
                 let end = run.row0 + e.row + e.tokens, first = end - e.headRows
                 if let last = spans.last, last.upperBound == first { spans[spans.count - 1] = last.lowerBound..<end } else { spans.append(first..<end) }
             }
-            let ops = spans.isEmpty ? run.ops : model.ops.view(linears: run.linears, batchedExperts: run.batched)
+            let ops = spans.isEmpty || run.ops.decodesRows ? run.ops : model.ops.view(linears: run.linears, batchedExperts: run.batched)
             return spans.map { Run(entries: [], row0: $0.lowerBound, tokens: $0.count, ops: ops, linears: run.linears, batched: run.batched) }
         }
     }
@@ -79,7 +92,7 @@ extension Batch {
         let ops = model.ops, expertsFrom = model.moe?.batchMinTokens ?? Int.max
         let redo = es.contains { $0.redo }
         func kind(_ e: Entry) -> (Ops.LinearClass, Bool, Bool) {
-            (decodeKernels ? .perRow : ops.linearClass(rows: e.tokens * scale), !decodeKernels && e.tokens >= expertsFrom, redo && e.row + e.tokens <= Self.keptRows)
+            (linearClass(e, rows: e.tokens * scale), !decodeKernels && !e.decode && e.tokens >= expertsFrom, redo && e.row + e.tokens <= keptRows)
         }
         var out: [Run] = []
         var i = 0
@@ -89,7 +102,9 @@ extension Batch {
             while j < es.count && kind(es[j]) == k { j += 1 }
             let row0 = es[i].row, tokens = es[i..<j].reduce(0) { $0 + $1.tokens }
             let linears = k.0 != ops.linearClass(rows: tokens * scale), experts = !k.1 && tokens >= expertsFrom
-            let v = linears || experts ? ops.view(linears: k.0, batchedExperts: experts ? false : nil) : ops
+            // Entries that decode more tokens than these settings would.
+            let decodes = es[i..<j].contains { ($0.decode || decodeKernels) && !ops.decodesAlone($0.tokens) }
+            let v = decodes ? ops.decodeView() : linears || experts ? ops.view(linears: k.0, batchedExperts: experts ? false : nil) : ops
             out.append(Run(entries: es[i..<j].map { $0.rebased(by: row0) }, row0: row0, tokens: tokens, ops: v, keeps: k.2,
                            linears: k.0, batched: k.1))
             i = j
@@ -109,11 +124,11 @@ extension Batch {
         let heads = es.filter { $0.headRows > 0 }
         var i = 0
         while i < heads.count {
-            let kind = ops.linearClass(rows: heads[i].headRows)
+            let kind = linearClass(heads[i], rows: heads[i].headRows)
             var j = i + 1
-            while j < heads.count && ops.linearClass(rows: heads[j].headRows) == kind { j += 1 }
+            while j < heads.count && linearClass(heads[j], rows: heads[j].headRows) == kind { j += 1 }
             let rows = heads[i..<j].reduce(0) { $0 + $1.headRows }, first = heads[i].logitRow
-            let o = kind != ops.linearClass(rows: rows) ? ops.view(linears: kind) : ops
+            let o = headOps(kind, rows: rows)
             try o.linear(enc, x: BufferSlice(normed, offset: first * h * 4), weight: w,
                          out: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), rows: rows,
                          outStride: w.shape[0] == v ? nil : v, split: nil, power: power)
@@ -191,7 +206,7 @@ extension Batch {
             }
             if open == nil { cmd.label = label }
             if let w = waitFor { cmd.encodeWaitForEvent(event, value: w) }
-            guard let enc = model.stepEncoder(cmd, tokens: decodeKernels ? 1 : es.map(\.tokens).max()!) else {
+            guard let enc = model.stepEncoder(cmd, tokens: decodeKernels ? 1 : es.map { $0.decode ? 1 : $0.tokens }.max()!) else {
                 throw MetalChickenError.commandBufferFailed("could not create encoder")
             }
             return (cmd, enc)
@@ -401,6 +416,7 @@ extension Batch {
     /// rows in one dispatch).
     func encodeSamples(_ enc: MTLComputeCommandEncoder, _ es: [Entry]) throws {
         let v = model.arch.vocabSize
+        var greedy: [ArgmaxRow] = []
         var sampled: [SampleRow] = []
         var logprobRows: [LogprobRow] = []
         // Masks: copied in order into the batch's mask buffer.
@@ -438,13 +454,12 @@ extension Batch {
                                              generated: BufferSlice(e.session.generated), outIndex: s.outIndex + j,
                                              mask: mask))
                 } else {
-                    try model.ops.argmaxSample(enc, logits: BufferSlice(logits, offset: row * v * 4), vocab: v,
-                                               nextID: next.advanced(byBytes: j * 4),
-                                               generated: BufferSlice(e.session.generated), outIndex: s.outIndex + j,
-                                               mask: mask)
+                    greedy.append(ArgmaxRow(logitsRow: row, nextID: next.advanced(byBytes: j * 4),
+                                            generated: BufferSlice(e.session.generated), outIndex: s.outIndex + j, mask: mask))
                 }
             }
         }
+        try model.ops.argmax(enc, logits: BufferSlice(logits), vocab: v, rows: greedy)
         try model.ops.sample(enc, logits: BufferSlice(logits), vocab: v, rows: sampled)
         if !logprobRows.isEmpty {
             try model.ops.tokenLogprobs(enc, logits: BufferSlice(logits), vocab: v, rows: logprobRows,

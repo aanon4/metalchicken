@@ -71,20 +71,20 @@ import Testing
     func guessesMatchSolo(_ m: ReferenceHarnessTests.Model) throws {
         let model = try SchedulerTests.model(m)
         let ids = try ReferenceFixture(m.name).inputIDs
-        let lengths = [45, 7, 30, 12, 21], maxNew = [14, 22, 9, 16, 12], v = model.arch.vocabSize
+        let lengths = [45, 7, 30, 12, 21], maxNew = [19, 40, 30, 42, 40], v = model.arch.vocabSize
         let prompts = lengths.indices.map { SchedulerTests.prompt(ids, $0, lengths[$0]) }
         let truth = try prompts.indices.map {
             try SchedulerTests.solo(model, prompts[$0], maxNew[$0], sampling: SchedulerTests.sampling($0, true), stopAtEOS: false)
         }
         let most = model.maxVerifyTokens - 1
         let headed = model.mtp != nil         // copies beside a head's drafts
-        #expect(most == 7)
+        #expect(most == model.context.tuning.performance.mostCopiedDrafts)
         for ahead in [0, 4] {
             var hits = 0
-            for wrongFrom in 0...most {                       // most: none wrong
+            for wrongFrom in [0, 1, 2, 5, 7, 8, 15, 16, 23, 30, most] where wrongFrom <= most {     // most: none wrong
                 let log = SchedulerTests.Log()
                 let sched = try Scheduler(model: model, config: .init(maxContext: SchedulerTests.context, chunkTokens: SchedulerTests.chunk,
-                                                                      stepTokens: 60, maxSessions: 3, speculativeMaxDecoding: 9,
+                                                                      stepTokens: 90, maxSessions: 3, speculativeMaxDecoding: 9,
                                                                       decodeStepCosts: headed ? Array(repeating: 1, count: 64) : [])) { log.record($0) }
                 #expect(sched.copiesDrafts && sched.speculative == headed)
                 sched.copyOverride = true
@@ -122,8 +122,9 @@ import Testing
         let model = try SchedulerSpeculativeTests.load(name)
         let ids = try ReferenceFixture(name).inputIDs, v = model.arch.vocabSize
         let long = SchedulerTests.prompt(ids, 0, 9), short = SchedulerTests.prompt(ids, 3, 6)
-        let truth = try SchedulerTests.solo(model, long, 30, stopAtEOS: false), other = try SchedulerTests.solo(model, short, 3, stopAtEOS: false)
-        for right in [0, 1, 2, 5] {
+        let new = model.maxVerifyTokens + 12
+        let truth = try SchedulerTests.solo(model, long, new, stopAtEOS: false), other = try SchedulerTests.solo(model, short, 3, stopAtEOS: false)
+        for right in [0, 1, 2, 5, 12, 25] {
             let log = SchedulerTests.Log()
             let s = try Scheduler(model: model, config: .init(
                 maxContext: SchedulerTests.context, chunkTokens: SchedulerTests.chunk, maxSessions: 1,
@@ -137,12 +138,58 @@ import Testing
                 let t = id == 0 && out.count < truth.count ? truth[out.count] : 0
                 return asked < right ? t : (t + 1) % v
             }
-            _ = try s.submit(prompt: long, maxNewTokens: 30, stopAtEOS: false, priority: 5)
-            while !s.verifyLog.contains(where: { $0.drafts == 7 }) { try s.step() }
+            _ = try s.submit(prompt: long, maxNewTokens: new, stopAtEOS: false, priority: 5)
+            while !s.verifyLog.contains(where: { $0.drafts == model.maxVerifyTokens - 1 }) { try s.step() }
             #expect(s.verifyLog.last?.kept == right)
             _ = try s.submit(prompt: short, maxNewTokens: 3, stopAtEOS: false, priority: 0)
             try s.runUntilIdle()
             #expect(s.pauses == 1 && log.tokens[0] == truth && log.tokens[1] == other, "\(name) \(right)")
+        }
+    }
+
+    /// A step that checks up to 31 drafts gives every row the bits of a step
+    /// of its own, alone or beside a prompt chunk (which keeps its kernels),
+    /// and so do the tokens after it when only some are kept.
+    @Test(arguments: models, [false, true])
+    func longChecksKeepTheBits(_ m: ReferenceHarnessTests.Model, m5: Bool) throws {
+        let device = try MetalContext().info
+        if m5 && !device.supports("apple10") { return }
+        var t = m5 ? KernelTuning.builtIn(for: device) : .defaults
+        t.performance.mostCopiedDrafts = 31
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t))
+        #expect(model.maxVerifyTokens == 32)
+        let ids = try ReferenceFixture(m.name).inputIDs, context = 72, v = model.arch.vocabSize
+        let tokens = (0..<44).map { ids[($0 * 5 + 2) % ids.count] }, chunk = (0..<33).map { ids[($0 * 3 + 1) % ids.count] }
+        func same(_ a: ArraySlice<Float>, _ b: [Float]) -> Bool { a.elementsEqual(b) { $0.bitPattern == $1.bitPattern } }
+        let plain = try model.makeSession(maxContext: context)
+        _ = try plain.forward(Array(tokens[..<5]))
+        let single = try tokens[5...].map { try plain.forward([$0]) }
+        let whole = try model.makeSession(maxContext: context).forward(chunk)
+        let batch = try model.makeBatch(maxRows: 80, maxContext: context, maxWindow: 1)
+        if model.keepsRecurrentState { try batch.keepInputs() }
+        for (n, keep) in [(4, 1), (8, 5), (9, 8), (15, 1), (16, 9), (17, 16), (24, 12), (25, 24), (32, 17), (32, 31), (32, 32)] {
+            for beside in [false, true] {
+                let s = try model.makeSession(maxContext: context, batch: batch), o = try model.makeSession(maxContext: context, requestID: 1, batch: batch)
+                _ = try s.forward(Array(tokens[..<5]))
+                try batch.ensureLogitRows(n + 1)
+                s.writeInputs(slot: 0, row: 0, tokens: Array(tokens[5..<(5 + n)]), startPosition: 5)
+                let e = s.stepEntry(tokens: n, headRows: n, sample: nil, rollback: true)
+                var es = [e]
+                if beside {
+                    o.writeInputs(slot: 0, row: n, tokens: chunk, startPosition: 0)
+                    es.append(o.stepEntry(row: n, tokens: chunk.count, headRows: 1, logitRow: n, sample: nil))
+                }
+                try batch.finish(batch.encodeStep(es, slot: 0))
+                let got = batch.logits.floats(count: es.count == 2 ? (n + 1) * v : n * v)
+                let wrong = (0..<n).filter { !same(got[($0 * v)..<(($0 + 1) * v)], single[$0]) }
+                #expect(wrong.isEmpty, "\(m.name) \(n) tokens, beside \(beside): rows \(wrong)")
+                if beside { #expect(same(got[(n * v)...], whole), "\(m.name): the chunk beside \(n)") }
+                if keep < n {
+                    s.rollBack(from: e.from, to: e.to, mid: keep == 1 || e.redo ? e.mid : e.mid2, tokens: n, keep: keep, redo: e.redo)
+                    if e.redo { try batch.redo([(e, keep)]) }
+                }
+                #expect(try same(s.forward([tokens[5 + keep]])[...], single[keep]), "\(m.name) after \(keep) of \(n)")
+            }
         }
     }
 

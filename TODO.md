@@ -79,6 +79,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       and DeltaNet's recurrence, still once per row. One row costs 0.8 ms more than with the
       kernels before (hyper reads 0.5, DeltaNet 0.2). The drafter: not started (ask Tim first).
       Our own head now guesses up to four ahead (2026-12-30): code 181 -> 204 tok/s, prose the same.
+      Copied guesses up to 31 ahead, experts read once per 4 rows from 10 rows on (2026-12-30): 16 rows 17.4 ->
+      16.0 ms of experts, 32 rows 31 -> 24 (reading each expert once would take ~15). DeltaNet's recurrence
+      (0.2 ms per row) is next.
 - [ ] Saved states are 0.6 GB at 8K tokens and 1.8 GB at 33K: beside Qwen4 memory soon fills,
       and then storing one holds up the stepping thread (every running reply) for up to ~2 s
       while older ones are written (`PrefixCache.spill` waits, so that no more than one

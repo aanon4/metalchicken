@@ -414,7 +414,7 @@ public final class StepRunner {
 
     /// The step sizes `measureStepTimes` measures.
     func measurableRows(upTo most: Int) -> Int {
-        max(0, min(most, config.maxRows, config.maxContext, model.ops.matmulMinRows - 1))
+        max(0, min(most, config.maxRows, config.maxContext))
     }
 
     /// What step times depend on: the model's files and options, the kernels,
@@ -620,8 +620,8 @@ public final class StepRunner {
                     throw ManifestError.unsupported("a verify entry is [last, draft, ...] of at most \(maxVerifyTokens) tokens, sampled, in a session that can roll back")
                 }
             }
-            if e.verify && e.tokens.count > model.midTokens && row > Batch.keptRows {
-                throw ManifestError.unsupported("a verify entry of \(e.tokens.count) tokens must be in the step's first \(Batch.keptRows) rows")
+            if e.verify && e.tokens.count > model.midTokens && row > batch.keptRows {
+                throw ManifestError.unsupported("a verify entry of \(e.tokens.count) tokens must be in the step's first \(batch.keptRows) rows")
             }
             if e.draft && (!speculative || e.sample == nil) {
                 throw ManifestError.unsupported("drafts need a sampled entry in a speculative session")
@@ -717,7 +717,7 @@ public final class StepRunner {
             if let m = l.mtpRow[k] {
                 target?.nextIDs = batch.mtpInput(row: m + r.tokens - r.sampleRows)
                 headByIndex[k] = Batch.MTPEntry(session: r.session, row: row, tokens: r.tokens, start: r.start,
-                                                headRows: r.drafts, draftIndex: l.draftIndex[k] ?? 0, sampling: r.sampling)
+                                                headRows: r.drafts, decode: r.verify, draftIndex: l.draftIndex[k] ?? 0, sampling: r.sampling)
             }
             l.entries.append(r.session.stepEntry(row: row, tokens: r.tokens, headRows: r.sampleRows, logitRow: l.logitRows,
                                                  sample: target, rollback: r.verify))
@@ -781,19 +781,25 @@ public final class StepRunner {
         var combined: [(choices: [Choice], weight: Double)] = [([], 1)]
         for (k, r) in rows.enumerated() {
             let seen = outcomes[kinds[k]] ?? [:], total = seen.values.reduce(0, +)
-            var choices: [Choice] = []
+            var likely: [(dropped: Int, next: Int, weight: Double)] = []
             for dropped in 0..<(r.verify ? r.tokens : 1) {
                 let kept = r.tokens - dropped
                 for next in 1...(1 + kinds[k].most) where r.start + kept + next <= config.maxContext {
-                    var n = r
-                    n.start += kept
-                    n.generated += r.verify ? kept : 1
-                    n.tokens = next
-                    n.verify = next > 1
-                    n.draft = next == 1 && r.drafts > 0
-                    let override = dropped == 0 || !model.keepsRecurrentState ? nil : kept == 1 || l.entries[k].redo ? l.entries[k].mid : l.entries[k].mid2
-                    choices.append((n, override, ((seen[Outcome(dropped: dropped, next: next)] ?? 0) + 0.1) / (total + 1)))
+                    likely.append((dropped, next, ((seen[Outcome(dropped: dropped, next: next)] ?? 0) + 0.1) / (total + 1)))
                 }
+            }
+            // Only the likeliest can be among the likeliest combinations.
+            likely.sort { $0.weight > $1.weight }
+            let choices: [Choice] = likely.prefix(stepsAhead).map { dropped, next, weight in
+                let kept = r.tokens - dropped
+                var n = r
+                n.start += kept
+                n.generated += r.verify ? kept : 1
+                n.tokens = next
+                n.verify = next > 1
+                n.draft = next == 1 && r.drafts > 0
+                let override = dropped == 0 || !model.keepsRecurrentState ? nil : kept == 1 || l.entries[k].redo ? l.entries[k].mid : l.entries[k].mid2
+                return (n, override, weight)
             }
             combined = combined.flatMap { c in choices.map { (c.choices + [$0], c.weight * $0.weight) } }
                 .sorted { $0.weight > $1.weight }
