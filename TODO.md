@@ -25,8 +25,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       `moe_combine` with four values per load: nothing gained (alone 123 : 120 us;
       moving the experts' float32 outputs through memory is the cost: 34 MB written
       and read per layer).
-      Next, in order: DeltaNet's recurrence (blocks of 16 rows on the neural
-      accelerators); experts (outputs in 16 bits: ~4 ms of a chunk); attention at
+      DeltaNet: done (2026-12-29, `recurrent/deltanet_tensor`): the layers 52 -> 39 /
+      220 -> 153 ms, a chunk now 148 / 558.
+      Next, in order: experts (outputs in 16 bits: ~4 ms of a chunk); attention at
       chunks of 2048; the large linears. Not done: writing the streams only every
       second block, as Splash does (~1 ms). What it does (docs/internals.md): chunks of 2048; experts
       16 rows x 32 columns a simdgroup reading rows in place, only live tiles

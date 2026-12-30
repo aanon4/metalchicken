@@ -64,11 +64,14 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// weights and split in one kernel, up projection and mix in another
         /// (hyper/hyper_tensor).
         public var hyperKernels: KernelFamily = .fast
-        /// Gated DeltaNet recurrence: `Ops.deltaNet`.
+        /// Gated DeltaNet recurrence: `Ops.deltaNet`. `.tensor`: chunks (from
+        /// `deltaNetChunkFrom`) run on the neural accelerators, with their
+        /// convolution, norms and gate (recurrent/deltanet_tensor).
         public var deltaNetKernels: KernelFamily = .fast
         /// Chunks of at least this many tokens run the fast DeltaNet
         /// recurrence in groups of 32 tokens on matrix units
-        /// (recurrent/deltanet_chunked) where shapes allow; 0: never.
+        /// (recurrent/deltanet_chunked; `.tensor`: groups of 16) where shapes
+        /// allow; 0: never.
         public var deltaNetChunkFrom = 16
         /// Mamba2 scan: `Ops.mamba2` (fast: state rows in registers).
         public var mamba2Kernels: KernelFamily = .fast
@@ -203,6 +206,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.expertKernels = .tensor
         t.numerics.linearKernels = .tensor
         t.numerics.hyperKernels = .tensor
+        t.numerics.deltaNetKernels = .tensor
         t.numerics.tensorHalves = 1
         t.numerics.attentionWholeFrom = 16
         t.performance.expertTileRows = 16
@@ -220,7 +224,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.matmulMinRows = 24
         t.numerics.batchedExpertMinTokens = 24
         t.numerics.batchedExpertMinTokensFP4 = 13
-        t.numerics.deltaNetChunkFrom = 96
+        t.numerics.deltaNetChunkFrom = 16
         t.numerics.mamba2ChunkFrom = 40
         t.numerics.normThreads = 512
         t.numerics.prefillChunk = 2048
@@ -253,6 +257,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         if !device.supports("apple10"), t.numerics.expertKernels == .tensor { t.numerics.expertKernels = .fast }
         if !device.supports("apple10"), t.numerics.linearKernels == .tensor { t.numerics.linearKernels = .fast }
         if !device.supports("apple10"), t.numerics.hyperKernels == .tensor { t.numerics.hyperKernels = .fast }
+        if !device.supports("apple10"), t.numerics.deltaNetKernels == .tensor { t.numerics.deltaNetKernels = .fast }
         t.performance.attentionWideThreads = min(t.performance.attentionWideThreads, maxThreads)
         t.performance.attentionNarrowThreads = min(t.performance.attentionNarrowThreads, maxThreads)
         t.performance.attentionSplitSimdgroups = min(t.performance.attentionSplitSimdgroups, maxThreads / 32)
@@ -285,13 +290,12 @@ public struct KernelTuning: Sendable, Equatable, Codable {
     public func validate(for device: DeviceInfo) throws {
         let p = performance, n = numerics
         func require(_ ok: Bool, _ what: String) throws { if !ok { throw TuningError.invalid(what) } }
-        for (name, k) in [("attentionKernels", n.attentionKernels),
-                          ("deltaNetKernels", n.deltaNetKernels), ("mamba2Kernels", n.mamba2Kernels),
+        for (name, k) in [("attentionKernels", n.attentionKernels), ("mamba2Kernels", n.mamba2Kernels),
                           ("routerKernels", p.routerKernels)] {
             try require(k != .tensor, "\(name): no tensor kernels yet")
         }
         for (name, k) in [("expertKernels", n.expertKernels), ("linearKernels", n.linearKernels),
-                          ("hyperKernels", n.hyperKernels)] {
+                          ("hyperKernels", n.hyperKernels), ("deltaNetKernels", n.deltaNetKernels)] {
             try require(k != .tensor || device.supports("apple10"),
                         "\(name) tensor: needs a GPU with neural accelerators (apple10)")
         }

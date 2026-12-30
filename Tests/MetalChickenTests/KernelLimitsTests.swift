@@ -52,6 +52,16 @@ extension KernelLimitsTests {
                 #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(base)_\(d)")
             }
         }
+        for k in ["k64", "k64_conv_f32", "k64_conv_bf16", "k128", "k128_conv_f32", "k128_conv_bf16"] {
+            for (base, threads) in [("deltanet_tensor_prep", 128), ("deltanet_tensor_scan", 64)] {
+                let p = try ctx.pipeline(file: "recurrent/deltanet_tensor", function: "\(base)_\(k)")
+                #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(base)_\(k)")
+            }
+        }
+        for k in ["n1_f32", "n2_f32", "n4_f32", "n1_bf16", "n2_bf16", "n4_bf16"] {
+            let p = try ctx.pipeline(file: "recurrent/deltanet_gate_tensor", function: "deltanet_gate_split_\(k)")
+            #expect(p.maxTotalThreadsPerThreadgroup >= 512 && p.threadExecutionWidth == 32, "\(k)")
+        }
         for rows in MoEFFN.tensorRowChoices {
             for base in ["moe_gate_up", "moe_up", "moe_down"] {
                 let p = try ctx.pipeline(file: "moe/experts_tensor", function: "\(base)_tensor_r\(rows)_int4")

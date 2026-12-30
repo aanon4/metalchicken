@@ -36,8 +36,8 @@ kernel void moe_lane_layout(device uint *ok [[buffer(0)]], uint lane [[thread_in
     good = good && a.get_capacity() == 16;
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < a.get_capacity(); ++i) {
-        auto first = a.get_multidimensional_index(ushort(i & ~3)), at = a.get_multidimensional_index(i);
-        good = good && a.is_valid_element(i) && at[0] == first[0] + i % 4 && at[1] == first[1];
+        auto at = a.get_multidimensional_index(i);
+        good = good && a.is_valid_element(i) && at[0] == c.x + 16 * (i / 8) + i % 4 && at[1] == c.y + 8 * (i / 4 % 2);
     }
     ok[lane] = good;
 }

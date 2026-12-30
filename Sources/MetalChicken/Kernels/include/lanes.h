@@ -7,8 +7,12 @@
 //
 // A lane holds 4 consecutive k of rows y and y + 8 of the activations, and of
 // outputs y, y + 8, y + 16 and y + 24 of the weights, from (k, y) =
-// lane_at(lane), and sums in runs of 4 consecutive outputs of a row. Apple does not document this (the documented `linear` layout
-// is 2-3 times slower here, and there is none for weights), so
+// lane_at(lane). Its 16 sums are outputs k and k + 16 (four each) of rows y
+// and y + 8: element 8 h + 4 r + i is output k + 16 h + i of row y + 8 r, so
+// sums can be the next product's left operand without leaving their lane
+// (recurrent/deltanet_tensor.metal). Apple does not document this (the
+// documented `linear` layout is 2-3 times slower here, and there is none for
+// weights), so
 // `moe_lane_layout` checks it on the GPU before these kernels are used
 // (`MetalContext.hasLaneLayout`).
 

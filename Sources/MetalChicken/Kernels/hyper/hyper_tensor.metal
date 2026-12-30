@@ -173,34 +173,23 @@ kernel void hc_up_mix_tensor(device half *split                      [[buffer(0)
     }
 }
 
-struct HTF32 {
-    typedef float storage;
-    static float4 load4(device const float *w, uint at) { return ((device const float4 *)w)[at]; }
-};
-struct HTBF16 {
-    typedef ushort storage;
-    static float4 load4(device const ushort *w, uint at) {
-        return as_type<float4>(uint4(((device const ushort4 *)w)[at]) << 16);
-    }
-};
-
 #define INSTANTIATE_HC_NORM_SPLIT(SUFFIX, L, T, N, NS)                                                           \
 template [[host_name("hc_norm_split_n" NS "_" SUFFIX)]] kernel void hc_norm_split<L, N>(                        \
     device float *, device const float *, device float *, device const T *, device const T *, device half *,   \
     device float *, device float *, device float *, constant HyperTensorParams &, uint, uint, uint, uint);
-INSTANTIATE_HC_NORM_SPLIT("f32", HTF32, float, 1, "1")
-INSTANTIATE_HC_NORM_SPLIT("f32", HTF32, float, 4, "4")
-INSTANTIATE_HC_NORM_SPLIT("f32", HTF32, float, 8, "8")
-INSTANTIATE_HC_NORM_SPLIT("bf16", HTBF16, ushort, 1, "1")
-INSTANTIATE_HC_NORM_SPLIT("bf16", HTBF16, ushort, 4, "4")
-INSTANTIATE_HC_NORM_SPLIT("bf16", HTBF16, ushort, 8, "8")
+INSTANTIATE_HC_NORM_SPLIT("f32", LoadF32, float, 1, "1")
+INSTANTIATE_HC_NORM_SPLIT("f32", LoadF32, float, 4, "4")
+INSTANTIATE_HC_NORM_SPLIT("f32", LoadF32, float, 8, "8")
+INSTANTIATE_HC_NORM_SPLIT("bf16", LoadBF16, ushort, 1, "1")
+INSTANTIATE_HC_NORM_SPLIT("bf16", LoadBF16, ushort, 4, "4")
+INSTANTIATE_HC_NORM_SPLIT("bf16", LoadBF16, ushort, 8, "8")
 
 #define INSTANTIATE_HC_UP_MIX_TENSOR(SUFFIX, W, WT, L, T)                                                        \
 template [[host_name("hc_up_mix_tensor_" SUFFIX)]] kernel void hc_up_mix_tensor<W, L>(                          \
     device half *, device const WT *, device float *, constant LinearParams &, device const ushort *,          \
     device const float *, device const float *, device const float *, device const T *, device const float *,  \
     constant HyperTensorParams &, uint2, uint, uint);
-INSTANTIATE_HC_UP_MIX_TENSOR("bf16_f32", XLBF16, ushort, HTF32, float)
-INSTANTIATE_HC_UP_MIX_TENSOR("bf16_bf16", XLBF16, ushort, HTBF16, ushort)
-INSTANTIATE_HC_UP_MIX_TENSOR("int4_f32", XLInt4, uint, HTF32, float)
-INSTANTIATE_HC_UP_MIX_TENSOR("int4_bf16", XLInt4, uint, HTBF16, ushort)
+INSTANTIATE_HC_UP_MIX_TENSOR("bf16_f32", XLBF16, ushort, LoadF32, float)
+INSTANTIATE_HC_UP_MIX_TENSOR("bf16_bf16", XLBF16, ushort, LoadBF16, ushort)
+INSTANTIATE_HC_UP_MIX_TENSOR("int4_f32", XLInt4, uint, LoadF32, float)
+INSTANTIATE_HC_UP_MIX_TENSOR("int4_bf16", XLInt4, uint, LoadBF16, ushort)

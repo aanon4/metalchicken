@@ -17,9 +17,10 @@ import Testing
     /// Runs `tokens` tokens in `chunks` from a random state; returns every
     /// token's output, then the final state.
     static func run(_ sh: Shape, tokens: Int, chunks: [Int], fast: Bool, chunked: Bool = false,
-                    decayScale: Float = 0.3) throws -> [Float] {
-        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
-        ops.deltaNetKernels = fast ? .fast : .reference
+                    decayScale: Float = 0.3, tensorHalves: Int? = nil, roundKeys: Bool = false,
+                    scale: Float = 1, betaShift: Float = 0) throws -> [Float] {
+        let ctx = try MetalContext.accurate(tensorHalves: tensorHalves ?? 2), ops = Ops(context: ctx)
+        ops.deltaNetKernels = tensorHalves != nil ? .tensor : fast ? .fast : .reference
         ops.deltaNetChunkFrom = chunked ? 16 : 0
         var rng = SplitMix(seed: 5)
         func randoms(_ n: Int, _ f: (Float) -> Float = { $0 }) -> [Float] { (0..<n).map { _ in f(Float(rng.normal())) } }
@@ -30,15 +31,15 @@ import Testing
                 let n = (0..<dim).reduce(Float(0)) { $0 + x[r * dim + $1] * x[r * dim + $1] }.squareRoot()
                 for i in 0..<dim { x[r * dim + i] /= n }
             }
-            return x
+            return roundKeys ? x.map { Float(Float16($0)) } : x
         }
         let convDim = 2 * sh.kHeads * sh.kDim + sh.vHeads * sh.vDim
         let qAll = unitRows(tokens * sh.kHeads, sh.kDim), kAll = unitRows(tokens * sh.kHeads, sh.kDim)
-        let convAll = randoms(tokens * convDim)
-        let betaAll = randoms(tokens * sh.vHeads) { 1 / (1 + exp(-$0)) }
+        let convAll = randoms(tokens * convDim) { scale * $0 }
+        let betaAll = randoms(tokens * sh.vHeads) { 1 / (1 + exp(betaShift - $0)) }
         let decayAll = randoms(tokens * sh.vHeads) { exp(-decayScale * abs($0)) }
         let stateCount = sh.vHeads * sh.kDim * sh.vDim
-        let states = [try ctx.floatBuffer(randoms(stateCount) { 0.5 * $0 }), try ctx.floatBuffer(count: stateCount)]
+        let states = [try ctx.floatBuffer(randoms(stateCount) { betaShift == 0 ? 0.5 * scale * $0 : 0 }), try ctx.floatBuffer(count: stateCount)]
         let maxChunk = chunks.max()!
         let qn = try ctx.floatBuffer(count: maxChunk * sh.kHeads * sh.kDim)
         let kn = try ctx.floatBuffer(count: maxChunk * sh.kHeads * sh.kDim)
@@ -68,6 +69,9 @@ import Testing
             out += core.floats(count: n * sh.vHeads * sh.vDim)
             slot = 1 - slot
             start += n
+            if tensorHalves != nil && n >= 16 {
+                #expect(ops.pipelineNames.contains { $0.hasPrefix("deltanet_tensor_scan") })
+            }
         }
         precondition(start == tokens)
         return out + states[slot].floats(count: stateCount)

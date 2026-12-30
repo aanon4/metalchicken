@@ -1,0 +1,155 @@
+import Foundation
+import Metal
+import Testing
+@testable import MetalChicken
+
+/// DeltaNet layers of prompt chunks on the neural accelerators
+/// (recurrent/deltanet_tensor, deltanet_gate_tensor) against the other kernels.
+@Suite(.enabled(if: hasNeuralAccelerators, "needs an apple10 GPU")) struct TensorDeltaNetTests {
+    typealias Fast = FastDeltaNetTests
+    static let shapes: [Fast.Shape] = [
+        .init(kHeads: 16, vHeads: 32, kDim: 128, vDim: 128),   // Qwen4
+        .init(kHeads: 2, vHeads: 12, kDim: 64, vDim: 32),      // more value heads per key head than simdgroups
+        .init(kHeads: 3, vHeads: 3, kDim: 128, vDim: 16),
+    ]
+
+    /// The recurrence on FastDeltaNetTests' inputs. With one half per operand
+    /// it is close to the recurrence of the rounded keys and queries.
+    @Test(arguments: shapes.indices, [Float(0.3), 30])
+    func recurrenceMatches(_ i: Int, decayScale: Float) throws {
+        let sh = Self.shapes[i], n = 300
+        for halves in [2, 1] {
+            let want = try Fast.run(sh, tokens: n, chunks: [n], fast: i == 0, decayScale: decayScale, roundKeys: halves == 1)
+            for chunks in [[n], [1, 130, 1, 64, 104], [17, 33, 250]] {
+                let got = try Fast.run(sh, tokens: n, chunks: chunks, fast: true, chunked: true, decayScale: decayScale,
+                                       tensorHalves: halves, roundKeys: halves == 1)
+                let c = Comparison(got, want, atol: halves == 2 ? 2e-6 : 1.5e-3, rtol: 2e-5)
+                #expect(c.passed, "shape \(i) decay \(decayScale) halves \(halves) chunks \(chunks.prefix(3)): \(c)")
+            }
+        }
+    }
+
+    /// Powers of two pass through exactly, and tiny betas (1e-6) keep their
+    /// digits: every operand is scaled into half's range.
+    @Test func magnitudes() throws {
+        let sh = Self.shapes[1], n = 40
+        func run(scale: Float = 1, shift: Float = 0, tensor: Bool = true) throws -> [Float] {
+            try Fast.run(sh, tokens: n, chunks: [n], fast: true, chunked: true, tensorHalves: tensor ? 2 : nil,
+                         scale: scale, betaShift: shift)
+        }
+        let one = try run()
+        for s in [Float(0x1p30), 0x1p-30] { #expect(try run(scale: s) == one.map { $0 * s }, "\(s)") }
+        let small = try run(shift: 14), want = try run(shift: 14, tensor: false)
+        let largest = want.map(abs).max()!
+        #expect(largest > 1e-8 && largest < 1e-3)
+        let c = Comparison(small, want, atol: 2e-6 * largest, rtol: 2e-5)
+        #expect(c.passed, "\(c)")
+    }
+
+    // MARK: - Whole layers
+
+    struct Layer: CustomTestStringConvertible {
+        var dtype = DType.bf16, normDType = DType.bf16, int4 = false
+        var hidden = 256, kHeads = 2, vHeads = 4, kDim = 128, vDim = 128, taps = 4
+        var gate = GatedDeltaNetSpec.Gate.sigmoid
+        var testDescription: String { "\(dtype.rawValue)/\(normDType.rawValue)\(int4 ? " int4" : "") k \(kHeads)x\(kDim) v \(vHeads)x\(vDim) taps \(taps) \(gate)" }
+        var spec: GatedDeltaNetSpec {
+            var d = GatedDeltaNetSpec(numKeyHeads: kHeads, numValueHeads: vHeads, keyHeadDim: kDim, valueHeadDim: vDim, convKernel: taps)
+            d.outputGate = gate
+            return d
+        }
+    }
+    static let layers = [Layer(), Layer(int4: true, gate: .silu), Layer(normDType: .f32, vHeads: 20, gate: .silu),
+                         Layer(dtype: .f32, normDType: .f32),          // F32 projections: not the gate
+                         Layer(kHeads: 3, vHeads: 36, kDim: 64),       // the gate's four heads per simdgroup
+                         Layer(vDim: 64), Layer(taps: 3)]              // only the recurrence, only the gate and recurrence
+
+    static func weights(_ ctx: MetalContext, _ l: Layer) throws -> DeltaNetWeights {
+        var rng = SplitMix(seed: 3), seed: UInt64 = 10
+        let d = l.spec, h = l.hidden
+        func wt(_ shape: [Int], _ s: Float, _ dtype: DType? = nil) -> GPUTensor {
+            FusedKernelTests.weight(ctx, (0..<shape.reduce(1, *)).map { _ in Float(rng.normal()) * s }, dtype: dtype ?? l.dtype, shape: shape)
+        }
+        func linear(_ out: Int, _ inDim: Int) throws -> GPUTensor {
+            seed += 1
+            return l.int4 ? try Int4LinearTests.weights(ctx, out: out, inDim: inDim, group: 32, seed: seed).int4
+                : wt([out, inDim], 1 / Float(inDim).squareRoot())
+        }
+        return DeltaNetWeights(spec: d, qkv: try linear(d.convDim, h), z: try linear(d.valueDim, h),
+                               b: wt([l.vHeads, h], 0.06), a: wt([l.vHeads, h], 0.06), conv: wt([d.convDim, 1, l.taps], 0.5),
+                               aLog: wt([l.vHeads], 0.5), dtBias: wt([l.vHeads], 0.5), norm: wt([l.vDim], 0.5, l.normDType),
+                               out: try linear(h, d.valueDim))
+    }
+
+    struct Result { var out: [Float], conv: [[Float]], state: [[Float]], names: Set<String> }
+
+    /// Sequences of `tokens` side by side, each with inputs and states of its own number (`ids`).
+    static func run(_ ctx: MetalContext, _ w: DeltaNetWeights, _ kernels: KernelFamily, tokens: [Int], ids: [Int]? = nil) throws -> Result {
+        let ops = TensorLinearTests.ops(ctx, .tensor), d = w.spec, h = w.z.shape[1], n = tokens.reduce(0, +)
+        ops.deltaNetKernels = kernels
+        ops.deltaNetChunkFrom = 16
+        var x: [Float] = [], seqs: [Ops.DeltaNetSequence] = [], row = 0
+        let recurrent = d.numValueHeads * d.keyHeadDim * d.valueHeadDim, history = (d.convKernel - 1) * d.convDim
+        for (i, t) in tokens.enumerated() {
+            var rng = SplitMix(seed: UInt64(50 + (ids?[i] ?? i)))
+            func rand(_ n: Int, _ s: Float) -> [Float] { (0..<n).map { _ in Float(rng.normal()) * s } }
+            let state = try DeltaNetState(context: ctx, spec: d, slots: 2)
+            for (b, v) in [(state.recurrent[0], rand(recurrent, 0.3)), (state.conv[0], rand(history, 1))] {
+                v.withUnsafeBytes { b.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            }
+            x += rand(t * h, 1)
+            seqs.append(.init(row: row, tokens: t, state: state, from: 0, to: 1, mid: nil))
+            row += t
+        }
+        let scratch = try DeltaNetScratch(context: ctx, spec: d, maxTokens: n)
+        let xb = try ctx.floatBuffer(x), out = try ctx.floatBuffer([Float](repeating: -7, count: (n + 1) * h))
+        try ctx.run { enc in
+            try ops.deltaNet(enc, w: w, x: BufferSlice(xb), out: BufferSlice(out), tokens: n, sequences: seqs, eps: 1e-6, scratch: scratch)
+        }
+        #expect(out.floats(count: (n + 1) * h)[(n * h)...].allSatisfy { $0 == -7 }, "wrote past the rows")
+        return Result(out: Array(out.floats(count: n * h)), conv: seqs.map { $0.state.conv[1].floats(count: history) },
+                      state: seqs.map { $0.state.recurrent[1].floats(count: recurrent) }, names: Set(ops.pipelineNames))
+    }
+
+    /// The layer's outputs and next states are the separate kernels', for
+    /// long and short sequences in one step.
+    @Test(arguments: layers, [2, 1])
+    func layerMatchesSeparateKernels(_ l: Layer, halves: Int) throws {
+        let ctx = try MetalContext.accurate(tensorHalves: halves), w = try Self.weights(ctx, l), tokens = [40, 5, 129]
+        let got = try Self.run(ctx, w, .tensor, tokens: tokens), want = try Self.run(ctx, w, .fast, tokens: tokens)
+        func ran(_ r: Result, _ prefix: String) -> Bool { r.names.contains { $0.hasPrefix(prefix) } }
+        #expect(ran(got, "deltanet_tensor_scan") && !ran(want, "deltanet_tensor"))
+        #expect(got.names.contains { $0.hasPrefix("deltanet_tensor_scan") && $0.contains("_conv_") } == (l.taps == 4))
+        #expect(ran(got, "deltanet_gate_split") == (l.vDim == 128 && l.dtype == .bf16) && !ran(want, "deltanet_gate_split"))
+        let out = Comparison(got.out, want.out, atol: halves == 2 ? 1e-5 : 5e-3, rtol: 2e-5)
+        #expect(out.passed, "out: \(out)")
+        #expect(want.out.contains { abs($0) > 0.1 })
+        for i in tokens.indices {
+            #expect(got.conv[i] == want.conv[i], "history \(i)")
+            let state = Comparison(got.state[i], want.state[i], atol: halves == 2 ? 5e-6 : 2e-3, rtol: 2e-5)
+            #expect(state.passed, "state \(i): \(state)")
+        }
+    }
+
+    /// A sequence's bits do not depend on those beside it.
+    @Test(arguments: layers[..<3])
+    func sequencesKeepTheirBits(_ l: Layer) throws {
+        let ctx = try MetalContext(), w = try Self.weights(ctx, l), h = l.hidden
+        let all = try Self.run(ctx, w, .tensor, tokens: [40, 70, 33])
+        let own = try Self.run(ctx, w, .tensor, tokens: [70], ids: [1])
+        #expect(own.out == Array(all.out[40 * h..<110 * h]))
+        #expect(own.state[0] == all.state[1] && own.conv[0] == all.conv[1])
+    }
+
+    @Test func shapesItLeavesToTheOthers() throws {
+        let ops = Ops(context: try MetalContext())
+        ops.deltaNetKernels = .tensor
+        func takes(_ kDim: UInt32, _ vDim: UInt32, _ vHeads: UInt32 = 4) -> Bool {
+            ops.usesTensorDeltaNet(.init(tokens: 64, kHeads: 2, vHeads: vHeads, kDim: kDim, vDim: vDim, convDim: 4 * kDim + vHeads * vDim))
+        }
+        #expect(takes(128, 128) && takes(64, 16))
+        #expect(!takes(96, 128) && !takes(256, 128) && !takes(128, 24) && !takes(128, 128, 5))
+        ops.deltaNetKernels = .fast
+        #expect(!takes(128, 128))
+    }
+}

@@ -88,15 +88,15 @@ import Testing
     @Test func tensorKernelsAreGated() throws {
         var t = KernelTuning.defaults
         let m5 = DeviceInfoTests.info("Apple M5 Max", maxThreads: 1024)
-        for path in [\KernelTuning.numerics.expertKernels, \.numerics.linearKernels, \.numerics.hyperKernels] {
+        for path in [\KernelTuning.numerics.expertKernels, \.numerics.linearKernels, \.numerics.hyperKernels,
+                     \.numerics.deltaNetKernels] {
             t = .defaults
             t[keyPath: path] = .tensor
             #expect(throws: (any Error).self) { try t.validate(for: DeviceInfoTests.info("Apple M1 Pro")) }
             try t.validate(for: m5)
         }
         let others: [WritableKeyPath<KernelTuning, KernelFamily>] = [
-            \.numerics.attentionKernels, \.numerics.deltaNetKernels,
-            \.numerics.mamba2Kernels, \.performance.routerKernels]
+            \.numerics.attentionKernels, \.numerics.mamba2Kernels, \.performance.routerKernels]
         for path in others {
             var o = KernelTuning.defaults
             o[keyPath: path] = .tensor
@@ -117,7 +117,7 @@ import Testing
 
     /// The M5 Max built-ins are pinned likewise, and are its alone: chips
     /// not measured keep the defaults. Its numerics are the defaults' but for
-    /// the routed experts and prefill linears (TensorOps, one product), hyper-connections, prefill attention
+    /// the routed experts and prefill linears (TensorOps, one product), hyper-connections, DeltaNet, prefill attention
     /// (whole keys), the row counts these start at, norm threads and chunk size.
     @Test func m5MaxBuiltInsArePinned() throws {
         let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m5-max.json")
@@ -128,12 +128,13 @@ import Testing
         numerics.expertKernels = .tensor
         numerics.linearKernels = .tensor
         numerics.hyperKernels = .tensor
+        numerics.deltaNetKernels = .tensor
         numerics.tensorHalves = 1
         numerics.attentionWholeFrom = 16
         numerics.matmulMinRows = 24
         numerics.batchedExpertMinTokens = 24
         numerics.batchedExpertMinTokensFP4 = 13
-        numerics.deltaNetChunkFrom = 96
+        numerics.deltaNetChunkFrom = 16
         numerics.mamba2ChunkFrom = 40
         numerics.tensorLinearMinRows = 9
         numerics.tensorLinearMinWork = 20480

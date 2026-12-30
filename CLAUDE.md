@@ -30,7 +30,7 @@ read it before making structural decisions.
   (split-key decode + merges), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
-  reference / fast / fused / chunked, Mamba2, Mamba2 chunked), `hyper/` (hyper-
+  reference / fast / fused / chunked / tensor, Mamba2, Mamba2 chunked), `hyper/` (hyper-
   connections, `hyper_tensor` for prompt chunks, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
   softplus; `load.h` element loaders `LoadF32/BF16/Int4` (int4: plain
   decode, the reference); `load8.h` 8-wide loaders `Load8F32/BF16/Int4`
@@ -769,7 +769,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `matmulMinRows` 24 (only F32 weights, MLA's per-head products and the fused
   decode kernels still go by it), `batchedExpertMinTokens` 24 but
   `batchedExpertMinTokensFP4` 13 (read in place; gpt-oss at 18 tokens 58 -> 49
-  ms), `deltaNetChunkFrom` 96, `mamba2ChunkFrom` 40 (were 16). Step times are
+  ms), `deltaNetChunkFrom` 96 (16 again since `.tensor`), `mamba2ChunkFrom` 40 (were 16). Step times are
   measured with decode kernels whatever these say (`Batch.decodeKernels`).
   Prompt chunks before -> after, ms at 16 / 32 / 64 / 128 / 512 tokens, same top
   token: Qwen4 int4-linears 41 / 71 / 105 / 134 / 322 -> 35 / 51 / 69 / 95 / 255
@@ -849,6 +849,29 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   it with zeros. 8 of 10 mutations caught, the others change no result.
   Timing the first k launches of a block and taking differences can put one
   launch's cost on the next: `moe_combine` looked like 316 us, alone it takes 123.
+- DeltaNet layers of prompt chunks on the neural accelerators (2026-12-29;
+  `numerics.deltaNetKernels` `.tensor`, M5 Max; `recurrent/deltanet_tensor.metal`,
+  `recurrent/deltanet_gate_tensor.metal`, `Engine/TensorDeltaNet.swift`; the idea from
+  Splash). `deltanet_tensor_prep` does the q / k convolution and norms, writes keys and
+  queries as 16-bit rows and solves each block of 16 tokens; `deltanet_tensor_scan`
+  convolves v and walks the blocks, the state in float32 in the registers;
+  `deltanet_gate_split` writes the gated norm as the split rows the output projection
+  reads. kDim 64 or 128, vDim a multiple of 16 (the gate: 128), convolutions of 4
+  taps for the merged form; else the earlier kernels. DeltaProduct uses the
+  recurrence only. One operand half (M5 Max): the exact recurrence of keys rounded to
+  11 bits; two: errors of 5e-7. Used from 16 tokens (`deltaNetChunkFrom`, was 96).
+  Trap: a whole state row per simdgroup (four accumulators) was 2 to 3 times slower at
+  2048 tokens (spills, presumably); two simdgroups with half of the key columns each,
+  exchanging sums, are not.
+  Recurrence alone, Qwen4's shape, us at 512 / 2048 tokens 367 / 2016 -> 136 / 503.
+  DeltaNet, ms per chunk of 512 / 2048 tokens 52.5 / 220 -> 38.9 / 153; chunk 162 / 624
+  -> 148 / 558 (3162 / 3283 -> 3464 / 3669 tok/s). Served, first token of 2K / 8K / 33K
+  tokens 0.80 / 3.59 / 20.3 -> 0.74 / 3.36 / 19.3 s. Qwen3.5-0.8B 18250 -> 21390 tok/s, Dory2
+  int4 2478 -> 2763. Against the earlier kernels (10 texts, 2,560 positions): two halves
+  KL 0.0013, all but 0.0001 of it from one text; one half, from full accuracy, 0.0110 ->
+  0.0126, loss change +0.0025 -> 0.0000 (+- 0.005): no measurable difference.
+  References met as before (Qwen4, Qwen3.5, Dory2). `TensorDeltaNetTests`: 12 of 12
+  mutations caught.
 - Several long conversations (2026-12-29; coding agents, prompts of 4k to 16k
   tokens, on Qwen4 int4-linears, M5 Max; before: 4 agents 63 tok/s with failed
   requests, 8 agents 53 and 7 of them failed, once the server was killed by

@@ -49,7 +49,7 @@ extension Ops {
 
     /// Whether `deltaNetRecurrence` runs the chunked kernels for these params.
     func usesChunkedDeltaNet(_ dp: DeltaParams) -> Bool {
-        guard case .fast = deltaNetKernels, deltaNetChunkFrom > 0, Int(dp.tokens) >= deltaNetChunkFrom else { return false }
+        guard deltaNetKernels != .reference, deltaNetChunkFrom > 0, Int(dp.tokens) >= deltaNetChunkFrom else { return false }
         return dp.kDim % 8 == 0 && dp.kDim <= 128 && dp.vDim % UInt32(Self.deltaNetChunkCols) == 0
     }
 
@@ -211,10 +211,16 @@ extension Ops {
         bind(enc, x, 0); bind(enc, stateIn, 1); enc.setBuffer(w.buffer, offset: w.offset, index: 2); bind(enc, out, 3)
         set(enc, cp, index: 4); bind(enc, bias ?? x, 5)   // unread without a bias
         grid(enc, p, channels, tokens)
+        try convHistory(enc, x: x, stateIn: stateIn, stateOut: stateOut, params: cp)
+    }
+
+    /// The convolution's next history: the last rows of [stateIn; x].
+    func convHistory(_ enc: MTLComputeCommandEncoder, x: BufferSlice, stateIn: BufferSlice, stateOut: BufferSlice,
+                     params cp: ConvParams) throws {
         let pu = try hybridPipeline("conv_state_update")
         enc.setComputePipelineState(pu)
         bind(enc, x, 0); bind(enc, stateIn, 1); bind(enc, stateOut, 2); set(enc, cp, index: 3)
-        grid(enc, pu, channels, (kernel - 1) * dilation)
+        grid(enc, pu, Int(cp.channels), Int(cp.stateRows))
     }
 }
 
@@ -519,8 +525,13 @@ extension Ops {
         } else {
             try z()
             try gates()
-            for q in sequences { try convolve(q); try recur(q) }
+            for q in sequences {
+                if try tensorDeltaNet(enc, w: w, q, qkv: qkvRows, beta: betaRows, decay: decayRows, scratch: s) { continue }
+                try convolve(q)
+                try recur(q)
+            }
         }
+        if try tensorGate(enc, w: w, eps: eps, scratch: s, out: out, rows: n) { return }
         if fusedDecode {
             try normRows(enc, x: BufferSlice(s.core), weight: w.norm, out: BufferSlice(s.normed),
                          rows: n * d.numValueHeads, dim: d.valueHeadDim, eps: eps, offset: 0,
@@ -608,6 +619,10 @@ extension Ops {
         if stateMid == nil && stateMid2 == nil, let scratch = chunkScratch, usesChunkedDeltaNet(dp),
            scratch.length >= 4 * Self.deltaNetChunkScratchFloats(kDim: Int(dp.kDim), vDim: Int(dp.vDim),
                                                                   vHeads: Int(dp.vHeads), tokens: Int(dp.tokens)) {
+            if usesTensorDeltaNet(dp) {
+                return try deltaNetTensor(enc, .convolved(q: qn, k: kn, v: conv), beta: beta, decay: decay,
+                                          stateIn: stateIn, stateOut: stateOut, core: core, params: dp, scratch: scratch)
+            }
             let groups = (Int(dp.tokens) + Self.deltaNetChunk - 1) / Self.deltaNetChunk
             let pp = try hybridPipeline("deltanet_chunk_prep")
             enc.setComputePipelineState(pp)
