@@ -243,12 +243,13 @@ public struct HyperWeights: Sendable {
 
 /// Scratch for hyper-connection reads of up to `maxTokens` rows.
 final class HyperScratch: @unchecked Sendable {
-    let xn, up, down, inject: MTLBuffer
+    let xn, up, down, inject, inv: MTLBuffer
     init(context: MetalContext, maxTokens t: Int, hidden: Int, streams: Int, rank: Int) throws {
         xn = try context.floatBuffer(count: t * streams * hidden)
         up = try context.floatBuffer(count: t * streams * hidden)
         down = try context.floatBuffer(count: t * rank)
         inject = try context.floatBuffer(count: t * streams)
+        inv = try context.floatBuffer(count: t * streams)
     }
 }
 
@@ -257,9 +258,19 @@ extension Ops {
     /// weights, their logits go to `s.inject` [tokens, streams] from row
     /// `injectRow` (where the matching `hyperWrite` reads them: the runs of
     /// a batched step each keep their own rows until their writes).
+    /// `write`: the last block's output, not yet in the streams: written first
+    /// (`hyperWrite` with the logits at `injectRow`).
     func hyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice,
                    tokens: Int, hidden: Int, count n: Int, norm: NormSpec, scratch s: HyperScratch,
-                   injectRow: Int = 0) throws {
+                   injectRow: Int = 0, write y: BufferSlice? = nil) throws {
+        if takesTensorHyper(w, rows: tokens, hidden: hidden, streams: n) {
+            try tensorHyperRead(enc, w: w, streams: x, mixed: mixed, rows: tokens, hidden: hidden, streams: n, norm: norm,
+                                scratch: s, injectRow: injectRow, write: y)
+            return
+        }
+        if let y {
+            try hyperWrite(enc, streams: x, y: y, tokens: tokens, hidden: hidden, count: n, scratch: s, injectRow: injectRow)
+        }
         let injectOut = BufferSlice(s.inject, offset: injectRow * n * 4)
         try normRows(enc, x: x, weight: w.norm, out: BufferSlice(s.xn), rows: tokens * n, dim: hidden, eps: norm.eps, offset: norm.weightOffset)
         if canFuseHyperRead(w, tokens: tokens) {

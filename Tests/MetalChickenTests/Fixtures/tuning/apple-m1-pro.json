@@ -7,6 +7,7 @@
     "deltaNetChunkFrom" : 16,
     "deltaNetKernels" : "fast",
     "expertKernels" : "fast",
+    "hyperKernels" : "fast",
     "kvCacheBF16" : false,
     "linearKernels" : "fast",
     "linearWideRatio" : 8,

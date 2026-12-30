@@ -14,9 +14,21 @@ measurements) on 2026-12-27. Remove an item when it is done.
       33K prompt again: first token 28 / 937 ms. Its 512 tokens take ~84 ms
       without 8-bit activations, ours 249, now 183 (one product per activation,
       experts in registers): MoE 71, DeltaNet 52, hyper reads 32, attention 15.
-      Next: 16-bit activations between layers too (less memory traffic; our
-      row-wise kernels are at the memory limit); norm + gate + split in one kernel;
-      hyper reads (dearer with larger chunks), then larger chunks. What it does (docs/internals.md): chunks of 2048; experts
+      Splash profiled by kernel (its own dev/benchmarks/decode_profile.mm, 16-bit
+      activations), ms per chunk of 512 / 2048 tokens, Splash : ours: large linears
+      28 : 41 / 104 : 170; experts, router, sums 39 : 71 / 109 : 226; hyper-connections
+      15 : 37 / 60 : 219; DeltaNet's rest 5 : 20 / 19 : 88; attention's rest 2 : 5 / 11
+      : 47; all 92 : 183 / 309 : 756. It gains only 15% from chunks of 2048; ours get
+      slower. Its linears and hyper-connections are 8-bit (Q8_0), experts 4 to 6 bits.
+      Residual streams stay float32; block inputs and outputs are BF16.
+      Hyper-connections: done (2026-12-29, `hyper/hyper_tensor`): 37 -> 19 / 219 -> 90 ms.
+      `moe_combine` with four values per load: nothing gained (alone 123 : 120 us;
+      moving the experts' float32 outputs through memory is the cost: 34 MB written
+      and read per layer).
+      Next, in order: DeltaNet's recurrence (blocks of 16 rows on the neural
+      accelerators); experts (outputs in 16 bits: ~4 ms of a chunk); attention at
+      chunks of 2048; the large linears. Not done: writing the streams only every
+      second block, as Splash does (~1 ms). What it does (docs/internals.md): chunks of 2048; experts
       16 rows x 32 columns a simdgroup reading rows in place, only live tiles
       launched; DeltaNet in blocks of 16 rows on the neural accelerators; int8 KV
       and scores.

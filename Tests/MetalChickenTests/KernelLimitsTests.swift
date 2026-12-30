@@ -45,6 +45,13 @@ extension KernelLimitsTests {
             let p = try ctx.pipeline(file: "core/linear_tensor", function: "linear_tensor_\(d)")
             #expect(p.maxTotalThreadsPerThreadgroup >= 128 && p.threadExecutionWidth == 32)
         }
+        for (base, threads) in [("hc_norm_split_n1", 512), ("hc_norm_split_n4", 512), ("hc_norm_split_n8", 512),
+                                ("hc_up_mix_tensor_bf16", 128), ("hc_up_mix_tensor_int4", 128)] {
+            for d in ["bf16", "f32"] {
+                let p = try ctx.pipeline(file: "hyper/hyper_tensor", function: "\(base)_\(d)")
+                #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(base)_\(d)")
+            }
+        }
         for rows in MoEFFN.tensorRowChoices {
             for base in ["moe_gate_up", "moe_up", "moe_down"] {
                 let p = try ctx.pipeline(file: "moe/experts_tensor", function: "\(base)_tensor_r\(rows)_int4")

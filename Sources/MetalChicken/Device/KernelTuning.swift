@@ -59,6 +59,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// to nearest even when written; read as float), else float32.
         /// Half the cache memory and the bytes decode reads per key.
         public var kvCacheBF16 = false
+        /// Hyper-connection reads of matrix-sized chunks whose projections
+        /// run on tensor kernels: the last block's write, norm, injection
+        /// weights and split in one kernel, up projection and mix in another
+        /// (hyper/hyper_tensor).
+        public var hyperKernels: KernelFamily = .fast
         /// Gated DeltaNet recurrence: `Ops.deltaNet`.
         public var deltaNetKernels: KernelFamily = .fast
         /// Chunks of at least this many tokens run the fast DeltaNet
@@ -197,6 +202,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         var t = defaults
         t.numerics.expertKernels = .tensor
         t.numerics.linearKernels = .tensor
+        t.numerics.hyperKernels = .tensor
         t.numerics.tensorHalves = 1
         t.numerics.attentionWholeFrom = 16
         t.performance.expertTileRows = 16
@@ -246,6 +252,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         let maxThreads = device.maxThreadsPerThreadgroup / 32 * 32
         if !device.supports("apple10"), t.numerics.expertKernels == .tensor { t.numerics.expertKernels = .fast }
         if !device.supports("apple10"), t.numerics.linearKernels == .tensor { t.numerics.linearKernels = .fast }
+        if !device.supports("apple10"), t.numerics.hyperKernels == .tensor { t.numerics.hyperKernels = .fast }
         t.performance.attentionWideThreads = min(t.performance.attentionWideThreads, maxThreads)
         t.performance.attentionNarrowThreads = min(t.performance.attentionNarrowThreads, maxThreads)
         t.performance.attentionSplitSimdgroups = min(t.performance.attentionSplitSimdgroups, maxThreads / 32)
@@ -283,7 +290,8 @@ public struct KernelTuning: Sendable, Equatable, Codable {
                           ("routerKernels", p.routerKernels)] {
             try require(k != .tensor, "\(name): no tensor kernels yet")
         }
-        for (name, k) in [("expertKernels", n.expertKernels), ("linearKernels", n.linearKernels)] {
+        for (name, k) in [("expertKernels", n.expertKernels), ("linearKernels", n.linearKernels),
+                          ("hyperKernels", n.hyperKernels)] {
             try require(k != .tensor || device.supports("apple10"),
                         "\(name) tensor: needs a GPU with neural accelerators (apple10)")
         }

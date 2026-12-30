@@ -195,17 +195,27 @@ extension Batch {
                 try ops.hyperExpand(enc, x: x, streams: streams, tokens: n, hidden: h, count: sN)
             }
         }
-        // One stream: whether y holds a block output not yet added to x.
+        // Whether y holds a block output not yet added to x (one stream),
+        // or not yet written into the streams (hyper-connections).
         var pending = false
+        func flushStreams() {
+            guard hyperModel, pending else { return }
+            pending = false
+            cur.add("hyper write") { enc in
+                try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper!)
+            }
+        }
         // The block input in `mixed`: a hyper read, or x (+ pending) normed.
         let layerNorm = norm.kind == .layer
         func read(_ hp: HyperWeights?, _ w: GPUTensor?, bias: GPUTensor? = nil) {
             if let hp {
+                let write = pending ? y : nil
+                pending = false
                 cur.add("hyper read", bytes: hp.byteCount * runs.count) { enc in
                     for run in runs {
                         try run.ops.hyperRead(enc, w: hp, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
                                               tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper!,
-                                              injectRow: run.row0)
+                                              injectRow: run.row0, write: write.map { rows($0, run.row0) })
                     }
                 }
             } else if let w {
@@ -234,17 +244,12 @@ extension Batch {
             if let s = a.residualScale {   // Granite: the block output times residual_multiplier
                 cur.add("residual scale") { enc in try ops.scale(enc, x: y, by: s, count: n * h) }
             }
-            if hyperModel {
-                cur.add("hyper write") { enc in
-                    try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper!)
-                }
-            } else {
-                pending = true
-            }
+            pending = true   // the next read writes it
         }
         for layer in m.layers {
             let parallel = a.parallelBlocks && !layer.mixers.isEmpty && layer.ffn != nil
             if let g = m.ngram, g.spec.layer == layer.index {
+                flushStreams()
                 cur.host = {
                     g.table.embed(es.compactMap {
                         $0.session.ngramLookup(slot: slot, row: $0.row, start: $0.start, count: $0.tokens)
@@ -429,6 +434,7 @@ extension Batch {
                 }
             }
         }
+        flushStreams()
         let headRows = es.reduce(0) { $0 + $1.headRows }
         if headRows > 0 {
             let delta = pending ? y : nil

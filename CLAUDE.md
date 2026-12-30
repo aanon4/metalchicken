@@ -31,7 +31,7 @@ read it before making structural decisions.
   (router and experts, `_ref` / `_fast`, `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked, Mamba2, Mamba2 chunked), `hyper/` (hyper-
-  connections, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
+  connections, `hyper_tensor` for prompt chunks, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
   softplus; `load.h` element loaders `LoadF32/BF16/Int4` (int4: plain
   decode, the reference); `load8.h` 8-wide loaders `Load8F32/BF16/Int4`
   (int4: bit-built values); `select.h` the tie rule `better` and the
@@ -39,7 +39,7 @@ read it before making structural decisions.
   reference and fast kernels; `rows.h` (row_sum, also LayerNorm's),
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
   params), `fragment.h` / `whole.h` (8 x 8 cache fragments, whole-key
-  attention tiles), `tensor.h` (TensorOps staging), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
+  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
   `drafts/` (early TensorOps
   drafts, not compiled, reference only), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
@@ -829,6 +829,26 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Tried instead: activations as 16-bit integers with a scale per 32 values, two
   int8 x int4 products: 11% faster than two halves (applying the group scales
   costs what is saved), error 5e-5.
+- Hyper-connection reads in fewer passes (2026-12-29; `numerics.hyperKernels`
+  `.tensor`, M5 Max; `hyper/hyper_tensor.metal`, `Engine/TensorHyper.swift`; learnt
+  from Splash, whose own profiler, dev/benchmarks/decode_profile.mm, was run beside
+  ours: `TODO.md` has both by kernel). `hc_norm_split` writes the last block's
+  output into the streams, norms them, works out the inject logits and writes the
+  16-bit rows for the down product; `hc_up_mix_tensor` does the up product and the
+  mix, working the normed values out again from the streams (nothing normed is
+  stored in float32). So a hyper write waits for the next read (`pending` in
+  `buildHybridSegments`, `hyperRead(write:)`); `flushStreams` writes it before the
+  n-gram injection and the head. Where both projections take TensorOps, up to 4
+  streams, hidden a multiple of 32; else as before. Qwen4 int4-linears, reads and
+  writes, ms per chunk of 512 / 2048 tokens 37 / 219 -> 19 / 90, whole chunk 183 /
+  756 -> 162 / 624 (2798 / 2710 -> 3162 / 3283 tok/s): larger chunks now pay a little.
+  Served, first token of 2K / 8K / 33K tokens 0.89 / 3.95 / 21.6 -> 0.80 / 3.59 / 20.3 s
+  (chunks of 1024: 0.74 / 3.36 / 19.3). Predictions as with the separate kernels (10
+  texts, two products: KL 0.00000, every top token the same).
+  The fixture's rank (16) is too small for these kernels: `TensorHyperTests` widens
+  it with zeros. 8 of 10 mutations caught, the others change no result.
+  Timing the first k launches of a block and taking differences can put one
+  launch's cost on the next: `moe_combine` looked like 316 us, alone it takes 123.
 - Several long conversations (2026-12-29; coding agents, prompts of 4k to 16k
   tokens, on Qwen4 int4-linears, M5 Max; before: 4 agents 63 tok/s with failed
   requests, 8 agents 53 and 7 of them failed, once the server was killed by

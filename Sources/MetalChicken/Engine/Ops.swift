@@ -45,6 +45,8 @@ public final class Ops: @unchecked Sendable {
     /// (`deltanet_recurrent_fast`) where the shapes allow; `.reference`
     /// runs `deltanet_recurrent`.
     public var deltaNetKernels: KernelFamily
+    /// Hyper-connection reads: `hyperRead` (tensor: `TensorHyper.swift`).
+    public var hyperKernels: KernelFamily
     /// Chunks of at least this many tokens use the chunked DeltaNet
     /// recurrence (`deltanet_chunk_*`) where shapes allow; 0: never.
     public var deltaNetChunkFrom: Int
@@ -99,6 +101,7 @@ public final class Ops: @unchecked Sendable {
         v.fusedDecode = fusedDecode
         v.linearWideRatio = linearWideRatio
         v.matmulWideMaxOutputs = matmulWideMaxOutputs
+        v.hyperKernels = hyperKernels
         v.deltaNetKernels = deltaNetKernels
         v.deltaNetChunkFrom = deltaNetChunkFrom
         v.mamba2Kernels = mamba2Kernels
@@ -127,6 +130,7 @@ public final class Ops: @unchecked Sendable {
         fusedDecode = t.performance.fusedDecode
         linearWideRatio = t.numerics.linearWideRatio
         matmulWideMaxOutputs = t.numerics.matmulWideMaxOutputs
+        hyperKernels = t.numerics.hyperKernels
         deltaNetKernels = t.numerics.deltaNetKernels
         deltaNetChunkFrom = t.numerics.deltaNetChunkFrom
         mamba2Kernels = t.numerics.mamba2Kernels

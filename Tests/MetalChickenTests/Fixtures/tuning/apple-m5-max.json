@@ -7,6 +7,7 @@
     "deltaNetChunkFrom" : 96,
     "deltaNetKernels" : "fast",
     "expertKernels" : "tensor",
+    "hyperKernels" : "tensor",
     "kvCacheBF16" : false,
     "linearKernels" : "tensor",
     "linearWideRatio" : 8,
