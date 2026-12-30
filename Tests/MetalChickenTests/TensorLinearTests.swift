@@ -128,6 +128,29 @@ struct TensorLinearTests {
         #expect(!tall.usesTallTiles(w, rows: s.rows))
     }
 
+    /// BF16 products with a simdgroup per tile, likewise.
+    @Test(arguments: shapes.filter { $0.group == nil } + [.init(out: 96, inDim: 256, rows: 150, group: nil)], [2, 1])
+    func oneRunPerTile(_ s: Shape, halves: Int) throws {
+        var t = KernelTuning.defaults
+        t.numerics.tensorHalves = halves
+        let ctx = try MetalContext(tuning: t), o = Self.ops(ctx, .tensor)
+        var w = try MatmulLinearTests.weights(ctx, out: s.out, inDim: s.inDim, dtype: .bf16, seed: 3)
+        if let r = s.rowView { w = w.rows(r) }
+        if let c = s.columns { w = w.columns(c) }
+        let h = w.shape[1], v = w.shape[0], x = BatchedExpertTests.input(s.rows, h, seed: 4), run = o.view(linears: o.linearClass(rows: 256))
+        run.tensorLinearOneRunFrom = 256 * v
+        let all = try Self.run(run, w, x, rows: s.rows, gap: 8)
+        #expect(o.pipelineNames == ["linear_split_rows", s.rows < 32 ? "linear_tensor_run_short_bf16" : "linear_tensor_run_bf16"])
+        // As linear_tensor's, which rounds the activations alike.
+        let c = Comparison(all, try Self.run(Self.ops(ctx, .tensor), w, x, rows: s.rows), atol: 1e-5, rtol: 1e-4)
+        #expect(c.passed, "\(c)")
+        for (first, n) in [(0, 1), (s.rows / 3, max(1, s.rows / 2)), (s.rows - 5, 5)] {
+            #expect(try Self.run(run, w, Array(x[(first * h)..<((first + n) * h)]), rows: n) == Array(all[(first * v)..<((first + n) * v)]))
+        }
+        run.tensorLinearOneRunFrom += 1
+        #expect(!run.usesOneRun(w, rows: s.rows))
+    }
+
     /// One product per activation (`tensorHalves` 1) gives exactly the bits
     /// two give for activations already rounded to 11 bits.
     @Test(arguments: shapes)

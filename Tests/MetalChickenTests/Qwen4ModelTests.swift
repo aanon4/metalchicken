@@ -33,8 +33,14 @@ import Testing
         ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" && !copies.isEmpty
     }
 
+    /// Waits for the memory of the test before: macOS can take longer to let go
+    /// of a model than the 5 s that loading waits.
     static func load(_ c: Copy) throws -> MetalChicken.Model {
-        try MetalChicken.Model(directory: c.directory, context: MetalContext.accurate())
+        for _ in 0..<8 {
+            do { return try MetalChicken.Model(directory: c.directory, context: MetalContext.accurate()) }
+            catch MetalChickenError.outOfMemory { continue }
+        }
+        return try MetalChicken.Model(directory: c.directory, context: MetalContext.accurate())
     }
 
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs fetch_models.sh qwen4 + qwen4_reference.py"), arguments: copies)

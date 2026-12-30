@@ -75,7 +75,7 @@ extension Ops {
                          rows: Int, hidden: Int, streams n: Int, norm: NormSpec, scratch s: HyperScratch,
                          injectRow: Int, write y: BufferSlice?, split: HyperSplit? = nil) throws {
         let width = n * hidden, rank = w.down.shape[0], format = w.norm.dtype == .bf16 ? "bf16" : "f32"
-        let inv = BufferSlice(s.inv, offset: injectRow * n * 4), down = BufferSlice(s.down)
+        let down = BufferSlice(s.down)
         let largest = split == nil ? nil : w.largestNorm
         precondition(split == nil || largest != nil, "split rows without a bound")
         let p = HyperTensorParams(rows: UInt32(rows), hidden: UInt32(hidden), streams: UInt32(n), write: y == nil ? 0 : 1,
@@ -97,20 +97,21 @@ extension Ops {
         bind(enc, normed.halves, 5)
         bind(enc, normed.scale, 6)
         bind(enc, normed.sums, 7)
-        bind(enc, inv, 8)
-        set(enc, p, index: 9)
+        set(enc, p, index: 8)
         enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
 
         try tensorProduct(enc, normed, weight: w.down, out: down, params: linear(w.down))
 
-        let low = try splitRows(rows: rows, inDim: rank), up = linear(w.up)
+        // Rows of their own: the mix still reads the normed ones.
+        guard let low = s.low else { preconditionFailure("a rank of whole tiles") }
+        let up = linear(w.up)
         enc.setComputePipelineState(try pipeline("hc_silu_split"))
         for (i, b) in [down, low.halves, low.scale, low.sums].enumerated() { bind(enc, b, i) }
         set(enc, UInt32(rank), index: 4)
         set(enc, 1 / Float(n), index: 5)
         enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        enc.setComputePipelineState(try pipeline("hc_up_mix_tensor_\(w.up.int4 == nil ? "bf16" : "int4")_\(format)"))
+        enc.setComputePipelineState(try pipeline("hc_up_mix_tensor_\(w.up.int4 == nil ? "bf16" : "int4")"))
         bind(enc, low.halves, 0)
         enc.setBuffer(w.up.buffer, offset: w.up.offset, index: 1)
         bind(enc, mixed, 2)
@@ -118,11 +119,10 @@ extension Ops {
         _ = bindScales(enc, w.up, index: 4)
         bind(enc, low.scale, 5)
         bind(enc, low.sums, 6)
-        bind(enc, x, 7)
-        enc.setBuffer(w.norm.buffer, offset: w.norm.offset, index: 8)
-        bind(enc, inv, 9)
-        set(enc, p, index: 10)
-        for (i, b) in [split?.rows.halves, split?.rows.scale, split?.rows.sums].enumerated() { bind(enc, b ?? mixed, 11 + i) }
+        bind(enc, normed.halves, 7)
+        bind(enc, normed.scale, 8)
+        set(enc, p, index: 9)
+        for (i, b) in [split?.rows.halves, split?.rows.scale, split?.rows.sums].enumerated() { bind(enc, b ?? mixed, 10 + i) }
         let tile = Self.tensorLinearTile
         enc.launchThreadgroups(MTLSize(width: hidden / tile, height: (rows + tile - 1) / tile, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: 32 * n, height: 1, depth: 1))

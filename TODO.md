@@ -38,8 +38,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
       39 / 109), a chunk now 118 / 426, the 33K prompt 9.6 s.
       Rows in 16 bits from one step to the next: done (2026-12-30): a chunk now 115 / 409 ms, the 33K prompt
       9.5 s. Linears in tiles of 64 rows: done (2026-12-30, `core/linear_tall`): 114 / 399 ms, 9.3 s.
-      Next: BF16 hyper-connection products with one simdgroup summing all of k, at 2048 tokens only (~9 ms, measured
-      alone); their down product takes 407 us in the model, 223 alone (not explained; up to 15 ms).
+      Relaxed maths and less memory traffic in the hyper-connections: done (2026-12-30): 109 / 368 ms, 8K prompt 2.22 s
+      (1.76 in chunks of 2048).
+      Next: chunk size (Tim to decide: 1024 or 2048 against pauses of other replies and what
+      follow-up turns read again); the MTP head over prompt rows (~4% of a served prompt).
       Not run yet since: real models other than Qwen4 (Tim's decision, for now), and what the
       last layer's shortcut gains there.
       Next: the indexer's scores and selection (0.8 ms per layer at 32k); tiles split by
@@ -47,7 +49,7 @@ measurements) on 2026-12-27. Remove an item when it is done.
       ~1% of 2048, nothing for generation (measured alone; copies would have to be
       converted again).
       Not done: writing the streams only every
-      second block, as Splash does (~1 ms). What it does (docs/internals.md): chunks of 2048; experts
+      second block, as Splash does (3-4 ms of 368 at 2048 tokens, 0.2 of 109 at 512). What it does (docs/internals.md): chunks of 2048; experts
       16 rows x 32 columns a simdgroup reading rows in place, only live tiles
       launched; DeltaNet in blocks of 16 rows on the neural accelerators; int8 KV
       and scores.

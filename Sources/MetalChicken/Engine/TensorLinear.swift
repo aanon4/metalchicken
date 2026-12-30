@@ -148,12 +148,18 @@ extension Ops {
         tensorLinearTallFrom > 0 && w.int4 != nil && linearClass(rows: rows).tensorRows * w.shape[0] >= tensorLinearTallFrom
     }
 
+    /// Whether a BF16 product takes a simdgroup per tile, likewise (`linear_tensor_run`).
+    func usesOneRun(_ w: GPUTensor, rows: Int) -> Bool {
+        tensorLinearOneRunFrom > 0 && w.int4 == nil && linearClass(rows: rows).tensorRows * w.shape[0] >= tensorLinearOneRunFrom
+    }
+
     /// Split rows times w (`kernel`: for tests).
     func tensorProduct(_ enc: MTLComputeCommandEncoder, _ s: SplitRows, weight w: GPUTensor, out: BufferSlice,
                        params p: LinearParams, kernel chosen: (name: String, tileRows: Int)? = nil) throws {
         let rows = Int(p.rows)
-        let tall = chosen == nil && usesTallTiles(w, rows: rows)
+        let tall = chosen == nil && usesTallTiles(w, rows: rows), run = chosen == nil && usesOneRun(w, rows: rows)
         let kernel = chosen ?? (tall ? (rows < Self.tensorTileRows ? "linear_tall_short_int4" : "linear_tall_int4", Self.tensorTileRows)
+            : run ? (rows < Self.tensorLinearTile ? "linear_tensor_run_short_bf16" : "linear_tensor_run_bf16", Self.tensorLinearTile)
             : Self.tensorProductKernel(int4: w.int4 != nil, rows: rows, context))
         enc.setComputePipelineState(try pipeline(kernel.name))
         bind(enc, s.halves, 0)
@@ -165,6 +171,6 @@ extension Ops {
         bind(enc, s.sums, 6)
         let tile = Self.tensorLinearTile
         enc.launchThreadgroups(MTLSize(width: (Int(p.outDim) + tile - 1) / tile, height: (rows + kernel.tileRows - 1) / kernel.tileRows, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: tall ? 32 : 128, height: 1, depth: 1))   // kXLParts, kLLRuns simdgroups
+                               threadsPerThreadgroup: MTLSize(width: tall || run ? 32 : 128, height: 1, depth: 1))   // kXLParts, kLLRuns simdgroups
     }
 }

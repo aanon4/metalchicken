@@ -90,6 +90,42 @@ template [[host_name("linear_tensor_" SUFFIX)]] kernel void linear_tensor<W>(   
 INSTANTIATE_LINEAR_TENSOR("bf16", XLBF16, ushort)
 INSTANTIATE_LINEAR_TENSOR("int4", XLInt4, uint)
 
+// The same for BF16 weights with one simdgroup per tile that sums all of k by
+// itself: where there are tiles for every core (`numerics.tensorLinearOneRunFrom`,
+// rows x outputs). M5 Max, 2026-12-30, 256 outputs from 8192 inputs in Qwen4's
+// prompt chunks of 512 / 1024 / 2048 rows, linear_tensor : this, us: 50 : 141 /
+// 145 : 169 / 411 : 240. 64 rows or outputs a tile, 8 tiles a threadgroup: no faster.
+// Not linear_tensor's bits (k in another order); a row's do not depend on the others.
+// FULL: at least 32 rows; as linear_tall, checking rows at the stores is slow.
+// Threadgroups: (ceil(out / 32), ceil(rows / 32)) x 32.
+template <bool FULL>
+kernel void linear_tensor_run(device half *split                [[buffer(0)]],
+                              device const ushort *w            [[buffer(1)]],
+                              device float *y                   [[buffer(2)]],
+                              constant LinearParams &p          [[buffer(3)]],
+                              device const float *scale         [[buffer(5)]],
+                              uint2 tg   [[threadgroup_position_in_grid]])
+{
+    uint o0 = min(tg.x * kXLTile, p.outDim - kXLTile);
+    uint r0 = min(tg.y * kXLTile, max(p.rows, kXLTile) - kXLTile);
+    XLOp op;
+    auto acc = op.template get_destination_cooperative_tensor<XLRows, XLBF16::Weights, float>();
+    xt_clear(acc);
+    device half *a = split + ulong(r0) * kXTHalves * p.inDim;
+    for (uint k = 0; k < p.inDim; k += kXTK) XLBF16::add(a, k, r0, o0, 0, p, w, nullptr, nullptr, acc);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto at = acc.get_multidimensional_index(i);
+        uint r = r0 + at[1];
+        if (FULL || r < p.rows) y[ulong(r) * p.outStride + o0 + at[0]] = acc[i] / scale[r];
+    }
+}
+template [[host_name("linear_tensor_run_bf16")]] kernel void linear_tensor_run<true>(
+    device half *, device const ushort *, device float *, constant LinearParams &, device const float *, uint2);
+template [[host_name("linear_tensor_run_short_bf16")]] kernel void linear_tensor_run<false>(
+    device half *, device const ushort *, device float *, constant LinearParams &, device const float *, uint2);
+
 // A single output from split rows, y[r] = x[r] . w: for the one-output gates
 // beside a block's other linears, so that its input need not exist in float32
 // (hi + lo, or hi alone, as those linears take it). Threadgroups: rows x 32.

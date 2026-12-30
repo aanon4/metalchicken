@@ -956,6 +956,23 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   numerics fingerprint covers it. Never in the samplers (NaN masks). Qwen4 int4-linears, ms per chunk of 512 / 2048
   tokens 114 / 399 -> 109 / 385 (4682 / 5314 tok/s). References met; KL against the kernels before 0.0002 (two products),
   from full accuracy 0.0124 -> 0.0119 (one). Only Qwen4 was run.
+- Hyper-connections move less memory (2026-12-30, M5 Max): (1) `linear_tensor_run` (core/linear_tensor;
+  `numerics.tensorLinearOneRunFrom` rows x outputs: M5 Max 2^19, others 0 = never): BF16 linears with a simdgroup per
+  tile that sums all of k. The down product at 512 / 1024 / 2048 rows, us: 50 / 145 / 411 -> 141 / 169 / 240, so for 2048 rows
+  only. (2) `hc_up_mix_tensor` takes the normed values from the 16-bit rows the down product reads, not from the
+  float32 streams (285 -> 253 us at 2048 rows, nothing at 512). With one product they are then rounded to 11 bits there too.
+  Trap: every `Ops.splitRows` is the same scratch buffer ("until the next call"); two sets alive at once need a
+  buffer of their own (`HyperScratch.low`). With the mix reading overwritten rows, MoE looked 18 ms faster (other experts
+  chosen): when a change speeds up a block it does not touch, suspect the values.
+  Qwen4 int4-linears, ms per chunk of 512 / 1024 / 2048 tokens 109 / 196 / 385 -> 109 / 195 / 368. Served, first token of 8K
+  tokens, with the entry above: 2.28 -> 2.22 s; chunks of 2048 1.90 -> 1.76. References met; KL against the kernels
+  before (two products) 0.0002, with (1) at 512 rows 0.0023 (three texts, loss unchanged); from full accuracy 0.0120 ->
+  0.0125, with (1) 0.0133, loss change +0.0007 +- 0.005. Only Qwen4 was run. 11 of 11 mutations caught.
+  Not done: writing the streams only every second block, as Splash does: the norm kernel takes 315 us instead of 421
+  without the store (2048 rows), 91 instead of 97 (512), so 3-4 ms of 368 and 0.2 of 109, for a second set of
+  block outputs and inject logits. `hc_norm_split` runs at the speed of memory (184 MB per call).
+  Where a served prompt's time goes (8,442 tokens, before both entries; Splash 1.13 s, ours 2.28): chunks of 512 not 2048
+  0.38 s, slower kernels ~0.37, no 8-bit activations ~0.26, the MTP head over the prompt ~0.1, saving states ~0.02.
 - Prompt attention on the neural accelerators (2026-12-29; `numerics.attentionTensorFrom`
   tokens, M5 Max 24, others 0 = never; only with `tensorHalves` 1; `attention/attend_tensor.metal`,
   `Engine/AttentionTensor.swift`; the design is Splash's, the code ours). Scores, softmax and

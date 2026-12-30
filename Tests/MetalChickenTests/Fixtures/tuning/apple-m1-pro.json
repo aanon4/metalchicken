@@ -23,6 +23,7 @@
     "tensorLinearMinRows" : 9,
     "tensorLinearMinWork" : 20480,
     "tensorLinearMinWorkWide" : 6144,
+    "tensorLinearOneRunFrom" : 0,
     "tensorLinearTallFrom" : 0
   },
   "performance" : {

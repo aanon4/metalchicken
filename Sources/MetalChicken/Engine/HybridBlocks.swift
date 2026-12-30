@@ -253,13 +253,14 @@ public struct HyperWeights: Sendable {
 
 /// Scratch for hyper-connection reads of up to `maxTokens` rows.
 final class HyperScratch: @unchecked Sendable {
-    let xn, up, down, inject, inv: MTLBuffer
+    let xn, up, down, inject: MTLBuffer
+    let low: Ops.SplitRows?          // down as split rows (TensorHyper.swift)
     init(context: MetalContext, maxTokens t: Int, hidden: Int, streams: Int, rank: Int) throws {
         xn = try context.floatBuffer(count: t * streams * hidden)
         up = try context.floatBuffer(count: t * streams * hidden)
         down = try context.floatBuffer(count: t * rank)
         inject = try context.floatBuffer(count: t * streams)
-        inv = try context.floatBuffer(count: t * streams)
+        low = rank % Ops.tensorLinearTile == 0 ? try Ops.SplitRows(context, rows: t, inDim: rank) : nil
     }
 }
 

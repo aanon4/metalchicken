@@ -18,7 +18,8 @@ extension Model {
             DispatchQueue.global(qos: .userInitiated).async { [context] in
                 compile(["linear_split_rows"] + [(false, 32), (true, 16), (true, 32)].map {
                     Ops.tensorProductKernel(int4: $0.0, rows: $0.1, context).name
-                } + (context.tuning.numerics.tensorLinearTallFrom > 0 ? ["linear_tall_int4"] : []))
+                } + (context.tuning.numerics.tensorLinearTallFrom > 0 ? ["linear_tall_int4"] : [])
+                    + (context.tuning.numerics.tensorLinearOneRunFrom > 0 ? ["linear_tensor_run_bf16"] : []))
             }
         }
         let attention = arch.layers.lazy.flatMap(\.mixers).compactMap { b -> AttentionSpec? in

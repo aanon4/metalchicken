@@ -77,14 +77,14 @@ struct TensorHyperTests {
     }
 
     /// The separate kernels' results, with one product per activation too
-    /// (both round the same values, but for a few halfway between two that
-    /// the last float32 bit decides); the streams exactly.
+    /// (then the normed values in the mix are rounded to 11 bits as well: at
+    /// most 2^-11 of a value); the streams exactly.
     @Test(arguments: shapes, [2, 1])
     func matchesSeparateKernels(_ s: Shape, halves: Int) throws {
         let ctx = try MetalContext.accurate(tensorHalves: halves), w = try Self.weights(ctx, s)
         let got = try Self.run(ctx, w, s, .tensor, at: 2), want = try Self.run(ctx, w, s, .fast)
         #expect(got.streams.map(\.bitPattern) == want.streams.map(\.bitPattern))
-        let mixed = Comparison(got.mixed, want.mixed, atol: halves == 2 ? 2e-6 : 3e-4, rtol: 2e-5)
+        let mixed = Comparison(got.mixed, want.mixed, atol: halves == 2 ? 2e-6 : 3e-4, rtol: halves == 2 ? 2e-5 : 0x1p-11)
         #expect(mixed.passed, "mixed: \(mixed)")
         let inject = Comparison(got.inject, want.inject, atol: 3e-5, rtol: 2e-5)
         #expect(inject.passed, "inject: \(inject)")

@@ -50,8 +50,8 @@ extension KernelLimitsTests {
             #expect(p.maxTotalThreadsPerThreadgroup >= 128 && p.threadExecutionWidth == 32)
         }
         for (base, threads) in [("hc_norm_split_n1", 512), ("hc_norm_split_n4", 512), ("hc_norm_split_n8", 512),
-                                ("hc_up_mix_tensor_bf16", 128), ("hc_up_mix_tensor_int4", 128)] {
-            for d in ["bf16", "f32"] {
+                                ("hc_up_mix_tensor", 128)] {
+            for d in ["bf16", base == "hc_up_mix_tensor" ? "int4" : "f32"] {
                 let p = try ctx.pipeline(file: "hyper/hyper_tensor", function: "\(base)_\(d)")
                 #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(base)_\(d)")
             }
