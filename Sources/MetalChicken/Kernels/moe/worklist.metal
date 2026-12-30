@@ -8,17 +8,20 @@
 constant uint kWorklistMaxExperts = 1024;
 
 struct WorklistParams {
-    uint slots;      // tokens * topK
+    uint slots;      // tokens * topK, those in `indices`
     uint experts;
     uint gateUpTilesX;   // ceil(inter / outputs per tile)
     uint downTilesX;     // ceil(hidden / outputs per tile)
     uint tileRows;       // kEMMRows, or kETRows for thin tiles
+    uint topK;           // 0, or: the last expert takes every token (below)
 };
 
 // Expert e's slots, in order, after those of the experts below it, whose
 // number it counts itself: experts do not wait for each other. One simdgroup
 // per expert, 4 slots per lane at a time (one: 4 times slower); ranges[e] =
 // (start in slotList, slots), and slotRow[s] = where slot s is in slotList.
+// With p.topK the last of the experts is not in `indices`: each token has one
+// more slot for it, so slot k of token t is t * (topK + 1) + k.
 kernel void moe_worklist_slots(device const int *indices  [[buffer(0)]],
                                device int *slotList       [[buffer(1)]],
                                device uint2 *ranges       [[buffer(2)]],
@@ -27,6 +30,16 @@ kernel void moe_worklist_slots(device const int *indices  [[buffer(0)]],
                                uint e     [[threadgroup_position_in_grid]],
                                uint lane  [[thread_index_in_simdgroup]])
 {
+    if (p.topK != 0 && e + 1 == p.experts) {
+        uint tokens = p.slots / p.topK;
+        if (lane == 0) ranges[e] = uint2(p.slots, tokens);
+        for (uint t = lane; t < tokens; t += 32) {
+            uint slot = t * (p.topK + 1) + p.topK;
+            slotList[p.slots + t] = int(slot);
+            slotRow[slot] = int(p.slots + t);
+        }
+        return;
+    }
     constexpr uint kWide = 2;                       // loads ahead
     uint quads = (p.slots + 3) / 4;
     // Slots 4 q .. 4 q + 3's experts; past the end none (~0).
@@ -58,8 +71,10 @@ kernel void moe_worklist_slots(device const int *indices  [[buffer(0)]],
         uint at = start + simd_prefix_exclusive_sum(n);
         for (ushort i = 0; n > 0 && i < 4; ++i) {
             if (!mine[i]) continue;
-            slotList[at] = int(4 * q + i);
-            slotRow[4 * q + i] = int(at++);
+            uint slot = 4 * q + i;
+            if (p.topK != 0) slot += slot / p.topK;
+            slotList[at] = int(slot);
+            slotRow[slot] = int(at++);
         }
         start += simd_sum(n);
     }

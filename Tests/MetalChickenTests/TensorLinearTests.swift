@@ -196,9 +196,9 @@ struct TensorLinearTests {
         #expect(try kernel(512, 128, .f32) == .matrix && kernel(512, 128, inDim: 72) == .matrix)
         #expect(try kernel(512, 128, .bf16, .fast) == .matrix && kernel(512, 128, .bf16, .reference) == .reference)
         // A view keeps its class for any row count.
-        #expect(try kernel(512, 128) { $0.view(linears: .perRow, perTokenExperts: false) } == .perRow)
-        #expect(try kernel(512, 128) { $0.view(linears: $0.linearClass(rows: 100), perTokenExperts: false) } == .perRow)
-        #expect(try kernel(512, 40, .f32) { $0.view(linears: $0.linearClass(rows: 39), perTokenExperts: false) } == .perRow)
+        #expect(try kernel(512, 128) { $0.view(linears: .perRow) } == .perRow)
+        #expect(try kernel(512, 128) { $0.view(linears: $0.linearClass(rows: 100)) } == .perRow)
+        #expect(try kernel(512, 40, .f32) { $0.view(linears: $0.linearClass(rows: 39)) } == .perRow)
     }
 
     /// Row counts share a class exactly when every weight gets the same kernel.

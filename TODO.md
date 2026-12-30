@@ -34,6 +34,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
       prompt 18.5 -> 10.5 s (Splash 4.3).
       Large linears: done (2026-12-30, `core/linear_lanes`, int4): a chunk now 127 / 456 ms, the 33K
       prompt 10.0 s.
+      Experts in fewer passes, shared expert among them: done (2026-12-30): MoE 58 -> 49 / 168 -> 138 ms (Splash
+      39 / 109), a chunk now 118 / 426, the 33K prompt 9.6 s.
+      Not run yet since: real models other than Qwen4 (Tim's decision, for now), and what the
+      last layer's shortcut gains there.
       Next: the indexer's scores and selection (0.8 ms per layer at 32k); tiles split by
       keys for short chunks in long contexts. Int4 experts stored in tile order: ~4% of a 512-token chunk,
       ~1% of 2048, nothing for generation (measured alone; copies would have to be

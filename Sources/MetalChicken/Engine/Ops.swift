@@ -5,7 +5,7 @@ import Metal
 /// float32 row-major [rows, features]; strides are in elements.
 public final class Ops: @unchecked Sendable {
     public let context: MetalContext
-    /// Shared with `view(linears:perTokenExperts:)`s of this object.
+    /// Shared with `view(linears:batchedExperts:)`s of this object.
     private final class PipelineCache: @unchecked Sendable {
         var pipelines: [String: MTLComputePipelineState] = [:]
         /// `tensorScratch`.
@@ -67,12 +67,12 @@ public final class Ops: @unchecked Sendable {
         public static let perRow = LinearClass(matrix: false, tensorRows: 0)
         public static let matrix = LinearClass(matrix: true, tensorRows: 0)
     }
-    /// Set in `view(linears:perTokenExperts:)`: the class of linears (and
+    /// Set in `view(linears:batchedExperts:)`: the class of linears (and
     /// fused decode kernels), whatever their row count.
     public private(set) var fixedLinearClass: LinearClass? = nil
-    /// Set in `view(perTokenExperts: true)`: MoE uses the per-token expert
-    /// kernels for any token count.
-    public private(set) var perTokenExperts = false
+    /// Set in `view`: whether MoE batches tokens by expert, whatever their
+    /// count (nil: `MoEFFN.batchMinTokens` decides).
+    public private(set) var expertBatching: Bool? = nil
 
     /// Whether linears over `rows` rows run the matrix (prefill) kernels.
     func matrixRows(_ rows: Int) -> Bool { linearClass(rows: rows).matrix }
@@ -86,12 +86,12 @@ public final class Ops: @unchecked Sendable {
     }
 
     /// A copy of these settings (sharing the pipeline cache) whose linears
-    /// take the class `linears` for any row count and, with
-    /// `perTokenExperts`, whose MoE takes the per-token expert kernels: a
+    /// take the class `linears` for any row count and whose MoE batches
+    /// tokens by expert or not (`batchedExperts`; nil: as these do): a
     /// batched step encodes the rows of small sequences with it, so each
     /// gets the kernels (and bits) it would get alone, however many rows the
     /// sequences add up to.
-    public func view(linears: LinearClass, perTokenExperts experts: Bool) -> Ops {
+    public func view(linears: LinearClass, batchedExperts: Bool? = nil) -> Ops {
         let v = Ops(context: context, cache: cache)
         v.linearKernels = linearKernels
         v.matmulMinRows = matmulMinRows
@@ -111,7 +111,7 @@ public final class Ops: @unchecked Sendable {
         v.mamba2ChunkFrom = mamba2ChunkFrom
         v.linearLargeTileFrom = linearLargeTileFrom
         v.fixedLinearClass = linears
-        v.perTokenExperts = perTokenExperts || experts
+        v.expertBatching = batchedExperts ?? expertBatching
         return v
     }
 

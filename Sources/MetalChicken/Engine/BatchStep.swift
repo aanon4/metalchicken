@@ -45,6 +45,26 @@ extension Batch {
         let ops: Ops
         /// Its recurrence inputs stay (`HybridScratch.kept`) for entries with `redo`.
         var keeps = false
+        /// What its entries' tokens decide: the class of linears, and whether experts are batched.
+        var linears = Ops.LinearClass.perRow, batched = false
+    }
+
+    /// The rows whose logits a step gives, as runs with the kernels (so the
+    /// bits) they get among all of `runs`' rows: what is left to do from the
+    /// last layer's FFN on, whose other rows nothing reads. nil: all rows are
+    /// needed, by the head or by the MTP head, which reads every token's streams.
+    func headRuns(_ es: [Entry], _ runs: [Run]) -> [Run]? {
+        guard shortensLastLayer, collective.worldSize == 1, es.contains(where: { $0.headRows < $0.tokens }),
+              es.allSatisfy({ $0.session.hybrid?.mtp == nil }) else { return nil }
+        return runs.flatMap { run -> [Run] in
+            var spans: [Range<Int>] = []
+            for e in run.entries where e.headRows > 0 {
+                let end = run.row0 + e.row + e.tokens, first = end - e.headRows
+                if let last = spans.last, last.upperBound == first { spans[spans.count - 1] = last.lowerBound..<end } else { spans.append(first..<end) }
+            }
+            let ops = spans.isEmpty ? run.ops : model.ops.view(linears: run.linears, batchedExperts: run.batched)
+            return spans.map { Run(entries: [], row0: $0.lowerBound, tokens: $0.count, ops: ops, linears: run.linears, batched: run.batched) }
+        }
     }
 
     /// A step's entries in runs of the same kind: the class of linears their
@@ -69,8 +89,9 @@ extension Batch {
             while j < es.count && kind(es[j]) == k { j += 1 }
             let row0 = es[i].row, tokens = es[i..<j].reduce(0) { $0 + $1.tokens }
             let linears = k.0 != ops.linearClass(rows: tokens * scale), experts = !k.1 && tokens >= expertsFrom
-            let v = linears || experts ? ops.view(linears: k.0, perTokenExperts: experts) : ops
-            out.append(Run(entries: es[i..<j].map { $0.rebased(by: row0) }, row0: row0, tokens: tokens, ops: v, keeps: k.2))
+            let v = linears || experts ? ops.view(linears: k.0, batchedExperts: experts ? false : nil) : ops
+            out.append(Run(entries: es[i..<j].map { $0.rebased(by: row0) }, row0: row0, tokens: tokens, ops: v, keeps: k.2,
+                           linears: k.0, batched: k.1))
             i = j
         }
         return out
@@ -91,7 +112,7 @@ extension Batch {
             var j = i + 1
             while j < heads.count && ops.linearClass(rows: heads[j].headRows) == kind { j += 1 }
             let rows = heads[i..<j].reduce(0) { $0 + $1.headRows }, first = heads[i].logitRow
-            let o = kind != ops.linearClass(rows: rows) ? ops.view(linears: kind, perTokenExperts: false) : ops
+            let o = kind != ops.linearClass(rows: rows) ? ops.view(linears: kind) : ops
             try o.linear(enc, x: BufferSlice(normed, offset: first * h * 4), weight: w,
                          out: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), rows: rows,
                          outStride: w.shape[0] == v ? nil : v)
@@ -311,7 +332,7 @@ extension Batch {
         // is the block output still to be added to x (nil before layer 0).
         var pending: MTLBuffer? = nil
         for layer in m.layers {
-            let delta = pending
+            let delta = pending, live = (layer.index + 1 == m.layers.count ? headRuns(es, runs) : nil)
             cur.add("attention") { enc in
                 try ops.residualNorm(enc, x: BufferSlice(self.x), delta: delta.map { BufferSlice($0) },
                                      weight: layer.attnNorm, out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
@@ -330,9 +351,11 @@ extension Batch {
             segs.append(cur)
             cur = Session.Segment(label: "layer \(layer.index) ffn")
             cur.add("ffn") { enc in
-                try ops.residualNorm(enc, x: BufferSlice(self.x), delta: BufferSlice(self.attnOut), weight: layer.ffnNorm,
-                                     out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
-                for run in runs {
+                for s in live?.map({ (row0: $0.row0, rows: $0.tokens) }) ?? [(0, n)] {
+                    try ops.residualNorm(enc, x: rows(self.x, s.row0), delta: rows(self.attnOut, s.row0), weight: layer.ffnNorm,
+                                         out: rows(self.normed, s.row0), rows: s.rows, eps: a.rmsNormEps)
+                }
+                for run in live ?? runs {
                     switch layer.ffn {
                     case .dense(let w):
                         try run.ops.swiGLUMLP(enc, weights: w, x: rows(self.normed, run.row0), out: rows(self.ffnOut, run.row0),

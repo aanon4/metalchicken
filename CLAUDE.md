@@ -899,6 +899,26 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   steps: the same (364 -> 376 GB/s, 0-3%). No help in the published order: staging whole
   lines, larger threadgroups, gate and up in one simdgroup, prefetching.
   14 of 15 mutations caught (the other leaves registers unset that happen to be 0).
+- Int4 experts in fewer passes (2026-12-30, M5 Max; `moe/experts_lanes.metal`, `Engine/LaneExperts.swift`; learnt
+  from Splash; replaces the number formats of the entry above). (1) h's power of two is per row and guaranteed, not
+  measured: `moe_lane_bounds` works out once per layer each expert's largest row sum of |scale|, which with x's
+  row scale bounds |h| (`lane_h_scale`). Weights take one power of two per matrix (per row only where a product
+  would lose bits in half). y keeps a measured power per 32 values: one per row or none was 0.07 to 0.12 ms per
+  layer faster at 2048 tokens, but output dimensions differ too much in size. (2) A shared expert of the routed
+  ones' width (int4, no biases, single node: `MoEWeights.laneShared`) is table entry E and every token's last
+  slot (`WorklistParams.topK`), added by `moe_combine_lanes` with its sigmoid gate. Experts with biases or the
+  clamped activation run the staged kernels.
+  Last layer (every chip, single node; `Batch.headRuns`): from its FFN on, only the rows whose logits are asked for,
+  with the kernels their whole chunk takes, so the same bits (`LastLayerTests`, every end-to-end fixture). Never with an
+  MTP cache in the step (the head reads every row): no gain for Qwen4 with drafts, and none measured on other models
+  yet.
+  Qwen4 int4-linears, MoE ms per chunk of 512 / 2048 tokens 57.9 / 168.2 -> 49.4 / 137.7; whole chunk 127 / 456 ->
+  118 / 426 (4035 / 4489 -> 4322 / 4809 tok/s). Served, first token of 2K / 8K / 33K tokens 0.65 / 2.48 / 10.16 -> 0.63 /
+  2.36 / 9.60 s. References met (2.9e-5 to 5.1e-5). Quality from full accuracy (10 texts, one product): KL 0.0116 ->
+  0.0116, loss change -0.0055 both; with two products new against old 0.0013, nearly all from one text.
+  Only Qwen4 was run (Tim, 2026-12-30: no other real models until said otherwise): Moonlight's experts, gpt-oss, Dory2,
+  Qwen3.5 and Gemma are checked on fixtures only. 18 of 18 mutations caught.
+  `ops.view(batchedExperts:)` nil: by row count; true / false: as said.
 - Prompt attention on the neural accelerators (2026-12-29; `numerics.attentionTensorFrom`
   tokens, M5 Max 24, others 0 = never; only with `tensorHalves` 1; `attention/attend_tensor.metal`,
   `Engine/AttentionTensor.swift`; the design is Splash's, the code ours). Scores, softmax and

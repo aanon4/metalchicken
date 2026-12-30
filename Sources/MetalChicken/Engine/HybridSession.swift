@@ -195,19 +195,27 @@ extension Batch {
                 try ops.hyperExpand(enc, x: x, streams: streams, tokens: n, hidden: h, count: sN)
             }
         }
+        // The rows the blocks still run on: all, until the last layer's FFN,
+        // which only has to give the head its rows (`headRuns`).
+        var live = runs, spans = [0..<n]
         // Whether y holds a block output not yet added to x (one stream),
         // or not yet written into the streams (hyper-connections).
         var pending = false
         func flushStreams() {
             guard hyperModel, pending else { return }
             pending = false
+            let spans = spans
             cur.add("hyper write") { enc in
-                try ops.hyperWrite(enc, streams: streams, y: y, tokens: n, hidden: h, count: sN, scratch: r.hyper!)
+                for s in spans {
+                    try ops.hyperWrite(enc, streams: streamRows(s.lowerBound), y: rows(y, s.lowerBound), tokens: s.count, hidden: h,
+                                       count: sN, scratch: r.hyper!, injectRow: s.lowerBound)
+                }
             }
         }
         // The block input in `mixed`: a hyper read, or x (+ pending) normed.
         let layerNorm = norm.kind == .layer
         func read(_ hp: HyperWeights?, _ w: GPUTensor?, bias: GPUTensor? = nil) {
+            let runs = live, spans = spans
             if let hp {
                 let write = pending ? y : nil
                 pending = false
@@ -221,28 +229,40 @@ extension Batch {
             } else if let w {
                 let delta = pending ? y : nil
                 cur.add("norm") { enc in
-                    try ops.residualNorm(enc, x: x, delta: delta, weight: w, out: mixed, rows: n, eps: eps,
-                                         offset: norm.weightOffset, layerNorm: layerNorm, bias: bias)
+                    for s in spans {
+                        let at = s.lowerBound
+                        try ops.residualNorm(enc, x: rows(x, at), delta: delta.map { rows($0, at) }, weight: w, out: rows(mixed, at),
+                                             rows: s.count, eps: eps, offset: norm.weightOffset, layerNorm: layerNorm, bias: bias)
+                    }
                 }
             } else {
                 // Post placement (OLMo 2): no norm before the block; x itself.
                 let delta = pending ? y : nil
                 cur.add("residual") { enc in
-                    if let delta { try ops.add(enc, x, delta, out: x, count: n * h) }
-                    try ops.copy(enc, x, to: mixed, count: n * h)
+                    for s in spans {
+                        let at = s.lowerBound, x = rows(x, at)
+                        if let delta { try ops.add(enc, x, rows(delta, at), out: x, count: s.count * h) }
+                        try ops.copy(enc, x, to: rows(mixed, at), count: s.count * h)
+                    }
                 }
             }
         }
         // The block output in y (normed first with the sandwich placement), into the residual.
         func write(_ outNorm: GPUTensor? = nil) {
+            let spans = spans
             if let outNorm {
                 cur.add("norm") { enc in
-                    try ops.normRows(enc, x: y, weight: outNorm, out: y, rows: n, dim: h, eps: norm.afterEps,
-                                     offset: norm.weightOffset)
+                    for s in spans {
+                        let y = rows(y, s.lowerBound)
+                        try ops.normRows(enc, x: y, weight: outNorm, out: y, rows: s.count, dim: h, eps: norm.afterEps,
+                                         offset: norm.weightOffset)
+                    }
                 }
             }
             if let s = a.residualScale {   // Granite: the block output times residual_multiplier
-                cur.add("residual scale") { enc in try ops.scale(enc, x: y, by: s, count: n * h) }
+                cur.add("residual scale") { enc in
+                    for r in spans { try ops.scale(enc, x: rows(y, r.lowerBound), by: s, count: r.count * h) }
+                }
             }
             pending = true   // the next read writes it
         }
@@ -397,7 +417,12 @@ extension Batch {
                 conditionOutput()
                 if !parallel { write(layer.attnOutNorm) }
             }
-            if let ffn = layer.ffn {
+            if layer.index == m.layers.last!.index, layer.ffn != nil, !parallel, m.loop == nil, let few = headRuns(es, runs) {
+                live = few
+                spans = few.map { $0.row0..<($0.row0 + $0.tokens) }
+            }
+            if let ffn = layer.ffn, !live.isEmpty {
+                let runs = live
                 // Parallel blocks: the FFN reads the mixer's input (still in
                 // `mixed`) into branchOut, then joins the mixer's output in y.
                 if !parallel { read(layer.hyper?.ffn, layer.ffnNorm, bias: layer.ffnNormBias) }

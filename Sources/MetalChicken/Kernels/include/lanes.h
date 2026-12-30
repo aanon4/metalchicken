@@ -79,18 +79,22 @@ static inline void lane_walk(Load load, device const uint *w, device const ushor
 }
 
 // The same for n (1 to 32) live rows; load is asked for all it may hold.
-// Returns the powers of two of all 32 outputs, each in the lane of its number.
+// Returns the powers of two of all 32 outputs, each in the lane of its number:
+// `known` if that is not 0 (one that suits all of the matrix), else each row's own.
 template <typename Load>
 static inline float lane_products(Load load, uint n, device const uint *w, device const ushort *s, uint cols,
-                                  uint shift, ushort lane, thread LaneAcc &a0, thread LaneAcc &a1)
+                                  uint shift, float known, ushort lane, thread LaneAcc &a0, thread LaneAcc &a1)
 {
     xt_clear(a0);
     xt_clear(a1);
-    float mine = xt_weight_scale(s, lane, 32, cols, cols, shift);
-    float4 ws;
-    ushort y = lane_at(lane).y;
-    #pragma clang loop unroll(full)
-    for (ushort j = 0; j < 4; ++j) ws[j] = simd_shuffle(mine, ushort(y + 8 * j));
+    float mine = known;
+    float4 ws = known;
+    if (known == 0.0f) {
+        mine = xt_weight_scale(s, lane, 32, cols, cols, shift);
+        ushort y = lane_at(lane).y;
+        #pragma clang loop unroll(full)
+        for (ushort j = 0; j < 4; ++j) ws[j] = simd_shuffle(mine, ushort(y + 8 * j));
+    }
     if (n <= 16) lane_walk<1>(load, w, s, cols, 0, cols, shift, ws, lane, a0, a1);
     else lane_walk<2>(load, w, s, cols, 0, cols, shift, ws, lane, a0, a1);
     return mine;
@@ -121,34 +125,4 @@ static inline void lane_sums(thread LaneAcc &a0, thread LaneAcc &a1, float mine,
         }
         fn(uint(c.y + 8 * q), v0 * w0, v1 * w1);
     }
-}
-
-// Rows of 16-bit results: every 32 values ("segment") times a power of two of
-// their own, kept in `scales` by segment first, so that the threadgroup that
-// computes a segment for consecutive rows writes neighbours. (By row first,
-// 16 threadgroups wrote into each cache line: 20% of moe_gate_up_lanes.)
-static inline ulong lane_segment(ulong row, uint k, uint rows) { return ulong(k / 32) * rows + row; }
-
-// Stores one row's segment o0 .. o0 + 31, of which this lane holds v0 and v1
-// as lane_sums gives them: halves in planes of cols values. Every lane calls it, live or not.
-static inline void lane_store(device half *to, device float *scale, uint cols, uint o0, ushort lane, bool live,
-                              float4 v0, float4 v1)
-{
-    ushort2 c = lane_at(lane);
-    float4 a = max(abs(v0), abs(v1));
-    float m = max(max(a.x, a.y), max(a.z, a.w));
-    m = max(m, simd_shuffle_xor(m, 1));         // the four lanes that share the row
-    m = max(m, simd_shuffle_xor(m, 8));
-    if (!live) return;
-    float s = m == 0.0f ? 0x1p126f : xt_scale(m, 14);       // zeros leave the row's own scale to the others
-    if (c.x == 0) *scale = s;
-    v0 *= s;
-    v1 *= s;
-    half4 h0 = half4(v0), h1 = half4(v1);
-    to += o0 + c.x;
-    *(device half4 *)to = h0;
-    *(device half4 *)(to + 16) = h1;
-    if (kXTHalves == 1) return;
-    *(device half4 *)(to + cols) = half4(v0 - float4(h0));
-    *(device half4 *)(to + cols + 16) = half4(v1 - float4(h1));
 }

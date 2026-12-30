@@ -26,6 +26,9 @@ public final class Batch: @unchecked Sendable {
     /// entry has: one session's rows then cost what as many decoding sessions'
     /// do (`StepRunner.measureStepTimes`).
     var decodeKernels = false
+    /// The last layer's FFN runs only for the rows whose logits are asked for
+    /// (`headRuns`). Same bits; tests turn it off to compare.
+    var shortensLastLayer = true
 
     /// How the last step was executed (diagnostics and tests).
     public internal(set) var lastStats = Session.ExecutionStats()

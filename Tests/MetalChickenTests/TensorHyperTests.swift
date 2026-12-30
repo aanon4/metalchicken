@@ -106,7 +106,7 @@ struct TensorHyperTests {
         let ctx = try MetalContext(), o = Ops(context: ctx)
         o.hyperKernels = .tensor; o.linearKernels = .tensor
         func takes(_ s: Shape, rows: Int = 512, _ change: (Ops) -> Void = { _ in }) throws -> Bool {
-            let v = o.view(linears: o.linearClass(rows: rows), perTokenExperts: false)
+            let v = o.view(linears: o.linearClass(rows: rows))
             change(v)
             return v.takesTensorHyper(try Self.weights(ctx, s), rows: rows, hidden: s.hidden, streams: s.streams)
         }
