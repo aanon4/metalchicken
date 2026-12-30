@@ -1,3 +1,6 @@
+// Sums may be regrouped by the compiler (Metal's default is more; infinities
+// and NaNs still count): 5% faster on M5 Max. The same bits from run to run.
+#pragma METAL fp math_mode(relaxed)
 #include "../include/lanes.h"
 #include "../include/moe.h"
 

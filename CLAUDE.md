@@ -947,6 +947,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Qwen4 int4-linears, ms per chunk of 512 / 2048 tokens 115 / 409 -> 114 / 399 (4483 / 5128 tok/s; 256 tokens the
   same). Served, first token of 2K / 8K / 33K tokens 0.60 / 2.28 / 9.28 s. References met; KL against the kernels
   before 0.0004 (two products), from full accuracy 0.0123 (one). Only Qwen4 was run. 7 of 7 mutations caught.
+- Relaxed maths in four kernel files (2026-12-30, M5 Max; `#pragma METAL fp math_mode(relaxed)` at the top of
+  `core/linear_tall`, `core/linear_lanes`, `moe/experts_lanes`, `recurrent/deltanet_tensor`; everything else is compiled
+  with `mathMode = .safe`): the compiler may regroup sums; infinities and NaNs keep their meaning. Large int4
+  linears 8% faster, DeltaNet's scan 13%, gate / up 3%. `fast` gains nothing more, `contract(fast)` alone nothing at
+  all, and the other prompt kernels nothing. Still the same bits from run to run and between tile shapes (the
+  bit-identity tests pass), but another compiler could group differently: the pragma is in the source, so the
+  numerics fingerprint covers it. Never in the samplers (NaN masks). Qwen4 int4-linears, ms per chunk of 512 / 2048
+  tokens 114 / 399 -> 109 / 385 (4682 / 5314 tok/s). References met; KL against the kernels before 0.0002 (two products),
+  from full accuracy 0.0124 -> 0.0119 (one). Only Qwen4 was run.
 - Prompt attention on the neural accelerators (2026-12-29; `numerics.attentionTensorFrom`
   tokens, M5 Max 24, others 0 = never; only with `tensorHalves` 1; `attention/attend_tensor.metal`,
   `Engine/AttentionTensor.swift`; the design is Splash's, the code ours). Scores, softmax and
