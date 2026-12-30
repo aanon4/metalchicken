@@ -8,7 +8,7 @@ import Testing
     static let chunk = 20, context = 64
 
     static func model(_ m: ReferenceHarnessTests.Model) throws -> MetalChicken.Model {
-        try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
     }
 
     static func prompt(_ ids: [Int], _ i: Int, _ length: Int) -> [Int] {

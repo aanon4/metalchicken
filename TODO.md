@@ -9,12 +9,14 @@ measurements) on 2026-12-27. Remove an item when it is done.
       Measured side by side 2026-12-29 with its speed.py on this M5 Max (Qwen4;
       its UD-Q4_K_M, our int4-linears), tok/s, Splash / ours: reading 2K 7115 /
       1801, 8K 7488 / 1654, 33K 7646 / 1259; its 8-bit activations are only 20% of
-      that (off: 5901, 6077, 6158; activations are then still rounded to BF16, ours
-      are not: about 13% on the experts). Writing code 320 / 175, 4 requests 423 / 237.
+      that (off: 5901, 6077, 6158; then rounded to BF16, as ours
+      nearly are since the same day). Writing code 320 / 175, 4 requests 423 / 237.
       33K prompt again: first token 28 / 937 ms. Its 512 tokens take ~84 ms
-      without 8-bit activations, ours 249: MoE 108 (87 since the
-      experts read into registers, chunk 228), DeltaNet 69, hyper reads 39, attention
-      20. Next: DeltaNet; hyper reads (they get dearer with larger chunks). What it does (docs/internals.md): chunks of 2048; experts
+      without 8-bit activations, ours 249, now 183 (one product per activation,
+      experts in registers): MoE 71, DeltaNet 52, hyper reads 32, attention 15.
+      Next: 16-bit activations between layers too (less memory traffic; our
+      row-wise kernels are at the memory limit); norm + gate + split in one kernel;
+      hyper reads (dearer with larger chunks), then larger chunks. What it does (docs/internals.md): chunks of 2048; experts
       16 rows x 32 columns a simdgroup reading rows in place, only live tiles
       launched; DeltaNet in blocks of 16 rows on the neural accelerators; int8 KV
       and scores.

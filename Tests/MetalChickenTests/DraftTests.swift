@@ -14,7 +14,7 @@ import Testing
 
     static func draft(_ name: String, hide: Set<String> = []) throws -> (DraftProbe, Drafter, Drafter.Result, Drafter.Draft) {
         let p = try probe(name)
-        let d = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), hide: hide, context: MetalContext())
+        let d = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), hide: hide, context: MetalContext.accurate())
         let r = try d.run()
         #expect(r.failingLayers == nil, "\(name): \(r.notes)")
         return (p, d, r, try d.emit(r))
@@ -57,7 +57,7 @@ import Testing
     @Test(arguments: ["qwen3_5", "smollm3", "granite"])
     func bundledRecipesMatchTheProbes(_ name: String) throws {
         let p = try Self.probe(name)
-        let d = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), context: MetalContext())
+        let d = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), context: MetalContext.accurate())
         let r = try d.run()
         #expect(r.base.claimsType && r.changes.isEmpty && r.failingLayers == nil, "\(name): \(r.changeDescriptions)")
         // Its defaults are the config class's: a config.json leaving out
@@ -179,7 +179,7 @@ import Testing
     @Test func reportsWhatItCannotExplain() throws {
         let p = try Self.probe("granite")
         let bad = p.withReference(p.reference.map { $0.enumerated().map { i, v in i % 7 == 0 ? v + 0.5 : v } })
-        let r = try Drafter(probe: bad, recipes: RecipeBook.bundled.get(), context: MetalContext()).run()
+        let r = try Drafter(probe: bad, recipes: RecipeBook.bundled.get(), context: MetalContext.accurate()).run()
         #expect(r.failingLayers == 1)
         #expect(!r.notes.isEmpty)
     }

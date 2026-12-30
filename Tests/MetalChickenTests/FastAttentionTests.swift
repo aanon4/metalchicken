@@ -12,7 +12,7 @@ import Testing
                     garbagePastStart: Bool = false, tokensPerGroup: Int? = nil, fused: Bool = true,
                     withCache: Bool = false, shape: (paired: Bool, threads: Int)? = nil,
                     whole: Int = 0, wholeTokens: Int? = nil) throws -> [Float] {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.fusedDecode = fused
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
         guard let spec = arch.mla else { throw ConfigError.unsupported("mla") }

@@ -26,7 +26,7 @@ import Testing
     @Test(arguments: [NormCase(dtype: .bf16, dim: 2048, rows: 1), NormCase(dtype: .bf16, dim: 216, rows: 5),
                       NormCase(dtype: .f32, dim: 300, rows: 3), NormCase(dtype: .bf16, dim: 7168, rows: 2)])
     func addRMSNormIsBitIdentical(_ c: NormCase) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var rng = SplitMix(seed: UInt64(c.dim * 10 + c.rows))
         let n = c.rows * c.dim
         let x0 = (0..<n).map { _ in Float(rng.normal()) * 3 }
@@ -59,7 +59,7 @@ import Testing
                       MLPCase(dtype: .f32, hidden: 96, inter: 50, rows: 15),
                       MLPCase(dtype: .bf16, hidden: 128, inter: 96, rows: 3, range: 32..<80)])
     func fusedSwiGLUIsBitIdentical(_ c: MLPCase) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var rng = SplitMix(seed: UInt64(c.hidden * 7 + c.inter + c.rows))
         func mat(_ o: Int, _ i: Int) -> GPUTensor {
             Self.weight(ctx, (0..<(o * i)).map { _ in Float(rng.normal()) / Float(i).squareRoot() }, dtype: c.dtype,
@@ -98,7 +98,7 @@ import Testing
                       MultiCase(dtype: "int4", outs: [64, 32, 32], inDim: 128, rows: 8),
                       MultiCase(dtype: "bf16", outs: [64, 4, 64], inDim: 512, rows: 1)])   // a wide part: no fusion
     func multiLinearIsBitIdentical(_ c: MultiCase) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var rng = SplitMix(seed: UInt64(c.inDim * 7 + c.rows + c.outs.reduce(0, +)))
         let ws: [GPUTensor] = try c.outs.enumerated().map { i, o in
             if c.dtype == "int4" { return try Int4LinearTests.weights(ctx, out: o, inDim: c.inDim, group: 32, seed: UInt64(i + 1)).int4 }
@@ -135,7 +135,7 @@ import Testing
                       HeadCase(norm: nil, headDim: 96, ropeDim: 48, qHeads: 6, kHeads: 3, rows: 2, longFrom: 0),
                       HeadCase(norm: .bf16, headDim: 256, ropeDim: 64, qHeads: 4, kHeads: 2, rows: 5, gated: true)])
     func headNormRopeIsBitIdentical(_ c: HeadCase) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var rng = SplitMix(seed: UInt64(c.headDim * 31 + c.rows))
         func randoms(_ n: Int) -> [Float] { (0..<n).map { _ in Float(rng.normal()) } }
         let hd = c.headDim, qStride = c.gated ? 2 * hd : hd
@@ -199,7 +199,7 @@ import Testing
                       HyperCase(dtype: .bf16, hidden: 256, streams: 4, rank: 64, inject: true, tokens: 2),
                       HyperCase(dtype: .f32, hidden: 200, streams: 3, rank: 40, inject: false, tokens: 5)])
     func hyperReadIsBitIdentical(_ c: HyperCase) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var rng = SplitMix(seed: UInt64(c.hidden + c.rank + c.tokens))
         let width = c.streams * c.hidden
         func rand(_ n: Int, _ s: Float) -> [Float] { (0..<n).map { _ in Float(rng.normal()) * s } }
@@ -265,7 +265,7 @@ import Testing
                       DeltaCase(dtype: .f32, gateDType: .bf16, hidden: 48, kHeads: 2, vHeads: 8, kDim: 32, vDim: 8,
                                 taps: 2, tokens: 3)])
     func deltaNetIsBitIdentical(_ c: DeltaCase) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var rng = SplitMix(seed: UInt64(c.hidden + c.kDim + c.tokens))
         func rand(_ n: Int, _ s: Float) -> [Float] { (0..<n).map { _ in Float(rng.normal()) * s } }
         let d = GatedDeltaNetSpec(numKeyHeads: c.kHeads, numValueHeads: c.vHeads, keyHeadDim: c.kDim,

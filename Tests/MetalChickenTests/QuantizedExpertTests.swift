@@ -56,7 +56,7 @@ import Testing
     /// The whole model maps with no copies; every MoE layer reads int4 experts.
     @Test func moonlightLoads() throws {
         try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded (tools/fetch_models.sh moonlight)")
-        let model = try MetalChicken.Model(directory: TestPaths.moonlightInt4, context: MetalContext())
+        let model = try MetalChicken.Model(directory: TestPaths.moonlightInt4, context: MetalContext.accurate())
         #expect(model.weights.copiedTensorCount == 0)
         let formats = model.layers.compactMap { l -> ExpertFormat? in
             if case .moe(let w) = l.ffn { return w.expertFormat } else { return nil }
@@ -70,7 +70,7 @@ import Testing
         arch.quantization = .unsupported("fp8")
         #expect(throws: ConfigError.self) {
             try MetalChicken.Model(arch: arch, store: WeightStore(directory: TestPaths.syntheticModel),
-                                   context: MetalContext())
+                                   context: MetalContext.accurate())
         }
     }
 
@@ -81,7 +81,7 @@ import Testing
         let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
         guard case .int4Grouped(let group, _, _, _) = arch.quantization else { Issue.record("not int4"); return }
         let store = try WeightStore(directory: dir)
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let ops = Ops(context: ctx)
         let weights = ModelWeights(store: store, device: ctx.device)
         let layer = 5

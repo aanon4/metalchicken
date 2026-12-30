@@ -22,7 +22,7 @@ import Testing
     /// Samples rows (sampled or greedy) on the GPU, each with an optional mask.
     static func gpu(_ rows: [[Float]], params: [SamplingParams?], masks: [[UInt32]?], positions: [Int],
                     threads: Int? = nil) throws -> [Int] {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let ops = Ops(context: ctx)
         let v = rows[0].count, words = (v + 31) / 32
         let l = try ctx.floatBuffer(rows.flatMap { $0 })

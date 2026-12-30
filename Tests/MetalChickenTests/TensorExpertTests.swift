@@ -55,10 +55,29 @@ struct TensorExpertTests {
         }
     }
 
+    /// One product per activation (`tensorHalves` 1): every kernel rounds
+    /// (it is not the two-product result) and by no more than 11 bits give.
+    @Test(arguments: GPUOpsTests.moeModels)
+    func oneProductIsClose(_ model: ReferenceHarnessTests.Model) throws {
+        try #require(model.available, "model weights not downloaded")
+        let s = try GPUOpsTests.Setup(model, tensorHalves: 1), exact = try GPUOpsTests.Setup(model)
+        for (l, e) in zip(try Self.layers(s), try Self.layers(exact)) where l.tensor {
+            let x = BatchedExpertTests.input(70, s.hidden, seed: UInt64(l.index)), ref = try Self.run(e, exact, x, .reference)
+            for lanes in [true, false] {
+                l.moe.laneKernels = lanes
+                let out = try Self.run(l, s, x, .tensor)
+                let d = zip(out, ref).reduce(0.0) { $0 + pow(Double($1.0 - $1.1), 2) }, n = ref.reduce(0.0) { $0 + pow(Double($1), 2) }
+                let error = (d / n).squareRoot()
+                #expect(error > 1e-5 && error < 1e-3, "\(model.name) layer \(l.index) lanes \(lanes): \(error)")
+                #expect(try Self.run(l, s, Array(x[(33 * s.hidden)...]), .tensor) == Array(out[(33 * s.hidden)...]), "rows are not independent")
+            }
+        }
+    }
+
     /// This GPU lays its matrix registers out as include/lanes.h assumes, and
     /// some fixtures' experts run there (else they would go untested).
     @Test func laneKernelsRun() throws {
-        #expect(try MetalContext().hasLaneLayout)
+        #expect(try MetalContext.accurate().hasLaneLayout)
         var ran: Set<Bool> = []       // gated or not
         for model in GPUOpsTests.moeModels where model.available {
             let s = try GPUOpsTests.Setup(model)
@@ -152,7 +171,7 @@ struct TensorExpertTests {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         try writeSafetensors(dir.appendingPathComponent("model.safetensors"), entries)
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         let weights = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
         let spec = MoESpec(numRoutedExperts: experts, numSharedExperts: 0, topK: 2, expertIntermediateSize: inter,
                            router: RouterSpec(scoring: .sigmoid, usesCorrectionBias: false, normalizeTopK: true,
@@ -185,7 +204,7 @@ struct TensorExpertTests {
         try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded")
         let dir = TestPaths.moonlightInt4
         let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         let weights = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
         guard case .moe(let spec) = arch.layers[3].ffn else { return }
         let moe = try MoEFFN(spec: spec, hidden: arch.hiddenSize)

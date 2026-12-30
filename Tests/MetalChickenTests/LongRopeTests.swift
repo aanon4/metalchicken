@@ -16,7 +16,7 @@ struct LongRopeTests {
         let dir = TestPaths.fixtures.appendingPathComponent("models/\(name)")
         let url = TestPaths.fixtures.appendingPathComponent("reference/\(name)/short.json")
         let short = try JSONDecoder().decode(Short.self, from: Data(contentsOf: url))
-        return (try Model(directory: dir, context: MetalContext()), short)
+        return (try Model(directory: dir, context: MetalContext.accurate()), short)
     }
 
     /// Contexts up to the switch take the short factors; past it, the long.

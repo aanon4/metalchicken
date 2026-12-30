@@ -53,7 +53,7 @@ import Testing
         let plans = PartitionPlan.group(worldSize: worldSize)
         let group = InProcessGroup(worldSize: plans.count)
         let sessions = try plans.map { plan in
-            try MetalChicken.Model(directory: m.weights, context: MetalContext(), plan: plan)
+            try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate(), plan: plan)
                 .makeSession(maxContext: maxContext, collective: group.collective(rank: plan.rank))
         }
         // One dedicated thread per rank: ranks block on each other in the
@@ -95,7 +95,7 @@ import Testing
     func logitsMatchSingleNode(_ c: Case) throws {
         try #require(c.model.available, "model weights not downloaded")
         let ids = try ReferenceFixture(c.model.name).inputIDs
-        let single = try MetalChicken.Model(directory: c.model.weights, context: MetalContext())
+        let single = try MetalChicken.Model(directory: c.model.weights, context: MetalContext.accurate())
             .makeSession(maxContext: 64).forward(ids, logits: .all)
         let perRank = try Self.runRanks(c.model, worldSize: c.worldSize, maxContext: 64) { s in
             try s.forward(ids, logits: .all)
@@ -122,7 +122,7 @@ import Testing
 @Suite struct InProcessGroupTests {
     @Test func missingRankTimesOutInsteadOfHanging() throws {
         let group = InProcessGroup(worldSize: 2, timeout: 0.3)
-        let buf = try MetalContext().floatBuffer([1, 2, 3])
+        let buf = try MetalContext.accurate().floatBuffer([1, 2, 3])
         #expect(throws: CollectiveError.self) {
             try group.collective(rank: 0).allReduceSum(BufferSlice(buf), count: 3)
         }

@@ -4,7 +4,7 @@ import Testing
 
 @Suite struct ManifestTests {
     static func session(maxContext: Int = 32) throws -> Session {
-        try MetalChicken.Model(directory: TestPaths.syntheticModel, context: MetalContext())
+        try MetalChicken.Model(directory: TestPaths.syntheticModel, context: MetalContext.accurate())
             .makeSession(maxContext: maxContext, requestID: 7)
     }
 
@@ -62,7 +62,7 @@ import Testing
     /// split (a performance setting), and decoding gives the same tokens.
     @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func commandBufferSplitIsBitIdentical(_ m: ReferenceHarnessTests.Model) throws {
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let ids = try ReferenceFixture(m.name).inputIDs
         let layers = model.layers.count
         var base: [Float] = [], baseTokens: [Int] = [], baseBuffers = 0
@@ -101,7 +101,7 @@ import Testing
     /// chain is released, and the step throws instead of hanging.
     @Test func collectiveFailureFailsTheStepWithoutHanging() throws {
         let group = InProcessGroup(worldSize: 2, timeout: 0.5)
-        let model = try MetalChicken.Model(directory: TestPaths.syntheticModel, context: MetalContext(),
+        let model = try MetalChicken.Model(directory: TestPaths.syntheticModel, context: MetalContext.accurate(),
                                            plan: PartitionPlan(rank: 0, worldSize: 2))
         let s = try model.makeSession(maxContext: 16, collective: group.collective(rank: 0))
         let start = Date()

@@ -10,7 +10,7 @@ import Testing
         name: "synthetic-dory2", weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-dory2"), available: true)
 
     static func load(loops: Int?) throws -> Model {
-        try Model(directory: model.weights, context: MetalContext(), loops: loops)
+        try Model(directory: model.weights, context: MetalContext.accurate(), loops: loops)
     }
 
     @Test(arguments: [1, 2, 4])
@@ -35,7 +35,7 @@ import Testing
     @Test func badLoopCountsAreRefused() throws {
         for n in [0, 5] { #expect(throws: ConfigError.self) { try Self.load(loops: n) } }
         let other = TestPaths.fixtures.appendingPathComponent("models/synthetic-llama")
-        #expect(throws: ConfigError.self) { try Model(directory: other, context: MetalContext(), loops: 2) }
+        #expect(throws: ConfigError.self) { try Model(directory: other, context: MetalContext.accurate(), loops: 2) }
         var c = try JSONSerialization.jsonObject(with: Data(contentsOf: Self.model.weights.appendingPathComponent("config.json"))) as! [String: Any]
         c["recurrent_kv_cache_mode"] = "last_loop"
         let json = try JSONSerialization.data(withJSONObject: c)

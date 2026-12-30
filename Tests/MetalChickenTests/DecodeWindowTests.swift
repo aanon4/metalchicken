@@ -13,7 +13,7 @@ import Testing
     func windowMatchesReference(_ m: ReferenceHarnessTests.Model, window: Int) throws {
         try #require(m.available, "model weights not downloaded")
         let g = try GreedyReference.load(m.name)
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let s = try model.makeSession(maxContext: g.prompt_ids.count + g.generated.count + 4)
         var streamed: [Int] = []
         let out = try s.generateGreedy(prompt: g.prompt_ids, maxNewTokens: g.generated.count, stopAtEOS: false,
@@ -37,7 +37,7 @@ import Testing
     func stopDiscardsQueuedSteps(window: Int) throws {
         let m = Self.models[0]
         let g = try GreedyReference.load(m.name)
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let stopAt = 5
         let s = try model.makeSession(maxContext: 64)
         let out = try s.generateGreedy(prompt: g.prompt_ids, maxNewTokens: 20, stopAtEOS: false,
@@ -54,7 +54,7 @@ import Testing
     func stopKeepsRecurrentStateConsistent(window: Int) throws {
         let m = ReferenceHarnessTests.endToEndModels.first { $0.name == Qwen4ReferenceTests.name }!
         let g = try GreedyReference.load(m.name)
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         #expect(model.isHybrid)
         let stopAt = 4
         let s = try model.makeSession(maxContext: 64)
@@ -77,7 +77,7 @@ import Testing
     @Test func singleTokenAndLongPrompt() throws {
         let m = Self.models[0]
         let g = try GreedyReference.load(m.name)
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let one = try model.makeSession(maxContext: 64).generateGreedy(prompt: g.prompt_ids, maxNewTokens: 1,
                                                                         stopAtEOS: false)
         #expect(one == [g.generated[0]])

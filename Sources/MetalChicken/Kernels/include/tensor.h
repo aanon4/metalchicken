@@ -11,7 +11,8 @@
 // activations to half loses accuracy (~8e-4 of the output's RMS). So an
 // activation is split into two halves, v = hi + lo, and both are multiplied:
 // 3.5e-6, as float32 products give. (M5 Max, 2026-12-27, Moonlight's expert
-// shape: float32 7 TFLOPS, hi + lo 17, hi alone 22.) Weights must be exact in
+// shape: float32 7 TFLOPS, hi + lo 17, hi alone 22.) XT_HALVES 1
+// (`numerics.tensorHalves`) multiplies hi alone. Weights must be exact in
 // 16 bits: BF16 as bfloat, 4-bit values times their group scale as half.
 //
 // Half's range is narrow, so rows are scaled by an exact power of two first
@@ -22,6 +23,10 @@
 
 using namespace mpp::tensor_ops;
 
+#ifndef XT_HALVES
+#define XT_HALVES 2
+#endif
+constant constexpr uint kXTHalves = XT_HALVES;              // products per activation
 constant constexpr uint kXTK = 32;                          // k per step
 constant constexpr uint kXTSubRows = 16, kXTSubOuts = 32;   // one simdgroup's product
 
@@ -114,6 +119,7 @@ static inline void xt_products(threadgroup half *A, uint sr, Weight b, thread Ac
     XTOp op;
     XTAct hi(A + sr * kXTK, extents<int, kXTK, kXTSubRows>());
     op.run(hi, b, acc);
+    if (kXTHalves == 1) return;
     XTAct lo(A + (ROWS + sr) * kXTK, extents<int, kXTK, kXTSubRows>());
     op.run(lo, b, acc);
 }

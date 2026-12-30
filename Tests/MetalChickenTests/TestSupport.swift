@@ -3,6 +3,16 @@ import Testing
 @testable import MetalChicken
 
 /// Locations of test data.
+extension MetalContext {
+    /// This Mac's kernels at float32 accuracy (`numerics.tensorHalves` 2), as
+    /// comparisons with transformers need; `MetalContext()` may round activations.
+    static func accurate(tensorHalves: Int = 2) throws -> MetalContext {
+        var t = KernelTuning.builtIn(for: try MetalContext().info)
+        t.numerics.tensorHalves = tensorHalves
+        return try MetalContext(tuning: t)
+    }
+}
+
 enum TestPaths {
     /// Bundled fixtures (committed, small).
     static var fixtures: URL {

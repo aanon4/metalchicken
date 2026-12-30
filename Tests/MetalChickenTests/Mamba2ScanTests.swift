@@ -37,7 +37,7 @@ import Testing
     /// Chunks of `chunkFrom` tokens or more run the chunked scan (0: never).
     static func run(_ m: Mamba2Spec, chunks: [Int], midChunk: Int, kernels: KernelFamily,
                     chunkFrom: Int = 0) throws -> [Float] {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let ops = Ops(context: ctx)
         ops.mamba2Kernels = kernels
         ops.mamba2ChunkFrom = chunkFrom
@@ -88,7 +88,7 @@ import Testing
 
     @Test(arguments: chunkedSpecs)
     func chunkedMatchesReference(_ m: Mamba2Spec) throws {
-        let ops = Ops(context: try MetalContext())
+        let ops = Ops(context: try MetalContext.accurate())
         ops.mamba2ChunkFrom = 16
         #expect(ops.usesChunkedMamba2(m, tokens: 16) && !ops.usesChunkedMamba2(m, tokens: 15))
         // Whole and partial token groups, a short chunk between (per token,

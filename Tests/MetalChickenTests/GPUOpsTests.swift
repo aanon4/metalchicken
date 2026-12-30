@@ -15,8 +15,8 @@ import Testing
         var tokens: Int { ref.inputIDs.count }
         var hidden: Int { arch.hiddenSize }
 
-        init(_ model: ReferenceHarnessTests.Model) throws {
-            ctx = try MetalContext()
+        init(_ model: ReferenceHarnessTests.Model, tensorHalves: Int = 2) throws {
+            ctx = try MetalContext.accurate(tensorHalves: tensorHalves)
             ops = Ops(context: ctx)
             arch = try ModelArchitecture.load(contentsOf: model.weights.appendingPathComponent("config.json"))
             weights = ModelWeights(store: try WeightStore(directory: model.weights), device: ctx.device)

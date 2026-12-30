@@ -31,7 +31,7 @@ import Testing
 
     @Test(arguments: MetalContext.engineKernelFiles)
     func indexMatchesCompiledLibrary(file: String) throws {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         guard MetalContext.kernelFiles(for: ctx.info).contains(file) else { return }
         let lib = try ctx.library(file)
         let indexed = Set(MetalContext.kernelIndex.filter { $0.value.contains(file) }.keys)

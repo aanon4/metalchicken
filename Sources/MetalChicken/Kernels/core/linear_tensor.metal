@@ -27,9 +27,9 @@
 constant constexpr uint kXLTile = 32;                 // rows and outputs of a tile
 constant constexpr uint kXLParts = 4;                 // simdgroups per tile, each a run of k
 
-// Row r of x, times its power of two, as split[r] = hi[inDim], lo[inDim];
-// sums[r, g] = the sum of its scaled values in group g (32 values). One
-// simdgroup per row.
+// Row r of x, times its power of two, as split[r] = hi[inDim], lo[inDim] (no
+// lo if kXTHalves is 1); sums[r, g] = the sum of the values that are
+// multiplied (so of hi alone then) in group g (32 values). One simdgroup per row.
 kernel void linear_split_rows(device const float *x       [[buffer(0)]],
                               device half *split          [[buffer(1)]],
                               device float *scale         [[buffer(2)]],
@@ -42,14 +42,16 @@ kernel void linear_split_rows(device const float *x       [[buffer(0)]],
     float s = xt_row_scale(row, p.inDim, lane);
     if (lane == 0) scale[r] = s;
     device const float4 *v = (device const float4 *)row;
-    device half4 *hi = (device half4 *)(split + ulong(r) * 2 * p.inDim), *lo = hi + p.inDim / 4;
+    device half4 *hi = (device half4 *)(split + ulong(r) * kXTHalves * p.inDim), *lo = hi + p.inDim / 4;
     device float *sum = sums + ulong(r) * (p.inDim / kXTK) + lane / 8;
     for (uint k = 0; k < p.inDim / 4; k += 32) {      // four groups of 8 lanes per pass
         uint i = k + lane;
         bool mine = i < p.inDim / 4;
         float4 f = mine ? v[i] * s : 0.0f;
         half4 h = half4(f);
-        if (mine) { hi[i] = h; lo[i] = half4(f - float4(h)); }
+        if (mine) hi[i] = h;
+        if (kXTHalves == 1) f = float4(h);
+        else if (mine) lo[i] = half4(f - float4(h));
         float t = (f.x + f.y) + (f.z + f.w);
         t += simd_shuffle_xor(t, 1);
         t += simd_shuffle_xor(t, 2);
@@ -67,9 +69,11 @@ typedef matmul2d<matmul2d_descriptor(kXLTile, kXLTile, kXTK, false, true, false,
 template <typename Weights, typename Acc>
 static inline void xl_products(device half *a, constant LinearParams &p, thread Weights &b, thread Acc &acc) {
     XLOp op;
-    array<int, 2> stride = {1, int(2 * p.inDim)};
-    XLRows hi(a, extents<int, kXTK, kXLTile>(), stride), lo(a + p.inDim, extents<int, kXTK, kXLTile>(), stride);
+    array<int, 2> stride = {1, int(kXTHalves * p.inDim)};
+    XLRows hi(a, extents<int, kXTK, kXLTile>(), stride);
     op.run(hi, b, acc);
+    if (kXTHalves == 1) return;
+    XLRows lo(a + p.inDim, extents<int, kXTK, kXLTile>(), stride);
     op.run(lo, b, acc);
 }
 
@@ -127,7 +131,7 @@ kernel void linear_tensor(device half *split                      [[buffer(0)]],
                          .template get_destination_cooperative_tensor<XLRows, typename W::Weights, float>()) Acc;
     Acc acc;
     xt_clear(acc);
-    device half *a = split + ulong(r0) * 2 * p.inDim;
+    device half *a = split + ulong(r0) * kXTHalves * p.inDim;
     uint steps = p.inDim / kXTK;
     for (uint k = sg * steps / kXLParts; k < (sg + 1) * steps / kXLParts; ++k)
         W::add(a, k * kXTK, r0, o0, lane, p, w, s, sums, acc);

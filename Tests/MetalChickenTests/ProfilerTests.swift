@@ -8,7 +8,7 @@ import Testing
     @Test(arguments: ReferenceHarnessTests.models)
     func profilesADecodeStep(_ m: ReferenceHarnessTests.Model) throws {
         try #require(m.available, "model weights not downloaded")
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let p = try model.profileDecode(context: 8, reps: 3, prefill: 16)
         #expect(p.stepSeconds > 0 && p.wallSeconds >= p.stepSeconds * 0.5)
         #expect(p.entries.contains { $0.name.hasPrefix("attention") } && p.entries.contains { $0.name.contains("lm_head") })
@@ -22,7 +22,7 @@ import Testing
     @Test(arguments: ["synthetic-qwen4", "synthetic-qwen4-int4"])
     func profilesAHybridStep(_ name: String) throws {
         let model = try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"),
-                                           context: MetalContext())
+                                           context: MetalContext.accurate())
         let p = try model.profileDecode(context: 8, reps: 3, prefill: 16)
         let count = Dictionary(uniqueKeysWithValues: p.entries.map { ($0.name, $0.count) })
         let delta = model.layers.filter { if case .gatedDeltaNet = $0.mixer { true } else { false } }.count
@@ -41,7 +41,7 @@ import Testing
     /// step's order when given. Long chunks give the same order over
     /// several command buffers.
     @Test func passesRunEachLayerOnceInTurn() throws {
-        let model = try MetalChicken.Model(directory: TestPaths.syntheticModel, context: MetalContext())
+        let model = try MetalChicken.Model(directory: TestPaths.syntheticModel, context: MetalContext.accurate())
         var ran: [String] = []
         func block(_ name: String, _ layers: Int) -> MetalChicken.Model.TimedBlock {
             .init(name: name, bytes: 10 * layers, runs: (0..<layers).map { i in { _ in ran.append("\(name)\(i)") } })
@@ -64,7 +64,7 @@ import Testing
     @Test(arguments: ["synthetic-qwen4-int4", "synthetic-int4", "synthetic-llama"])
     func profilesSharedSteps(_ name: String) throws {
         let dir = TestPaths.fixtures.appendingPathComponent("models/\(name)")
-        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext.accurate())
         let p = try model.profileSessions([1, 3], context: 9, reps: 2)
         #expect(p.steps.map(\.sessions) == [1, 3] && p.context == 9)
         #expect(p.steps[0].entries.map(\.name) == p.steps[1].entries.map(\.name))

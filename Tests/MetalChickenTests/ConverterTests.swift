@@ -177,7 +177,7 @@ import Testing
     @Test func splitScalesReadTheSame() throws {
         let old = try Self.splitScalesCopy()
         defer { try? FileManager.default.removeItem(at: old) }
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let a = try MetalChicken.Model(directory: old, context: ctx)
         let b = try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4"), context: ctx)
         let x = try #require(a.ngram?.table), y = try #require(b.ngram?.table)

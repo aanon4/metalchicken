@@ -32,7 +32,7 @@ static inline float4 lane_int4(uint w) {
 // over all cols (a multiple of 32) values of k, in one fixed order, so a
 // row's sums do not depend on PARTS or the other rows. row(r), scale(r): a row
 // and its power of two (xt_row_scale); each activation is split into two
-// halves, both multiplied (tensor.h). w, s: the first weight row and its
+// halves, both multiplied (tensor.h; one if XT_HALVES is 1). w, s: the first weight row and its
 // scales (groups of 2^shift >= 32 values); ws: this lane's outputs' powers of two.
 template <ushort PARTS, typename Row, typename Scale>
 static inline void lane_walk(Row row, Scale scale, device const uint *w, device const ushort *s, uint cols, uint shift,
@@ -60,6 +60,7 @@ static inline void lane_walk(Row row, Scale scale, device const uint *w, device 
         #pragma clang loop unroll(full)
         for (ushort i = 0; i < 4; ++i) { l[i] = h0[i]; l[4 + i] = h1[i]; }
         op.run(l, r, acc);
+        if (kXTHalves == 1) return;
         h0 = half4(v0 - float4(h0));
         h1 = half4(v1 - float4(h1));
         #pragma clang loop unroll(full)

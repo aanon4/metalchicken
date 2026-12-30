@@ -12,7 +12,7 @@ import Testing
     static let chunk = SchedulerTests.chunk, context = SchedulerTests.context
 
     static func load(_ name: String) throws -> MetalChicken.Model {
-        try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"), context: MetalContext())
+        try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"), context: MetalContext.accurate())
     }
 
     /// Runs `prompts` (request i submitted before step arrivals[i]) to the end.
@@ -414,7 +414,7 @@ import Testing
     /// that requests then use; tokens are the solo ones.
     @Test(arguments: models)
     func stepTimesAreMeasured(_ name: String) throws {
-        var t = try MetalContext().tuning
+        var t = try MetalContext.accurate().tuning
         t.performance.measuresStepTimes = true
         let model = try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"),
                                            context: MetalContext(tuning: t))
@@ -441,7 +441,7 @@ import Testing
     /// options, read back exactly, measured again when the file is damaged,
     /// and dropped once real steps show they were far too slow.
     @Test func stepTimesAreRemembered() throws {
-        var t = try MetalContext().tuning
+        var t = try MetalContext.accurate().tuning
         t.performance.measuresStepTimes = true
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("step-times-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -73,6 +73,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var mamba2ChunkFrom = 16
         /// Routed experts: `MoEFFN`.
         public var expertKernels: KernelFamily = .fast
+        /// Tensor kernels multiply 16-bit activations: 2: each as a rounded
+        /// half and the half that rounding left (float32 accuracy); 1: the
+        /// rounded one only (faster, off by ~4e-4 of a product).
+        public var tensorHalves = 2
         /// Tokens from which routed experts run batched by expert; FP4: for
         /// experts in that format (with tensor kernels they are read in
         /// place, which pays earlier).
@@ -193,6 +197,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         var t = defaults
         t.numerics.expertKernels = .tensor
         t.numerics.linearKernels = .tensor
+        t.numerics.tensorHalves = 1
         t.numerics.attentionWholeFrom = 16
         t.performance.expertTileRows = 16
         t.performance.attentionTokensPerGroup = 1
@@ -250,6 +255,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
     /// Preprocessor macros for the kernel sources.
     public var kernelMacros: [String: NSObject] {
         ["ROW_THREADS": "\(numerics.normThreads)u" as NSString,
+         "XT_HALVES": "\(numerics.tensorHalves)" as NSString,
          "EMM_ROWS": "\(performance.expertTileRows)u" as NSString,
          "EMM_K": "\(performance.expertTileK)u" as NSString,
          "LIN_FAST_OUTS": "\(performance.linearFastOuts)u" as NSString,
@@ -285,6 +291,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         // Steps that check drafts (up to `Model.maxVerifyTokens` tokens of a
         // session) must give the bits of one token at a time.
         try require(n.tensorLinearMinRows > 8, "tensorLinearMinRows must be > 8")
+        try require(n.tensorHalves == 1 || n.tensorHalves == 2, "tensorHalves \(n.tensorHalves): 1 or 2")
         try require(n.tensorLinearMinWork >= 1 && n.tensorLinearMinWorkWide >= 1, "tensorLinearMinWork(Wide) must be >= 1")
         try require(n.batchedExpertMinTokens >= 1 && n.batchedExpertMinTokensFP4 >= 1, "batchedExpertMinTokens(FP4) must be >= 1")
         try require(n.linearWideRatio >= 0, "linearWideRatio must be >= 0")

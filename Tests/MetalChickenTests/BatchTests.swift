@@ -146,7 +146,7 @@ import Testing
     /// With 8 rows per step every row uses the per-row kernels.
     @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func generateMatchesSolo(_ m: ReferenceHarnessTests.Model) throws {
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let prompts = try Self.prompts(m)
         let lengths = [12, 5, 9]
         var solo: [[Int]] = []
@@ -211,7 +211,7 @@ import Testing
     /// `speculative: false` leaves out the rollback copies and MTP cache.
     @Test func leanSessions() throws {
         let m = ReferenceHarnessTests.endToEndModels.first { $0.name == Qwen4ReferenceTests.name }!
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let prompt = try Self.prompts(m)[0]
         let full = try model.makeSession(maxContext: 64)
         let r = full.hybrid!, d = r.deltaStates.values.first!
@@ -237,7 +237,7 @@ import Testing
 
     @Test func rejectsBadManifests() throws {
         let m = ReferenceHarnessTests.endToEndModels[0]
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let batch = try model.makeBatch(maxRows: 8, maxContext: 32)
         let s = try (0..<2).map { try model.makeSession(maxContext: 32, requestID: $0, batch: batch) }
         let other = try model.makeSession(maxContext: 32, requestID: 2)

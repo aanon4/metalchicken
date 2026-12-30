@@ -7,7 +7,7 @@ import Testing
 @Suite struct NGramReadAheadTests {
     static func model() throws -> MetalChicken.Model {
         try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4"),
-                               context: MetalContext())
+                               context: MetalContext.accurate())
     }
     /// A prompt with reset tokens in it, also right at chunk boundaries.
     static func prompt(_ n: Int, _ seed: Int, reset: Int, chunk: Int) -> [Int] {

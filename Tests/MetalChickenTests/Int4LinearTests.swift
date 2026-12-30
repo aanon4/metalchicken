@@ -54,7 +54,7 @@ import Testing
 
     @Test(arguments: cases, [KernelFamily.fast, .reference])
     func int4MatchesDequantised(_ c: Case, kernels: KernelFamily) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.linearKernels = kernels
         var (q, f) = try Self.weights(ctx, out: c.out, inDim: c.inDim, group: c.group, seed: UInt64(c.out * 7 + c.rows))
         if c.view == "rows" { q = q.rows(8..<40); f = f.rows(8..<40) }
@@ -76,7 +76,7 @@ import Testing
     /// The fused decode SwiGLU (and the MLP around it) on int4 weights.
     @Test(arguments: [1, 3, 8, 40])
     func swiGLUMatchesDequantised(rows: Int) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.linearKernels = .fast   // `.tensor` takes int4 weights but not float32 ones
         let h = 128, inter = 256
         let g = try Self.weights(ctx, out: inter, inDim: h, group: 32, seed: 1)
@@ -99,7 +99,7 @@ import Testing
 
     /// Views keep values and scales in step; byte counts include scales.
     @Test func viewsAndBytes() throws {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let (q, _) = try Self.weights(ctx, out: 16, inDim: 64, group: 32, seed: 9)
         #expect(q.byteCount == 16 * 64 / 2 + 16 * 2 * 2)
         let r = q.rows(4..<8)

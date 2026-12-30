@@ -29,7 +29,7 @@ import Testing
     }
 
     static func load(_ c: Copy) throws -> MetalChicken.Model {
-        try MetalChicken.Model(directory: c.directory, context: MetalContext())
+        try MetalChicken.Model(directory: c.directory, context: MetalContext.accurate())
     }
 
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs fetch_models.sh qwen4 + qwen4_reference.py"), arguments: copies)
@@ -97,7 +97,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: tmp) }
         let sparse = try Self.cut(c, layers: 4, in: tmp), dense = try Self.cut(c, layers: 4, budget: 1 << 20, in: tmp)
         func run(_ dir: URL, _ attention: KernelFamily, whole: Int) throws -> [Float] {
-            var t = KernelTuning.builtIn(for: try MetalContext().info)
+            var t = try MetalContext.accurate().tuning
             t.numerics.attentionKernels = attention
             t.numerics.attentionWholeFrom = whole
             let model = try MetalChicken.Model(directory: dir, context: MetalContext(tuning: t))

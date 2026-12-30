@@ -19,7 +19,7 @@ import Testing
         var eps: Float { arch.rmsNormEps }
 
         init() throws {
-            ctx = try MetalContext()
+            ctx = try MetalContext.accurate()
             ops = Ops(context: ctx)
             ops.linearKernels = .reference
             let dir = Qwen4ReferenceTests.weights
@@ -185,7 +185,7 @@ import Testing
     /// the CPU: that file never becomes a GPU buffer (the real table is ~20 GB).
     @Test func int8TableStaysOffTheGPU() throws {
         let dir = TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4")
-        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext.accurate())
         guard case .int4Grouped(_, _, let rows, _) = model.arch.quantization else { Issue.record("not int4"); return }
         #expect(!rows.isEmpty)
         _ = try model.makeSession(maxContext: 64).forward(try ReferenceFixture("synthetic-qwen4-int4").inputIDs)
@@ -200,7 +200,7 @@ import Testing
     @Test func lockingWeightsLocksGPUFilesOnly() throws {
         let dir = TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4")
         let ids = try ReferenceFixture("synthetic-qwen4-int4").inputIDs
-        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext.accurate())
         let before = try model.makeSession(maxContext: 64).forward(ids)
         let r = model.weights.lockGPUFiles()
         let page = Int(getpagesize())

@@ -29,7 +29,7 @@ import Testing
 
     @Test(arguments: shapes, [0, 1])
     func fastMatchesReference(_ s: Shape, wideRatio: Int) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.linearWideRatio = wideRatio
         var rng = SplitMix(seed: UInt64(s.out * 1000 + s.inDim + s.rows))
         let wValues = (0..<(s.out * s.inDim)).map { _ in Float(rng.normal()) / Float(s.inDim).squareRoot() }
@@ -67,7 +67,7 @@ import Testing
     }
 
     func stridedRows(fast: Bool, rows: Int, wideRatio: Int) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.linearKernels = fast ? .fast : .reference
         ops.linearWideRatio = wideRatio
         var rng = SplitMix(seed: 9)
@@ -94,7 +94,7 @@ import Testing
     /// matrix-kernel threshold).
     @Test(arguments: [0, 1])
     func rowBlockingIsBitExact(wideRatio: Int) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.matmulMinRows = Int.max
         ops.linearWideRatio = wideRatio
         var rng = SplitMix(seed: 5)
@@ -128,7 +128,7 @@ import Testing
 @Suite struct FusedSwiGLURowTests {
     @Test(arguments: [DType.bf16, .f32])
     func rowBlockingIsBitExact(dtype: DType) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var rng = SplitMix(seed: 11)
         let out = 40, inDim = 256, rows = 13
         func weight() throws -> GPUTensor {
@@ -190,7 +190,7 @@ import Testing
 
     @Test(arguments: shapes)
     func matchesReference(_ s: Shape) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var w = try Self.weights(ctx, out: s.out, inDim: s.inDim, dtype: s.dtype, seed: UInt64(s.out + s.rows))
         if let c = s.columns { w = w.columns(c) }
         #expect(ops.fastLinearSupported(w), "\(s.testDescription): tiled kernel not eligible")
@@ -216,7 +216,7 @@ import Testing
                                Shape(dtype: .bf16, out: 128, inDim: 256, rows: 128),
                                Shape(dtype: .bf16, out: 200, inDim: 272, rows: 136)])
     func largeTileIsBitIdentical(_ s: Shape) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.matmulMinRows = 1
         var w = try Self.weights(ctx, out: s.out, inDim: s.inDim, dtype: s.dtype, seed: UInt64(s.out * 3 + s.rows))
         if let c = s.columns { w = w.columns(c) }
@@ -236,7 +236,7 @@ import Testing
     /// Matrix-sized chunks of a narrow wide linear run linear_wide, so each
     /// row matches the decode result exactly; wider ones keep linear_mm.
     @Test func narrowChunksUseWideKernel() throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.matmulMinRows = 16
         var rng = SplitMix(seed: 5)
         let rows = 40
@@ -262,7 +262,7 @@ import Testing
 
     /// A row's result does not depend on which rows share its tile.
     @Test func rowTilingIsBitExact() throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.matmulMinRows = 1
         let w = try Self.weights(ctx, out: 50, inDim: 96, dtype: .bf16, seed: 4)
         var rng = SplitMix(seed: 2)
@@ -284,7 +284,7 @@ import Testing
 @Suite struct BatchedLinearTests {
     @Test(arguments: [false, true], [DType.f32, .bf16])
     func matchesCPU(kMajor: Bool, dtype: DType) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         let batches = 3, rows = 37, outDim = 40, inDim = 24
         let xRow = batches * inDim + 5, yRow = batches * outDim + 3
         // Weight per batch: [outDim, inDim] (k contiguous) or [inDim, outDim] (o contiguous), padded rows.

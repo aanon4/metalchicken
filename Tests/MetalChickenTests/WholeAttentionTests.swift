@@ -52,7 +52,7 @@ import Testing
     /// one sequence cut into chunks, give each token the bits of a single call.
     @Test(arguments: models)
     func chunksAndNeighboursKeepTheirBits(_ m: ReferenceHarnessTests.Model) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         let arch = try ModelArchitecture.load(contentsOf: m.weights.appendingPathComponent("config.json"))
         let spec = try #require(arch.mla)
         let attn = try MLAAttention(context: ctx, spec: spec, rope: arch.rope, eps: arch.rmsNormEps)

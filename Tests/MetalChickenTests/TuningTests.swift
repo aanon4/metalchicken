@@ -80,6 +80,7 @@ import Testing
         #expect(invalid { $0.numerics.matmulMinRows = 0 })
         #expect(invalid { $0.numerics.normThreads = 384 } && invalid { $0.numerics.normThreads = 1024 })   // 512 threads here
         #expect(invalid { $0.numerics.serveChunk = 0 } && invalid { $0.performance.attentionPickedFrom = -1 } && invalid { $0.numerics.prefillChunk = 0 } && invalid { $0.performance.sampleSplitFrom = -1 })
+        #expect(invalid { $0.numerics.tensorHalves = 0 } && invalid { $0.numerics.tensorHalves = 3 } && !invalid { $0.numerics.tensorHalves = 1 })
         #expect(!invalid { $0.performance.expertTileRows = 64 })
     }
 
@@ -116,7 +117,7 @@ import Testing
 
     /// The M5 Max built-ins are pinned likewise, and are its alone: chips
     /// not measured keep the defaults. Its numerics are the defaults' but for
-    /// the routed experts and prefill linears (TensorOps), prefill attention
+    /// the routed experts and prefill linears (TensorOps, one product), prefill attention
     /// (whole keys), the row counts these start at, norm threads and chunk size.
     @Test func m5MaxBuiltInsArePinned() throws {
         let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m5-max.json")
@@ -126,6 +127,7 @@ import Testing
         var numerics = KernelTuning.defaults.numerics
         numerics.expertKernels = .tensor
         numerics.linearKernels = .tensor
+        numerics.tensorHalves = 1
         numerics.attentionWholeFrom = 16
         numerics.matmulMinRows = 24
         numerics.batchedExpertMinTokens = 24

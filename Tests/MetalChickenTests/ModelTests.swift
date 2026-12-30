@@ -18,7 +18,7 @@ struct GreedyReference: Decodable {
     typealias Model = ReferenceHarnessTests.Model
 
     static func load(_ m: Model) throws -> MetalChicken.Model {
-        try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
     }
 
     @Test(arguments: ReferenceHarnessTests.endToEndModels)

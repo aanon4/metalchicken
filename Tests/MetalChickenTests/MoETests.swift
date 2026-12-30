@@ -47,7 +47,7 @@ import Testing
 
     /// Runs router selection only, on the given logits rows.
     static func select(_ spec: MoESpec, logits: [[Float]]) throws -> (indices: [[Int32]], weights: [[Float]]) {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let ops = Ops(context: ctx)
         let moe = try MoEFFN(spec: spec, hidden: 1)
         let t = logits.count, k = spec.topK
@@ -102,7 +102,7 @@ import Testing
                                router: RouterSpec(scoring: .softmax, usesCorrectionBias: false, normalizeTopK: false,
                                                   routedScalingFactor: 1.5, numGroups: 2, topKGroups: topKGroups,
                                                   groupScore: .max))
-            let ctx = try MetalContext(), ops = Ops(context: ctx)
+            let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
             let moe = try MoEFFN(spec: spec, hidden: 1)
             moe.routerKernels = kernels
             let lb = try ctx.floatBuffer(row)
@@ -182,7 +182,7 @@ import Testing
         try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded")
         let dir = TestPaths.moonlightInt4
         let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         let weights = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
         guard case .moe(let spec) = arch.layers[3].ffn else { return }
         let moe = try MoEFFN(spec: spec, hidden: arch.hiddenSize)
@@ -239,7 +239,7 @@ import Testing
 
     @Test(arguments: configs)
     func fastMatchesReferenceExactly(_ c: Config) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         let spec = MoESpec(numRoutedExperts: c.experts, numSharedExperts: 0, topK: c.topK, expertIntermediateSize: 1,
                            router: RouterSpec(scoring: c.softmax ? .softmax : .sigmoid, usesCorrectionBias: c.bias,
                                               normalizeTopK: c.normalize, routedScalingFactor: c.softmax ? 1 : 2.5,
@@ -421,7 +421,7 @@ import Testing
         try #require(TestPaths.hasMoonlightInt4, "Moonlight int4 not downloaded")
         let dir = TestPaths.moonlightInt4
         let arch = try ModelArchitecture.load(contentsOf: dir.appendingPathComponent("config.json"))
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         let weights = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
         guard case .moe(let spec) = arch.layers[3].ffn else { return }
         let moe = try MoEFFN(spec: spec, hidden: arch.hiddenSize)
@@ -460,7 +460,7 @@ import Testing
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         try writeSafetensors(dir.appendingPathComponent("model.safetensors"), entries)
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         let weights = ModelWeights(store: try WeightStore(directory: dir), device: ctx.device)
         let spec = MoESpec(numRoutedExperts: experts, numSharedExperts: 0, topK: topK, expertIntermediateSize: inter,
                            router: RouterSpec(scoring: .sigmoid, usesCorrectionBias: false, normalizeTopK: true,

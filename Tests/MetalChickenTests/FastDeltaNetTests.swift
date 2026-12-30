@@ -18,7 +18,7 @@ import Testing
     /// token's output, then the final state.
     static func run(_ sh: Shape, tokens: Int, chunks: [Int], fast: Bool, chunked: Bool = false,
                     decayScale: Float = 0.3) throws -> [Float] {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.deltaNetKernels = fast ? .fast : .reference
         ops.deltaNetChunkFrom = chunked ? 16 : 0
         var rng = SplitMix(seed: 5)

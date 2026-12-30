@@ -38,7 +38,7 @@ import Testing
                     simdgroups: Int? = nil, minThreadgroups: Int? = nil, matrixRows: Int? = nil,
                     cache: CacheFormat = .f32, whole: Int = 0, wholeTokens: Int? = nil, picked: Bool = false,
                     selected: (Int, Int) -> Bool = { selected(pos: $0, group: $1) }) throws -> [Float] {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.matmulMinRows = matrixRows ?? 16   // whatever this chip's tuning says
         ops.attentionWholeFrom = whole
         ops.attentionPickedFrom = picked ? 1 : 0
@@ -128,7 +128,7 @@ import Testing
     /// to even, as bf16Round: halfway cases both ways, values just off
     /// halfway, signs, subnormals, infinities and NaN (kept a NaN).
     @Test func scatterRoundsToNearestEven() throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var bits: [UInt32] = [0x3F80_8000, 0x3F81_8000, 0x3F80_8001, 0x3F80_7FFF, 0xBF80_8000, 0xBF81_8000,
                               0x0000_8000, 0x0001_8000, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000,
                               0x7F80_0001, 0x0000_0000, 0x8000_0000, 0x3F7F_FFFF]

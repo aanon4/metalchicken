@@ -9,7 +9,7 @@ import Testing
 
     @Test(arguments: [(1, 4, 32), (31, 8, 16), (32, 8, 32), (70, 1, 32), (333, 64, 32), (4096, 256, 32), (4096, 1024, 16), (12288, 384, 64)])
     func listsEverySlotOnce(slots: Int, experts: Int, tileRows: Int) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         var rng = SplitMix(seed: UInt64(slots + experts))
         for uneven in [false, true] {   // uneven: a few experts take most slots, many none
             let picks = (0..<slots).map { _ -> Int32 in

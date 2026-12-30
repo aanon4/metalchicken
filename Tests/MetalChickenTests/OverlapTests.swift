@@ -20,7 +20,7 @@ import Testing
 
     /// Lanes run side by side and end together.
     @Test func lanesInterleaveInOrder() throws {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         var ran: [String] = []
         func lane(_ name: String, _ n: Int) -> [LaunchStep] { (0..<n).map { i in { ran.append("\(name)\(i)") } } }
         try ctx.run { enc in try enc.launchLanes(lane("a", 3), lane("b", 1), [], lane("c", 2)) }
@@ -30,7 +30,7 @@ import Testing
     /// Dependent launches keep their order on a concurrent encoder, in
     /// lanes and outside: long chains x -> 2x + 1 (mod 2^32) over two buffers.
     @Test func dependentLaunchesKeepTheirOrder() throws {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let lib = try ctx.device.makeLibrary(source: """
         #include <metal_stdlib>
         using namespace metal;

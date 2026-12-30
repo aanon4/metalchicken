@@ -17,6 +17,7 @@
     "normThreads" : 256,
     "prefillChunk" : 1024,
     "serveChunk" : 256,
+    "tensorHalves" : 2,
     "tensorLinearMinRows" : 9,
     "tensorLinearMinWork" : 20480,
     "tensorLinearMinWorkWide" : 6144

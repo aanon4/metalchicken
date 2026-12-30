@@ -8,7 +8,7 @@ import Testing
 @Suite struct ConcurrentSessionTests {
     @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func twoSessionsGenerateConcurrently(_ m: ReferenceHarnessTests.Model) throws {
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let ids = try ReferenceFixture(m.name).inputIDs
         // Two unrelated prompts: the fixture's, and a reversed copy.
         let prompts = [ids, Array(ids.reversed())]
@@ -50,7 +50,7 @@ import Testing
     /// tokens of sessions with batches of their own.
     @Test(arguments: ReferenceHarnessTests.endToEndModels)
     func sessionsShareABatch(_ m: ReferenceHarnessTests.Model) throws {
-        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext())
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate())
         let ids = try ReferenceFixture(m.name).inputIDs
         let prompts = [ids, Array(ids.reversed())]
         func turns(_ sessions: [Session]) throws -> [[Int]] {

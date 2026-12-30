@@ -33,7 +33,7 @@ import Testing
     }
 
     @Test(arguments: cases) func matchesOneByOne(_ c: Case) throws {
-        let ops = Ops(context: try MetalContext())
+        let ops = Ops(context: try MetalContext.accurate())
         var rng = SplitMix(seed: UInt64(c.tokens * 31 + c.dim))
         let q = (0..<c.tokens * c.heads * c.dim).map { _ in Float(rng.normal()) }
         // Past the last group the cache holds anything.
@@ -73,7 +73,7 @@ import Testing
     @Test func selection() throws {
         for (c, tiled) in [(Case(tokens: 7, heads: 2, dim: 16, ratio: 1, start: 90), false), (Case(tokens: 8, heads: 2, dim: 16, ratio: 1, start: 23), false),
                            (Case(tokens: 8, heads: 2, dim: 12, ratio: 1, start: 90), false), (Case(tokens: 8, heads: 2, dim: 16, ratio: 1, start: 24), true)] {
-            let ops = Ops(context: try MetalContext())
+            let ops = Ops(context: try MetalContext.accurate())
             _ = try Self.run(ops, c, q: [Float](repeating: 1, count: c.tokens * c.heads * c.dim), keys: [Float](repeating: 1, count: c.groups * c.dim), matrix: true)
             #expect(ops.pipelineNames == [tiled ? "qsa_scores_mm" : "qsa_scores"], "\(c)")
         }

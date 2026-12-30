@@ -60,7 +60,7 @@ struct TensorLinearTests {
 
     @Test(arguments: shapes)
     func matchesReference(_ s: Shape) throws {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         var w = try s.group.map { try Int4LinearTests.weights(ctx, out: s.out, inDim: s.inDim, group: $0, seed: 3).int4 }
             ?? MatmulLinearTests.weights(ctx, out: s.out, inDim: s.inDim, dtype: .bf16, seed: 3)
         if let r = s.rowView { w = w.rows(r) }
@@ -77,11 +77,37 @@ struct TensorLinearTests {
         #expect(part == Array(all[(first * v)..<((first + n) * v)]))
     }
 
+    /// One product per activation (`tensorHalves` 1) gives exactly the bits
+    /// two give for activations already rounded to 11 bits.
+    @Test(arguments: shapes)
+    func oneProductRoundsActivations(_ s: Shape) throws {
+        func run(_ halves: Int, _ x: [Float]) throws -> [Float] {
+            var t = KernelTuning.defaults
+            t.numerics.tensorHalves = halves
+            let ctx = try MetalContext(tuning: t)
+            var w = try s.group.map { try Int4LinearTests.weights(ctx, out: s.out, inDim: s.inDim, group: $0, seed: 3).int4 }
+                ?? MatmulLinearTests.weights(ctx, out: s.out, inDim: s.inDim, dtype: .bf16, seed: 3)
+            if let r = s.rowView { w = w.rows(r) }
+            if let c = s.columns { w = w.columns(c) }
+            return try Self.run(Self.ops(ctx, .tensor), w, x, rows: s.rows)
+        }
+        let inDim = s.columns?.count ?? s.inDim
+        var x = BatchedExpertTests.input(s.rows, inDim, seed: 4), rounded = x
+        for r in 0..<s.rows {
+            let row = (r * inDim)..<((r + 1) * inDim)
+            x[row.lowerBound] = 100                  // so its power of two is 2^(14 - 6)
+            for i in row { rounded[i] = Float(Float16(x[i] * 256)) / 256 }
+        }
+        let one = try run(1, x)
+        #expect(try one == run(2, rounded))
+        #expect(try one != run(2, x))
+    }
+
     /// Activation rows from 1e-4 to 1e5 (and zero, and one large outlier),
     /// weight rows from 2^-30 to 2^14: one relative tolerance everywhere.
     @Test(arguments: [nil, 32] as [Int?])
     func extremeMagnitudes(group: Int?) throws {
-        let ctx = try MetalContext(), out = 200, inDim = 256, rows = 40
+        let ctx = try MetalContext.accurate(), out = 200, inDim = 256, rows = 40
         func size(_ o: Int) -> Float { Float(sign: .plus, exponent: 2 * (o % 23) - 30, significand: 1) }
         var rng = SplitMix(seed: 8)
         let w: GPUTensor
@@ -158,8 +184,9 @@ struct TensorLinearTests {
         #expect(o.linearClass(rows: 600) == .matrix)
     }
 
-    static func model(_ m: ReferenceHarnessTests.Model, minRows: Int, minWork: Int = 1) throws -> MetalChicken.Model {
+    static func model(_ m: ReferenceHarnessTests.Model, minRows: Int, minWork: Int = 1, halves: Int = 2) throws -> MetalChicken.Model {
         var t = KernelTuning.defaults
+        t.numerics.tensorHalves = halves
         t.numerics.linearKernels = .tensor
         t.numerics.expertKernels = .tensor
         t.numerics.tensorLinearMinRows = minRows
@@ -189,10 +216,10 @@ struct TensorLinearTests {
     /// Chunks of every class in one step, whose rows add up to larger ones,
     /// with weights that take TensorOps from different row counts: each
     /// session gets its solo bits.
-    @Test(arguments: ReferenceHarnessTests.endToEndModels)
-    func batchedChunksKeepSoloBits(_ m: ReferenceHarnessTests.Model) throws {
+    @Test(arguments: ReferenceHarnessTests.endToEndModels, [2, 1])
+    func batchedChunksKeepSoloBits(_ m: ReferenceHarnessTests.Model, halves: Int) throws {
         try #require(m.available, "model weights not downloaded")
-        let model = try Self.model(m, minRows: 9, minWork: 1024)   // 32 outputs from 32 rows, 64 from 16, 128 from 9
+        let model = try Self.model(m, minRows: 9, minWork: 1024, halves: halves)   // 32 outputs from 32 rows, 64 from 16, 128 from 9
         let lengths = [8, 9, 12, 16, 23, 34, 41, 31, 1, 5]
         let batch = try model.makeBatch(maxContext: 200)
         let shared = try lengths.indices.map { try model.makeSession(maxContext: 200, requestID: $0, batch: batch) }

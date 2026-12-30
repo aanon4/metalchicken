@@ -807,6 +807,28 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   chunks of 512 / 1024 / 2048: MoE 87 / 76 / 72, but hyper reads 39 / 48 / 60,
   attention 20 / 22 / 28, DeltaNet 70 / 72 / 76: no gain overall until those are
   fixed, and 2048 does not fit beside Qwen4 at context 40000 here.
+- One product per activation (2026-12-29, Tim's decision; `numerics.tensorHalves`,
+  macro XT_HALVES: 2 default, M5 Max 1; every tensor kernel: linears, int4 and
+  FP4 experts). Two products (rounded half + what rounding left) give float32
+  accuracy and were at 90% of what the matrix units can do (of a Qwen4 DeltaNet
+  layer's 2.3 ms per 512 tokens the int4 linears were 1.5); one rounds each
+  activation to 11 bits (error ~4e-4 of a product). Prompts, tok/s (512-token
+  chunks): Qwen4 int4-linears 2238 -> 2797, Moonlight 3522 -> 4425, gpt-oss 2547 ->
+  3370, Dory2 int4 1749 -> 2482, Qwen3.5-0.8B 14040 -> 18247, Gemma 3 1B 11861 ->
+  16491. Int4 linears must take the offset (q + 8) off with the sums of the
+  rounded activations.
+  Quality, one against two products (10 texts x 1024 tokens, every 4th position;
+  KL in nats, same top token, change of loss +- its error over the texts): Qwen4
+  0.0118, 96.5%, -0.0007 +- 0.003; gpt-oss 0.0028, 98.6%, +0.003 +- 0.003 (worse on
+  8 of 10); Moonlight 0.0001, 99.7%, 0; models without experts under 1e-5. So it
+  is near-tied expert choices that move. (Qwen4's 4-bit weights: 0.167.)
+  Full accuracy: {"numerics": {"tensorHalves": 2}} in the machine's tuning file.
+  Tests compare with transformers at 2: use `MetalContext.accurate()`, not
+  `MetalContext()`. `oneProductRoundsActivations`: the bits of two products on
+  activations rounded beforehand; 4 of 4 mutations caught.
+  Tried instead: activations as 16-bit integers with a scale per 32 values, two
+  int8 x int4 products: 11% faster than two halves (applying the group scales
+  costs what is saved), error 5e-5.
 - Several long conversations (2026-12-29; coding agents, prompts of 4k to 16k
   tokens, on Qwen4 int4-linears, M5 Max; before: 4 agents 63 tok/s with failed
   requests, 8 agents 53 and 7 of them failed, once the server was killed by

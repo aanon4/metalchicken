@@ -8,7 +8,7 @@ import Testing
 /// the threadgroup size.
 @Suite struct LogprobTests {
     static func gpu(_ rows: [[Float]], chosen: [Int], top: [Int], threads: Int? = nil) throws -> [TokenLogprobs] {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let ops = Ops(context: ctx)
         let l = try ctx.floatBuffer(rows.flatMap { $0 })
         let c = try ctx.int32Buffer(chosen.map(Int32.init))

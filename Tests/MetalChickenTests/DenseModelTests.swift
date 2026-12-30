@@ -48,7 +48,7 @@ import Testing
 
     static func check(directory: URL, reference url: URL, atol: Float, name: String, loops: Int? = nil) throws {
         let ref = try reference(url)
-        let model = try MetalChicken.Model(directory: directory, context: MetalContext(), loops: loops)
+        let model = try MetalChicken.Model(directory: directory, context: MetalContext.accurate(), loops: loops)
         let logits = try model.makeSession(maxContext: 64).forward(ref.prompt_ids)
         let c = Comparison(logits, ref.last_logits, atol: atol, rtol: 0)
         #expect(c.passed, "\(name) last-token logits: \(c)")
@@ -124,7 +124,7 @@ import Testing
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: Self.gemmaDirectory!, context: MetalContext())
+        let model = try MetalChicken.Model(directory: Self.gemmaDirectory!, context: MetalContext.accurate())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
         #expect(c.passed, "Gemma-3-1B long-prompt logits: \(c)")
@@ -155,7 +155,7 @@ import Testing
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: Self.qwen3MoEDirectory, context: MetalContext())
+        let model = try MetalChicken.Model(directory: Self.qwen3MoEDirectory, context: MetalContext.accurate())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
         #expect(c.passed, "Qwen3-30B-A3B long-prompt logits: \(c)")
@@ -188,7 +188,7 @@ import Testing
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: Self.graniteDirectory!, context: MetalContext())
+        let model = try MetalChicken.Model(directory: Self.graniteDirectory!, context: MetalContext.accurate())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
         #expect(c.passed, "Granite-4.0-H-1B long-prompt logits: \(c)")
@@ -219,7 +219,7 @@ import Testing
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext.accurate())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
         #expect(c.passed, "Nemotron-H-4B long-prompt logits: \(c)")
@@ -251,7 +251,7 @@ import Testing
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext.accurate())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
         #expect(c.passed, "Falcon-H1-0.5B long-prompt logits: \(c)")
@@ -290,7 +290,7 @@ import Testing
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: dir, context: MetalContext())
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext.accurate())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
         #expect(c.passed, "Granite-4.0-H-Tiny \(kind) long-prompt logits: \(c)")
@@ -319,7 +319,7 @@ import Testing
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: Self.bambaDirectory, context: MetalContext())
+        let model = try MetalChicken.Model(directory: Self.bambaDirectory, context: MetalContext.accurate())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
         #expect(c.passed, "Bamba-9B-v2 long-prompt logits: \(c)")
@@ -351,7 +351,7 @@ import Testing
             #expect(try tok.encode(c.text) == c.ids, "\(c.text)")
         }
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: Self.gptOssDirectory, context: MetalContext())
+        let model = try MetalChicken.Model(directory: Self.gptOssDirectory, context: MetalContext.accurate())
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let c = Comparison(logits, expected, atol: 1e-3, rtol: 0)
         #expect(c.passed, "gpt-oss-20b long-prompt logits: \(c)")
@@ -536,7 +536,7 @@ import Testing
         }
         try Self.checkTemplate(c, directory: dir)
         let ids = try #require(ref.long_prompt_ids), expected = try #require(ref.long_last_logits)
-        let model = try MetalChicken.Model(directory: dir, context: MetalContext(), loops: c.loops)
+        let model = try MetalChicken.Model(directory: dir, context: MetalContext.accurate(), loops: c.loops)
         let logits = try model.makeSession(maxContext: 1024).forward(ids)
         let cmp = Comparison(logits, expected, atol: c.longAtol, rtol: 0)
         #expect(cmp.passed, "\(c) long-prompt logits: \(cmp)")

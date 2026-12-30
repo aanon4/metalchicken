@@ -14,7 +14,7 @@ import Testing
     }
 
     static func load() throws -> MetalChicken.Model {
-        try MetalChicken.Model(directory: TestPaths.moonlightInt4, context: MetalContext())
+        try MetalChicken.Model(directory: TestPaths.moonlightInt4, context: MetalContext.accurate())
     }
 
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs fetch_models.sh moonlight + moonlight_reference.py"))

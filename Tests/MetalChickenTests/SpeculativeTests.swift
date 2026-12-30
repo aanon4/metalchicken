@@ -12,7 +12,7 @@ import Testing
     static let models = ["synthetic-qwen4", "synthetic-qwen4-int4", "synthetic-qwen4-linears-int4"]
 
     static func load(_ name: String) throws -> MetalChicken.Model {
-        try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"), context: MetalContext())
+        try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/\(name)"), context: MetalContext.accurate())
     }
 
     enum Guesser: String, CaseIterable, Sendable { case right, wrong, mixed }
@@ -104,7 +104,7 @@ import Testing
     /// equals the state a 1-token chunk writes, for both kernel families.
     @Test(arguments: [false, true])
     func midStateIsBitIdentical(fast: Bool) throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         ops.deltaNetKernels = fast ? .fast : .reference
         let kH = 2, vH = 4, kD = 40, vD = 16, convDim = 2 * kH * kD + vH * vD
         var rng = SplitMix(seed: 8)

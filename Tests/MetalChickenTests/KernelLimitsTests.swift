@@ -9,7 +9,7 @@ import Testing
 @Suite struct KernelLimitsTests {
     @Test(arguments: MetalContext.engineKernelFiles)
     func threadgroupMemoryFits(file: String) throws {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         guard MetalContext.kernelFiles(for: ctx.info).contains(file) else { return }
         let lib = try ctx.library(file)
         #expect(!lib.functionNames.isEmpty)
@@ -26,7 +26,7 @@ extension KernelLimitsTests {
     /// as the block grows (linear_swiglu_fast with 8 rows allows only 384
     /// threads per threadgroup): each allows the threads its dispatch uses.
     @Test func rowBlockKernelsAllowTheirThreadgroups() throws {
-        let ctx = try MetalContext(), ops = Ops(context: ctx)
+        let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
         for r in [1, 2, 4, 8] {
             for d in ["f32", "bf16", "int4"] {
                 for base in ["linear_fast", "linear_swiglu_fast", "hc_up_mix"] where !(base == "hc_up_mix" && d == "int4") {
@@ -39,7 +39,7 @@ extension KernelLimitsTests {
 
     /// TensorOps tiles allow the threads they are dispatched with (experts: 4 per row).
     @Test func tensorTilesAllowTheirThreadgroups() throws {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         guard ctx.info.supports("apple10") else { return }
         for d in ["bf16", "int4"] {
             let p = try ctx.pipeline(file: "core/linear_tensor", function: "linear_tensor_\(d)")

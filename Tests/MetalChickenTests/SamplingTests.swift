@@ -74,7 +74,7 @@ import Testing
     /// Samples each (logits row, params, position) on the GPU in one dispatch.
     static func gpu(_ rows: [[Float]], _ draws: [(row: Int, params: SamplingParams, position: Int)],
                     threads: Int? = nil) throws -> [Int] {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let ops = Ops(context: ctx)
         let l = try ctx.floatBuffer(rows.flatMap { $0 })
         let next = try ctx.int32Buffer([Int32](repeating: -1, count: draws.count))

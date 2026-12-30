@@ -62,7 +62,7 @@ import Testing
     /// Every fixture's own recipe gives every tensor a place, and the sparse
     /// files say what the real ones do.
     @Test func recipesFitTheirWeights() throws {
-        let ctx = try MetalContext(), fm = FileManager.default
+        let ctx = try MetalContext.accurate(), fm = FileManager.default
         var n = 0
         for name in try fm.contentsOfDirectory(atPath: Self.models.path).sorted() {
             let dir = Self.models.appendingPathComponent(name)
@@ -112,7 +112,7 @@ import Testing
         let down = try was.floats(p + "down_proj"), i = try was.info(p + "down_proj").shape[1]   // [E, I, H]
         let d1 = try now.floats(p + "1.down_proj.weight")
         #expect((0..<h).allSatisfy { r in (0..<i).allSatisfy { d1[r * i + $0] == down[(i + $0) * h + r] } })
-        let fit = WeightFit(try ModelArchitecture.load(directory: tiny).jsonValue, store: now, context: try MetalContext())
+        let fit = WeightFit(try ModelArchitecture.load(directory: tiny).jsonValue, store: now, context: try MetalContext.accurate())
         #expect(fit.fits, "\(fit)")
     }
 
@@ -133,7 +133,7 @@ import Testing
             try (Data(bytes: &size, count: 8) + Data(h.utf8) + d[(8 + n)...]).write(to: u)
         }
         #expect(try WeightStore(directory: wrapped).tensorNames.contains("language_model.lm_head.weight"))
-        let ctx = try MetalContext(), prompt = [1, 7, 42, 9, 100, 3]
+        let ctx = try MetalContext.accurate(), prompt = [1, 7, 42, 9, 100, 3]
         func text(_ dir: URL) throws -> [Int] {
             let m = try Model(directory: dir, context: ctx)
             return try m.makeSession(maxContext: 64).generateGreedy(prompt: prompt, maxNewTokens: 20, stopAtEOS: false)
@@ -183,7 +183,7 @@ import Testing
 
     /// Weights nothing reads, and weights that are missing, are named.
     @Test func misfitsAreNamed() throws {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let glm4 = Self.models.appendingPathComponent("synthetic-glm4"), store = try WeightStore(directory: glm4)
         let arch = try ModelArchitecture.load(directory: glm4).jsonValue
         let pre = WeightFit(arch.setting(["norm", "placement"], .null), store: store, context: ctx)

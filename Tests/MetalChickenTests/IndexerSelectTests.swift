@@ -44,7 +44,7 @@ import Testing
     }
 
     @Test(arguments: 0..<5) func matchesReferenceAndSort(_ kind: Int) throws {
-        let ops = Ops(context: try MetalContext())
+        let ops = Ops(context: try MetalContext.accurate())
         for (tokens, start, ratio, budget) in [(1, 8191, 4, 512), (40, 1000, 4, 100), (64, 0, 4, 8), (33, 2047, 4, 512),
                                                (17, 5, 4, 2), (3, 700, 1, 129), (20, 4100, 4, 1), (512, 3584, 4, 512)] {
             let groups = (start + tokens) / ratio

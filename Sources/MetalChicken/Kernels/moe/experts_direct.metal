@@ -43,7 +43,7 @@ kernel void moe_split_rows(device const float *src      [[buffer(0)]],
         if (mine) {
             uint at = (i / 8) * 64 + (i % 8) * 4;
             *(device half4 *)(d + at) = hi;
-            *(device half4 *)(d + at + 32) = lo;
+            if (kXTHalves == 2) *(device half4 *)(d + at + 32) = lo;
         }
         simdgroup_barrier(mem_flags::mem_device);
     }
@@ -70,7 +70,7 @@ static inline void xd_step(device half *a, uint cols, device uint *w, device con
     XDWeights b((device uchar *)(w + 4 * g), extents<int, kXTK, kXDOuts>(), ws);
     XDRows hi(a + 64 * g, extents<int, kXTK, kXDRows>(), as), lo(a + 64 * g + 32, extents<int, kXTK, kXDRows>(), as);
     op.run(hi, b, part);
-    op.run(lo, b, part);
+    if (kXTHalves == 2) op.run(lo, b, part);
     float s = bf16(scales[lane * (cols / kXTK) + g]);     // each lane reads one output's
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < part.get_capacity(); ++i)

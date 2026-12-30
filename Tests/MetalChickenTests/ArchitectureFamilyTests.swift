@@ -127,7 +127,7 @@ import Testing
             + "Mamba2 with hyper-connections; "
             + "attention layers without rope with hyper-connections"))
 
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         for (arch, reason) in cases {
             #expect(arch.unsupportedFeatures.joined(separator: "; ") == reason, "\(reason): \(arch.unsupportedFeatures)")
             let dir = Self.fixture(["Qwen4": "synthetic-qwen4", "Llama": "synthetic-llama",
@@ -434,7 +434,7 @@ import Testing
     @Test func normOffsetDrivesTheEngine() throws {
         let dir = Self.fixture("synthetic-qwen4")
         let arch = try ModelArchitecture.load(directory: dir)
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         func logits(_ a: ModelArchitecture) throws -> [Float] {
             let model = try MetalChicken.Model(arch: a, store: WeightStore(directory: dir), context: ctx)
             return try model.makeSession(maxContext: 32).forward([1, 5, 9, 2])

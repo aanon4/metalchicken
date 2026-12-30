@@ -4,7 +4,7 @@ import Testing
 
 @Suite struct SamplerTests {
     static func gpuArgmax(_ v: [Float]) throws -> Int {
-        let ctx = try MetalContext()
+        let ctx = try MetalContext.accurate()
         let ops = Ops(context: ctx)
         let l = try ctx.floatBuffer(v), next = try ctx.int32Buffer([-1]), gen = try ctx.int32Buffer([-1, -1, -1])
         try ctx.run { enc in
