@@ -5,6 +5,22 @@ measurements) on 2026-12-27. Remove an item when it is done.
 
 ## Speed
 
+- [ ] Read prompts as fast as Splash (github.com/incoai/splash 1.9.2, Apache-2.0).
+      Measured side by side 2026-12-29 with its speed.py on this M5 Max (Qwen4;
+      its UD-Q4_K_M, our int4-linears), tok/s, Splash / ours: reading 2K 7115 /
+      1801, 8K 7488 / 1654, 33K 7646 / 1259; its 8-bit activations are only 20% of
+      that (off: 5901, 6077, 6158; activations are then still rounded to BF16, ours
+      are not: about 13% on the experts). Writing code 320 / 175, 4 requests 423 / 237.
+      33K prompt again: first token 28 / 937 ms. Its 512 tokens take ~84 ms
+      without 8-bit activations, ours 249: MoE 108 (87 since the
+      experts read into registers, chunk 228), DeltaNet 69, hyper reads 39, attention
+      20. Next: DeltaNet; hyper reads (they get dearer with larger chunks). What it does (docs/internals.md): chunks of 2048; experts
+      16 rows x 32 columns a simdgroup reading rows in place, only live tiles
+      launched; DeltaNet in blocks of 16 rows on the neural accelerators; int8 KV
+      and scores.
+- [ ] Then from Splash too: saved states of 19 MiB (int8; ours are 0.5 GB and
+      more: disk writes, agents' turns), decode steps of 16 rows (16 ms; ours
+      41), DFlash2 drafts.
 - [ ] Qwen4 decode on M5 Max after MoE and DeltaNet (step 9.7 ms GPU):
       lanes for the attention indexer (~9 us per layer, independent of
       q / k / v), hyper reads (2.4 ms). (Time outside the GPU: steps are

@@ -501,8 +501,21 @@ public final class MoEFFN: @unchecked Sendable {
     static let tensorOuts = 64
     /// FP4 experts read their weights in place (moe_*_direct): rows and outputs per tile.
     static let directRows = 32, directOuts = 32
-    /// Whether `.tensor` has kernels for a format (else `.fast` runs): int4
-    /// staged, fp4 in place, one 32-wide product per scale group.
+    /// Int4 experts with operands in registers (moe_*_lanes): rows per tile; its
+    /// gate / up outputs (the ungated kernel and down: twice as many) and threads.
+    static let laneRows = 32, laneOuts = 32, laneThreads = 64
+    /// From this many slots a down threadgroup computes 4 of a tile's output tiles
+    /// (M5 Max: 512 tokens x 8 0.65 -> 0.68 ms, 1024 1.12 -> 1.05, 2048 2.07 -> 1.76).
+    var laneWideDownFrom = 8192
+    /// Tests turn it off: `.tensor` then stages int4 experts whatever their shape.
+    public var laneKernels = true
+    /// Whether they can run: whole 32s, and registers laid out as they assume.
+    func runsLanes(_ format: ExpertFormat, _ context: MetalContext) -> Bool {
+        guard laneKernels, case .int4(let group) = format, group >= 32, group & (group - 1) == 0 else { return false }
+        return spec.expertIntermediateSize % 32 == 0 && spec.expertDim(hidden: hidden) % 32 == 0 && context.hasLaneLayout
+    }
+    /// Whether `.tensor` has kernels for a format (else `.fast` runs): int4 in
+    /// registers or staged, fp4 in place, one 32-wide product per scale group.
     func runsTensor(_ format: ExpertFormat) -> Bool {
         switch format {
         case .f32, .bf16: false
@@ -512,10 +525,11 @@ public final class MoEFFN: @unchecked Sendable {
         }
     }
     /// The kernels a TensorOps chunk runs (`Model.prepareKernels`).
-    func tensorPipelines(_ format: ExpertFormat) -> [String] {
+    func tensorPipelines(_ format: ExpertFormat, _ context: MetalContext) -> [String] {
         if case .fp4 = format { return ["moe_split_rows", "moe_gate_up_direct_fp4", "moe_down_direct_fp4"] }
         let gateUp = !spec.gatedExperts && ungatedKernels ? "moe_up_" : "moe_gate_up_"
-        return ["moe_row_scale"] + [gateUp, "moe_down_"].map { "\($0)tensor_r\(tensorRows)_\(format.kernelSuffix)" }
+        let kind = runsLanes(format, context) ? "lanes" : "tensor_r\(tensorRows)"
+        return ["moe_row_scale"] + [gateUp, "moe_down_"].map { "\($0)\(kind)_\(format.kernelSuffix)" }
     }
     /// Batched chunks whose average slots per expert (tokens x topK / experts)
     /// are below this use thin tiles; 0: never. Bit-identical either way.
@@ -605,11 +619,13 @@ public final class MoEFFN: @unchecked Sendable {
             let tensor = expertKernels == .tensor && runsTensor(w.expertFormat)
             let thin = !tensor && tokens * spec.topK < thinBelow * spec.numRoutedExperts
             let direct = tensor && w.expertFormat.kernelSuffix == "fp4"
+            let lanes = tensor && !direct && runsLanes(w.expertFormat, ops.context)
             if direct { gateUp = "moe_gate_up_" }   // ungated experts: gate = up
-            let rows = direct ? Self.directRows : tensor ? tensorRows : thin ? Self.thinRows : Self.batchRows(ops.context)
-            let gateUpOuts = direct ? Self.directOuts : tensor ? Self.tensorOuts
+            let rows = direct ? Self.directRows : lanes ? Self.laneRows : tensor ? tensorRows : thin ? Self.thinRows : Self.batchRows(ops.context)
+            let gateUpOuts = direct ? Self.directOuts : lanes ? (ungated ? 2 : 1) * Self.laneOuts : tensor ? Self.tensorOuts
                 : thin ? (ungated ? Self.thinDownOuts : Self.thinGateUpOuts) : Self.batchOuts
-            let downOuts = direct ? Self.directOuts : tensor ? Self.tensorOuts : thin ? Self.thinDownOuts : Self.batchOuts
+            let wideDown = tokens * spec.topK >= laneWideDownFrom ? 4 : 1
+            let downOuts = direct ? Self.directOuts : lanes ? 2 * Self.laneOuts * wideDown : tensor ? Self.tensorOuts : thin ? Self.thinDownOuts : Self.batchOuts
             let worklist = WorklistParams(slots: UInt32(tokens * spec.topK), experts: UInt32(spec.numRoutedExperts),
                                           gateUpTilesX: UInt32((w.localExpertIntermediate + gateUpOuts - 1) / gateUpOuts),
                                           downTilesX: UInt32((ed + downOuts - 1) / downOuts), tileRows: UInt32(rows))
@@ -634,8 +650,8 @@ public final class MoEFFN: @unchecked Sendable {
                                                                       height: 1, depth: 1))
             }
             // kXTSimdgroups x 32 (rows / 16 x 2 simdgroups) and kEMMThreads are both 4 per row; kETThreads
-            let tg = MTLSize(width: direct ? 32 : thin ? Self.thinThreads : 4 * rows, height: 1, depth: 1)
-            let kind = direct ? "direct_" : tensor ? "tensor_r\(rows)_" : !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
+            let tg = MTLSize(width: direct ? 32 : lanes ? Self.laneThreads : thin ? Self.thinThreads : 4 * rows, height: 1, depth: 1)
+            let kind = direct ? "direct_" : lanes ? "lanes_" : tensor ? "tensor_r\(rows)_" : !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
             for (name, input, output, argOffset) in [(gateUp + kind, expertX, BufferSlice(s.h), 0),
                                                       ("moe_down_" + kind, BufferSlice(s.h), BufferSlice(s.y), 12)] {
                 let split = argOffset != 0 ? BufferSlice(s.h) : BufferSlice(s.y)

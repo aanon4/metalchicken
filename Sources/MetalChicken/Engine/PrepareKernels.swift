@@ -7,21 +7,18 @@ extension Model {
     /// which takes longer; a step that needs one of them sooner waits for it,
     /// other kernels do not wait. An error is left for that step to report.
     public func prepareKernels() {
-        var names: [String] = []
-        if ops.linearKernels == .tensor { names += ["linear_split_rows", "linear_tensor_bf16", "linear_tensor_int4"] }
+        var linear: [String] = []
+        if ops.linearKernels == .tensor { linear += ["linear_split_rows", "linear_tensor_bf16", "linear_tensor_int4"] }
         let format = layers.lazy.compactMap { layer -> ExpertFormat? in
             if case .moe(let w) = layer.ffn { w.expertFormat } else { nil }
         }.first
-        if let moe, moe.expertKernels == .tensor, let format, moe.runsTensor(format) {
-            names += moe.tensorPipelines(format)
-        }
         // By file, through the context: `Ops.pipeline` would hold its cache's
         // lock while compiling (it finds these compiled later).
-        let files = Dictionary(grouping: names) { MetalContext.kernelIndex[$0]?.first ?? "" }
-        for (_, names) in files {
-            DispatchQueue.global(qos: .userInitiated).async { [context] in
-                for name in names { _ = try? context.pipeline(function: name) }
-            }
+        let compile = { @Sendable [context] (names: [String]) in for name in names { _ = try? context.pipeline(function: name) } }
+        DispatchQueue.global(qos: .userInitiated).async { [linear] in compile(linear) }
+        if let moe, moe.expertKernels == .tensor, let format, moe.runsTensor(format) {
+            // Which ones may take a question to the GPU (`hasLaneLayout`).
+            DispatchQueue.global(qos: .userInitiated).async { [context] in compile(moe.tensorPipelines(format, context)) }
         }
     }
 }

@@ -789,6 +789,24 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   split between linears of the same x (< 1%).
   A test comparing one kernel on two weight formats must name the kernel:
   `.tensor` takes int4 and BF16 but not F32.
+- Int4 experts with operands in registers (2026-12-29, `moe/experts_lanes.metal`,
+  `include/lanes.h`; M5 Max; learnt from Splash 1.9.2, github.com/incoai/splash,
+  whose prompts are 4 to 6 times faster: `TODO.md`): each lane loads its part of
+  activations and weights straight into matmul2d's cooperative tensors: no
+  staging in threadgroup memory, no barriers, rows read where they are. Same
+  accuracy as the staged tiles (hi + lo halves, 6e-7). Alone, Qwen4's shape, ms at
+  512 / 2048 tokens 2.44 / 6.69 -> 1.84 / 5.11; in the model MoE 2.69 -> 2.17 ms per
+  layer, 512-token chunk 249 -> 228 ms; Moonlight 167 -> 145. References met as before.
+  Which lane holds what is not documented: `MetalContext.hasLaneLayout` asks the
+  GPU once, and without it, or for shapes not in whole 32s or scale groups under
+  32, the staged `.tensor` kernels run. Apple's documented `linear` layout is 2-3
+  times slower here. Trap: store four neighbouring results as one float4; whether
+  the compiler joins four stores depends on trifles (3.6 or 4.1 ms for the same
+  kernel). Not tried on the other kernels yet.
+  Larger chunks (`metalchicken profile DIR --chunk N`), Qwen4, ms per 512 tokens at
+  chunks of 512 / 1024 / 2048: MoE 87 / 76 / 72, but hyper reads 39 / 48 / 60,
+  attention 20 / 22 / 28, DeltaNet 70 / 72 / 76: no gain overall until those are
+  fixed, and 2048 does not fit beside Qwen4 at context 40000 here.
 - Several long conversations (2026-12-29; coding agents, prompts of 4k to 16k
   tokens, on Qwen4 int4-linears, M5 Max; before: 4 agents 63 tok/s with failed
   requests, 8 agents 53 and 7 of them failed, once the server was killed by

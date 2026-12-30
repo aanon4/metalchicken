@@ -42,6 +42,8 @@ public final class MetalContext: @unchecked Sendable {
     private var libraries: [String: MTLLibrary] = [:]
     private var libraryLocks: [String: NSLock] = [:]
     private let lock = NSLock()
+    private var laneLayout: Bool?
+    private let laneLock = NSLock()
 
     /// `tuning` nil: `KernelTuning.resolve` (built-in values for this device,
     /// overlaid with a tuning file if one applies).
@@ -119,6 +121,32 @@ public final class MetalContext: @unchecked Sendable {
         return try device.makeComputePipelineState(function: fn)
     }
 
+    /// Whether this GPU's matrix registers are laid out as include/lanes.h
+    /// assumes (Apple does not document it): asked of the GPU once; without
+    /// it `.tensor` stages int4 experts instead.
+    var hasLaneLayout: Bool {
+        laneLock.withLock {
+            if let known = laneLayout { return known }
+            let ok = (try? checkLaneLayout()) ?? false
+            laneLayout = ok
+            return ok
+        }
+    }
+    private func checkLaneLayout() throws -> Bool {
+        guard info.supports("apple10") else { return false }
+        let p = try pipeline(function: "moe_lane_layout")
+        guard p.threadExecutionWidth == 32, let out = device.makeBuffer(length: 128, options: .storageModeShared),
+              let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return false }
+        enc.setComputePipelineState(p)
+        enc.setBuffer(out, offset: 0, index: 0)
+        enc.launchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        guard cb.status == .completed else { return false }
+        return UnsafeBufferPointer(start: out.contents().assumingMemoryBound(to: UInt32.self), count: 32).allSatisfy { $0 == 1 }
+    }
+
     /// Builds a compute pipeline for an engine kernel, found by name in
     /// `kernelIndex`.
     public func pipeline(function: String) throws -> MTLComputePipelineState {
@@ -140,7 +168,7 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Files using Metal 4 TensorOps: compiled only for `KernelFamily.tensor`,
     /// which `KernelTuning.validate(for:)` allows on GPUs with neural accelerators.
-    static let tensorKernelFiles: Set<String> = ["core/linear_tensor", "moe/experts_tensor", "moe/experts_direct"]
+    static let tensorKernelFiles: Set<String> = ["core/linear_tensor", "moe/experts_tensor", "moe/experts_direct", "moe/experts_lanes"]
 
     /// The engine kernel files this device can use.
     static func kernelFiles(for device: DeviceInfo) -> [String] {

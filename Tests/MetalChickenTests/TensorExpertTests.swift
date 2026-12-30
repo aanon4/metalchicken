@@ -38,6 +38,10 @@ struct TensorExpertTests {
         for l in try Self.layers(s) {
             let x = BatchedExpertTests.input(70, s.hidden, seed: UInt64(l.index))
             let ref = try Self.run(l, s, x, .reference), fast = try Self.run(l, s, x, .fast)
+            // In registers, if the shapes allow.
+            let lanes = try Self.run(l, s, x, .tensor)
+            #expect(Comparison(lanes, ref, atol: 1e-5, rtol: 1e-4).passed, "\(model.name) layer \(l.index) lanes")
+            l.moe.laneKernels = false
             var first: [Float]?
             for rows in MoEFFN.tensorRowChoices {
                 l.moe.tensorRows = rows
@@ -49,6 +53,18 @@ struct TensorExpertTests {
             }
             #expect((first == fast) == !l.tensor, "\(model.name) layer \(l.index): wrong kernels ran")
         }
+    }
+
+    /// This GPU lays its matrix registers out as include/lanes.h assumes, and
+    /// some fixtures' experts run there (else they would go untested).
+    @Test func laneKernelsRun() throws {
+        #expect(try MetalContext().hasLaneLayout)
+        var ran: Set<Bool> = []       // gated or not
+        for model in GPUOpsTests.moeModels where model.available {
+            let s = try GPUOpsTests.Setup(model)
+            for l in try Self.layers(s) where l.moe.runsLanes(l.w.expertFormat, s.ctx) { ran.insert(l.w.spec.gatedExperts) }
+        }
+        #expect(ran == [true, false])
     }
 
     /// The up-only kernels give the gated kernels' bits with gate = up.
@@ -90,7 +106,7 @@ struct TensorExpertTests {
         let before = s.ops.pipelineNames
         _ = try Self.run(l, s, BatchedExpertTests.input(20, s.hidden, seed: 1), .tensor)
         let used = s.ops.pipelineNames.subtracting(before).filter { MetalContext.tensorKernelFiles.contains(MetalContext.kernelIndex[$0]?.first ?? "") }
-        #expect(used == (l.tensor ? Set(l.moe.tensorPipelines(l.w.expertFormat)) : []), "\(model.name)")
+        #expect(used == (l.tensor ? Set(l.moe.tensorPipelines(l.w.expertFormat, s.ctx)) : []), "\(model.name)")
     }
 
     /// Slots of experts another rank owns add zero.
@@ -151,6 +167,9 @@ struct TensorExpertTests {
         for r in stride(from: 6, to: t, by: 8) { x[r * hidden + 17] = 5e4 }
         let ref = try BatchedExpertTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .reference, batchMin: 16)
         let out = try BatchedExpertTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .tensor, batchMin: 16)
+        #expect(moe.runsLanes(w.expertFormat, ctx) == (w.expertFormat.kernelSuffix == "int4" && group >= 32))
+        moe.laneWideDownFrom = 1        // 4 output tiles by one threadgroup
+        #expect(try BatchedExpertTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .tensor, batchMin: 16) == out)
         for r in 0..<t {
             // Each output relative to its own weight row's size.
             let a = (0..<hidden).map { out[r * hidden + $0] / rowSize($0) }

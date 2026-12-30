@@ -337,6 +337,12 @@ do {
             loops = Int(rest[i + 1])
             rest.removeSubrange(i...(i + 1))
         }
+        var chunk = 512
+        if let i = rest.firstIndex(of: "--chunk"), i + 1 < rest.count {
+            guard let c = Int(rest[i + 1]), c > 0 else { usage() }
+            chunk = c
+            rest.removeSubrange(i...(i + 1))
+        }
         let model = try Model(directory: modelDir(1), context: MetalContext(), loops: loops)
         try lockInMemory(model)
         let n = rest.first.flatMap { Int($0) } ?? 32
@@ -344,7 +350,7 @@ do {
             print(try model.profileSessions(counts, context: n))
             break
         }
-        print(try model.profileDecode(context: n))
+        print(try model.profileDecode(context: n, prefill: chunk))
     case "serve":
         let dir = modelDir(1)
         var rest = Array(args.dropFirst(2))

@@ -28,7 +28,7 @@ struct CommandOptions {
                                  "--draft-vocab": .count, "--no-prefix-cache": .none, "--prefix-cache-mb": .count,
                                  "--prefix-cache-disk-mb": .count, "--prefix-cache-dir": .text, "--no-preemption": .none,
                                  "--time-slice": .number, "--idle-unlock": .number, "--loops": .count], words: 1...1),
-        "profile": .init(options: ["--sessions": .text, "--loops": .count], words: 1...2),
+        "profile": .init(options: ["--chunk": .count, "--sessions": .text, "--loops": .count], words: 1...2),
         "tune": .init(options: ["--dry-run": .none, "--output": .text], words: 1...1),
         // tokenize: everything after the model is text.
     ]
