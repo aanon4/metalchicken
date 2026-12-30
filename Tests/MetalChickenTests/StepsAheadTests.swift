@@ -10,17 +10,17 @@ import Testing
         var tokens: [Int: [Int]] = [:]
         var logprobs: [Int: [TokenLogprobs]] = [:]
         var drafts: [Int: [Int: DraftRecord]] = [:]
-        var second: [Int: [Int: DraftRecord]] = [:]
+        var more: [Int: [Int: [DraftRecord]]] = [:]
     }
 
     /// Requests arriving over time, greedy and sampled, one with log-
     /// probabilities; drafts right, wrong and half right in turn.
-    static func run(_ model: MetalChicken.Model, _ ids: [Int], ahead: Int, truth: [Int: [Int]]? = nil, lengths: [Int] = [7, 20, 3, 11]) throws
+    static func run(_ model: MetalChicken.Model, _ ids: [Int], ahead: Int, truth: [Int: [Int]]? = nil, lengths: [Int] = [7, 20, 3, 11], drafts: Int = 2) throws
         -> (Outcome, steps: Int, hits: Int) {
         let v = model.arch.vocabSize
         var out = Outcome()
         var config = Scheduler.Config(maxContext: 96, chunkTokens: 16, stepTokens: 40, maxSessions: 3,
-                                      speculativeMaxDecoding: 100, secondDraftMaxDecoding: 100, decodeStepCosts: [])
+                                      speculativeMaxDecoding: 100, secondDraftMaxDecoding: 100, decodeStepCosts: [], headDrafts: drafts, thirdDraftMaxDecoding: 100)
         config.copiedDrafts = false              // CopiedDraftsTests: with them
         let sched = try Scheduler(model: model, config: config, onEvent: { e in
             if case .token(let r, let t, let lp) = e {
@@ -46,7 +46,7 @@ import Testing
         }
         try sched.runUntilIdle()
         out.drafts = sched.draftLog
-        out.second = sched.secondDraftLog
+        out.more = sched.moreDraftsLog
         return (out, sched.runner.aheadStats.steps, sched.runner.aheadStats.hits)
     }
 
@@ -64,6 +64,11 @@ import Testing
             // going change it. (1000 asks for more than the queue has.)
             if model.mtp == nil { #expect(hits > steps * 3 / 4, "\(name): \(hits) of \(steps)") }
             #expect(hits > (ahead == 2 ? 0 : steps / 3) && hits <= steps, "\(name): \(hits) of \(steps)")
+        }
+        if model.mtp != nil {   // four drafts: more outcomes than are encoded
+            let plain = try Self.run(model, ids, ahead: 0, truth: truth, drafts: 4).0
+            let (o, _, hits) = try Self.run(model, ids, ahead: 1000, truth: truth, drafts: 4)
+            #expect(o == plain && hits > 0, "\(name): \(hits) of four drafts")
         }
         // One request: every outcome fits. Not guessed: the first step that
         // needs a larger logits buffer, the last (it makes no draft).

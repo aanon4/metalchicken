@@ -158,10 +158,16 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// tokens are the same either way; a verify row costs about what a
         /// decode row does, so it pays only while steps are bandwidth-bound.
         public var speculativeMaxDecoding = 2
-        /// Second drafts (3-token verify steps, the head run again on its own
-        /// output) while at most this many requests are decoding, and for
+        /// The head's drafts per request and step, at most: after the first
+        /// it runs again on its own output for each. Same tokens.
+        public var headDrafts = 2
+        /// More than one while at most this many requests are decoding, and for
         /// requests favoured by priority (0: never). Same tokens.
         public var secondDraftMaxDecoding = 0
+        /// ... and more than two while at most this many are (or favoured): the
+        /// head runs once more for each, which steps with many requests have
+        /// little room to use.
+        public var thirdDraftMaxDecoding = 0
         /// Measure the model's step times by rows on this machine when serving
         /// starts, and check only drafts worth their time (`DraftPlanner`).
         /// Off: all are checked.
@@ -248,8 +254,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.normThreads = 512
         t.numerics.prefillChunk = 2048
         t.numerics.serveChunk = 512
-        t.performance.speculativeMaxDecoding = 12   // +5% at 12, a loss from 14
-        t.performance.secondDraftMaxDecoding = 12
+        t.performance.speculativeMaxDecoding = 16   // +4% at 16
+        t.performance.headDrafts = 4
+        t.performance.secondDraftMaxDecoding = 10
+        t.performance.thirdDraftMaxDecoding = 5      // no gain at 6, -4% at 10
         t.performance.measuresStepTimes = true
         t.performance.favouredMaxDecoding = 2
         t.performance.sampleSplitFrom = 16384
@@ -362,7 +370,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
         try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
         try require(p.speculativeMaxDecoding >= 0, "speculativeMaxDecoding must be >= 0")
+        try require((1...7).contains(p.headDrafts), "headDrafts must be in 1...7")
         try require(p.secondDraftMaxDecoding >= 0, "secondDraftMaxDecoding must be >= 0")
+        try require(p.thirdDraftMaxDecoding >= 0, "thirdDraftMaxDecoding must be >= 0")
         try require(p.favouredMaxDecoding >= 0, "favouredMaxDecoding must be >= 0")
         try require(p.favouredMinDecoding >= 2, "favouredMinDecoding must be at least 2")
     }

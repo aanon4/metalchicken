@@ -44,6 +44,7 @@
     "favouredMaxDecoding" : 0,
     "favouredMinDecoding" : 3,
     "fusedDecode" : true,
+    "headDrafts" : 2,
     "linearFastOuts" : 4,
     "linearLargeTileFrom" : 64,
     "linearRowsInside" : false,
@@ -53,6 +54,7 @@
     "routerKernels" : "fast",
     "sampleSplitFrom" : 0,
     "secondDraftMaxDecoding" : 0,
-    "speculativeMaxDecoding" : 2
+    "speculativeMaxDecoding" : 2,
+    "thirdDraftMaxDecoding" : 0
   }
 }

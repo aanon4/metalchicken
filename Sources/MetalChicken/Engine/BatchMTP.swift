@@ -56,14 +56,14 @@ extension Batch {
         Double(exp(TokenLogprobs(results: mtp!.logprobs, row: i, top: 0).logprob))
     }
 
-    /// Second drafts, after a finished step whose drafts have been read:
+    /// The drafts after those just read (the first ones, or this call's before), after a finished step whose drafts have been read:
     /// the head runs on its own output, one row per entry. `es`: `row` is the
     /// head row of the last step whose draft was used, `start` the position
     /// after that row's; `drafts`: that draft. Results as `draft(i)`. The
     /// rows it leaves in the sessions' MTP caches, at positions not run yet,
     /// are written again by their next step.
     func draftAgain(_ es: [MTPEntry], drafts: [Int], vocabulary: Int?) throws {
-        precondition(es.count == drafts.count && es.allSatisfy { $0.tokens == 1 && $0.headRows == 1 }, "one row per second draft")
+        precondition(es.count == drafts.count && es.allSatisfy { $0.tokens == 1 && $0.headRows == 1 }, "one row per draft")
         let ids = mtp!.ids.contents().bindMemory(to: Int32.self, capacity: es.count)
         for (i, d) in drafts.enumerated() { ids[i] = Int32(d) }
         try ensureLogitRows(es.count)
@@ -72,7 +72,7 @@ extension Batch {
         guard let cmd = model.context.queue.makeCommandBuffer(), let enc = model.stepEncoder(cmd, tokens: 1) else {
             throw MetalChickenError.commandBufferFailed("could not create command buffer")
         }
-        cmd.label = "second draft"
+        cmd.label = "further drafts"
         do { for w in work { try w.body(enc) } } catch { enc.endEncoding(); throw error }
         enc.endEncoding()
         cmd.commit()

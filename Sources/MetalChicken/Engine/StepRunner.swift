@@ -28,6 +28,9 @@ public final class StepRunner {
         /// Verify entries for a model without a head, whose drafts are the
         /// caller's (sessions with recurrent state then hold rollback copies).
         public var callerDrafts = false
+        /// Drafts of the head an entry may check, at most (`callerDrafts`:
+        /// `Model.maxVerifyTokens` limits both).
+        public var headDrafts = 2
         /// The head drafts from the first this many token ids (nil or 0: all).
         public var draftVocabulary: Int?
         /// Prefix caching (nil: off). What is saved depends on `chunkTokens`,
@@ -76,15 +79,15 @@ public final class StepRunner {
         /// The head's draft of the token after the last kept (entries with
         /// `draft` or `verify`).
         public var draft: Int? = nil
-        /// The head's draft of the token after `draft` (entries with
-        /// `secondDraft`).
-        public var secondDraft: Int? = nil
-        /// How sure the head is of each (`draftConfidence`).
+        /// The head's drafts of the tokens after `draft` (entries with
+        /// `moreDrafts`).
+        public var moreDrafts: [Int] = []
+        /// How sure the head is of each (`draftConfidence`), given those before.
         public var confidence: Double? = nil
-        public var secondConfidence: Double? = nil
+        public var moreConfidence: [Double] = []
         /// Tests (`recordDraftLogits`): hashes of the drafts' logits rows.
         public var draftLogits: Int? = nil
-        public var secondDraftLogits: Int? = nil
+        public var moreDraftLogits: [Int] = []
     }
 
     public let model: Model
@@ -110,8 +113,12 @@ public final class StepRunner {
     let batch: Batch
     private let draftVocabulary: Int
     /// Longest verify entry (`Model.maxVerifyTokens`; with only the head's
-    /// drafts at most two of them).
+    /// drafts at most `Config.headDrafts` of them).
     public let maxVerifyTokens: Int
+    /// The head goes on drafting after the second while it gives all its
+    /// drafts so far at least this probability together. Qwen4 on M5 Max, up to 4
+    /// drafts: 0.8 and 0.6 alike on code, 0.6 1% slower on prose.
+    var goOnFrom = 0.8
     private var pool: [Session] = []
     private var sessions: [Int: Session] = [:]
     /// Free sessions held for coming starts (`reserve`), in order.
@@ -156,7 +163,7 @@ public final class StepRunner {
         speculative = config.speculative && model.mtp != nil
         verifies = speculative || (config.callerDrafts && model.mtp == nil && model.maxVerifyTokens >= 2)
         let v = model.arch.vocabSize
-        maxVerifyTokens = config.callerDrafts ? model.maxVerifyTokens : min(model.maxVerifyTokens, model.midTokens, 3)
+        maxVerifyTokens = config.callerDrafts ? model.maxVerifyTokens : min(model.maxVerifyTokens, config.headDrafts + 1)
         draftVocabulary = min(config.draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
         let allocated = model.context.device.currentAllocatedSize
         batch = try model.makeBatch(maxRows: config.maxRows, maxContext: config.maxContext, maxWindow: 1)
@@ -234,8 +241,10 @@ public final class StepRunner {
     /// ... and from how many decoding.
     var favouredMinDecoding: Int { model.context.tuning.performance.favouredMinDecoding }
 
-    /// The device's default for how many requests may get second drafts.
+    /// The device's default for how many requests may get more drafts than one.
+    public var defaultHeadDrafts: Int { model.context.tuning.performance.headDrafts }
     public var defaultSecondDraftMaxDecoding: Int { model.context.tuning.performance.secondDraftMaxDecoding }
+    public var defaultThirdDraftMaxDecoding: Int { model.context.tuning.performance.thirdDraftMaxDecoding }
 
     /// Makes room for one more request of `positions` tokens so far and soon
     /// (a manifest's `starts` then binds it): false if it does not fit
@@ -576,7 +585,7 @@ public final class StepRunner {
         return results
     }
 
-    /// Makes `s` hold a step's `positions` and the one after (second drafts
+    /// Makes `s` hold a step's `positions` and the one after (more drafts
     /// write it); callers that `reserve` and `grow` first never see it fail.
     private func hold(_ s: Session, _ positions: Int, keeping rows: Int) throws {
         guard try grow(s, to: positions + 1, keeping: rows) else {
@@ -617,11 +626,11 @@ public final class StepRunner {
             if e.draft && (!speculative || e.sample == nil) {
                 throw ManifestError.unsupported("drafts need a sampled entry in a speculative session")
             }
-            if e.secondDraftFrom > 0 && !draftConfidence {
-                throw ManifestError.unsupported("secondDraftFrom needs draftConfidence")
+            if e.moreDraftsFrom > 0 && !draftConfidence {
+                throw ManifestError.unsupported("moreDraftsFrom needs draftConfidence")
             }
-            if e.secondDraft && !(e.draft || e.verify) {
-                throw ManifestError.unsupported("a second draft needs a first")
+            if e.moreDrafts != 0 && !(speculative && e.moreDrafts > 0 && (e.draft || e.verify)) {
+                throw ManifestError.unsupported("more drafts need a first")
             }
             if let s = e.sample, !s.masks.isEmpty, s.masks.count != (e.verify ? e.tokens.count : 1) {
                 throw ManifestError.unsupported("one mask (or nil) per sampled row")
@@ -849,7 +858,7 @@ public final class StepRunner {
                                                                         draftVocabulary: config.draftVocabulary, idsKnown: true))
         steps += 1
         let kinds = es.map { Kind(tokens: $0.verify ? $0.tokens.count : 1,
-                                  most: !speculative || config.callerDrafts ? (verifies ? maxVerifyTokens - 1 : 0) : !($0.verify || $0.draft) ? 0 : $0.secondDraft && maxVerifyTokens >= 3 ? 2 : 1) }
+                                  most: !speculative || config.callerDrafts ? (verifies ? maxVerifyTokens - 1 : 0) : !($0.verify || $0.draft) ? 0 : min(1 + $0.moreDrafts, maxVerifyTokens - 1)) }
         encodeAhead(rows, kinds, l, number: steps, running: running)
         do { try batch.finish(running) } catch { ahead = []; throw error }
 
@@ -897,7 +906,7 @@ public final class StepRunner {
             }
             // The head's row of that draft, run once more on its own output
             // (its position, the next step's first, must be in the caches).
-            if e.secondDraft, maxVerifyTokens >= 3, s.position < config.maxContext, r.confidence ?? 1 >= e.secondDraftFrom {
+            if e.moreDrafts > 0, maxVerifyTokens >= 3, s.position < config.maxContext, r.confidence ?? 1 >= e.moreDraftsFrom {
                 let last = mtpRow[k]! + (e.verify ? r.accepted! : e.tokens.count - 1)
                 again.append((results.count, Batch.MTPEntry(session: s, row: last, tokens: 1, start: s.position, headRows: 1,
                                                             draftIndex: again.count, sampling: sm.params), r.draft!))
@@ -910,14 +919,30 @@ public final class StepRunner {
             results.append(r)
         }
         try batch.redo(redo)
-        if !again.isEmpty {
-            try batch.draftAgain(again.map(\.head), drafts: again.map(\.draft), vocabulary: config.draftVocabulary)
-            for (i, a) in again.enumerated() {
-                results[a.result].secondDraft = batch.draft(i)
-                if draftConfidence { results[a.result].secondConfidence = batch.confidence(i) }
-                if recordDraftLogits { results[a.result].secondDraftLogits = batch.logitsHash(row: i, count: draftVocabulary) }
-            }
-        }
+        try draftOn(again, es, &results)
         return results
+    }
+
+    /// Drafts after the first (`Entry.moreDrafts`): the head runs on its own
+    /// output, one draft further each time, for the entries that go on.
+    private func draftOn(_ again: [(result: Int, head: Batch.MTPEntry, draft: Int)], _ es: [StepManifest.Entry],
+                         _ results: inout [EntryResult]) throws {
+        var live = again.map { (result: $0.result, head: $0.head, draft: $0.draft, sure: results[$0.result].confidence ?? 1) }
+        while !live.isEmpty {
+            try batch.draftAgain(live.map(\.head), drafts: live.map(\.draft), vocabulary: config.draftVocabulary)
+            var next: [(result: Int, head: Batch.MTPEntry, draft: Int, sure: Double)] = []
+            for (i, a) in live.enumerated() {
+                let e = es[a.result], d = batch.draft(i), sure = draftConfidence ? batch.confidence(i) : 1
+                results[a.result].moreDrafts.append(d)
+                if draftConfidence { results[a.result].moreConfidence.append(sure) }
+                if recordDraftLogits { results[a.result].moreDraftLogits.append(batch.logitsHash(row: i, count: draftVocabulary)) }
+                let all = a.sure * sure, at = a.head.start + 1
+                guard results[a.result].moreDrafts.count < e.moreDrafts, at < min(config.maxContext, a.head.session.capacity),
+                      e.moreDraftsFrom == 0 || all >= goOnFrom else { continue }
+                next.append((a.result, Batch.MTPEntry(session: a.head.session, row: i, tokens: 1, start: at, headRows: 1,
+                                                      draftIndex: next.count, sampling: a.head.sampling), d, all))
+            }
+            live = next
+        }
     }
 }

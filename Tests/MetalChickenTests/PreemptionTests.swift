@@ -16,7 +16,8 @@ import Testing
         try Scheduler(model: model,
                       config: .init(maxContext: context, chunkTokens: chunk, maxSessions: 1,
                                     preemption: .init(timeSlice: slice, store: store),
-                                    secondDraftMaxDecoding: secondDrafts, decodeStepCosts: []),
+                                    secondDraftMaxDecoding: secondDrafts, decodeStepCosts: [], headDrafts: secondDrafts.map { $0 + 1 },
+                                    thirdDraftMaxDecoding: 1),
                       onEvent: { log.record($0) }).scrubbing()
     }
 
@@ -74,7 +75,7 @@ import Testing
 
     /// Speculative sessions paused around verify steps: same tokens, and
     /// the head's drafts after resuming are solo's (logits hashes).
-    @Test(arguments: SchedulerSpeculativeTests.models, [0, 1])
+    @Test(arguments: SchedulerSpeculativeTests.models, [0, 1, 3])
     func speculativePauses(_ name: String, secondDrafts: Int) throws {
         let model = try PrefixCacheTests.load(name)
         let ids = try ReferenceFixture(name).inputIDs
@@ -97,7 +98,7 @@ import Testing
             #expect(log.tokens[a] == truth, "\(name) k \(k)")
             #expect(s.pauses == (k > 0 ? 1 : 0))
             #expect(s.speculativeStats.accepted > 0 && s.speculativeStats.accepted < s.speculativeStats.drafted)
-            #expect(s.verifyLog.contains { $0.drafts == 2 } == (secondDrafts > 0))
+            #expect(s.verifyLog.contains { $0.drafts > 1 } == (secondDrafts > 0))
             let drafts = s.draftLog[a] ?? [:]
             if k == 0 { plainDrafts = drafts } else {
                 // Drafts made after the resume match the unpaused run's.

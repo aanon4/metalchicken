@@ -36,18 +36,19 @@ public struct StepManifest: Sendable, Equatable, Codable {
         public let logits: Logits
         /// Sample a token after the last row (`StepRunner`): nil: none.
         public var sample: Sample?
-        /// tokens = [last, draft] or [last, draft, second draft]: every row
+        /// tokens = [last, draft, draft after it, ...]: every row
         /// sampled; the engine keeps each draft while the sample before it
         /// equals it (then the next sample follows), and rolls the request
         /// back to after the last token kept.
         public var verify: Bool
         /// Return the MTP head's draft of the token after the last one kept.
         public var draft: Bool
-        /// With `draft` or `verify`: also a draft of the token after that
-        /// one.
-        public var secondDraft: Bool
-        /// ... only if the head gives the first at least this probability.
-        public var secondDraftFrom: Double
+        /// With `draft` or `verify`: this many drafts of the tokens after
+        /// that one, at most.
+        public var moreDrafts: Int
+        /// ... only if the head gives the first at least this probability,
+        /// and while all so far have `StepRunner.goOnFrom` (0: all are made).
+        public var moreDraftsFrom: Double
         /// The token after `tokens`, when the caller knows it (a prompt's
         /// next chunk): the MTP head's input for the last row.
         public var next: Int?
@@ -59,10 +60,10 @@ public struct StepManifest: Sendable, Equatable, Codable {
 
         public init(requestID: Int, tokens: [Int], startPosition: Int, logits: Logits = .last,
                     sample: Sample? = nil, verify: Bool = false, draft: Bool = false, next: Int? = nil,
-                    secondDraft: Bool = false, secondDraftFrom: Double = 0, mark: Bool = false) {
+                    moreDrafts: Int = 0, moreDraftsFrom: Double = 0, mark: Bool = false) {
             self.mark = mark
-            self.secondDraftFrom = secondDraftFrom
-            self.secondDraft = secondDraft
+            self.moreDraftsFrom = moreDraftsFrom
+            self.moreDrafts = moreDrafts
             self.requestID = requestID
             self.tokens = tokens
             self.startPosition = startPosition
@@ -75,7 +76,7 @@ public struct StepManifest: Sendable, Equatable, Codable {
 
         public var positions: Range<Int> { startPosition..<(startPosition + tokens.count) }
 
-        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next, secondDraft, secondDraftFrom, mark }
+        enum CodingKeys: String, CodingKey { case requestID, tokens, startPosition, logits, sample, verify, draft, next, moreDrafts, moreDraftsFrom, mark }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -87,8 +88,8 @@ public struct StepManifest: Sendable, Equatable, Codable {
             verify = try c.decodeIfPresent(Bool.self, forKey: .verify) ?? false
             draft = try c.decodeIfPresent(Bool.self, forKey: .draft) ?? false
             next = try c.decodeIfPresent(Int.self, forKey: .next)
-            secondDraft = try c.decodeIfPresent(Bool.self, forKey: .secondDraft) ?? false
-            secondDraftFrom = try c.decodeIfPresent(Double.self, forKey: .secondDraftFrom) ?? 0
+            moreDrafts = try c.decodeIfPresent(Int.self, forKey: .moreDrafts) ?? 0
+            moreDraftsFrom = try c.decodeIfPresent(Double.self, forKey: .moreDraftsFrom) ?? 0
             mark = try c.decodeIfPresent(Bool.self, forKey: .mark) ?? false
         }
     }

@@ -78,6 +78,7 @@ measurements) on 2026-12-27. Remove an item when it is done.
       experts, half of an 8-row step (11.1 ms, Splash 8.0; to try: rows by expert with the decode tile),
       and DeltaNet's recurrence, still once per row. One row costs 0.8 ms more than with the
       kernels before (hyper reads 0.5, DeltaNet 0.2). The drafter: not started (ask Tim first).
+      Our own head now guesses up to four ahead (2026-12-30): code 181 -> 204 tok/s, prose the same.
 - [ ] Saved states are 0.6 GB at 8K tokens and 1.8 GB at 33K: beside Qwen4 memory soon fills,
       and then storing one holds up the stepping thread (every running reply) for up to ~2 s
       while older ones are written (`PrefixCache.spill` waits, so that no more than one

@@ -90,10 +90,10 @@ import Testing
             step += 1
         }
         #expect(Array(out.prefix(11)) == Array(truth.prefix(11)), "\(name)")
-        for (tokens, draft, fragment) in [([1, 2, 3, 4], false, "verify"), ([1], true, "needs a first")] {
+        for (tokens, draft, fragment) in [([1, 2, 3, 4], false, "verify"), ([1], true, "need a first")] {
             #expect { _ = try r.run(StepManifest(step: step, entries: [
                 .init(requestID: 5, tokens: tokens, startPosition: prompt.count + out.count - 1, sample: .init(),
-                      verify: !draft, secondDraft: draft)])) } throws: { "\($0)".contains(fragment) }
+                      verify: !draft, moreDrafts: draft ? 1 : 0)])) } throws: { "\($0)".contains(fragment) }
         }
         #expect(accepted > 0 && rejected > 0)
     }
@@ -141,11 +141,51 @@ import Testing
                 "position")
     }
 
+    /// The head goes on drafting while it is sure enough of all its drafts
+    /// together, up to the number asked for and the end of the context.
+    @Test func furtherDraftsStop() throws {
+        let name = "synthetic-qwen4", model = try SchedulerSpeculativeTests.load(name)
+        let prompt = SchedulerTests.prompt(try ReferenceFixture(name).inputIDs, 2, 9)
+        func run(more: Int = 3, from: Double = 0, goOn: Double = 0.8, context: Int = 64, sampling: SamplingParams? = nil) throws -> StepRunner.EntryResult {
+            var c = StepRunner.Config(maxContext: context, maxRows: 32, maxSessions: 1)
+            c.headDrafts = 4
+            let r = try StepRunner(model: model, config: c)
+            #expect(r.maxVerifyTokens == 5)
+            r.draftConfidence = true
+            r.goOnFrom = goOn
+            #expect(try r.reserve())
+            return try r.run(StepManifest(step: 0, entries: [.init(requestID: 5, tokens: prompt, startPosition: 0,
+                                                                   sample: .init(params: sampling), draft: true, moreDrafts: more, moreDraftsFrom: from)], starts: [5]))[0]
+        }
+        let all = try run()                                  // from 0: whatever the head thinks of them
+        let first = try #require(all.confidence), sure = all.moreConfidence
+        #expect(all.moreDrafts.count == 3 && sure.count == 3 && sure.allSatisfy { $0 < 0.99 })
+        func check(_ n: Int, _ r: StepRunner.EntryResult, _ what: Comment) {
+            #expect(r.draft == all.draft && r.moreDrafts == Array(all.moreDrafts.prefix(n)) && r.moreConfidence == Array(sure.prefix(n)), what)
+        }
+        check(0, try run(from: first.nextUp), "not sure of the first")
+        check(1, try run(from: first, goOn: (first * sure[0]).nextUp), "nor of two")
+        check(2, try run(from: first, goOn: first * sure[0]), "nor of three")
+        check(3, try run(from: first, goOn: first * sure[0] * sure[1]), "sure")
+        check(2, try run(more: 2), "two asked for")
+        check(2, try run(context: prompt.count + 2), "the context's end")
+        check(0, try run(context: prompt.count), "full")
+        // Sampled requests: drawn as the request draws. After the same tokens
+        // the second and third drafts differ from seed to seed.
+        var after: [[Int]: Set<Int>] = [:]
+        for seed in 0..<32 {
+            let r = try run(more: 2, sampling: SamplingParams(temperature: 1, topK: 2, seed: UInt64(seed)))
+            let all = r.tokens + [r.draft!] + r.moreDrafts
+            for n in 2...3 { after[Array(all.prefix(n)), default: []].insert(all[n]) }
+        }
+        for n in 2...3 { #expect(after.contains { $0.key.count == n && $0.value.count == 2 }, "draft \(n)") }
+    }
+
     @Test func extendedManifestRoundTrips() throws {
         let m = StepManifest(step: 3, entries: [
             .init(requestID: 1, tokens: [5, 6], startPosition: 10, logits: .last,
                   sample: .init(params: SamplingParams(temperature: 0.7, topK: 5, topP: 0.9, seed: 99), logprobs: 3,
-                                masks: [[1, 2], nil]), verify: true, draft: false, secondDraft: true, secondDraftFrom: 0.5),
+                                masks: [[1, 2], nil]), verify: true, draft: false, moreDrafts: 3, moreDraftsFrom: 0.5),
             .init(requestID: 2, tokens: [7, 8, 9], startPosition: 0, logits: .none, next: 11),
         ], starts: [2], releases: [4])
         let back = try JSONDecoder().decode(StepManifest.self, from: JSONEncoder().encode(m))
@@ -153,6 +193,6 @@ import Testing
         // Older manifests (no new fields) still decode.
         let old = #"{"step": 1, "entries": [{"requestID": 1, "tokens": [2], "startPosition": 0, "logits": "last"}]}"#
         let o = try JSONDecoder().decode(StepManifest.self, from: Data(old.utf8))
-        #expect(o.entries[0].sample == nil && !o.entries[0].verify && !o.entries[0].secondDraft && o.entries[0].secondDraftFrom == 0 && o.starts.isEmpty)
+        #expect(o.entries[0].sample == nil && !o.entries[0].verify && o.entries[0].moreDrafts == 0 && o.entries[0].moreDraftsFrom == 0 && o.starts.isEmpty)
     }
 }

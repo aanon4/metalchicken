@@ -2521,8 +2521,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   verify entry may be [last, draft, second draft]. The second draft is the
   MTP head run once more on its own output row and first draft, in a small
   command buffer after the step (`Batch.draftAgain`; the cache row it writes
-  is written again by the next step). `Entry.secondDraft` asks
-  for one. No more memory:
+  is written again by the next step). `Entry.moreDrafts` (first
+  `secondDraft`) asks for them; up to four since 2026-12-30, below. No more memory:
   a 3-token step uses exactly the 4 recurrent-state copies a drafting
   session has (from, to, after tokens 1 and 2: `Session.stepEntry(
   rollback:)`, `rollBack(tokens:keep:)`, DeltaNet `stateMid2`;
@@ -2540,7 +2540,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the requests' expected speeds largest (Tim's decision: fairer; the most
   total tokens per time took prose's only draft to give code a second one:
   prose -37% at 2 sessions for +3% in total). A second draft is made only
-  after a first with chance 0.8 (`Entry.secondDraftFrom`).
+  after a first with chance 0.8 (`Entry.moreDraftsFrom`).
   Before that: a running average of each request's recent drafts (committed
   in 47b9384). Telling right from wrong drafts (AUC, 2,844 drafts): 0.89 by
   confidence, 0.69 by the average. Tried on recorded drafts: no drafting for
@@ -2573,6 +2573,25 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (streamed, no tools or JSON format) the same way. A chat gets 38 tok/s of 8
   sessions anyway, faster than anyone reads, and the others pay ~30% for a
   guess; clients that want it send a priority.
+- Up to four drafts from the head (2026-12-30; Qwen4, M5 Max; same tokens):
+  since the decode kernels of that day further rows are cheap (8 rows 20 ms, one 12),
+  so more guesses pay. The head runs once more on its own output for each
+  (`StepRunner.draftOn`; ~0.9 ms for one chat, 1.5 for 8), and goes on after the second
+  while its probabilities so far multiply to `goOnFrom` (0.8) or more. Limits by requests
+  decoding, in `performance` (M5 Max; others as before: 2 drafts, second ones never):
+  `speculativeMaxDecoding` 16 (12), `secondDraftMaxDecoding` 10 (12),
+  `thirdDraftMaxDecoding` 5, `headDrafts` 4. A favoured request has all of them.
+  `DraftConfidence` keeps third and later drafts apart; a draft is scored only
+  if all before it were right.
+  Right given all before, draft 1 to 8, %: code 90 87 86 85 84 86 84 85, prose 67 58 56
+  54 51 51 51 41.
+  Served, total tok/s, at most two up to 12 chats (before) -> now: code alone 181 -> 204,
+  prose 136 -> 134, mixed texts 2 / 3 / 4 chats 228 / 286 / 319 -> 246 / 293 / 329; 5 to
+  10 chats the same (within 1%), 12 / 14 / 16 425 / 407 / 396 -> 439 / 442 / 443 (one run).
+  Four for up to 10 chats: nothing at 6, -1% at 8, -4% at 10 (two runs each). Five to
+  seven drafts, or going on from 0.6 or 0.45: no better on code, 1-2% worse on prose, up to
+  5% on mixed texts. Only Qwen4 was run. 18 of 20 mutations caught, the others
+  only waste time (drafts made that no step has room for; third drafts judged as first).
 - Verify steps encoded ahead (2026-12-28; same tokens): `Batch.prepareStep`
   encodes a step without committing it or advancing anything, `commit` runs
   it (it traps if another step was committed since). `generateSpeculative`
