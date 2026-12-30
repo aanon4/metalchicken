@@ -892,10 +892,12 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   set the row's scale (`LaneExpertTests`). Time experts with real choices (invented
   ones pad too little or too much): at 512 tokens ~170 of 256 are used, 40 of them
   by 1-2 tokens.
-  What is left is reading weights: 32 rows side by side come at 320-350 GB/s,
-  whole lines row after row at 445. Splash stores its weights so that a tile reads
-  in order; ours are in the published layout. No help: staging whole lines, larger
-  threadgroups, gate and up in one simdgroup, prefetching, other tile orders.
+  Weights in tile order (measured alone, not built: the files would change): blocks
+  of 32 rows x 32 values in the lanes' order, one block loaded ahead, 1.23 -> 1.08 ms
+  per layer at 512 tokens, 3.33 -> 3.17 at 2048, which is all there is to gain
+  (weights in the cache: 0.99 / 3.17): ~4% of a 512-token chunk, ~1% of 2048. One-token
+  steps: the same (364 -> 376 GB/s, 0-3%). No help in the published order: staging whole
+  lines, larger threadgroups, gate and up in one simdgroup, prefetching.
   14 of 15 mutations caught (the other leaves registers unset that happen to be 0).
 - Several long conversations (2026-12-29; coding agents, prompts of 4k to 16k
   tokens, on Qwen4 int4-linears, M5 Max; before: 4 agents 63 tok/s with failed

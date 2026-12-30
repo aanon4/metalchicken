@@ -16,11 +16,14 @@
 // shape and choices, ms per layer with worklist and sum at 512 / 2048 tokens:
 // float32 1.47 / 4.36, now 1.22 / 3.34.
 //
-// What is left is reading the weights (170 experts, 300 MB per layer at 512
-// tokens): 32 rows side by side come at 320-350 GB/s, whole lines row after
-// row at 445. Reading so into threadgroup memory helped only experts with one
-// tile (11-14%), into registers spilled; short tiles computing gate and up in
-// one simdgroup, tiles in another order and wider threadgroups: no gain.
+// Weights already in the cache would make it 0.99 / 3.17 (the products, their
+// latency, half empty tiles). Weights stored in blocks of 32 rows x 32
+// values, in the order a tile reads them, with one block loaded ahead: 1.08 /
+// 3.17; one-token steps the same (they read at the memory's limit).
+// Reading whole lines of the published order into threadgroup memory helped
+// only experts with one tile (11-14%), into registers spilled; short tiles
+// computing gate and up in one simdgroup, tiles in another order and wider
+// threadgroups: no gain.
 
 constant constexpr uint kLaneOuts = 32, kLaneTileRows = 32;
 

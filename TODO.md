@@ -30,8 +30,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       Experts: done (2026-12-29, 16-bit rows in `moe/experts_lanes`): MoE 71 -> 58 /
       226 -> 171 ms, a chunk now 136 / 509.
       Next, in order: attention at chunks of 2048 (86 ms, Splash's rest of attention
-      11); the large linears; int4 experts stored so that a tile reads its weights in
-      order (445 instead of 320-350 GB/s; copies would have to be converted again).
+      11); the large linears. Int4 experts stored in tile order: ~4% of a 512-token chunk,
+      ~1% of 2048, nothing for generation (measured alone; copies would have to be
+      converted again).
       Not done: writing the streams only every
       second block, as Splash does (~1 ms). What it does (docs/internals.md): chunks of 2048; experts
       16 rows x 32 columns a simdgroup reading rows in place, only live tiles
