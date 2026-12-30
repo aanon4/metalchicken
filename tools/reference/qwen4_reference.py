@@ -24,8 +24,12 @@ Writes to Models/qwen4-35b-a3b/reference/ (git-ignored, like the weights;
   greedy.json                           greedy continuation with margins
 
 Usage: .venv/bin/python -I tools/reference/qwen4_reference.py [--steps N] [--model DIR] [--out DIR] [--guess GREEDY_JSON]
+         [--prompt TEXT]
   --guess: another copy's greedy.json; its tokens are checked in one pass, and only what follows the first
   wrong one is computed again (the same tokens as without it)
+  --steps 0: no greedy.json
+The manifest's smallest_router_gap is how far apart the last chosen and the first refused expert's scores are where
+they are closest: below ~5e-5 rounding decides the choice, and with it the logits (by ~0.01), so take another --prompt.
 """
 import json
 import re
@@ -47,7 +51,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / "Models" / "qwen4-35b-a3b"
 INT4 = Path(sys.argv[sys.argv.index("--model") + 1]) if "--model" in sys.argv else MODEL / "int4"
 OUT = Path(sys.argv[sys.argv.index("--out") + 1]) if "--out" in sys.argv else MODEL / "reference"
-PROMPT = "The capital of France is Paris. The capital of Germany is"
+PROMPT = (sys.argv[sys.argv.index("--prompt") + 1] if "--prompt" in sys.argv
+          else "The capital of France is Paris. The capital of Germany is")
 PREFIX = "model.language_model."
 
 
@@ -199,6 +204,15 @@ def main():
     tensors = {"input_ids": torch.tensor(ids, dtype=torch.int32)}
     tensors.update(caps)
     save_file(tensors, str(OUT / "forward.safetensors"), metadata={"generator": "qwen4_reference.py"})
+    top_k = caps["layers.0.router.indices"].shape[-1]
+    gaps = {}
+    for k, v in caps.items():
+        if k.endswith(".router.logits"):
+            best = v.sort(dim=-1, descending=True).values
+            gap, token = (best[:, top_k - 1] - best[:, top_k]).min(dim=0)
+            gaps[float(gap)] = (k.removesuffix(".router.logits"), int(token))
+    closest = min(gaps)
+    print(f"closest expert choice: {closest:.2g} at {gaps[closest]}", flush=True)
     manifest = {
         "model": "qwen4-35b-a3b-" + INT4.name,
         "transformers_version": transformers.__version__,
@@ -207,6 +221,7 @@ def main():
         "prompt": PROMPT,
         "prompt_prefixed_with_bos": False,
         "input_ids": ids,
+        "smallest_router_gap": closest,
         "tensors": {k: list(v.shape) for k, v in sorted(tensors.items())},
         "notes": ["Conventions as make_fixtures.capture_qwen4; logits only for the last token.",
                   "int4 matrices dequantised exactly, n-gram rows from int8 per row;"
@@ -217,6 +232,8 @@ def main():
     print(f"forward: {time.time() - t0:.0f}s, {len(tensors)} tensors, n-gram rows read "
           f"{sum(t.rows_read for t in tables.values())}; top token {top1} {enc.decode([top1])!r}", flush=True)
 
+    if steps == 0:
+        return
     # Greedy continuation by full recomputation (no cache), as make_fixtures.
     gen, margins = mf.greedy_continuation(model, ids, steps, enc.decode, mf.greedy_guess())
     (OUT / "greedy.json").write_text(json.dumps(

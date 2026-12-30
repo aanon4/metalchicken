@@ -1,6 +1,7 @@
 import Metal
 
-/// Prefill linears on the GPU's neural accelerators (core/linear_tensor.metal).
+/// Prefill linears on the GPU's neural accelerators (core/linear_tensor.metal;
+/// int4 weights: core/linear_lanes.metal).
 extension Ops {
     /// kXLTile in core/linear_tensor.metal: a threadgroup's rows and outputs.
     static let tensorLinearTile = 32
@@ -75,11 +76,21 @@ extension Ops {
                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
-    /// Split rows times w.
+    /// The product's kernel and its tile's rows. Int4 weights go through the
+    /// matrix registers where their layout is known; up to 16 rows take a
+    /// lower tile, whose rows get the same bits.
+    static func tensorProductKernel(int4: Bool, rows: Int, _ context: MetalContext) -> (name: String, tileRows: Int) {
+        guard int4 else { return ("linear_tensor_bf16", tensorLinearTile) }
+        guard context.hasLaneLayout else { return ("linear_tensor_int4", tensorLinearTile) }
+        return rows <= 16 ? ("linear_lanes_r16_int4", 16) : ("linear_lanes_r32_int4", 32)
+    }
+
+    /// Split rows times w (`kernel`: for tests).
     func tensorProduct(_ enc: MTLComputeCommandEncoder, _ s: SplitRows, weight w: GPUTensor, out: BufferSlice,
-                       params p: LinearParams) throws {
+                       params p: LinearParams, kernel chosen: (name: String, tileRows: Int)? = nil) throws {
         let rows = Int(p.rows)
-        enc.setComputePipelineState(try weightPipeline("linear_tensor", w))
+        let kernel = chosen ?? Self.tensorProductKernel(int4: w.int4 != nil, rows: rows, context)
+        enc.setComputePipelineState(try pipeline(kernel.name))
         bind(enc, s.halves, 0)
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
         bind(enc, out, 2)
@@ -88,7 +99,7 @@ extension Ops {
         bind(enc, s.scale, 5)
         bind(enc, s.sums, 6)
         let tile = Self.tensorLinearTile
-        enc.launchThreadgroups(MTLSize(width: (Int(p.outDim) + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))   // kXLParts simdgroups
+        enc.launchThreadgroups(MTLSize(width: (Int(p.outDim) + tile - 1) / tile, height: (rows + kernel.tileRows - 1) / kernel.tileRows, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))   // kXLParts, kLLRuns simdgroups
     }
 }

@@ -7,15 +7,20 @@ extension Model {
     /// which takes longer; a step that needs one of them sooner waits for it,
     /// other kernels do not wait. An error is left for that step to report.
     public func prepareKernels() {
-        var linear: [String] = []
-        if ops.linearKernels == .tensor { linear += ["linear_split_rows", "linear_tensor_bf16", "linear_tensor_int4"] }
         let format = layers.lazy.compactMap { layer -> ExpertFormat? in
             if case .moe(let w) = layer.ffn { w.expertFormat } else { nil }
         }.first
         // By file, through the context: `Ops.pipeline` would hold its cache's
         // lock while compiling (it finds these compiled later).
         let compile = { @Sendable [context] (names: [String]) in for name in names { _ = try? context.pipeline(function: name) } }
-        DispatchQueue.global(qos: .userInitiated).async { [linear] in compile(linear) }
+        if ops.linearKernels == .tensor {
+            // (`hasLaneLayout` asks the GPU: not on this thread.)
+            DispatchQueue.global(qos: .userInitiated).async { [context] in
+                compile(["linear_split_rows"] + [(false, 32), (true, 16), (true, 32)].map {
+                    Ops.tensorProductKernel(int4: $0.0, rows: $0.1, context).name
+                })
+            }
+        }
         let attention = arch.layers.lazy.flatMap(\.mixers).compactMap { b -> AttentionSpec? in
             if case .attention(let a) = b.mixer { a } else { nil }
         }.first

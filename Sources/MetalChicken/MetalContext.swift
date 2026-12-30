@@ -172,7 +172,8 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Files using Metal 4 TensorOps: compiled only for `KernelFamily.tensor`,
     /// which `KernelTuning.validate(for:)` allows on GPUs with neural accelerators.
-    static let tensorKernelFiles: Set<String> = ["attention/attend_tensor", "core/linear_tensor", "hyper/hyper_tensor", "moe/experts_tensor", "moe/experts_direct", "moe/experts_lanes",
+    static let tensorKernelFiles: Set<String> = ["attention/attend_tensor", "core/linear_lanes", "core/linear_tensor", "hyper/hyper_tensor",
+                                                  "moe/experts_tensor", "moe/experts_direct", "moe/experts_lanes",
                                                   "recurrent/deltanet_gate_tensor", "recurrent/deltanet_tensor"]
 
     /// The engine kernel files this device can use.

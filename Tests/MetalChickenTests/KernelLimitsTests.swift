@@ -45,6 +45,10 @@ extension KernelLimitsTests {
             let p = try ctx.pipeline(file: "core/linear_tensor", function: "linear_tensor_\(d)")
             #expect(p.maxTotalThreadsPerThreadgroup >= 128 && p.threadExecutionWidth == 32)
         }
+        for r in [16, 32] {
+            let p = try ctx.pipeline(file: "core/linear_lanes", function: "linear_lanes_r\(r)_int4")
+            #expect(p.maxTotalThreadsPerThreadgroup >= 128 && p.threadExecutionWidth == 32)
+        }
         for (base, threads) in [("hc_norm_split_n1", 512), ("hc_norm_split_n4", 512), ("hc_norm_split_n8", 512),
                                 ("hc_up_mix_tensor_bf16", 128), ("hc_up_mix_tensor_int4", 128)] {
             for d in ["bf16", "f32"] {

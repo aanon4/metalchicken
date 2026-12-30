@@ -929,6 +929,25 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Quality against full accuracy (KL in nats, 10 texts each), old attention with one product ->
   this: texts of 1,024 tokens 0.0115 -> 0.0114, of 5,120 (the indexer picks) 0.0074 -> 0.0075,
   loss change +0.0048 -> +0.0031 (+- 0.003): no measurable difference.
+- Int4 linears with both operands in registers (2026-12-30, M5 Max; `core/linear_lanes.metal`,
+  `Ops.tensorProductKernel`; the experts' `lane_walk`, now over a range of k): the same split rows as
+  `linear_tensor`, scales applied while loading, so nothing is corrected or scaled after each 32
+  values of k. 36 -> 43-44 TFLOPS from 512 rows on (limit ~50), faster at every size tried from 9 rows;
+  error 2-3e-7 (was 1e-7; one product rounds to 4e-4). Tiles of 32 rows, of 16 up to 16 rows; k always in
+  four runs, a simdgroup each, summed in order, so tiles have equal bits (`tileHeightsKeepTheBits`). BF16
+  weights keep `linear_tensor`: in registers they gain nothing (40-43 both ways). Without
+  `hasLaneLayout`: `linear_tensor_int4`.
+  Tried: one simdgroup summing all of k 47-49 TFLOPS, but a third of the speed with few tiles; two runs
+  46-47, slower below 100 rows; one simdgroup doing all four runs 26-28; the runs' sums kept in
+  registers 33.
+  Prompt chunks, ms: Qwen4 int4-linears, 512 / 2048 tokens 134 / 486 -> 127 / 456 (DeltaNet 5.1 -> 4.4 per layer
+  at 2048, attention 6.2 -> 5.6), Dory2 int4, 512 tokens 183 -> 162. Served, first token of 2K / 8K /
+  33K tokens 0.65 / 2.57 / 10.50 -> 0.62 / 2.45 / 10.02 s. 14 of 14 mutations caught.
+  A near-tie in a reference: Qwen4 int4-linears' prompt has two experts 9.5e-7 apart (layer 31), and any
+  change of rounding there moves the logits by 0.01. Its logits are now checked on two other prompts
+  (`reference-linears/{monday,bread}`), and the test refuses references with choices closer than 5e-5
+  (`smallest_router_gap` in their manifests; `qwen4_reference.py --prompt TEXT --steps 0`, 100 s). When a
+  real-model test fails after a kernel change, compare the router scores by layer first.
 - Several long conversations (2026-12-29; coding agents, prompts of 4k to 16k
   tokens, on Qwen4 int4-linears, M5 Max; before: 4 agents 63 tok/s with failed
   requests, 8 agents 53 and 7 of them failed, once the server was killed by

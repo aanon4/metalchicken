@@ -33,14 +33,14 @@ static inline half4 lane_int4(ushort w) {
 }
 
 // a0 (rows 0-15), a1 (rows 16-31, if PARTS is 2) += rows x 32 int4 weight rows
-// over all cols (a multiple of 32) values of k, in one fixed order, so a
-// row's sums do not depend on PARTS or the other rows. load(i, z, k): halves
+// over k from .. to (multiples of 32; weight rows are cols apart), in one fixed
+// order, so a row's sums do not depend on PARTS or the other rows. load(i, z, k): halves
 // k .. k + 3 from this lane's first k of its row i (0-3: rows y + 8 i), plane z
 // (tensor.h: rounded, then what rounding left if XT_HALVES is 2). w, s: the
 // first weight row and its scales (groups of 2^shift >= 32 values); ws: this
 // lane's outputs' powers of two.
 template <ushort PARTS, typename Load>
-static inline void lane_walk(Load load, device const uint *w, device const ushort *s, uint cols, uint shift,
+static inline void lane_walk(Load load, device const uint *w, device const ushort *s, uint cols, uint from, uint to, uint shift,
                              float4 ws, ushort lane, thread LaneAcc &a0, thread LaneAcc &a1)
 {
     LaneOp op;
@@ -60,7 +60,7 @@ static inline void lane_walk(Load load, device const uint *w, device const ushor
             op.run(l, r, acc);
         }
     };
-    for (uint k = 0; k < cols; k += 32) {
+    for (uint k = from; k < to; k += 32) {
         #pragma clang loop unroll(full)
         for (ushort j = 0; j < 4; ++j) {
             device const ushort *p = wp + 8 * j * words + k / 4;
@@ -91,8 +91,8 @@ static inline float lane_products(Load load, uint n, device const uint *w, devic
     ushort y = lane_at(lane).y;
     #pragma clang loop unroll(full)
     for (ushort j = 0; j < 4; ++j) ws[j] = simd_shuffle(mine, ushort(y + 8 * j));
-    if (n <= 16) lane_walk<1>(load, w, s, cols, shift, ws, lane, a0, a1);
-    else lane_walk<2>(load, w, s, cols, shift, ws, lane, a0, a1);
+    if (n <= 16) lane_walk<1>(load, w, s, cols, 0, cols, shift, ws, lane, a0, a1);
+    else lane_walk<2>(load, w, s, cols, 0, cols, shift, ws, lane, a0, a1);
     return mine;
 }
 

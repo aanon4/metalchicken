@@ -68,13 +68,42 @@ struct TensorLinearTests {
         let x = BatchedExpertTests.input(s.rows, w.shape[1], seed: 4)
         let o = Self.ops(ctx, .tensor)
         let all = try Self.run(o, w, x, rows: s.rows, gap: 8)
-        #expect(o.pipelineNames == ["linear_split_rows", "linear_tensor_\(s.group == nil ? "bf16" : "int4")"])
+        #expect(o.pipelineNames == ["linear_split_rows", s.group == nil ? "linear_tensor_bf16" : s.rows <= 16 ? "linear_lanes_r16_int4" : "linear_lanes_r32_int4"])
         let c = Comparison(all, try Self.run(Self.ops(ctx, .reference), w, x, rows: s.rows), atol: 1e-5, rtol: 1e-4)
         #expect(c.passed, "\(c)")
         // A row's bits do not depend on the rows beside it.
         let n = max(1, s.rows / 2), first = s.rows / 3, h = w.shape[1], v = w.shape[0]
         let part = try Self.run(o, w, Array(x[(first * h)..<((first + n) * h)]), rows: n)
         #expect(part == Array(all[(first * v)..<((first + n) * v)]))
+    }
+
+    /// Int4 rows have the same bits in tiles of 16 and of 32 rows, wherever they
+    /// lie, and about those of the kernel for GPUs whose registers' layout is not known.
+    @Test(arguments: shapes.filter { $0.group != nil }, [1, 2])
+    func tileHeightsKeepTheBits(_ s: Shape, halves: Int) throws {
+        var t = KernelTuning.defaults
+        t.numerics.tensorHalves = halves
+        let ctx = try MetalContext(tuning: t)
+        var w = try Int4LinearTests.weights(ctx, out: s.out, inDim: s.inDim, group: 32, seed: 3).int4
+        if let r = s.rowView { w = w.rows(r) }
+        if let c = s.columns { w = w.columns(c) }
+        let h = w.shape[1], v = w.shape[0], x = BatchedExpertTests.input(s.rows, h, seed: 4)
+        let o = Self.ops(ctx, .tensor)
+        func product(_ kernel: String, tile: Int) throws -> [Float] {
+            let y = try ctx.floatBuffer([Float](repeating: -7, count: s.rows * v)), xb = try ctx.floatBuffer(x)
+            let split = try o.splitRows(rows: s.rows, inDim: h)
+            try ctx.run { enc in
+                let p = Ops.LinearParams(rows: UInt32(s.rows), inDim: UInt32(h), outDim: UInt32(v), inStride: UInt32(h),
+                                         outStride: UInt32(v), wStride: UInt32(w.rowStride), groupShift: 5)
+                try o.encodeSplit(enc, x: BufferSlice(xb), into: split, params: p)
+                try o.tensorProduct(enc, split, weight: w, out: BufferSlice(y), params: p, kernel: (kernel, tile))
+            }
+            return y.floats(count: s.rows * v)
+        }
+        let high = try product("linear_lanes_r32_int4", tile: 32)
+        #expect(try high == product("linear_lanes_r16_int4", tile: 16))
+        let c = Comparison(high, try product("linear_tensor_int4", tile: 32), atol: 1e-5, rtol: 1e-4)
+        #expect(c.passed, "\(c)")
     }
 
     /// One product per activation (`tensorHalves` 1) gives exactly the bits
@@ -153,7 +182,7 @@ struct TensorLinearTests {
             case .perRow: "linear_fast"
             case .wide: "linear_wide"
             case .matrix: "linear_mm"
-            case .tensor: "linear_tensor"
+            case .tensor: group == nil ? "linear_tensor" : "linear_lanes"
             }
             #expect(o.pipelineNames.contains { $0.hasPrefix(name) }, "\(k) but ran \(o.pipelineNames)")
             return k
@@ -209,7 +238,7 @@ struct TensorLinearTests {
         let steps = try model.makeSession(maxContext: 64, maxChunk: 1).forward(ids)
         let c = Comparison(chunk, steps, atol: 2e-4, rtol: 1e-3)
         #expect(c.passed, "\(m.name): \(c)")
-        let f32 = !model.ops.pipelineNames.contains { $0.hasPrefix("linear_tensor") }
+        let f32 = !model.ops.pipelineNames.contains { $0.hasPrefix("linear_tensor") || $0.hasPrefix("linear_lanes") }
         #expect(!f32 || m.name.hasPrefix("tiny"), "\(m.name): linear_tensor never ran")
     }
 
@@ -231,6 +260,6 @@ struct TensorLinearTests {
             let alone = try model.makeSession(maxContext: 200).forward(tokens[i], logits: .all)
             #expect(together[i] == alone, "\(m.name) session \(i) (\(lengths[i]) tokens)")
         }
-        #expect(m.name.hasPrefix("tiny") || model.ops.pipelineNames.contains { $0.hasPrefix("linear_tensor") }, "never ran")
+        #expect(m.name.hasPrefix("tiny") || model.ops.pipelineNames.contains { $0.hasPrefix("linear_tensor") || $0.hasPrefix("linear_lanes") }, "never ran")
     }
 }

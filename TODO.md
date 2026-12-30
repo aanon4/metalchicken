@@ -32,8 +32,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       Attention: done (2026-12-29, `attention/attend_tensor`): 14.7 -> 12.7 / 86 -> 62 ms,
       a chunk now 134 / 488; at 32k tokens of context 217 -> ~40 ms per 512 tokens; the 33K
       prompt 18.5 -> 10.5 s (Splash 4.3).
-      Next: the large linears (attention's q and o are 3.0 of its 6.2 ms per layer at
-      2048); the indexer's scores and selection (0.8 ms per layer at 32k); tiles split by
+      Large linears: done (2026-12-30, `core/linear_lanes`, int4): a chunk now 127 / 456 ms, the 33K
+      prompt 10.0 s.
+      Next: the indexer's scores and selection (0.8 ms per layer at 32k); tiles split by
       keys for short chunks in long contexts. Int4 experts stored in tile order: ~4% of a 512-token chunk,
       ~1% of 2048, nothing for generation (measured alone; copies would have to be
       converted again).

@@ -13,16 +13,21 @@ import Testing
 @Suite(.serialized) struct Qwen4ModelTests {
     struct Copy: Sendable, CustomTestStringConvertible {
         let folder, reference: String
+        /// References for `promptMatchesReference`: folders in `reference` ("": itself).
+        var prompts = [""]
         var directory: URL { TestPaths.models.appendingPathComponent("qwen4-35b-a3b/\(folder)") }
         var referenceDirectory: URL { TestPaths.models.appendingPathComponent("qwen4-35b-a3b/\(reference)") }
         var testDescription: String { folder }
         var available: Bool {
             FileManager.default.fileExists(atPath: directory.appendingPathComponent("model.safetensors.index.json").path)
+                && prompts.allSatisfy { FileManager.default.fileExists(atPath: referenceDirectory.appendingPathComponent("\($0)/forward.safetensors").path) }
                 && FileManager.default.fileExists(atPath: referenceDirectory.appendingPathComponent("greedy.json").path)
         }
     }
     static let copies = [Copy(folder: "int4", reference: "reference"),
-                         Copy(folder: "int4-linears", reference: "reference-linears")].filter(\.available)
+                         // Its own prompt (which `greedy.json` continues) has two experts 9.5e-7 apart (layer 31).
+                         // These: 9 and 20 tokens, for linear_lanes' tiles of 16 and of 32 rows.
+                         Copy(folder: "int4-linears", reference: "reference-linears", prompts: ["monday", "bread"])].filter(\.available)
 
     static var enabled: Bool {
         ProcessInfo.processInfo.environment["METALCHICKEN_SLOW_TESTS"] == "1" && !copies.isEmpty
@@ -34,17 +39,32 @@ import Testing
 
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs fetch_models.sh qwen4 + qwen4_reference.py"), arguments: copies)
     func promptMatchesReference(_ c: Copy) throws {
-        let ref = try ReferenceFixture(name: "qwen4", directory: c.referenceDirectory)
         let model = try Self.load(c)
-        let ids = ref.inputIDs
-        let s = try model.makeSession(maxContext: 64)
-        let logits = try s.forward(ids)
-        let expected = try ref.activation("logits").values
-        // Measured max abs error 2.9e-5 (2026-12-23, M1 Pro).
-        let cmp = Comparison(logits, expected, atol: 2e-4, rtol: 0)
-        print("LOGITS Qwen4 \(c.folder): \(cmp)")
-        #expect(cmp.passed, "Qwen4 \(c.folder) last-token logits: \(cmp)")
-        #expect(argmax(logits) == argmax(expected))
+        for prompt in c.prompts {
+            let ref = try ReferenceFixture(name: "qwen4", directory: c.referenceDirectory.appendingPathComponent(prompt))
+            // Where the last chosen and the first refused expert are closer, rounding
+            // picks one, and the logits move by ~0.01 whichever kernel is right.
+            let gap = try (0..<model.arch.layers.count).map { try Self.closestChoice(ref, layer: $0) }.min()!
+            try #require(gap >= 5e-5, "\(c.referenceDirectory.path)/\(prompt): expert choices \(gap) apart: take another prompt")
+            let s = try model.makeSession(maxContext: 64)
+            let logits = try s.forward(ref.inputIDs)
+            let expected = try ref.activation("logits").values
+            // Measured max abs error 2.9e-5 (2026-12-23, M1 Pro).
+            let cmp = Comparison(logits, expected, atol: 2e-4, rtol: 0)
+            print("LOGITS Qwen4 \(c.folder) \(prompt) (\(ref.inputIDs.count) tokens): \(cmp)")
+            #expect(cmp.passed, "Qwen4 \(c.folder) \(prompt) last-token logits: \(cmp)")
+            #expect(argmax(logits) == argmax(expected))
+        }
+    }
+
+    /// The least distance between the scores of the last expert chosen and the first refused.
+    static func closestChoice(_ ref: ReferenceFixture, layer: Int) throws -> Float {
+        let scores = try ref.activation("layers.\(layer).router.logits"), experts = scores.cols
+        let k = try ref.activation("layers.\(layer).router.weights").cols
+        return stride(from: 0, to: scores.values.count, by: experts).map { t in
+            let best = scores.values[t..<(t + experts)].sorted(by: >)
+            return best[k - 1] - best[k]
+        }.min()!
     }
 
     @Test(.enabled(if: enabled, "set METALCHICKEN_SLOW_TESTS=1; needs fetch_models.sh qwen4 + qwen4_reference.py"), arguments: copies)
