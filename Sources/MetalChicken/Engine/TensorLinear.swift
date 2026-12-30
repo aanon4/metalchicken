@@ -37,24 +37,78 @@ extension Ops {
         try tensorProduct(enc, split, weight: w, out: out, params: p)
     }
 
-    /// Split rows: the halves, each row's power of two and its groups' sums.
+    /// Split rows: the halves (`tensorHalves` per value), each row's power of
+    /// two and its groups' sums.
     struct SplitRows {
         let halves, scale, sums: BufferSlice
+        private let rowBytes, groups: Int
+
+        /// In a new buffer of their own.
+        init(_ context: MetalContext, rows: Int, inDim: Int) throws {
+            let n = context.tuning.numerics.tensorHalves
+            self.init(try context.floatBuffer(count: Self.bytes(rows: rows, inDim: inDim, halves: n) / 4), rows: rows, inDim: inDim, halves: n)
+        }
+
+        init(_ buffer: MTLBuffer, rows: Int, inDim: Int, halves n: Int) {
+            (rowBytes, groups) = (inDim * 2 * n, inDim / Ops.tensorLinearTile)
+            halves = BufferSlice(buffer)
+            scale = halves.advanced(byBytes: Self.held(rows) * rowBytes)
+            sums = scale.advanced(byBytes: Self.held(rows) * 4)
+        }
 
         /// A tile reads whole, whatever is past the rows.
         private static func held(_ rows: Int) -> Int { max(rows, Ops.tensorLinearTile) }
-        static func bytes(rows: Int, inDim: Int) -> Int { held(rows) * (inDim * 4 + 4 + inDim / Ops.tensorLinearTile * 4) }
+        static func bytes(rows: Int, inDim: Int, halves n: Int) -> Int { held(rows) * (inDim * 2 * n + 4 + inDim / Ops.tensorLinearTile * 4) }
 
-        init(_ buffer: MTLBuffer, rows: Int, inDim: Int) {
-            halves = BufferSlice(buffer)
-            scale = halves.advanced(byBytes: Self.held(rows) * inDim * 4)
-            sums = scale.advanced(byBytes: Self.held(rows) * 4)
+        /// The rows from `row` on.
+        func from(_ row: Int) -> SplitRows { SplitRows(self, row) }
+        private init(_ s: SplitRows, _ row: Int) {
+            (rowBytes, groups) = (s.rowBytes, s.groups)
+            halves = s.halves.advanced(byBytes: row * rowBytes)
+            scale = s.scale.advanced(byBytes: row * 4)
+            sums = s.sums.advanced(byBytes: row * groups * 4)
         }
+    }
+
+    /// A block's input as split rows, which all its linears share: written
+    /// already (`ready`: by the hyper-connection read, whose power of two bounds a row's
+    /// length, sqrt of the sum of squares, as well as its values), or by the first that needs them.
+    struct InputRows {
+        let split: SplitRows
+        let ready: Bool
+    }
+
+    /// x's split rows if one of `weights` reads them (nil: each linear sees to itself).
+    func inputSplit(_ enc: MTLComputeCommandEncoder, _ input: InputRows?, x: BufferSlice, rows: Int,
+                    for weights: [GPUTensor?]) throws -> SplitRows? {
+        let readers = weights.compactMap { $0 }.filter { usesTensorLinear($0, rows: rows) }
+        guard let input, let w = readers.first else { return nil }
+        if !input.ready { try encodeSplit(enc, x: x, into: input.split, rows: rows, width: w.shape[1]) }
+        return input.split
+    }
+
+    /// `linear_one_split`: one output of rows split before.
+    func takesOneSplit(_ w: GPUTensor) -> Bool {
+        w.shape[0] == 1 && w.shape[1] % Self.tensorLinearTile == 0 && w.int4 == nil && (w.dtype == .bf16 || w.dtype == .f32)
+    }
+    func linearOne(_ enc: MTLComputeCommandEncoder, _ s: SplitRows, weight w: GPUTensor, out: BufferSlice, rows: Int) throws {
+        enc.setComputePipelineState(try weightPipeline("linear_one_split", w))
+        for (i, b) in [s.halves, w.slice, out].enumerated() { bind(enc, b, i) }
+        set(enc, UInt32(w.shape[1]), index: 3)
+        bind(enc, s.scale, 4)
+        enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+    }
+
+    /// Whether linears over one input all read its split rows, so that
+    /// nothing needs it in float32.
+    func readsOnlySplit(_ weights: [GPUTensor?], rows: Int) -> Bool {
+        weights.allSatisfy { $0.map { usesTensorLinear($0, rows: rows) } ?? true }
     }
 
     /// Where a call's split rows go (in the model's `tensorScratch`: until the next call).
     func splitRows(rows: Int, inDim: Int) throws -> SplitRows {
-        SplitRows(try tensorScratch(bytes: SplitRows.bytes(rows: rows, inDim: inDim)), rows: rows, inDim: inDim)
+        let n = context.tuning.numerics.tensorHalves
+        return SplitRows(try tensorScratch(bytes: SplitRows.bytes(rows: rows, inDim: inDim, halves: n)), rows: rows, inDim: inDim, halves: n)
     }
 
     /// x's rows [rows, width], side by side, as halves.

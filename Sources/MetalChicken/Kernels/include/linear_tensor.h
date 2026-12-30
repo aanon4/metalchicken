@@ -8,6 +8,27 @@
 constant constexpr uint kXLTile = 32;                 // rows and outputs of a tile
 
 typedef tensor<device half, extents<int, kXTK, kXLTile>, tensor_inline> XLRows;
+
+// Writes f (scaled already), the values of four `at` of row r, as split rows
+// of `width` values: hi[width], lo[width] (no lo if kXTHalves is 1), and
+// sums[r, g] = the sum of the values that are multiplied (so of hi alone then)
+// in group g (32 values). Eight neighbouring lanes hold a group; values past
+// the row are left out.
+static inline void xl_store_split(float4 f, uint at, uint r, uint width, uint lane, device half *split,
+                                  device float *sums) {
+    bool mine = at < width / 4;
+    if (!mine) f = 0.0f;
+    device half4 *hi = (device half4 *)(split + ulong(r) * kXTHalves * width), *lo = hi + width / 4;
+    half4 h = half4(f);
+    if (mine) hi[at] = h;
+    if (kXTHalves == 1) f = float4(h);
+    else if (mine) lo[at] = half4(f - float4(h));
+    float t = (f.x + f.y) + (f.z + f.w);
+    t += simd_shuffle_xor(t, 1);
+    t += simd_shuffle_xor(t, 2);
+    t += simd_shuffle_xor(t, 4);
+    if (mine && lane % 8 == 0) sums[ulong(r) * (width / kXTK) + at / 8] = t;
+}
 typedef matmul2d<matmul2d_descriptor(kXLTile, kXLTile, kXTK, false, true, false,
                                      matmul2d_descriptor::mode::multiply_accumulate),
                  execution_simdgroup> XLOp;

@@ -19,6 +19,9 @@ final class HybridScratch: @unchecked Sendable {
     let attn: AttentionScratch?
     let ngram: NGramScratch?
     let mtpA, mtpB: MTLBuffer?   // [maxRows, streams * hidden]
+    /// `mixed` as split rows (`Ops.InputRows`), where linears may read them (tests unset it).
+    var inputSplit: Ops.SplitRows?
+    let hidden, streamCount: Int
     /// Recurrence inputs of a step's first rows, by layer (`Batch.keepInputs`).
     var kept: [Int: Ops.RecurrentInputs] = [:]
     var keptNGram: MTLBuffer? = nil
@@ -26,8 +29,12 @@ final class HybridScratch: @unchecked Sendable {
     init(model m: Model, maxContext: Int, maxRows t: Int) throws {
         let a = m.arch, ctx = m.context, h = a.hiddenSize
         let n = a.residual.streams
+        (hidden, streamCount) = (h, n)
         mixed = try ctx.floatBuffer(count: t * h)
         blockOut = try ctx.floatBuffer(count: t * h)
+        let tile = Ops.tensorLinearTile
+        inputSplit = m.ops.linearKernels == .tensor && h % tile == 0
+            ? try Ops.SplitRows(ctx, rows: t + tile, inDim: h) : nil   // the last rows' tile reads whole
         if case .hyper(_, let rank) = a.residual {
             streams = try ctx.floatBuffer(count: t * n * h)
             hyper = try HyperScratch(context: ctx, maxTokens: t, hidden: h, streams: n, rank: rank)
@@ -214,7 +221,7 @@ extension Batch {
         }
         // The block input in `mixed`: a hyper read, or x (+ pending) normed.
         let layerNorm = norm.kind == .layer
-        func read(_ hp: HyperWeights?, _ w: GPUTensor?, bias: GPUTensor? = nil) {
+        func read(_ hp: HyperWeights?, _ w: GPUTensor?, bias: GPUTensor? = nil, onlySplit: @escaping (Ops, Int) -> Bool = { _, _ in false }) {
             let runs = live, spans = spans
             if let hp {
                 let write = pending ? y : nil
@@ -223,7 +230,8 @@ extension Batch {
                     for run in runs {
                         try run.ops.hyperRead(enc, w: hp, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
                                               tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper!,
-                                              injectRow: run.row0, write: write.map { rows($0, run.row0) })
+                                              injectRow: run.row0, write: write.map { rows($0, run.row0) },
+                                              split: r.hyperSplit(run, hp, onlySplit: onlySplit))
                     }
                 }
             } else if let w {
@@ -321,6 +329,10 @@ extension Batch {
                 guard let c = layer.condition else { return }
                 cur.add("conditioning") { enc in try ops.scaleColumns(enc, x: y, by: c.outputScale, cols: h, count: n * h) }
             }
+            // The rows of a block's input, which `hp` (its hyper read) may have split already.
+            func split(_ run: Run, _ hp: HyperWeights?) -> Ops.InputRows? {
+                r.inputRows(run.ops, row: run.row0, rows: run.tokens, hp)
+            }
             // One mixer, reading `input` and writing `output` (rows of the step).
             func addMixer(_ mixer: Model.Mixer, input: BufferSlice, output: BufferSlice) {
                 func keep(_ run: Run) -> Ops.RecurrentInputs? {
@@ -338,7 +350,8 @@ extension Batch {
                                                      from: $0.from, to: $0.to, mid: $0.redo ? nil : $0.mid, mid2: $0.mid2)
                             }
                             try run.ops.deltaNet(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0), tokens: run.tokens,
-                                                 sequences: sequences, eps: eps, scratch: r.delta!, keep: keep(run))
+                                                 sequences: sequences, eps: eps, scratch: r.delta!, keep: keep(run),
+                                                 input: split(run, layer.hyper?.attn))
                         }
                     }
                 case .deltaProduct(let w):
@@ -351,7 +364,7 @@ extension Batch {
                             }
                             try run.ops.deltaProduct(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0),
                                                      tokens: run.tokens, sequences: sequences, eps: eps, scratch: r.product!,
-                                                     keep: keep(run))
+                                                     keep: keep(run), input: split(run, nil))
                         }
                     }
                 case .mamba2(let w):
@@ -378,7 +391,8 @@ extension Batch {
                             try run.ops.attention(enc, w: w, x: rows(input, run.row0), out: rows(output, run.row0),
                                                   tokens: run.tokens, sequences: sequences,
                                                   positions: posIn.advanced(byBytes: run.row0 * 4), invFreq: rope.invFreq,
-                                                  ropeDim: rope.dim, norm: norm, scratch: r.attn!)
+                                                  ropeDim: rope.dim, norm: norm, scratch: r.attn!,
+                                                  input: split(run, layer.hyper?.attn))
                         }
                     }
                 case .mla:
@@ -386,7 +400,7 @@ extension Batch {
                 }
             }
             if !layer.mixers.isEmpty {
-                read(layer.hyper?.attn, layer.attnNorm, bias: layer.attnNormBias)
+                read(layer.hyper?.attn, layer.attnNorm, bias: layer.attnNormBias) { layer.mixers[0].mixer.readsOnlySplit($0, rows: $1) }
                 condition()
                 if layer.mixers.count == 1, layer.mixers[0].inputScale == nil, layer.mixers[0].outputScale == nil {
                     addMixer(layer.mixers[0].mixer, input: mixed, output: y)
@@ -425,7 +439,11 @@ extension Batch {
                 let runs = live
                 // Parallel blocks: the FFN reads the mixer's input (still in
                 // `mixed`) into branchOut, then joins the mixer's output in y.
-                if !parallel { read(layer.hyper?.ffn, layer.ffnNorm, bias: layer.ffnNormBias) }
+                if !parallel {
+                    read(layer.hyper?.ffn, layer.ffnNorm, bias: layer.ffnNormBias) { ops, rows in
+                        if case .moe(let w) = ffn { m.moe!.readsOnlySplit(w, ops, tokens: rows) } else { false }
+                    }
+                }
                 condition()
                 let ffnOut = parallel ? BufferSlice(r.branchOut!) : y
                 switch ffn {
@@ -433,7 +451,8 @@ extension Batch {
                     cur.add("MoE", bytes: runs.reduce(0) { $0 + w.bytesRead(tokens: $1.tokens) }) { enc in
                         for run in runs {
                             try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(mixed, run.row0), out: rows(ffnOut, run.row0),
-                                              tokens: run.tokens, scratch: self.moeScratch!)
+                                              tokens: run.tokens, scratch: self.moeScratch!,
+                                              input: split(run, layer.hyper?.ffn))
                         }
                     }
                 case .dense(let w):
@@ -443,7 +462,7 @@ extension Batch {
                                                   rows: run.tokens, scratch: self.mlpScratch!,
                                                   intermediate: m.plan.intermediate(w.intermediate),
                                                   activation: a.activation, gateScale: a.mlpGateScale,
-                                                  outputScale: a.mlpOutputScale)
+                                                  outputScale: a.mlpOutputScale, input: split(run, layer.hyper?.ffn))
                         }
                     }
                 }

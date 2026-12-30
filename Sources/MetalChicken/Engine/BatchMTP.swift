@@ -153,7 +153,7 @@ extension Batch {
             for run in all {
                 try run.ops.hyperRead(enc, w: hp.attn, streams: streamRows(B, run.row0), mixed: rows(mixed, run.row0),
                                       tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper!,
-                                      injectRow: run.row0)
+                                      injectRow: run.row0, split: r.hyperSplit(run, hp.attn, onlySplit: { $0.readsOnlySplit(att.inputLinears, rows: $1) }))
             }
             for run in all {
                 let sequences = run.entries.map {
@@ -162,7 +162,8 @@ extension Batch {
                 try run.ops.attention(enc, w: att, x: rows(mixed, run.row0), out: rows(y, run.row0),
                                              tokens: run.tokens, sequences: sequences,
                                              positions: positions.advanced(byBytes: run.row0 * 4), invFreq: m.invFreq!,
-                                             ropeDim: a.rope.dim, norm: norm, scratch: r.attn!)
+                                             ropeDim: a.rope.dim, norm: norm, scratch: r.attn!,
+                                             input: r.inputRows(run.ops, row: run.row0, rows: run.tokens, hp.attn))
             }
             if draftRows > 0 {
                 try ops.hyperWrite(enc, streams: B, y: y, tokens: draftRows, hidden: h, count: sN, scratch: r.hyper!)
@@ -173,11 +174,12 @@ extension Batch {
             for run in drafted {
                 try run.ops.hyperRead(enc, w: hp.ffn, streams: streamRows(B, run.row0), mixed: rows(mixed, run.row0),
                                       tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper!,
-                                      injectRow: run.row0)
+                                      injectRow: run.row0, split: r.hyperSplit(run, hp.ffn, onlySplit: { m.moe!.readsOnlySplit(moe, $0, tokens: $1) }))
             }
             for run in drafted {
                 try m.moe!.encode(enc, ops: run.ops, weights: moe, x: rows(mixed, run.row0), out: rows(y, run.row0),
-                                  tokens: run.tokens, scratch: self.moeScratch!)
+                                  tokens: run.tokens, scratch: self.moeScratch!,
+                                  input: r.inputRows(run.ops, row: run.row0, rows: run.tokens, hp.ffn))
             }
             try ops.hyperWrite(enc, streams: B, y: y, tokens: draftRows, hidden: h, count: sN, scratch: r.hyper!)
         }

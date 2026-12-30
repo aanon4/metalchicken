@@ -27,7 +27,9 @@ extension Model {
         if let a = attention {
             // (`hasTensorAttention` asks the GPU: not on this thread.)
             DispatchQueue.global(qos: .userInitiated).async { [context] in
-                if Ops.hasTensorAttention(a, context) { compile(Ops.attendPipelines(a, bf16: context.tuning.numerics.kvCacheBF16)) }
+                guard Ops.hasTensorAttention(a, context) else { return }
+                compile(Ops.attendPipelines(a, bf16: context.tuning.numerics.kvCacheBF16))
+                if a.qkNorm, a.rope != nil { compile(["qsa_prep_d\(a.headDim)_bf16"]) }     // the file; which format is quick
             }
         }
         if let moe, moe.expertKernels == .tensor, let format, moe.runsTensor(format) {

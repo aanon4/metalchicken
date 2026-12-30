@@ -68,19 +68,21 @@ extension Ops {
     /// `deltaNet`): the projections, gates, output norm and output projection
     /// run over all `n` rows, the convolution and recurrence per sequence.
     func deltaProduct(_ enc: MTLComputeCommandEncoder, w: DeltaProductWeights, x: BufferSlice, out: BufferSlice, tokens n: Int,
-                      sequences: [DeltaNetSequence], eps: Float, scratch s: DeltaProductScratch, keep: RecurrentInputs? = nil) throws {
+                      sequences: [DeltaNetSequence], eps: Float, scratch s: DeltaProductScratch, keep: RecurrentInputs? = nil,
+                      input: InputRows? = nil) throws {
         let d = w.spec, m = d.updates, at = keep?.row ?? 0
         let mixed = BufferSlice(keep?.x ?? s.mixed, offset: at * d.convDim * 4)
         let beta = BufferSlice(keep?.a ?? s.beta, offset: at * m * d.numValueHeads * 4)
         let decay = BufferSlice(keep?.b ?? s.decay, offset: at * m * d.numValueHeads * 4)
+        let split = try inputSplit(enc, input, x: x, rows: n, for: [w.v, w.k, w.q, w.z, w.b, w.a])
         // The convolution's channels in the checkpoint's order: every v, every k, q.
-        try linear(enc, x: x, weight: w.v, out: mixed, rows: n, outStride: d.convDim)
-        try linear(enc, x: x, weight: w.k, out: mixed.advanced(byBytes: m * d.valueDim * 4), rows: n, outStride: d.convDim)
+        try linear(enc, x: x, weight: w.v, out: mixed, rows: n, outStride: d.convDim, split: split)
+        try linear(enc, x: x, weight: w.k, out: mixed.advanced(byBytes: m * d.valueDim * 4), rows: n, outStride: d.convDim, split: split)
         try linear(enc, x: x, weight: w.q, out: mixed.advanced(byBytes: m * (d.valueDim + d.keyDim) * 4), rows: n,
-                   outStride: d.convDim)
-        try linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n)
-        try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n)
-        try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n)
+                   outStride: d.convDim, split: split)
+        try linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n, split: split)
+        try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n, split: split)
+        try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n, split: split)
         let pp = productParams(d, tokens: n)
         let pg = try weightPipeline("delta_product_gates", w.aLog)
         enc.setComputePipelineState(pg)

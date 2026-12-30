@@ -46,6 +46,21 @@ public struct GPUTensor: @unchecked Sendable {
         self.int4 = int4
     }
 
+    /// The largest magnitude of a contiguous float tensor's values, read by the
+    /// CPU; nil if one is not finite or the format is another.
+    func largestMagnitude() -> Float? {
+        guard int4 == nil, isContiguous, dtype == .bf16 || dtype == .f32 else { return nil }
+        let p = buffer.contents() + offset
+        var largest: Float = 0
+        for i in 0..<elementCount {
+            let v = dtype == .f32 ? p.load(fromByteOffset: i * 4, as: Float.self)
+                : Float(bitPattern: UInt32(p.load(fromByteOffset: i * 2, as: UInt16.self)) << 16)
+            guard v.isFinite else { return nil }
+            largest = max(largest, abs(v))
+        }
+        return largest
+    }
+
     public var elementCount: Int { shape.reduce(1, *) }
     /// Bytes of the weights (int4: packed values plus scales).
     public var byteCount: Int {

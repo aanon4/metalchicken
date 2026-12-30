@@ -1,4 +1,5 @@
 #include "../include/linear_tensor.h"
+#include "../include/load.h"
 
 // ---- prefill linear on TensorOps --------------------------------------------------
 //
@@ -25,9 +26,7 @@
 
 constant constexpr uint kXLParts = 4;                 // simdgroups per tile, each a run of k
 
-// Row r of x, times its power of two, as split[r] = hi[inDim], lo[inDim] (no
-// lo if kXTHalves is 1); sums[r, g] = the sum of the values that are
-// multiplied (so of hi alone then) in group g (32 values). One simdgroup per row.
+// Row r of x, times its power of two, as split rows (xl_store_split). One simdgroup per row.
 kernel void linear_split_rows(device const float *x       [[buffer(0)]],
                               device half *split          [[buffer(1)]],
                               device float *scale         [[buffer(2)]],
@@ -40,22 +39,8 @@ kernel void linear_split_rows(device const float *x       [[buffer(0)]],
     float s = xt_row_scale(row, p.inDim, lane);
     if (lane == 0) scale[r] = s;
     device const float4 *v = (device const float4 *)row;
-    device half4 *hi = (device half4 *)(split + ulong(r) * kXTHalves * p.inDim), *lo = hi + p.inDim / 4;
-    device float *sum = sums + ulong(r) * (p.inDim / kXTK) + lane / 8;
-    for (uint k = 0; k < p.inDim / 4; k += 32) {      // four groups of 8 lanes per pass
-        uint i = k + lane;
-        bool mine = i < p.inDim / 4;
-        float4 f = mine ? v[i] * s : 0.0f;
-        half4 h = half4(f);
-        if (mine) hi[i] = h;
-        if (kXTHalves == 1) f = float4(h);
-        else if (mine) lo[i] = half4(f - float4(h));
-        float t = (f.x + f.y) + (f.z + f.w);
-        t += simd_shuffle_xor(t, 1);
-        t += simd_shuffle_xor(t, 2);
-        t += simd_shuffle_xor(t, 4);
-        if (mine && lane % 8 == 0) sum[k / 8] = t;
-    }
+    for (uint i = lane; i - lane < p.inDim / 4; i += 32)      // four groups of 8 lanes per pass
+        xl_store_split(i < p.inDim / 4 ? v[i] * s : 0.0f, i, r, p.inDim, lane, split, sums);
 }
 
 // Threadgroups: (ceil(out / 32), ceil(rows / 32)) x 128 threads.
@@ -104,3 +89,31 @@ template [[host_name("linear_tensor_" SUFFIX)]] kernel void linear_tensor<W>(   
     device const float *, device const float *, uint2, uint, uint);
 INSTANTIATE_LINEAR_TENSOR("bf16", XLBF16, ushort)
 INSTANTIATE_LINEAR_TENSOR("int4", XLInt4, uint)
+
+// A single output from split rows, y[r] = x[r] . w: for the one-output gates
+// beside a block's other linears, so that its input need not exist in float32
+// (hi + lo, or hi alone, as those linears take it). Threadgroups: rows x 32.
+template <typename L>
+kernel void linear_one_split(device const half *split                [[buffer(0)]],
+                             device const typename L::storage *w     [[buffer(1)]],
+                             device float *y                         [[buffer(2)]],
+                             constant uint &width                    [[buffer(3)]],
+                             device const float *scale               [[buffer(4)]],
+                             uint r     [[threadgroup_position_in_grid]],
+                             uint lane  [[thread_index_in_simdgroup]])
+{
+    device const half4 *hi = (device const half4 *)(split + ulong(r) * kXTHalves * width), *lo = hi + width / 4;
+    float sum = 0.0f;
+    for (uint i = lane; i < width / 4; i += 32) {
+        float4 x = float4(hi[i]);
+        if (kXTHalves == 2) x += float4(lo[i]);
+        sum += dot(x, L::load4(w, i));
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) y[r] = sum / scale[r];
+}
+
+template [[host_name("linear_one_split_f32")]] kernel void linear_one_split<LoadF32>(
+    device const half *, device const float *, device float *, constant uint &, device const float *, uint, uint);
+template [[host_name("linear_one_split_bf16")]] kernel void linear_one_split<LoadBF16>(
+    device const half *, device const ushort *, device float *, constant uint &, device const float *, uint, uint);

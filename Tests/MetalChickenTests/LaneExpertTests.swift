@@ -137,7 +137,8 @@ struct LaneExpertTests {
                 if e > 0 { scales[5] = (e == 1 ? 0x1p-17 : 0x1.fep-18) / power; scales[7] = 0 }
                 for i in scales.indices where e < 2 && scales[i] != 0 && abs(scales[i]) * power < 0x1p-17 { scales[i] = 0x1p-17 / power }
                 let sums = (0..<out).map { o in (0..<(inn / 32)).reduce(Float(0)) { $0 + abs(scales[o * (inn / 32) + $1]) } }
-                expected += [e == 2 ? 0 : power, 256 * sums.max()!]
+                let lengths = (0..<out).map { o in (0..<(inn / 32)).reduce(Float(0)) { $0 + scales[o * (inn / 32) + $1] * scales[o * (inn / 32) + $1] } }
+                expected += [e == 2 ? 0 : power, 256 * sums.max()!, 8 * (32 * lengths.max()!).squareRoot()]
                 let p = "\(Self.mlp).experts.\(e).\(name)"
                 entries += [("\(p).weight_packed", "I32", [out, inn / 8], rawBytes([Int32](repeating: 0x1234567, count: out * inn / 8))),
                             ("\(p).weight_scale", "BF16", [out, inn / 32], rawBytes(scales.map { UInt16($0.bitPattern >> 16) }))]
@@ -145,11 +146,11 @@ struct LaneExpertTests {
         }
         let spec = MoESpec(numRoutedExperts: experts, numSharedExperts: 0, topK: 2, expertIntermediateSize: inter, router: Self.router)
         let (_, ops, w) = try Self.load(entries, spec, hidden: hidden)
-        let b = try w.laneBounds(ops, params: .init(tokens: 1, topK: 2, hidden: UInt32(hidden), inter: UInt32(inter), group: 32)).floats(count: experts * 5)
+        let b = try w.laneBounds(ops, params: .init(tokens: 1, topK: 2, hidden: UInt32(hidden), inter: UInt32(inter), group: 32)).floats(count: experts * 7)
         for e in 0..<experts {
-            let q = expected[(6 * e)..<(6 * e + 6)].map { $0 }
-            #expect(Array(b[(5 * e)..<(5 * e + 3)]) == [q[0], q[2], q[4]], "expert \(e): powers")
-            #expect(zip(b[(5 * e + 3)..<(5 * e + 5)], [q[1], q[3]]).allSatisfy { abs($0 - $1) < 1e-6 * $1 }, "expert \(e): sums")
+            let q = Array(expected[(9 * e)..<(9 * e + 9)]), got = Array(b[(7 * e)..<(7 * e + 7)])
+            #expect(Array(got[..<3]) == [q[0], q[3], q[6]], "expert \(e): powers")
+            #expect(zip(got[3...], [q[1], q[4], q[2], q[5]]).allSatisfy { abs($0 - $1) < 1e-6 * $1 }, "expert \(e): sums and lengths")
         }
     }
 
@@ -169,5 +170,51 @@ struct LaneExpertTests {
         let (ref, out) = try Self.outputs(entries, spec, hidden: hidden, x: [Float](repeating: -1.999 * size, count: 20 * hidden))
         let c = Comparison(out, ref, atol: 0, rtol: 3e-5)      // the reference adds 512 equal terms one by one
         #expect(ref[0].isFinite && ref[0] != 0 && c.passed, "\(c)")
+    }
+
+    /// Rows whose power of two bounds their length (`InputRows.ready`: a hyper-connection
+    /// read's, 16 times too long here as large norm weights make it): h keeps
+    /// its bits, and the values that reach the bound fit.
+    @Test(arguments: [true, false]) func rowsBoundByLength(aligned: Bool) throws {
+        let hidden = 2048, inter = 128, experts = 2, t = 20
+        var rng = SplitMix(seed: 13)
+        var entries = [Self.bf16("\(Self.mlp).gate", experts, hidden, &rng)]
+        for e in 0..<experts {
+            for (name, out, inn) in [("gate_proj", inter, hidden), ("up_proj", inter, hidden), ("down_proj", hidden, inter)] {
+                let p = "\(Self.mlp).experts.\(e).\(name)", s = UInt16((0.996 * 0x1p-6 as Float).bitPattern >> 16)
+                entries += !aligned ? Self.int4(p, out, inn, &rng)
+                    : [("\(p).weight_packed", "I32", [out, inn / 8], rawBytes([Int32](repeating: 0, count: out * inn / 8))),      // q = -8
+                       ("\(p).weight_scale", "BF16", [out, inn / 32], rawBytes([UInt16](repeating: s, count: out * inn / 32)))]
+            }
+        }
+        let spec = MoESpec(numRoutedExperts: experts, numSharedExperts: 0, topK: 2, expertIntermediateSize: inter, router: Self.router)
+        let (ctx, ops, w) = try Self.load(entries, spec, hidden: hidden), moe = try MoEFFN(spec: spec, hidden: hidden)
+        let x = aligned ? [Float](repeating: -1.4, count: t * hidden) : BatchedExpertTests.input(t, hidden, seed: 14)
+        let split = try Ops.SplitRows(ctx, rows: t + 32, inDim: hidden)
+        let h = split.halves.buffer.contents().assumingMemoryBound(to: Float16.self)
+        let scales = (split.scale.buffer.contents() + split.scale.offset).assumingMemoryBound(to: Float.self)
+        let sums = (split.sums.buffer.contents() + split.sums.offset).assumingMemoryBound(to: Float.self)
+        for r in 0..<t {
+            let row = x[(r * hidden)..<((r + 1) * hidden)], length = row.reduce(0) { $0 + $1 * $1 }.squareRoot() * (aligned ? 1 : 16)
+            let scale = Float(sign: .plus, exponent: 14 - Int(length.exponent), significand: 1)
+            scales[r] = scale
+            for (i, v) in row.enumerated() {
+                let hi = Float16(v * scale)
+                h[2 * r * hidden + i] = hi
+                h[(2 * r + 1) * hidden + i] = Float16(v * scale - Float(hi))
+            }
+            for g in 0..<(hidden / 32) { sums[r * hidden / 32 + g] = row.dropFirst(g * 32).prefix(32).reduce(0, +) * scale }
+        }
+        let ref = try BatchedExpertTests.run(moe, w, ctx: ctx, ops: ops, x: x, tokens: t, kernels: .reference, batchMin: 1)
+        moe.expertKernels = .tensor
+        moe.batchMinTokens = 1
+        let s = try MoEScratch(context: ctx, spec: spec, hidden: hidden, maxTokens: t), out = try ctx.floatBuffer(count: t * hidden)
+        let xb = try ctx.floatBuffer(x)     // for the router, too small for split rows
+        try ctx.run { enc in
+            try moe.encode(enc, ops: ops, weights: w, x: BufferSlice(xb), out: BufferSlice(out), tokens: t, scratch: s, input: .init(split: split, ready: true))
+        }
+        let got = out.floats(count: t * hidden), size = (ref.reduce(0) { $0 + $1 * $1 } / Float(ref.count)).squareRoot()
+        let error = zip(got, ref).map { abs($0 - $1) }.max()!
+        #expect(size > 0 && size.isFinite && error < 1e-4 * size, "\(error) of \(size)")
     }
 }

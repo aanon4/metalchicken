@@ -62,28 +62,31 @@ kernel void moe_lane_layout(device uint *ok [[buffer(0)]], uint lane [[thread_in
 
 // What bounds an expert: for its gate, up and down weights the power of two that
 // makes every q * scale exact in half (0: none does, each row then has its
-// own), and the largest sum of a gate / up row's magnitudes.
-struct LaneBounds { float gatePower, upPower, downPower, gateSum, upSum; };
+// own), and the largest sum of a gate / up row's magnitudes, and its largest length (root of the sum of squares).
+struct LaneBounds { float gatePower, upPower, downPower, gateSum, upSum, gateLength, upLength; };
 
-// Of 32 lanes: a matrix's power of two and its rows' largest sum of |q * scale|, |q| <= 8.
-static inline float2 lane_matrix_bounds(device const ushort *s, uint rows, uint cols, uint group, uint lane) {
+// Of 32 lanes: a matrix's power of two, its rows' largest sum of |q * scale| and largest length, |q| <= 8.
+static inline float3 lane_matrix_bounds(device const ushort *s, uint rows, uint cols, uint group, uint lane) {
     uint groups = cols / group;
-    float most = 0.0f, least = INFINITY, sum = 0.0f;
+    float most = 0.0f, least = INFINITY, sum = 0.0f, square = 0.0f;
     for (uint r = lane; r < rows; r += 32) {
-        float t = 0.0f;
+        float t = 0.0f, t2 = 0.0f;
         for (uint g = 0; g < groups; ++g) {
             float v = abs(float(bf16(s[ulong(r) * groups + g])));
             t += v;
+            t2 += v * v;
             most = max(most, v);
             if (v > 0.0f) least = min(least, v);
         }
         sum = max(sum, t);
+        square = max(square, t2);
     }
     most = simd_max(most);
     least = simd_min(least);
     // Largest to [2^11, 2^12); a product has 11 bits, and half none below 2^-24.
     float power = xt_scale(most, 11);
-    return float2(most == 0.0f ? 1.0f : isfinite(most) && least * power >= 0x1p-17f ? power : 0.0f, 8.0f * group * simd_max(sum));
+    return float3(most == 0.0f ? 1.0f : isfinite(most) && least * power >= 0x1p-17f ? power : 0.0f, 8.0f * group * simd_max(sum),
+                  8.0f * sqrt(float(group) * simd_max(square)));
 }
 
 // One simdgroup per expert.
@@ -94,21 +97,23 @@ kernel void moe_lane_bounds(device const ExpertPtrs<uint> *experts [[buffer(0)]]
                             uint lane  [[thread_index_in_simdgroup]])
 {
     ExpertPtrs<uint> e = experts[i];
-    LaneBounds b = {1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+    LaneBounds b = {1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (e.gate != nullptr) {
-        float2 g = lane_matrix_bounds(e.gateScale, p.inter, p.hidden, p.group, lane);
-        float2 u = lane_matrix_bounds(e.upScale, p.inter, p.hidden, p.group, lane);
-        b = {g.x, u.x, lane_matrix_bounds(e.downScale, p.hidden, p.inter, p.group, lane).x, g.y, u.y};
+        float3 g = lane_matrix_bounds(e.gateScale, p.inter, p.hidden, p.group, lane);
+        float3 u = lane_matrix_bounds(e.upScale, p.inter, p.hidden, p.group, lane);
+        b = {g.x, u.x, lane_matrix_bounds(e.downScale, p.hidden, p.inter, p.group, lane).x, g.y, u.y, g.z, u.z};
     }
     if (lane == 0) bounds[i] = b;
 }
 
 // The power of two of an x row's h: |silu(g) u| and |relu(g) u| are at most
 // |g| |u|, and |g| the row's largest value (under 2^15 / its power of two)
-// times gateSum. The bound goes to [2^14, 2^15).
-static inline float lane_h_scale(float xScale, LaneBounds b) {
+// times gateSum; or, where that power bounds the row's length (hc_up_mix_tensor's
+// rows), at most the two lengths' product: such a bound is ~sqrt(hidden) looser
+// for the values, which squared would leave h too few bits. The bound goes to [2^14, 2^15).
+static inline float lane_h_scale(float xScale, LaneBounds b, constant ExpertParams &p) {
     float x = 32768.0f / xScale;
-    float most = clamp((x * b.gateSum) * (x * b.upSum), 0x1p-100f, 0x1p100f);
+    float most = clamp((x * (p.xLength ? b.gateLength : b.gateSum)) * (x * (p.xLength ? b.upLength : b.upSum)), 0x1p-100f, 0x1p100f);
     return as_type<float>((uint(14 + 2 * 127) << 23) - (as_type<uint>(most) & 0x7F800000u));
 }
 
@@ -150,7 +155,7 @@ kernel void moe_gate_up_lanes(device const half *x                           [[b
                              gate ? b.gatePower : b.upPower, lane, a0, a1);
     auto finish = [&](uint r, float4 g0, float4 g1, float4 u0, float4 u1) {
         if (r >= n) return;
-        float xs = xScale[uint(slots[r]) / p.topK], s = 1.0f / xs, hs = lane_h_scale(xs, b);
+        float xs = xScale[uint(slots[r]) / p.topK], s = 1.0f / xs, hs = lane_h_scale(xs, b, p);
         float4 v0, v1;
         #pragma clang loop unroll(full)
         for (ushort j = 0; j < 4; ++j) {
@@ -237,7 +242,7 @@ kernel void moe_down_lanes_int4(device const half *h                           [
     for (ushort i = 0; i < 4; ++i) {
         ulong from = tile.y + min(uint(at.y + 8 * i), n - 1);
         rows[i] = h + from * kXTHalves * p.inter + at.x;
-        undo[i] = 1.0f / lane_h_scale(xScale[uint(slotList[from]) / p.topK], b);
+        undo[i] = 1.0f / lane_h_scale(xScale[uint(slotList[from]) / p.topK], b, p);
     }
     auto load = [&](ushort i, ushort z, uint k) { return *(device const half4 *)(rows[i] + z * p.inter + k); };
     for (uint q = tg.x * each; q < min((tg.x + 1) * each, outTiles); ++q) {

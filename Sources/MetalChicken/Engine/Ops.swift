@@ -498,13 +498,16 @@ public final class Ops: @unchecked Sendable {
     /// `linear_fast` with the same weight format and fused decode kernels
     /// are on (bit-identical), else one `linear` each.
     public func linears(_ enc: MTLComputeCommandEncoder, x: BufferSlice, _ parts: [(weight: GPUTensor, out: BufferSlice)],
-                        rows: Int) throws {
+                        rows: Int) throws { try linears(enc, x: x, parts, rows: rows, split: nil) }
+
+    func linears(_ enc: MTLComputeCommandEncoder, x: BufferSlice, _ parts: [(weight: GPUTensor, out: BufferSlice)],
+                 rows: Int, split: SplitRows?) throws {
         let w0 = parts[0].weight
         guard fusedDecode, parts.count >= 2, parts.count <= 3, parts.allSatisfy({
             usesFastLinear($0.weight, rows: rows) && $0.weight.dtype == w0.dtype && $0.weight.shape[1] == w0.shape[1]
                 && $0.weight.int4?.groupSize == w0.int4?.groupSize && ($0.weight.int4 == nil) == (w0.int4 == nil)
         }) else {
-            for part in parts { try linear(enc, x: x, weight: part.weight, out: part.out, rows: rows) }
+            for part in parts { try linear(enc, x: x, weight: part.weight, out: part.out, rows: rows, split: split) }
             return
         }
         let r = Ops.linearFastBlockRows(rows)

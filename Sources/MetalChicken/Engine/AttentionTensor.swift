@@ -46,15 +46,16 @@ extension Ops {
     /// `qsaAttention` for such a chunk.
     func encodeTensorAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                                selected: BufferSlice?, out: BufferSlice, tokens n: Int, start: Int, spec a: AttentionSpec,
-                               groups: Int, blocks: MTLBuffer?, sinks: MTLBuffer?, format: String) throws {
+                               groups: Int, blocks: MTLBuffer?, sinks: MTLBuffer?, format: String,
+                               split: SplitRows? = nil) throws {
         let hd = a.headDim, tile = Self.attendTileTokens(a, ratio: selected == nil ? nil : Self.attendBlock)!
         let tiles = (n + tile - 1) / tile, stride = (start + n) / Self.attendBlock + 2
         let p = AttendParams(tokens: UInt32(n), heads: UInt32(a.numHeads), kvHeads: UInt32(a.numKVHeads), headDim: UInt32(hd),
                              startPos: UInt32(start), hasIndexer: selected == nil ? 0 : 1, groups: UInt32(max(groups, 1)),
                              tileTokens: UInt32(tile), listStride: UInt32(stride), window: UInt32(a.slidingWindow ?? 0),
                              sinks: sinks == nil ? 0 : 1, scale: a.softmaxScale)
-        let halves = try splitRows(rows: n * a.numHeads, inDim: hd)
-        try encodeSplit(enc, x: q, into: halves, rows: n * a.numHeads, width: hd)
+        let halves = try split ?? splitRows(rows: n * a.numHeads, inDim: hd)
+        if split == nil { try encodeSplit(enc, x: q, into: halves, rows: n * a.numHeads, width: hd) }
         if let selected {
             precondition(blocks.map { tiles * stride * 4 <= $0.length } ?? false, "attention scratch too small")
             enc.setComputePipelineState(try hybridPipeline("qsa_tile_blocks"))

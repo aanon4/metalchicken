@@ -919,6 +919,24 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Only Qwen4 was run (Tim, 2026-12-30: no other real models until said otherwise): Moonlight's experts, gpt-oss, Dory2,
   Qwen3.5 and Gemma are checked on fixtures only. 18 of 18 mutations caught.
   `ops.view(batchedExperts:)` nil: by row count; true / false: as said.
+- Rows in 16 bits from one step to the next (2026-12-30, M5 Max): a prompt chunk's rows are written once as split
+  rows by the kernel that makes them, not in float32 for `linear_split_rows` to read again. `Ops.InputRows`: a
+  block's input, shared by all its linears (`ready`: `hc_up_mix_tensor` wrote it; else the first linear that needs
+  it does). `attention/prep_tensor` (`Engine/AttentionPrep.swift`): `qsa_prep` norms and ropes q and k in one pass, q
+  as split rows; `qsa_gate_split` the output gate and split (same bits as before). `linear_one_split`: one-output
+  gates from split rows. `xl_store_split` is the one writer. The float32 result of a hyper read is written only if
+  something reads it (`readsOnlySplit`).
+  These kernels see a row in parts, so its power of two comes from a bound, not its largest value: sqrt(dim) x
+  the largest norm weight (`Ops.boundScale`). Trap: the experts' h took its power from x's squared, and with a
+  bound ~50 times too large h lost its bits (KL 0.019 against the kernels before even with two products; every
+  test here passed). The bound also holds for a row's length (root of the sum of squares), so
+  `lane_h_scale` uses the lengths of the weights' rows then (`ExpertParams.xLength`, `LaneBounds.gateLength`): 0.0017,
+  nearly all of it two texts. A new number format needs the quality comparison with `tensorHalves` 2, not only 1.
+  Qwen4 int4-linears, ms per chunk of 512 / 2048 tokens 118 / 426 -> 115 / 409 (4452 / 5001 tok/s): attention 56 -> 49
+  of 2048, DeltaNet 132 -> 126, MoE 138 -> 134. Served, first token of 2K / 8K / 33K tokens 0.63 / 2.36 / 9.60 -> 0.64 /
+  2.29 / 9.46 s. References met (2.9e-5 to 5.1e-5). Quality from full accuracy (10 texts, one product): KL 0.0114 ->
+  0.0107, loss change -0.0060 -> -0.0045 (+- 0.005): as before. Only Qwen4 was run, as above. `SharedRowsTests`,
+  `LaneExpertTests.rowsBoundByLength`: 20 of 20 mutations caught.
 - Prompt attention on the neural accelerators (2026-12-29; `numerics.attentionTensorFrom`
   tokens, M5 Max 24, others 0 = never; only with `tensorHalves` 1; `attention/attend_tensor.metal`,
   `Engine/AttentionTensor.swift`; the design is Splash's, the code ours). Scores, softmax and

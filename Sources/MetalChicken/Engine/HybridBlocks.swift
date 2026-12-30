@@ -231,6 +231,8 @@ public struct HyperWeights: Sendable {
     public let down: GPUTensor      // [rank, streams * hidden]
     public let up: GPUTensor        // [streams * hidden, rank]
     public let inject: GPUTensor?   // [streams, streams * hidden]
+    /// The norm's largest magnitude (nil: not finite), which bounds a read's result.
+    let largestNorm: Float?
 
     /// down and up may be int4 (`quantize_int4.py --linears`); the inject projection stays float.
     init(weights w: ModelWeights, prefix p: String, hidden: Int, streams: Int, rank: Int, inject: Bool,
@@ -240,10 +242,12 @@ public struct HyperWeights: Sendable {
         down = try w.linear("\(p).input_mix_weight_down", out: rank, in: width, quantization: quantization)
         up = try w.linear("\(p).input_mix_weight_up", out: width, in: rank, quantization: quantization)
         self.inject = inject ? try w.tensor("\(p).block_inject_weight.weight", shape: [streams, width]) : nil
+        largestNorm = norm.largestMagnitude()
     }
 
     init(norm: GPUTensor, down: GPUTensor, up: GPUTensor, inject: GPUTensor?) {
         self.norm = norm; self.down = down; self.up = up; self.inject = inject
+        largestNorm = norm.largestMagnitude()
     }
 }
 
@@ -265,15 +269,17 @@ extension Ops {
     /// `injectRow` (where the matching `hyperWrite` reads them: the runs of
     /// a batched step each keep their own rows until their writes).
     /// `write`: the last block's output, not yet in the streams: written first
-    /// (`hyperWrite` with the logits at `injectRow`).
+    /// (`hyperWrite` with the logits at `injectRow`). `split`: the result as split
+    /// rows too (or only), where `writesSplit`.
     func hyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice,
                    tokens: Int, hidden: Int, count n: Int, norm: NormSpec, scratch s: HyperScratch,
-                   injectRow: Int = 0, write y: BufferSlice? = nil) throws {
+                   injectRow: Int = 0, write y: BufferSlice? = nil, split: HyperSplit? = nil) throws {
         if takesTensorHyper(w, rows: tokens, hidden: hidden, streams: n) {
             try tensorHyperRead(enc, w: w, streams: x, mixed: mixed, rows: tokens, hidden: hidden, streams: n, norm: norm,
-                                scratch: s, injectRow: injectRow, write: y)
+                                scratch: s, injectRow: injectRow, write: y, split: split)
             return
         }
+        precondition(split == nil, "split rows from the float kernels")
         if let y {
             try hyperWrite(enc, streams: x, y: y, tokens: tokens, hidden: hidden, count: n, scratch: s, injectRow: injectRow)
         }
@@ -360,6 +366,8 @@ public struct DeltaNetWeights: Sendable {
     public let aLog, dtBias: GPUTensor  // [vHeads]
     public let norm: GPUTensor          // [vDim per head]
     public let out: GPUTensor           // [hidden, valueDim]
+    /// Everything that reads the block's input.
+    var inputLinears: [GPUTensor?] { [qkv, z, b, a] }
 
     /// qkv, z and out may be int4 (`quantize_int4.py --linears`); b and a stay float.
     init(weights w: ModelWeights, prefix p: String, spec d: GatedDeltaNetSpec, hidden: Int,
@@ -469,16 +477,18 @@ extension Ops {
     /// `n` rows; the convolution, q/k norms and recurrence per sequence
     /// with its own state.
     func deltaNet(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, x: BufferSlice, out: BufferSlice, tokens n: Int,
-                  sequences: [DeltaNetSequence], eps: Float, scratch s: DeltaNetScratch, keep: RecurrentInputs? = nil) throws {
+                  sequences: [DeltaNetSequence], eps: Float, scratch s: DeltaNetScratch, keep: RecurrentInputs? = nil,
+                  input: InputRows? = nil) throws {
         let d = w.spec
         let qkvRows = BufferSlice(keep?.x ?? s.qkv, offset: (keep?.row ?? 0) * d.convDim * 4)
         let betaRows = BufferSlice(keep?.a ?? s.beta, offset: (keep?.row ?? 0) * d.numValueHeads * 4)
         let decayRows = BufferSlice(keep?.b ?? s.decay, offset: (keep?.row ?? 0) * d.numValueHeads * 4)
         let dp = deltaParams(d, tokens: n)
-        try linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n)
+        let split = try inputSplit(enc, input, x: x, rows: n, for: w.inputLinears)
+        try linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n, split: split)
         // Independent after qkv: z, the gates (needed by the recurrences) and
         // each sequence's convolution and recurrence.
-        let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n) }
+        let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n, split: split) }
         // The fused kernels below are bit-identical to the dispatches they replace.
         let fusedGates = canFuseDeltaNetGates(w, tokens: n)
         func gates() throws {
@@ -497,8 +507,8 @@ extension Ops {
                 enc.launchThreadgroups(MTLSize(width: d.numValueHeads, height: (n + rowsPer - 1) / rowsPer, depth: 1),
                                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             } else {
-                try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n)
-                try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n)
+                try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n, split: split)
+                try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n, split: split)
                 let pg = try weightPipeline("deltanet_gates", w.aLog)
                 enc.setComputePipelineState(pg)
                 bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
@@ -683,6 +693,10 @@ public struct AttentionWeights: Sendable {
     public let indexQ, indexK, indexQNorm, indexKNorm: GPUTensor?
     /// `spec.sinks`: one softmax logit per head (`<p>.sinks`), as F32.
     public let sinks: BufferSlice?
+    /// The q norm's largest magnitude (nil: none, or not finite), which bounds the queries.
+    let largestQNorm: Float?
+    /// Everything that reads the block's input.
+    var inputLinears: [GPUTensor?] { [q, k, v, gate, indexQ, indexK] }
 
     /// Projections may be int4 under an int4 `quantization` (`ModelWeights.linear`).
     /// `normOffset`: the model's norm weight offset (weightless q / k norms
@@ -714,6 +728,7 @@ public struct AttentionWeights: Sendable {
             qNorm = try w.constant("\(p).q_norm (none)", value: 1 - normOffset, count: qnDim)
             kNorm = try w.constant("\(p).k_norm (none)", value: 1 - normOffset, count: knDim)
         }
+        largestQNorm = qNorm?.largestMagnitude()
         gate = a.outputGate && a.gateProjection
             ? try w.linear("\(p).gate_proj", out: a.numHeads * hd, in: hidden, quantization: quantization) : nil
         qBias = a.qkvBias ? try w.tensor("\(p).q_proj.bias", shape: [qRows]) : nil
@@ -741,6 +756,15 @@ public struct AttentionWeights: Sendable {
         } else {
             indexQ = nil; indexK = nil; indexQNorm = nil; indexKNorm = nil
         }
+    }
+
+    /// Of tensors made elsewhere (tests), without biases and sinks.
+    init(spec: AttentionSpec, q: GPUTensor, k: GPUTensor, v: GPUTensor, o: GPUTensor, qNorm: GPUTensor?, kNorm: GPUTensor?,
+         gate: GPUTensor? = nil, index: (q: GPUTensor, k: GPUTensor, qNorm: GPUTensor, kNorm: GPUTensor)? = nil) {
+        (self.spec, self.q, self.k, self.v, self.o, self.qNorm, self.kNorm, self.gate) = (spec, q, k, v, o, qNorm, kNorm, gate)
+        (indexQ, indexK, indexQNorm, indexKNorm) = (index?.q, index?.k, index?.qNorm, index?.kNorm)
+        (qBias, kBias, vBias, oBias, sinks) = (nil, nil, nil, nil, nil)
+        largestQNorm = qNorm?.largestMagnitude()
     }
 }
 
@@ -831,6 +855,8 @@ final class AttentionScratch: @unchecked Sendable {
     var picks: MTLBuffer?
     /// The blocks a tile's tokens picked (attention/attend_tensor; with an indexer).
     let tileBlocks: MTLBuffer?
+    /// q as split rows, a head each (attention/prep_tensor; tests unset it).
+    var qSplit: Ops.SplitRows?
     let maxBlocks: Int
     let splitTokens: Int
     /// Simdgroups per split threadgroup (`performance.attentionSplitSimdgroups`;
@@ -932,6 +958,7 @@ final class AttentionScratch: @unchecked Sendable {
                 try c.floatBuffer(count: Ops.attendWords(tokens: t, tile: $0, positions: maxPositions))
             } : nil
         kv = c.tuning.numerics.kvCacheBF16 ? try c.floatBuffer(count: t * 2 * a.numKVHeads * a.headDim) : nil
+        qSplit = Ops.hasTensorAttention(a, c) ? try Ops.SplitRows(c, rows: t * a.numHeads, inDim: a.headDim) : nil
         qg = try c.floatBuffer(count: t * a.numHeads * a.headDim * 2)
         q = try c.floatBuffer(count: t * a.numHeads * a.headDim)
         out = try c.floatBuffer(count: t * a.numHeads * a.headDim)
@@ -978,7 +1005,9 @@ extension Ops {
     /// attention per sequence over its own cache.
     func attention(_ enc: MTLComputeCommandEncoder, w: AttentionWeights, x: BufferSlice,
                           out: BufferSlice, tokens n: Int, sequences: [AttentionSequence], positions: BufferSlice,
-                          invFreq: MTLBuffer, ropeDim: Int, norm: NormSpec, scratch s: AttentionScratch) throws {
+                          invFreq: MTLBuffer, ropeDim: Int, norm: NormSpec, scratch s: AttentionScratch,
+                          input: InputRows? = nil) throws {
+        let split = try inputSplit(enc, input, x: x, rows: n, for: w.inputLinears)
         let a = w.spec, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let row = kvh * hd
         let af = Float(a.rope?.attentionFactor ?? 1)   // YaRN: cos / sin scaled, as transformers
@@ -1042,21 +1071,31 @@ extension Ops {
         // allow it (k straight into its slot unless it is normed first).
         if sequences.count == 1, let q = sequences.first {
             try linears(enc, x: x, [(w.q, BufferSlice(qOut)), (w.k, w.kNorm != nil ? BufferSlice(s.out) : kSlot(q)),
-                                    (w.v, vSlot(q))], rows: n)
+                                    (w.v, vSlot(q))], rows: n, split: split)
         } else {
-            try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n)
+            try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n, split: split)
         }
         if let b = w.qBias { try addBias(enc, x: BufferSlice(qOut), bias: b, rows: n) }
         // One sequence: q and k norms and rope in one dispatch below, where allowed.
-        let fusedPrep = sequences.count == 1 && canFuseHeadNormRope(w)
+        // Chunks on the accelerators: likewise for any sequences, q as their split rows.
+        let tensorPrep = usesAttendPrep(w, rows: n, ropeDim: ropeDim, scratch: s)
+        let fusedPrep = !tensorPrep && sequences.count == 1 && canFuseHeadNormRope(w)
+        func onAccelerators(_ q: AttentionSequence) -> Bool {
+            let ratio = a.indexer.flatMap { (q.start + q.tokens) / $0.compressRatio > 0 ? $0.compressRatio : nil }
+            return usesTensorAttention(a, tokens: q.tokens, ratio: ratio, scratch: s)
+        }
+        func prepare(kOut: BufferSlice) throws {
+            try attendPrep(enc, w: w, q: BufferSlice(qOut), k: BufferSlice(s.out), kOut: kOut, rows: n, norm: norm, positions: positions,
+                           invFreq: invFreq, ropeDim: ropeDim, floats: !sequences.allSatisfy(onAccelerators), scratch: s)
+        }
         // Norm units: one head, or (qkNormWhole) a token's whole projection.
         let qUnit = a.qkNormWhole ? heads : 1, kUnit = a.qkNormWhole ? kvh : 1
-        if let qn = w.qNorm, !fusedPrep {
+        if let qn = w.qNorm, !fusedPrep, !tensorPrep {
             try normRows(enc, x: BufferSlice(s.qg), weight: qn, out: BufferSlice(s.q), rows: n * heads / qUnit,
                          dim: hd * qUnit, eps: norm.eps, offset: norm.weightOffset,
                          inStride: a.gateInQ ? 2 * hd : hd * qUnit, outStride: hd * qUnit)
         }
-        if !fusedPrep { try ropeAll(enc, x: BufferSlice(s.q), heads: heads, rowStride: heads * hd) }
+        if !fusedPrep && !tensorPrep { try ropeAll(enc, x: BufferSlice(s.q), heads: heads, rowStride: heads * hd) }
         // Keys and values: k_proj (+ bias), [norm], rope; v_proj (+ bias).
         // One sequence: into its slots (above). Several: computed for all
         // rows in s.out (the same per-row operations), then scattered to
@@ -1066,7 +1105,12 @@ extension Ops {
                 ($0.row, $0.tokens, BufferSlice(cache($0.cache), offset: $0.start * width * (bf16 ? 2 : 4)))
             }, bf16: bf16)
         }
-        if fusedPrep, let q = sequences.first, let r = a.rope {
+        if tensorPrep, sequences.count == 1, let q = sequences.first {
+            if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
+            try prepare(kOut: kSlot(q))
+            if let b = w.vBias { try addBias(enc, x: vSlot(q), bias: b, rows: n) }
+            try storeKV(q)
+        } else if fusedPrep, let q = sequences.first, let r = a.rope {
             let kSlot = kSlot(q)
             let kIn = w.kNorm != nil ? BufferSlice(s.out) : kSlot
             if let b = w.kBias { try addBias(enc, x: kIn, bias: b, rows: n) }
@@ -1092,17 +1136,21 @@ extension Ops {
             if let b = w.vBias { try addBias(enc, x: vSlot(q), bias: b, rows: n) }
             try storeKV(q)
         } else {
-            try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n)
+            try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n, split: split)
             if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
-            if let kn = w.kNorm {
-                try normRows(enc, x: BufferSlice(s.out), weight: kn, out: BufferSlice(s.out), rows: n * kvh / kUnit,
-                             dim: hd * kUnit, eps: norm.eps, offset: norm.weightOffset)
+            if tensorPrep {
+                try prepare(kOut: BufferSlice(s.out))
+            } else {
+                if let kn = w.kNorm {
+                    try normRows(enc, x: BufferSlice(s.out), weight: kn, out: BufferSlice(s.out), rows: n * kvh / kUnit,
+                                 dim: hd * kUnit, eps: norm.eps, offset: norm.weightOffset)
+                }
+                try ropeAll(enc, x: BufferSlice(s.out), heads: kvh, rowStride: row)
             }
-            try ropeAll(enc, x: BufferSlice(s.out), heads: kvh, rowStride: row)
             let bf16 = sequences.first?.cache.bf16 ?? false
             precondition(sequences.allSatisfy { $0.cache.bf16 == bf16 }, "caches of one step share a format")
             try scatter(row, bf16: bf16) { $0.keys }
-            try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n)
+            try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n, split: split)
             if let b = w.vBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
             try scatter(row, bf16: bf16) { $0.values }
         }
@@ -1113,15 +1161,15 @@ extension Ops {
            sequences.allSatisfy({ $0.cache.rawIndexKeys != nil && $0.cache.indexKeys != nil }) {
             indexer = (ix, qn, scores, sel, ikn)
             let d = ix.headDim
-            try linear(enc, x: x, weight: iq, out: BufferSlice(qRaw), rows: n)
+            try linear(enc, x: x, weight: iq, out: BufferSlice(qRaw), rows: n, split: split)
             try normRows(enc, x: BufferSlice(qRaw), weight: iqn, out: BufferSlice(qn), rows: n * ix.numHeads, dim: d,
                          eps: norm.eps, offset: norm.weightOffset)
             try ropeHalf(enc, x: BufferSlice(qn), positions: positions, invFreq: invFreq, rows: n, heads: ix.numHeads,
                          headStride: d, dim: ropeDim, rowStride: ix.numHeads * d)
             if sequences.count == 1, let q = sequences.first {
-                try linear(enc, x: x, weight: ik, out: BufferSlice(q.cache.rawIndexKeys!, offset: q.start * d * 4), rows: n)
+                try linear(enc, x: x, weight: ik, out: BufferSlice(q.cache.rawIndexKeys!, offset: q.start * d * 4), rows: n, split: split)
             } else {
-                try linear(enc, x: x, weight: ik, out: BufferSlice(s.out), rows: n)
+                try linear(enc, x: x, weight: ik, out: BufferSlice(s.out), rows: n, split: split)
                 try scatter(d) { $0.rawIndexKeys! }
             }
         }
@@ -1168,18 +1216,21 @@ try groupScores(enc, q: BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), ke
                                  values: q.cache.values, selected: s.selected, out: s.out, tokens: q.tokens,
                                  start: q.start, spec: a, ratio: sel.ratio, groups: sel.groups, scratch: s,
                                  outRow: q.row, selectedOffset: q.row * s.maxGroups, sinks: w.sinks?.buffer,
-                                 bf16: q.cache.bf16)
+                                 bf16: q.cache.bf16, split: tensorPrep && onAccelerators(q) ? s.qSplit!.from(q.row * heads) : nil)
             }
         }
+        var projected = false
         if let g = w.gate {
             // Its own projection of the block input (q is done with s.qg).
-            try linear(enc, x: x, weight: g, out: BufferSlice(s.qg), rows: n)
-            try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg), rows: n * heads, cols: hd)
+            try linear(enc, x: x, weight: g, out: BufferSlice(s.qg), rows: n, split: split)
+            projected = try gateAndProject(enc, w: w, x: BufferSlice(s.out), gate: BufferSlice(s.qg), gateStride: hd, out: out, rows: n)
+            if !projected { try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg), rows: n * heads, cols: hd) }
         } else if a.outputGate {
-            try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg, offset: hd * 4), rows: n * heads, cols: hd,
-                           xStride: hd, gateStride: 2 * hd)
+            let g = BufferSlice(s.qg, offset: hd * 4)
+            projected = try gateAndProject(enc, w: w, x: BufferSlice(s.out), gate: g, gateStride: 2 * hd, out: out, rows: n)
+            if !projected { try mulSigmoid(enc, x: BufferSlice(s.out), gate: g, rows: n * heads, cols: hd, xStride: hd, gateStride: 2 * hd) }
         }
-        try linear(enc, x: BufferSlice(s.out), weight: w.o, out: out, rows: n)
+        if !projected { try linear(enc, x: BufferSlice(s.out), weight: w.o, out: out, rows: n) }
         if let b = w.oBias { try addBias(enc, x: out, bias: b, rows: n) }
     }
 
@@ -1211,7 +1262,8 @@ try groupScores(enc, q: BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), ke
     /// [kvHeads * headDim] by position): every earlier position, or with
     /// `selected` ([tokens, groups] flags) only the selected complete
     /// indexer groups and the unfinished one. Writes `out` [tokens, heads,
-    /// headDim]. Split-key or reference kernels by `scratch.kernels`; with
+    /// headDim]. `split`: q's rows, split already (a chunk on the accelerators
+    /// only; `q` is not read then). Split-key or reference kernels by `scratch.kernels`; with
     /// the split kernels, chunks of at least `matmulMinRows` tokens compute
     /// the block partials on simdgroup matrices (headDim a multiple of 8;
     /// `keys` and `values` padded to whole key blocks, as
@@ -1219,7 +1271,7 @@ try groupScores(enc, q: BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), ke
     func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                       selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: AttentionSpec,
                       ratio: Int, groups: Int, scratch s: AttentionScratch, outRow: Int = 0,
-                      selectedOffset: Int = 0, sinks: MTLBuffer? = nil, bf16: Bool = false) throws {
+                      selectedOffset: Int = 0, sinks: MTLBuffer? = nil, bf16: Bool = false, split: SplitRows? = nil) throws {
         precondition(a.sinks == (sinks != nil), "attention sinks: spec and weights disagree")
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let fmt = bf16 ? "bf16" : "f32"
@@ -1240,8 +1292,9 @@ try groupScores(enc, q: BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), ke
                 return try encodeTensorAttention(enc, q: q, keys: keys, values: values,
                                                  selected: useIndexer == 1 ? selected.map { BufferSlice($0, offset: selectedOffset) } : nil,
                                                  out: BufferSlice(out, offset: outBase), tokens: n, start: start, spec: a,
-                                                 groups: groups, blocks: s.tileBlocks, sinks: sinks, format: fmt)
+                                                 groups: groups, blocks: s.tileBlocks, sinks: sinks, format: fmt, split: split)
             }
+            precondition(split == nil, "q only as split rows")
             let matrix = n >= matmulMinRows && hd % 8 == 0
             if matrix && usesWholeAttention(tokens: n) {
                 return try encodeWholeAttention(enc, q: q, keys: keys, values: values,

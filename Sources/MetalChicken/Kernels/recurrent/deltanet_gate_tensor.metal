@@ -49,22 +49,9 @@ kernel void deltanet_gate_split(device const float *core                [[buffer
     for (uint s = 0; s < kDGGroups; ++s) m = max(m, largest[s]);
     float sc = xt_scale(m, 14);
     if (sg == 0 && lane == 0) scale[r] = sc;
-    device half4 *hi = (device half4 *)(split + ulong(r) * kXTHalves * width), *lo = hi + width / 4;
     #pragma clang loop unroll(full)
-    for (uint i = 0; i < HEADS; ++i) {
-        uint at = (i * kDGGroups + sg) * 32 + lane;
-        if (at >= width / 4) continue;
-        float4 f = v[i] * sc;
-        half4 h = half4(f);
-        hi[at] = h;
-        if (kXTHalves == 1) f = float4(h);
-        else lo[at] = half4(f - float4(h));
-        float t = (f.x + f.y) + (f.z + f.w);
-        t += simd_shuffle_xor(t, 1);
-        t += simd_shuffle_xor(t, 2);
-        t += simd_shuffle_xor(t, 4);
-        if (lane % 8 == 0) sums[(ulong(r) * width) / kXTK + at / 8] = t;
-    }
+    for (uint i = 0; i < HEADS; ++i)
+        xl_store_split(v[i] * sc, (i * kDGGroups + sg) * 32 + lane, r, width, lane, split, sums);
 }
 
 #define INSTANTIATE_DELTA_GATE(SUFFIX, L, W, HEADS)                                                       \

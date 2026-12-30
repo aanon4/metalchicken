@@ -39,6 +39,7 @@ struct ExpertParams {
     uint act;     // 0: silu(g) * u; 1: gpt-oss clamped GLU (alpha, limit); 2: relu(g) * u
     float alpha;
     float limit;
+    uint xLength;    // moe/experts_lanes: x's powers of two bound the rows' lengths, not only their values
 };
 
 // The routed experts' activation of unit i from its gate and up products

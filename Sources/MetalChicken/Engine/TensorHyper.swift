@@ -1,7 +1,43 @@
 import Metal
 
 /// Mirrors `HyperTensorParams` in hyper/hyper_tensor.metal.
-struct HyperTensorParams { var rows, hidden, streams, write, inject: UInt32; var eps, offset: Float }
+struct HyperTensorParams {
+    var rows, hidden, streams, write, inject: UInt32
+    var eps, offset: Float
+    var mixed: UInt32, splitScale: Float
+}
+
+extension Model.Mixer {
+    /// Whether everything that reads the block's input reads its split rows.
+    func readsOnlySplit(_ ops: Ops, rows: Int) -> Bool {
+        switch self {
+        case .gatedDeltaNet(let w): ops.readsOnlySplit(w.inputLinears, rows: rows)
+        case .attention(let w): ops.readsOnlySplit(w.inputLinears, rows: rows)
+        case .deltaProduct, .mamba2, .mla: false
+        }
+    }
+}
+
+extension HybridScratch {
+    /// The block input's split rows from `row`: `ready` if the hyper read `hp` of these rows wrote them.
+    func inputRows(_ ops: Ops, row: Int, rows: Int, _ hp: HyperWeights?) -> Ops.InputRows? {
+        inputSplit.map {
+            Ops.InputRows(split: $0.from(row),
+                          ready: hp.map { ops.writesSplit($0, rows: rows, hidden: hidden, streams: streamCount) } ?? false)
+        }
+    }
+
+    /// What a run's hyper read is to write beside `mixed`, or instead of it if
+    /// everything in the block reads only split rows (`onlySplit`, given its operations and rows).
+    func hyperSplit(_ run: Batch.Run, _ hp: HyperWeights, onlySplit: (Ops, Int) -> Bool) -> HyperSplit? {
+        guard let input = inputRows(run.ops, row: run.row0, rows: run.tokens, hp), input.ready else { return nil }
+        return HyperSplit(rows: input.split, float: !onlySplit(run.ops, run.tokens))
+    }
+}
+
+/// Where a hyper-connection read writes the block's input as split rows, and
+/// whether something needs it in float32 too.
+struct HyperSplit { let rows: Ops.SplitRows; var float = true }
 
 /// Hyper-connection reads of prompt chunks on the neural accelerators, in
 /// fewer passes over memory (hyper/hyper_tensor.metal).
@@ -22,13 +58,29 @@ extension Ops {
         return i.int4 == nil && i.dtype == w.norm.dtype && i.rowStride == n * hidden
     }
 
+    /// Whether such a read can write its result as split rows: the values' bound
+    /// gives every row the same power of two, so no row has to be seen whole first.
+    func writesSplit(_ w: HyperWeights, rows: Int, hidden: Int, streams n: Int) -> Bool {
+        takesTensorHyper(w, rows: rows, hidden: hidden, streams: n) && w.largestNorm != nil
+    }
+
+    /// 2^(14 - exponent of the bound), as `xt_scale`, for values of at most
+    /// `weight` times an RMS-normed row's of `dim` (whose largest is sqrt(dim)).
+    static func boundScale(weight: Float, dim: Int) -> Float {
+        let bound = weight * Float(dim).squareRoot()
+        return bound > 0 && bound.isFinite ? Float(sign: .plus, exponent: 14 - Int(bound.exponent), significand: 1) : 1
+    }
+
     func tensorHyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice,
                          rows: Int, hidden: Int, streams n: Int, norm: NormSpec, scratch s: HyperScratch,
-                         injectRow: Int, write y: BufferSlice?) throws {
+                         injectRow: Int, write y: BufferSlice?, split: HyperSplit? = nil) throws {
         let width = n * hidden, rank = w.down.shape[0], format = w.norm.dtype == .bf16 ? "bf16" : "f32"
         let inv = BufferSlice(s.inv, offset: injectRow * n * 4), down = BufferSlice(s.down)
+        let largest = split == nil ? nil : w.largestNorm
+        precondition(split == nil || largest != nil, "split rows without a bound")
         let p = HyperTensorParams(rows: UInt32(rows), hidden: UInt32(hidden), streams: UInt32(n), write: y == nil ? 0 : 1,
-                                  inject: w.inject == nil ? 0 : 1, eps: norm.eps, offset: norm.weightOffset)
+                                  inject: w.inject == nil ? 0 : 1, eps: norm.eps, offset: norm.weightOffset, mixed: split?.float == false ? 0 : 1,
+                                  splitScale: largest.map { Self.boundScale(weight: $0 + abs(norm.weightOffset), dim: hidden) } ?? 0)
         func linear(_ w: GPUTensor) -> LinearParams {
             LinearParams(rows: UInt32(rows), inDim: UInt32(w.shape[1]), outDim: UInt32(w.shape[0]),
                          inStride: UInt32(w.shape[1]), outStride: UInt32(w.shape[0]), wStride: UInt32(w.rowStride),
@@ -51,10 +103,13 @@ extension Ops {
                                threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
 
         try tensorProduct(enc, normed, weight: w.down, out: down, params: linear(w.down))
-        try scaleSiLU(enc, x: down, scale: 1 / Float(n), count: rows * rank)
 
         let low = try splitRows(rows: rows, inDim: rank), up = linear(w.up)
-        try encodeSplit(enc, x: down, into: low, params: up)
+        enc.setComputePipelineState(try pipeline("hc_silu_split"))
+        for (i, b) in [down, low.halves, low.scale, low.sums].enumerated() { bind(enc, b, i) }
+        set(enc, UInt32(rank), index: 4)
+        set(enc, 1 / Float(n), index: 5)
+        enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         enc.setComputePipelineState(try pipeline("hc_up_mix_tensor_\(w.up.int4 == nil ? "bf16" : "int4")_\(format)"))
         bind(enc, low.halves, 0)
         enc.setBuffer(w.up.buffer, offset: w.up.offset, index: 1)
@@ -67,6 +122,7 @@ extension Ops {
         enc.setBuffer(w.norm.buffer, offset: w.norm.offset, index: 8)
         bind(enc, inv, 9)
         set(enc, p, index: 10)
+        for (i, b) in [split?.rows.halves, split?.rows.scale, split?.rows.sums].enumerated() { bind(enc, b ?? mixed, 11 + i) }
         let tile = Self.tensorLinearTile
         enc.launchThreadgroups(MTLSize(width: hidden / tile, height: (rows + tile - 1) / tile, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: 32 * n, height: 1, depth: 1))

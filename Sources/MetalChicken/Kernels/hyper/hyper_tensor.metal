@@ -3,7 +3,7 @@
 
 // Hyper-connection reads of prompt chunks, in fewer passes over memory
 // (numerics.hyperKernels tensor): hc_norm_split, linear_tensor (down),
-// scale_silu, linear_split_rows, hc_up_mix_tensor instead of hc_write,
+// hc_silu_split, hc_up_mix_tensor instead of hc_write,
 // norm_rows, linear_split_rows, linear_tensor, scale_silu, linear_split_rows,
 // linear_tensor, hc_mix and linear_wide. The normed streams are never stored
 // in float32: the down projection reads their split rows, and the mix works
@@ -18,6 +18,10 @@ struct HyperTensorParams {
     uint write;      // 1: first streams += y * 2 sigmoid(inject / streams), as hc_write
     uint inject;     // 1: the row's inject logits
     float eps, offset;
+    // hc_up_mix_tensor: 1: the result in float32; not 0: as split rows with
+    // this power of two (linear_split_rows' format; the caller's bound on the values).
+    uint mixed;
+    float splitScale;
 };
 
 // Sums over the row's threads, in a fixed order.
@@ -93,7 +97,6 @@ kernel void hc_norm_split(device float *streams                   [[buffer(0)]],
     float sc = xt_scale(m, 14);
     if (tid == 0) scale[r] = sc;
 
-    device half4 *hi = (device half4 *)(split + ulong(r) * kXTHalves * width), *lo = hi + width / 4;
     float4 d = 0.0f;
     #pragma clang loop unroll(full)
     for (uint i = 0; i < N; ++i) {
@@ -101,20 +104,35 @@ kernel void hc_norm_split(device float *streams                   [[buffer(0)]],
         bool mine = at < width / 4;
         if (p.inject && mine)
             for (uint j = 0; j < p.streams; ++j) d[j] += dot(L::load4(wi, j * (width / 4) + at), v[i]);
-        float4 f = mine ? v[i] * sc : 0.0f;
-        half4 h = half4(f);
-        if (mine) hi[at] = h;
-        if (kXTHalves == 1) f = float4(h);
-        else if (mine) lo[at] = half4(f - float4(h));
-        float t = (f.x + f.y) + (f.z + f.w);
-        t += simd_shuffle_xor(t, 1);
-        t += simd_shuffle_xor(t, 2);
-        t += simd_shuffle_xor(t, 4);
-        if (mine && lane % 8 == 0) sums[ulong(r) * (width / kXTK) + at / 8] = t;
+        xl_store_split(mine ? v[i] * sc : 0.0f, at, r, width, lane, split, sums);
     }
     if (!p.inject) return;
     d = ht_sum(d, partial, lane, sg);
     if (tid < p.streams) own[tid] = d[tid];
+}
+
+// silu(x * factor) of the down projection's rows as split rows: scale_silu and
+// linear_split_rows in one pass, the same bits (x stays). Threadgroups: rows x 32.
+kernel void hc_silu_split(device const float *x      [[buffer(0)]],
+                          device half *split         [[buffer(1)]],
+                          device float *scale        [[buffer(2)]],
+                          device float *sums         [[buffer(3)]],
+                          constant uint &width       [[buffer(4)]],
+                          constant float &factor     [[buffer(5)]],
+                          uint r     [[threadgroup_position_in_grid]],
+                          uint lane  [[thread_index_in_simdgroup]])
+{
+    device const float4 *row = (device const float4 *)(x + ulong(r) * width);
+    auto value = [&](uint i) {
+        float4 v = row[i] * factor;
+        return v * (1.0f / (1.0f + exp(-v)));
+    };
+    float4 m = 0.0f;
+    for (uint i = lane; i < width / 4; i += 32) m = max(m, abs(value(i)));
+    float s = xt_scale(simd_max(max(max(m.x, m.y), max(m.z, m.w))), 14);
+    if (lane == 0) scale[r] = s;
+    for (uint i = lane; i - lane < width / 4; i += 32)
+        xl_store_split(i < width / 4 ? value(i) * s : 0.0f, i, r, width, lane, split, sums);
 }
 
 // mixed[r, j] = mean over s of sigmoid(up[s * h + j] . down[r]) * normed[r, s * h + j]
@@ -134,6 +152,9 @@ kernel void hc_up_mix_tensor(device half *split                      [[buffer(0)
                              device const typename L::storage *norm  [[buffer(8)]],
                              device const float *inv                 [[buffer(9)]],
                              constant HyperTensorParams &p           [[buffer(10)]],
+                             device half *outSplit                   [[buffer(11)]],
+                             device float *outScale                  [[buffer(12)]],
+                             device float *outSums                   [[buffer(13)]],
                              uint2 tg   [[threadgroup_position_in_grid]],
                              uint sg    [[simdgroup_index_in_threadgroup]],
                              uint lane  [[thread_index_in_simdgroup]])
@@ -169,7 +190,12 @@ kernel void hc_up_mix_tensor(device half *split                      [[buffer(0)
         if (r >= p.rows) break;
         float4 v = part[0][i];
         for (uint s = 1; s < p.streams; ++s) v += part[s][i];
-        ((device float4 *)(mixed + ulong(r) * p.hidden))[j0 / 4 + i % (kXLTile / 4)] = v / float(p.streams);
+        v = v / float(p.streams);
+        uint at = j0 / 4 + i % (kXLTile / 4);
+        if (p.mixed) ((device float4 *)(mixed + ulong(r) * p.hidden))[at] = v;
+        if (p.splitScale == 0.0f) continue;
+        xl_store_split(v * p.splitScale, at, r, p.hidden, lane, outSplit, outSums);
+        if (at == 0) outScale[r] = p.splitScale;
     }
 }
 
@@ -188,7 +214,7 @@ INSTANTIATE_HC_NORM_SPLIT("bf16", LoadBF16, ushort, 8, "8")
 template [[host_name("hc_up_mix_tensor_" SUFFIX)]] kernel void hc_up_mix_tensor<W, L>(                          \
     device half *, device const WT *, device float *, constant LinearParams &, device const ushort *,          \
     device const float *, device const float *, device const float *, device const T *, device const float *,  \
-    constant HyperTensorParams &, uint2, uint, uint);
+    constant HyperTensorParams &, device half *, device float *, device float *, uint2, uint, uint);
 INSTANTIATE_HC_UP_MIX_TENSOR("bf16_f32", XLBF16, ushort, LoadF32, float)
 INSTANTIATE_HC_UP_MIX_TENSOR("bf16_bf16", XLBF16, ushort, LoadBF16, ushort)
 INSTANTIATE_HC_UP_MIX_TENSOR("int4_f32", XLInt4, uint, LoadF32, float)
