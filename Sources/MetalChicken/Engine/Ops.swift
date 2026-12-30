@@ -20,6 +20,9 @@ public final class Ops: @unchecked Sendable {
     /// BF16 and int4 weights, and per-row kernels for the smaller ones;
     /// `.reference` forces the reference `linear` kernel.
     public var linearKernels: KernelFamily
+    /// Linears below the tensor kernels' sizes: `.tensor` runs `linear_decode`
+    /// where it can (`takesDecodeLinear`), else per-row kernels.
+    public var decodeKernels: KernelFamily
     /// Row count from which `linear` uses the tiled matrix kernel
     /// (`linear_mm`); below it, `linear_fast`. `Int.max` disables it.
     public var matmulMinRows: Int
@@ -97,6 +100,7 @@ public final class Ops: @unchecked Sendable {
     public func view(linears: LinearClass, batchedExperts: Bool? = nil) -> Ops {
         let v = Ops(context: context, cache: cache)
         v.linearKernels = linearKernels
+        v.decodeKernels = decodeKernels
         v.matmulMinRows = matmulMinRows
         v.attentionWholeFrom = attentionWholeFrom
         v.attentionTensorFrom = attentionTensorFrom
@@ -129,6 +133,7 @@ public final class Ops: @unchecked Sendable {
         self.cache = cache
         let t = context.tuning
         linearKernels = t.numerics.linearKernels
+        decodeKernels = t.numerics.decodeKernels
         matmulMinRows = t.numerics.matmulMinRows
         attentionWholeFrom = t.numerics.attentionWholeFrom
         attentionTensorFrom = t.numerics.attentionTensorFrom
@@ -428,8 +433,9 @@ public final class Ops: @unchecked Sendable {
     }
 
     /// `split`: x's rows, already split for `linear_tensor` (used if that is the kernel).
+    /// `power`: a power of two known to suit x's rows (`decodeLinear`; 0: none).
     func linear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
-                rows: Int, inStride: Int? = nil, outStride: Int? = nil, split: SplitRows?) throws {
+                rows: Int, inStride: Int? = nil, outStride: Int? = nil, split: SplitRows?, power: Float = 0) throws {
         let outDim = w.shape[0], inDim = w.shape[1]
         let kernel = linearKernel(w, rows: rows)
         let mm = kernel == .matrix, wide = kernel == .wide, fast = kernel == .perRow
@@ -439,6 +445,7 @@ public final class Ops: @unchecked Sendable {
                                   inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
                                   wStride: UInt32(w.rowStride), groupShift: shift)
         if kernel == .tensor { return try tensorLinear(enc, x: x, weight: w, out: out, params: params, ready: split) }
+        if kernel == .decode { return try decodeLinear(enc, x: x, weight: w, out: out, params: params, power: power) }
         let fastRows = Ops.linearFastBlockRows(rows)
         let p = try weightPipeline(large ? "linear_mm64" : mm ? "linear_mm" : wide ? "linear_wide"
                                    : fast ? "linear_fast_r\(fastRows)" : "linear", w)
@@ -483,15 +490,15 @@ public final class Ops: @unchecked Sendable {
         linearWideRatio > 0 && w.shape[0] * linearWideRatio <= w.shape[1]
     }
 
-    enum LinearKernel { case reference, perRow, wide, matrix, tensor }
+    enum LinearKernel { case reference, perRow, wide, matrix, tensor, decode }
 
     /// The kernel `linear` runs on this weight for `rows` rows: `linear`,
-    /// `linear_fast`, `linear_wide`, `linear_mm` / `linear_mm64` or `linear_tensor`.
+    /// `linear_fast`, `linear_wide`, `linear_mm` / `linear_mm64`, `linear_tensor` or `linear_decode`.
     func linearKernel(_ w: GPUTensor, rows: Int) -> LinearKernel {
         guard fastLinear && fastLinearSupported(w) else { return .reference }
         let wide = usesWideLinear(w)
         if takesTensorLinear(w) {   // the matrix kernels win at no size (M5 Max)
-            return usesTensorLinear(w, rows: rows) ? .tensor : wide ? .wide : .perRow
+            return usesTensorLinear(w, rows: rows) ? .tensor : takesDecodeLinear(w) ? .decode : wide ? .wide : .perRow
         }
         let narrow = w.shape[0] <= matmulWideMaxOutputs && wide
         return matrixRows(rows) && !narrow ? .matrix : wide ? .wide : .perRow
@@ -508,13 +515,18 @@ public final class Ops: @unchecked Sendable {
                         rows: Int) throws { try linears(enc, x: x, parts, rows: rows, split: nil) }
 
     func linears(_ enc: MTLComputeCommandEncoder, x: BufferSlice, _ parts: [(weight: GPUTensor, out: BufferSlice)],
-                 rows: Int, split: SplitRows?) throws {
+                 rows: Int, split: SplitRows?, power: Float = 0) throws {
         let w0 = parts[0].weight
+        if parts.allSatisfy({ linearKernel($0.weight, rows: rows) == .decode }) {   // a launch each, side by side
+            return try enc.launchLanes(parts.map { part in
+                [{ try self.linear(enc, x: x, weight: part.weight, out: part.out, rows: rows, split: nil, power: power) }]
+            })
+        }
         guard fusedDecode, parts.count >= 2, parts.count <= 3, parts.allSatisfy({
             usesFastLinear($0.weight, rows: rows) && $0.weight.dtype == w0.dtype && $0.weight.shape[1] == w0.shape[1]
                 && $0.weight.int4?.groupSize == w0.int4?.groupSize && ($0.weight.int4 == nil) == (w0.int4 == nil)
         }) else {
-            for part in parts { try linear(enc, x: x, weight: part.weight, out: part.out, rows: rows, split: split) }
+            for part in parts { try linear(enc, x: x, weight: part.weight, out: part.out, rows: rows, split: split, power: power) }
             return
         }
         let r = Ops.linearFastBlockRows(rows)

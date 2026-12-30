@@ -22,6 +22,10 @@ extension Model {
                     + (context.tuning.numerics.tensorLinearOneRunFrom > 0 ? ["linear_tensor_run_bf16"] : []))
             }
         }
+        if ops.linearKernels == .tensor, ops.decodeKernels == .tensor {
+            let hyper = arch.residual.streams > 1
+            DispatchQueue.global(qos: .userInitiated).async { compile(["linear_decode_int4"] + (hyper ? ["hc_down_decode_bf16"] : [])) }
+        }
         let attention = arch.layers.lazy.flatMap(\.mixers).compactMap { b -> AttentionSpec? in
             if case .attention(let a) = b.mixer { a } else { nil }
         }.first

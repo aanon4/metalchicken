@@ -53,13 +53,16 @@ import Testing
         var testDescription: String { "\(dtype.rawValue) \(hidden)->\(inter) rows \(rows)" + (range.map { " units \($0)" } ?? "") }
     }
 
-    /// linear_swiglu_fast == linear_fast (gate), linear_fast (up), swiglu, inside a whole MLP.
+    /// linear_swiglu_fast == linear_fast (gate), linear_fast (up), swiglu, inside a whole MLP; so linear_decode_swiglu.
     @Test(arguments: [MLPCase(dtype: .bf16, hidden: 2048, inter: 1408, rows: 1),
                       MLPCase(dtype: .bf16, hidden: 216, inter: 130, rows: 9),
                       MLPCase(dtype: .f32, hidden: 96, inter: 50, rows: 15),
-                      MLPCase(dtype: .bf16, hidden: 128, inter: 96, rows: 3, range: 32..<80)])
-    func fusedSwiGLUIsBitIdentical(_ c: MLPCase) throws {
+                      MLPCase(dtype: .bf16, hidden: 128, inter: 96, rows: 3),
+                      MLPCase(dtype: .bf16, hidden: 128, inter: 96, rows: 3, range: 32..<80)], [KernelFamily.fast, .tensor])
+    func fusedSwiGLUIsBitIdentical(_ c: MLPCase, decode: KernelFamily) throws {
+        guard decode == .fast || hasNeuralAccelerators else { return }
         let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
+        ops.decodeKernels = decode
         var rng = SplitMix(seed: UInt64(c.hidden * 7 + c.inter + c.rows))
         func mat(_ o: Int, _ i: Int) -> GPUTensor {
             Self.weight(ctx, (0..<(o * i)).map { _ in Float(rng.normal()) / Float(i).squareRoot() }, dtype: c.dtype,
@@ -200,6 +203,7 @@ import Testing
                       HyperCase(dtype: .f32, hidden: 200, streams: 3, rank: 40, inject: false, tokens: 5)])
     func hyperReadIsBitIdentical(_ c: HyperCase) throws {
         let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
+        ops.decodeKernels = .fast
         var rng = SplitMix(seed: UInt64(c.hidden + c.rank + c.tokens))
         let width = c.streams * c.hidden
         func rand(_ n: Int, _ s: Float) -> [Float] { (0..<n).map { _ in Float(rng.normal()) * s } }

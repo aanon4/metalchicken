@@ -102,8 +102,9 @@ extension Batch {
     /// head rows select its class of linears.
     /// `weight`: the head's rows to compute (default all of it), into rows
     /// of the full vocabulary's stride from logits row `firstLogitRow`.
+    /// `power`: of the normed rows (`Ops.decodeLinear`).
     func encodeHead(_ enc: MTLComputeCommandEncoder, _ es: [Entry], weight: GPUTensor? = nil,
-                    firstLogitRow: Int = 0) throws {
+                    firstLogitRow: Int = 0, power: Float = 0) throws {
         let ops = model.ops, h = model.arch.hiddenSize, v = model.arch.vocabSize, w = weight ?? model.head
         let heads = es.filter { $0.headRows > 0 }
         var i = 0
@@ -115,7 +116,7 @@ extension Batch {
             let o = kind != ops.linearClass(rows: rows) ? ops.view(linears: kind) : ops
             try o.linear(enc, x: BufferSlice(normed, offset: first * h * 4), weight: w,
                          out: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), rows: rows,
-                         outStride: w.shape[0] == v ? nil : v)
+                         outStride: w.shape[0] == v ? nil : v, split: nil, power: power)
             if let s = model.arch.logitScale {   // Granite: logits / logits_scaling
                 try ops.scale(enc, x: BufferSlice(logits, offset: (firstLogitRow + first) * v * 4), by: s,
                               count: rows * v)

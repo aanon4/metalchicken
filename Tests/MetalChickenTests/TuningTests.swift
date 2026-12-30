@@ -89,7 +89,7 @@ import Testing
         var t = KernelTuning.defaults
         let m5 = DeviceInfoTests.info("Apple M5 Max", maxThreads: 1024)
         for path in [\KernelTuning.numerics.expertKernels, \.numerics.linearKernels, \.numerics.hyperKernels,
-                     \.numerics.deltaNetKernels] {
+                     \.numerics.deltaNetKernels, \.numerics.decodeKernels] {
             t = .defaults
             t[keyPath: path] = .tensor
             #expect(throws: (any Error).self) { try t.validate(for: DeviceInfoTests.info("Apple M1 Pro")) }
@@ -123,7 +123,7 @@ import Testing
 
     /// The M5 Max built-ins are pinned likewise, and are its alone: chips
     /// not measured keep the defaults. Its numerics are the defaults' but for
-    /// the routed experts and prefill linears (TensorOps, one product), hyper-connections, DeltaNet, prefill attention
+    /// the routed experts and prefill linears (TensorOps, one product), decode linears, hyper-connections, DeltaNet, prefill attention
     /// (whole keys, long chunks on TensorOps), the row counts these start at, norm threads and chunk size.
     @Test func m5MaxBuiltInsArePinned() throws {
         let file = TestPaths.fixtures.appendingPathComponent("tuning/apple-m5-max.json")
@@ -134,6 +134,7 @@ import Testing
         numerics.expertKernels = .tensor
         numerics.linearKernels = .tensor
         numerics.hyperKernels = .tensor
+        numerics.decodeKernels = .tensor
         numerics.deltaNetKernels = .tensor
         numerics.tensorHalves = 1
         numerics.attentionWholeFrom = 16

@@ -124,7 +124,9 @@ struct TensorExpertTests {
         guard let l = try Self.layers(s).first else { return }
         let before = s.ops.pipelineNames
         _ = try Self.run(l, s, BatchedExpertTests.input(20, s.hidden, seed: 1), .tensor)
-        let used = s.ops.pipelineNames.subtracting(before).filter { MetalContext.tensorKernelFiles.contains(MetalContext.kernelIndex[$0]?.first ?? "") }
+        let used = s.ops.pipelineNames.subtracting(before).filter {   // but for the shared expert's
+            MetalContext.tensorKernelFiles.contains(MetalContext.kernelIndex[$0]?.first ?? "") && !$0.hasPrefix("linear_decode")
+        }
         #expect(used == (l.tensor ? Set(l.moe.tensorPipelines(l.w.expertFormat, s.ctx)) : []), "\(model.name)")
     }
 

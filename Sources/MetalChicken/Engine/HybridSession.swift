@@ -22,6 +22,7 @@ final class HybridScratch: @unchecked Sendable {
     /// `mixed` as split rows (`Ops.InputRows`), where linears may read them (tests unset it).
     var inputSplit: Ops.SplitRows?
     let hidden, streamCount: Int
+    private(set) var normOffset: Float = 0
     /// Recurrence inputs of a step's first rows, by layer (`Batch.keepInputs`).
     var kept: [Int: Ops.RecurrentInputs] = [:]
     var keptNGram: MTLBuffer? = nil
@@ -29,7 +30,7 @@ final class HybridScratch: @unchecked Sendable {
     init(model m: Model, maxContext: Int, maxRows t: Int) throws {
         let a = m.arch, ctx = m.context, h = a.hiddenSize
         let n = a.residual.streams
-        (hidden, streamCount) = (h, n)
+        (hidden, streamCount, normOffset) = (h, n, a.norm.weightOffset)
         mixed = try ctx.floatBuffer(count: t * h)
         blockOut = try ctx.floatBuffer(count: t * h)
         let tile = Ops.tensorLinearTile
@@ -508,7 +509,7 @@ extension Batch {
                                              offset: norm.finalOffset, layerNorm: layerNorm, bias: m.finalNormBias)
                     }
                 }
-                try self.encodeHead(enc, es)
+                try self.encodeHead(enc, es, power: m.finalMixer?.rowPower(offset: norm.weightOffset, hidden: h) ?? 0)
                 try self.encodeSamples(enc, es)
             }
         }

@@ -78,6 +78,8 @@ extension Ops {
     struct InputRows {
         let split: SplitRows
         let ready: Bool
+        /// A power of two that suits the rows, if their values have a known bound (`Ops.decodeLinear`; else 0).
+        var power: Float = 0
     }
 
     /// x's split rows if one of `weights` reads them (nil: each linear sees to itself).

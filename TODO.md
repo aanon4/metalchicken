@@ -62,6 +62,22 @@ measurements) on 2026-12-27. Remove an item when it is done.
       after 1.5 s, 65-80 after 0.15 s; a 512-token chunk 408 for 105). Splash shows none of
       it. Probably the weights' GPU mapping, which macOS gives up when idle (not
       confirmed); to try: a residency set, renewed while a chat is likely to go on.
+      Tim, 2026-12-30: come back to this later.
+- [ ] Generation against Splash, by block (2026-12-30, Qwen4, one chat, both on the same coding
+      prompts; its decode_profile.mm built from its 1.9.3 source, ours `profileItems` on real
+      draft-checking steps). GPU ms per step at 1 / 2 / 3 / 8 rows (Splash also 16), Splash : ours:
+      experts 3.3 / 4.3 / 5.0 / 8.0 (10.4) : 2.9 / 4.1 / 5.2 / 9.9; DeltaNet 3.2 / 3.3 / 3.4 / 3.4 (3.5) :
+      2.3 / 2.5 / 2.8 / 5.0; hyper reads 2.1 / 2.3 / 2.2 / 2.2 (2.4) : 2.6 / 2.7 / 3.0 / 4.6; attention 1.1 /
+      1.1 / 1.2 / 1.2 (1.2) : 1.1 / 1.2 / 1.3 / 1.8; head 0.8 / 0.8 / 0.8 / 0.8 (0.9) : 0.8 / 0.8 / 0.8 / 1.5;
+      drafting ~1.2 at any size : 0.6 (second drafts not counted). Sums 12.0 / 13.3 / 14.0 / 17.1 (19.8) :
+      9.8 / 12.0 / 14.1 / 23.0. So steps of up to 3 rows cost the same or less here; Splash checks 8 to
+      16 and keeps 6.25 tokens of a step of 17.2 ms, ours 2.94 of 15.9 (2.7 : 5.4 ms per token over
+      four prompts x 300 tokens). Needs both: a drafter that guesses further ahead (DFlash2, 0.8 GB) and
+      steps of 8 to 16 rows that cost little more than one. The steps: done but for the experts
+      (2026-12-30, `numerics.decodeKernels`): 8 rows 24.7 -> 20.4 ms, 16 rows 40.2 -> 29.3. Left there: routed
+      experts, half of an 8-row step (11.1 ms, Splash 8.0; to try: rows by expert with the decode tile),
+      and DeltaNet's recurrence, still once per row. One row costs 0.8 ms more than with the
+      kernels before (hyper reads 0.5, DeltaNet 0.2). The drafter: not started (ask Tim first).
 - [ ] Saved states are 0.6 GB at 8K tokens and 1.8 GB at 33K: beside Qwen4 memory soon fills,
       and then storing one holds up the stepping thread (every running reply) for up to ~2 s
       while older ones are written (`PrefixCache.spill` waits, so that no more than one
@@ -69,7 +85,7 @@ measurements) on 2026-12-27. Remove an item when it is done.
       or counting the queued bytes and waiting only when they are too many.
 - [ ] Then from Splash too: saved states of 19 MiB (int8; ours are 0.5 GB and
       more: disk writes, agents' turns), decode steps of 16 rows (16 ms; ours
-      41), DFlash2 drafts.
+      29), DFlash2 drafts.
 - [ ] Qwen4 decode on M5 Max after MoE and DeltaNet (step 9.7 ms GPU):
       lanes for the attention indexer (~9 us per layer, independent of
       q / k / v), hyper reads (2.4 ms). (Time outside the GPU: steps are

@@ -125,6 +125,8 @@ public final class MetalContext: @unchecked Sendable {
     /// assumes (Apple does not document it): asked of the GPU once; without
     /// it `.tensor` stages int4 experts instead.
     var hasLaneLayout: Bool { hasLayout("moe_lane_layout") }
+    /// ... and with BF16 weights in them (core/linear_decode.metal).
+    var hasDecodeLayout: Bool { hasLaneLayout && hasLayout("linear_decode_layout") }
     /// The same for general attention's (attention/attend_tensor.metal).
     var hasAttendLayout: Bool { hasLayout("qsa_attend_layout") }
 
@@ -143,7 +145,10 @@ public final class MetalContext: @unchecked Sendable {
               let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return false }
         enc.setComputePipelineState(p)
         enc.setBuffer(out, offset: 0, index: 0)
-        enc.launchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        // Whoever asks first may be encoding a lane, which this launch is no part of.
+        Overlap.$stage.withValue(nil) {
+            enc.launchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        }
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
@@ -172,7 +177,7 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Files using Metal 4 TensorOps: compiled only for `KernelFamily.tensor`,
     /// which `KernelTuning.validate(for:)` allows on GPUs with neural accelerators.
-    static let tensorKernelFiles: Set<String> = ["attention/attend_tensor", "attention/prep_tensor", "core/linear_lanes", "core/linear_tall", "core/linear_tensor", "hyper/hyper_tensor",
+    static let tensorKernelFiles: Set<String> = ["attention/attend_tensor", "attention/prep_tensor", "core/linear_decode", "core/linear_lanes", "core/linear_tall", "core/linear_tensor", "hyper/hyper_decode", "hyper/hyper_tensor",
                                                   "moe/experts_tensor", "moe/experts_direct", "moe/experts_lanes",
                                                   "recurrent/deltanet_gate_tensor", "recurrent/deltanet_tensor"]
 

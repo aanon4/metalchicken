@@ -48,14 +48,14 @@ struct TensorHyperTests {
 
     /// Rows `range` of the shape's inputs, read by `kernels`; the inject logits sit from row `at`.
     static func run(_ ctx: MetalContext, _ w: HyperWeights, _ s: Shape, _ kernels: KernelFamily, rows range: Range<Int>? = nil,
-                    at: Int = 0) throws -> Result {
+                    at: Int = 0, ops: Ops? = nil) throws -> Result {
         let range = range ?? 0..<s.rows, n = range.count, width = s.streams * s.hidden
         func input(_ cols: Int, _ seed: UInt64) -> [Float] {   // rows of very different sizes
             var rng = SplitMix(seed: seed)
             let all = (0..<s.rows * cols).map { Float(rng.normal()) * Float([1, 1e-3, 300][$0 / cols % 3]) }
             return Array(all[range.lowerBound * cols..<range.upperBound * cols])
         }
-        let o = TensorLinearTests.ops(ctx, .tensor)
+        let o = ops ?? TensorLinearTests.ops(ctx, .tensor)
         o.hyperKernels = kernels
         let x = try ctx.floatBuffer(input(width, 5)), y = try ctx.floatBuffer(input(s.hidden, 6))
         let scratch = try HyperScratch(context: ctx, maxTokens: n + at, hidden: s.hidden, streams: s.streams, rank: s.rank)
@@ -122,9 +122,10 @@ struct TensorHyperTests {
 
     // MARK: - Whole models
 
-    /// synthetic-qwen4 with its low-rank matrices widened from 16 to 32 by
+    /// synthetic-qwen4 with its low-rank matrices widened from 16 to 32 (or 64) by
     /// zeros (its rank is below a tile): the same function, so its reference holds.
-    static let widened: URL = {
+    static let widened = widened(to: 32)
+    static func widened(to rank: Int) -> URL {
         let source = Qwen4ReferenceTests.weights
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tensor-hyper-\(UUID().uuidString)")
         do {
@@ -134,19 +135,19 @@ struct TensorHyperTests {
                 let from = source.appendingPathComponent(name), to = dir.appendingPathComponent(name)
                 if name == "config.json" {
                     let text = try String(contentsOf: from, encoding: .utf8)
-                    try text.replacingOccurrences(of: "\"hc_lowrank\": 16", with: "\"hc_lowrank\": 32").write(to: to, atomically: true, encoding: .utf8)
+                    try text.replacingOccurrences(of: "\"hc_lowrank\": 16", with: "\"hc_lowrank\": \(rank)").write(to: to, atomically: true, encoding: .utf8)
                 } else if name.hasSuffix(".safetensors") {
                     let file = try SafeTensorsFile(url: from)
                     try SafeTensorsWriter.write(file.tensors.values.map { t in
                         var data = Data(try file.bytes(t.name)), shape = t.shape
                         if t.name.contains("input_mix_weight_down") {
-                            data.append(Data(count: data.count)); shape[0] *= 2
+                            data.append(Data(count: data.count * (rank / 16 - 1))); shape[0] = rank
                         } else if t.name.contains("input_mix_weight_up") {
                             let row = data.count / shape[0]
                             data = (0..<shape[0]).reduce(into: Data()) { d, r in
-                                d.append(data.subdata(in: r * row..<(r + 1) * row)); d.append(Data(count: row))
+                                d.append(data.subdata(in: r * row..<(r + 1) * row)); d.append(Data(count: row * (rank / 16 - 1)))
                             }
-                            shape[1] *= 2
+                            shape[1] = rank
                         }
                         return .init(name: t.name, dtype: t.dtype, shape: shape, data: data)
                     }, to: to)
@@ -156,7 +157,7 @@ struct TensorHyperTests {
             }
         } catch { fatalError("widened fixture: \(error)") }
         return dir
-    }()
+    }
     static func model(_ halves: Int = 2) throws -> MetalChicken.Model {
         var t = KernelTuning.defaults
         t.numerics.tensorHalves = halves

@@ -249,17 +249,27 @@ public struct HyperWeights: Sendable {
         self.norm = norm; self.down = down; self.up = up; self.inject = inject
         largestNorm = norm.largestMagnitude()
     }
+
+    /// The power of two that suits every normed stream, and so the read's result (a
+    /// mean of them, each times less than 1); 0: no bound known.
+    func rowPower(offset: Float, hidden: Int) -> Float {
+        largestNorm.map { Ops.boundScale(weight: $0 + abs(offset), dim: hidden) } ?? 0
+    }
 }
 
 /// Scratch for hyper-connection reads of up to `maxTokens` rows.
 final class HyperScratch: @unchecked Sendable {
     let xn, up, down, inject: MTLBuffer
     let low: Ops.SplitRows?          // down as split rows (TensorHyper.swift)
+    /// Sums in parts of decode-sized reads (`Ops.decodeHyperRead`).
+    let downParts: MTLBuffer?, injectParts: MTLBuffer
     init(context: MetalContext, maxTokens t: Int, hidden: Int, streams: Int, rank: Int) throws {
         xn = try context.floatBuffer(count: t * streams * hidden)
         up = try context.floatBuffer(count: t * streams * hidden)
         down = try context.floatBuffer(count: t * rank)
         inject = try context.floatBuffer(count: t * streams)
+        downParts = rank % Ops.tensorLinearTile == 0 ? try context.floatBuffer(count: t * Ops.hyperDownParts * rank) : nil
+        injectParts = try context.floatBuffer(count: t * streams * 4)
         low = rank % Ops.tensorLinearTile == 0 ? try Ops.SplitRows(context, rows: t, inDim: rank) : nil
     }
 }
@@ -281,10 +291,14 @@ extension Ops {
             return
         }
         precondition(split == nil, "split rows from the float kernels")
+        let injectOut = BufferSlice(s.inject, offset: injectRow * n * 4)
+        if takesDecodeHyper(w, rows: tokens, hidden: hidden, streams: n) {
+            return try decodeHyperRead(enc, w: w, streams: x, mixed: mixed, rows: tokens, hidden: hidden, streams: n, norm: norm,
+                                       scratch: s, inject: injectOut, write: y)
+        }
         if let y {
             try hyperWrite(enc, streams: x, y: y, tokens: tokens, hidden: hidden, count: n, scratch: s, injectRow: injectRow)
         }
-        let injectOut = BufferSlice(s.inject, offset: injectRow * n * 4)
         try normRows(enc, x: x, weight: w.norm, out: BufferSlice(s.xn), rows: tokens * n, dim: hidden, eps: norm.eps, offset: norm.weightOffset)
         if canFuseHyperRead(w, tokens: tokens) {
             // Bit-identical to the dispatches below.
@@ -486,10 +500,11 @@ extension Ops {
         let decayRows = BufferSlice(keep?.b ?? s.decay, offset: (keep?.row ?? 0) * d.numValueHeads * 4)
         let dp = deltaParams(d, tokens: n)
         let split = try inputSplit(enc, input, x: x, rows: n, for: w.inputLinears)
-        try linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n, split: split)
+        let power = input?.power ?? 0
+        try linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n, split: split, power: power)
         // Independent after qkv: z, the gates (needed by the recurrences) and
         // each sequence's convolution and recurrence.
-        let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n, split: split) }
+        let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n, split: split, power: power) }
         // The fused kernels below are bit-identical to the dispatches they replace.
         let fusedGates = canFuseDeltaNetGates(w, tokens: n)
         func gates() throws {
@@ -1008,7 +1023,7 @@ extension Ops {
                           out: BufferSlice, tokens n: Int, sequences: [AttentionSequence], positions: BufferSlice,
                           invFreq: MTLBuffer, ropeDim: Int, norm: NormSpec, scratch s: AttentionScratch,
                           input: InputRows? = nil) throws {
-        let split = try inputSplit(enc, input, x: x, rows: n, for: w.inputLinears)
+        let split = try inputSplit(enc, input, x: x, rows: n, for: w.inputLinears), power = input?.power ?? 0
         let a = w.spec, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let row = kvh * hd
         let af = Float(a.rope?.attentionFactor ?? 1)   // YaRN: cos / sin scaled, as transformers
@@ -1072,9 +1087,9 @@ extension Ops {
         // allow it (k straight into its slot unless it is normed first).
         if sequences.count == 1, let q = sequences.first {
             try linears(enc, x: x, [(w.q, BufferSlice(qOut)), (w.k, w.kNorm != nil ? BufferSlice(s.out) : kSlot(q)),
-                                    (w.v, vSlot(q))], rows: n, split: split)
+                                    (w.v, vSlot(q))], rows: n, split: split, power: power)
         } else {
-            try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n, split: split)
+            try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n, split: split, power: power)
         }
         if let b = w.qBias { try addBias(enc, x: BufferSlice(qOut), bias: b, rows: n) }
         // One sequence: q and k norms and rope in one dispatch below, where allowed.
@@ -1137,7 +1152,7 @@ extension Ops {
             if let b = w.vBias { try addBias(enc, x: vSlot(q), bias: b, rows: n) }
             try storeKV(q)
         } else {
-            try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n, split: split)
+            try linear(enc, x: x, weight: w.k, out: BufferSlice(s.out), rows: n, split: split, power: power)
             if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
             if tensorPrep {
                 try prepare(kOut: BufferSlice(s.out))
@@ -1151,7 +1166,7 @@ extension Ops {
             let bf16 = sequences.first?.cache.bf16 ?? false
             precondition(sequences.allSatisfy { $0.cache.bf16 == bf16 }, "caches of one step share a format")
             try scatter(row, bf16: bf16) { $0.keys }
-            try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n, split: split)
+            try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n, split: split, power: power)
             if let b = w.vBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
             try scatter(row, bf16: bf16) { $0.values }
         }
@@ -1162,15 +1177,15 @@ extension Ops {
            sequences.allSatisfy({ $0.cache.rawIndexKeys != nil && $0.cache.indexKeys != nil }) {
             indexer = (ix, qn, scores, sel, ikn)
             let d = ix.headDim
-            try linear(enc, x: x, weight: iq, out: BufferSlice(qRaw), rows: n, split: split)
+            try linear(enc, x: x, weight: iq, out: BufferSlice(qRaw), rows: n, split: split, power: power)
             try normRows(enc, x: BufferSlice(qRaw), weight: iqn, out: BufferSlice(qn), rows: n * ix.numHeads, dim: d,
                          eps: norm.eps, offset: norm.weightOffset)
             try ropeHalf(enc, x: BufferSlice(qn), positions: positions, invFreq: invFreq, rows: n, heads: ix.numHeads,
                          headStride: d, dim: ropeDim, rowStride: ix.numHeads * d)
             if sequences.count == 1, let q = sequences.first {
-                try linear(enc, x: x, weight: ik, out: BufferSlice(q.cache.rawIndexKeys!, offset: q.start * d * 4), rows: n, split: split)
+                try linear(enc, x: x, weight: ik, out: BufferSlice(q.cache.rawIndexKeys!, offset: q.start * d * 4), rows: n, split: split, power: power)
             } else {
-                try linear(enc, x: x, weight: ik, out: BufferSlice(s.out), rows: n, split: split)
+                try linear(enc, x: x, weight: ik, out: BufferSlice(s.out), rows: n, split: split, power: power)
                 try scatter(d) { $0.rawIndexKeys! }
             }
         }

@@ -24,14 +24,14 @@ read it before making structural decisions.
 - `Sources/MetalChicken/` — library (Swift) + `Kernels/` (Metal sources,
   compiled at runtime) as resources: `core/` (embedding, norms, per-row
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
-  element-wise, `sample` (samplers), `sample_split` (over many cores), `logprobs`), `attention/` (the
+  element-wise, `linear_decode` (decode linears on the matrix units), `sample` (samplers), `sample_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
   (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attention_ref`, `split`
   (split-key decode + merges), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked / tensor, Mamba2, Mamba2 chunked), `hyper/` (hyper-
-  connections, `hyper_tensor` for prompt chunks, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
+  connections, `hyper_tensor` for prompt chunks, `hyper_decode` for decode steps, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
   softplus; `load.h` element loaders `LoadF32/BF16/Int4` (int4: plain
   decode, the reference); `load8.h` 8-wide loaders `Load8F32/BF16/Int4`
   (int4: bit-built values); `select.h` the tie rule `better` and the
@@ -39,7 +39,7 @@ read it before making structural decisions.
   reference and fast kernels; `rows.h` (row_sum, also LayerNorm's),
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
   params), `fragment.h` / `whole.h` (8 x 8 cache fragments, whole-key
-  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
+  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
   `drafts/` (early TensorOps
   drafts, not compiled, reference only), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
@@ -973,6 +973,32 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   block outputs and inject logits. `hc_norm_split` runs at the speed of memory (184 MB per call).
   Where a served prompt's time goes (8,442 tokens, before both entries; Splash 1.13 s, ours 2.28): chunks of 512 not 2048
   0.38 s, slower kernels ~0.37, no 8-bit activations ~0.26, the MTP head over the prompt ~0.1, saving states ~0.02.
+- Decode linears and hyper reads on the neural accelerators (2026-12-30; `numerics.decodeKernels` `.tensor`, M5 Max,
+  others `.fast`; `include/decode.h`, `core/linear_decode`, `hyper/hyper_decode`, `Engine/DecodeLinear.swift`; learnt
+  from Splash): steps of several rows (drafts being checked, several chats) for little more than one. A tile is one
+  16 x 32 x 16 product whose rows 0-7 are 8 activation rows rounded to half and rows 8-15 what that left: float32
+  accuracy (2e-7) whatever `tensorHalves` says, 8 rows for the price of one. k in 16 runs, a simdgroup each, added in
+  order. Every step size runs the same kernel, so a row keeps its bits and drafts still give the tokens of one token
+  at a time (texts of 8 prompts x 300 tokens the same with and without drafts, at 1 to 8 chats). For int4 (groups of
+  32) and BF16 weights from 64 outputs, inputs in whole 32s; DeltaNet's b / a and other narrow ones keep `linear_wide`.
+  Int4: one power of two per matrix (`GPUTensor.decodePower`: the CPU reads its scales once). A hyper read is three
+  launches: write + norm + inject logits by stream, the down product in 4 parts, up + mix; streams keep
+  `hc_write`'s bits (that kernel is compiled with safe maths, the products relaxed).
+  Qwen4 int4-linears, GPU ms per step of 1 / 2 / 4 / 8 chats 9.65 / 11.8 / 15.7 / 25.9 -> 10.4 / 12.2 / 15.5 / 21.5 (at 8:
+  hyper reads 4.8 -> 3.6, DeltaNet 5.6 -> 4.1, attention 2.3 -> 1.9, head 1.5 -> 0.7; MoE 11.7 -> 11.1, now half of it).
+  One session, ms per step of 1 / 2 / 3 / 8 / 16 rows 11.4 / 12.9 / 14.7 / 24.7 / 40.2 -> 12.2 / 13.5 / 14.6 / 20.4 / 29.3: one
+  row costs 0.8 ms more (hyper reads 0.5). Served with drafts, tok/s (two runs each), code at 1 / 2 / 4 chats 187 / 227 /
+  268 -> 192 / 263 / 340, prose 133 / 182 / 223 -> 132 / 190 / 270, 8 mixed 267 -> 355. Without drafts one chat is slower
+  (step 9.65 -> 10.4).
+  References met (2.7e-5 to 5.6e-5), draft agreement unchanged; KL against the kernels before, read 8 tokens at a time,
+  0.00002 (10 texts). Only Qwen4 was run. 29 of 30 mutations caught, the other changes no result.
+  Traps: rows of weights 16 KB apart (8192 BF16 values) share their place in the cache: reading 32 values of k at a
+  time lost each 128-byte line before its second half was used (17 -> 12.6 us for the down product with 64). A kernel
+  timed alone, over and over, looks ~3 us per hyper read better than between others. A layout question first asked
+  inside a lane launched a kernel there (`MetalContext.checkLayout` leaves the lane now).
+  Greedy texts after short prompts (34-41 tokens) differ from the kernels before: not decoding (after longer prompts
+  the logits agree to 1e-13), but the prompt's one-product kernels, whose rounding to 11 bits makes any 1e-7 before
+  them visible; with `tensorHalves` 2 old, new and one full read agree.
 - Prompt attention on the neural accelerators (2026-12-29; `numerics.attentionTensorFrom`
   tokens, M5 Max 24, others 0 = never; only with `tensorHalves` 1; `attention/attend_tensor.metal`,
   `Engine/AttentionTensor.swift`; the design is Splash's, the code ours). Scores, softmax and

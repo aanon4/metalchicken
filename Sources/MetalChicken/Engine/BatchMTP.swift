@@ -189,7 +189,8 @@ extension Batch {
                                   mixed: rows(self.normed, e.logitRow), tokens: e.headRows, hidden: h, count: sN,
                                   norm: norm, scratch: r.hyper!)
             }
-            try self.encodeHead(enc, draftEntries, weight: headWeight, firstLogitRow: firstLogitRow)
+            try self.encodeHead(enc, draftEntries, weight: headWeight, firstLogitRow: firstLogitRow,
+                                power: head.mixer.rowPower(offset: norm.weightOffset, hidden: h))
             var sampled: [SampleRow] = []
             for (e, d) in zip(draftEntries, es) {
                 for j in 0..<e.headRows {

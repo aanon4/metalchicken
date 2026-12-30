@@ -28,6 +28,10 @@ public struct GPUTensor: @unchecked Sendable {
         public let scales: BufferSlice
         public let groupSize: Int
         public var groupShift: Int { groupSize.trailingZeroBitCount }
+        /// Of the whole matrix, also in its views (set by the tensor).
+        fileprivate(set) var largestScale: LargestScale?
+        var largest: LargestScale { largestScale! }
+        public init(scales: BufferSlice, groupSize: Int) { (self.scales, self.groupSize) = (scales, groupSize) }
     }
     public let name: String
     public let dtype: DType
@@ -43,6 +47,10 @@ public struct GPUTensor: @unchecked Sendable {
         self.shape = shape
         self.slice = slice
         self.rowStride = rowStride ?? (shape.last ?? 1)
+        var int4 = int4
+        if let q = int4, q.largestScale == nil {
+            int4!.largestScale = LargestScale(q.scales, count: (shape.first ?? 0) * self.rowStride / q.groupSize)
+        }
         self.int4 = int4
     }
 
@@ -82,9 +90,13 @@ public struct GPUTensor: @unchecked Sendable {
 
     private func view(_ name: String, shape: [Int], at e: Int) -> GPUTensor {
         let o = offsets(e)
+        var int4 = int4
+        if let q = int4 {
+            int4 = Int4Scales(scales: q.scales.advanced(byBytes: o.scales), groupSize: q.groupSize)
+            int4!.largestScale = q.largestScale
+        }
         return GPUTensor(name: name, dtype: dtype, shape: shape, slice: slice.advanced(byBytes: o.values),
-                         rowStride: rowStride,
-                         int4: int4.map { Int4Scales(scales: $0.scales.advanced(byBytes: o.scales), groupSize: $0.groupSize) })
+                         rowStride: rowStride, int4: int4)
     }
 
     /// The same contiguous float elements under another shape (no copy).

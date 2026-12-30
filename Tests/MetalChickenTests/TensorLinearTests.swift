@@ -227,6 +227,7 @@ struct TensorLinearTests {
             case .perRow: "linear_fast"
             case .wide: "linear_wide"
             case .matrix: "linear_mm"
+            case .decode: "linear_decode"
             case .tensor: group == nil ? "linear_tensor" : "linear_lanes"
             }
             #expect(o.pipelineNames.contains { $0.hasPrefix(name) }, "\(k) but ran \(o.pipelineNames)")

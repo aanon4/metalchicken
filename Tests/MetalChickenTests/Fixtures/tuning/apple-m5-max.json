@@ -5,6 +5,7 @@
     "attentionWholeFrom" : 16,
     "batchedExpertMinTokens" : 24,
     "batchedExpertMinTokensFP4" : 13,
+    "decodeKernels" : "tensor",
     "deltaNetChunkFrom" : 16,
     "deltaNetKernels" : "tensor",
     "expertKernels" : "tensor",

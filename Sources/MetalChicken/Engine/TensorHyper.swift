@@ -23,7 +23,8 @@ extension HybridScratch {
     func inputRows(_ ops: Ops, row: Int, rows: Int, _ hp: HyperWeights?) -> Ops.InputRows? {
         inputSplit.map {
             Ops.InputRows(split: $0.from(row),
-                          ready: hp.map { ops.writesSplit($0, rows: rows, hidden: hidden, streams: streamCount) } ?? false)
+                          ready: hp.map { ops.writesSplit($0, rows: rows, hidden: hidden, streams: streamCount) } ?? false,
+                          power: hp.map { $0.rowPower(offset: normOffset, hidden: hidden) } ?? 0)
         }
     }
 

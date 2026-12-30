@@ -76,14 +76,14 @@ extension Ops {
                    gateScale: Float? = nil, outputScale: Float? = nil, input: InputRows?) throws {
         let split = try inputSplit(enc, input, x: x, rows: rows, for: [w.gate, w.up])
         for step in swiGLUSteps(enc, weights: w, x: x, out: out, rows: rows, scratch: s, intermediate: range,
-                                activation: activation, gateScale: gateScale, outputScale: outputScale, split: split) { try step() }
+                                activation: activation, gateScale: gateScale, outputScale: outputScale, split: split, power: input?.power ?? 0) { try step() }
     }
 
     /// `swiGLUMLP` as a lane: its launches in order, one per step.
     func swiGLUSteps(_ enc: MTLComputeCommandEncoder, weights w: SwiGLUWeights, x: BufferSlice,
                      out: BufferSlice, rows: Int, scratch s: SwiGLUScratch,
                      intermediate range: Range<Int>? = nil, activation: Activation = .silu,
-                     gateScale: Float? = nil, outputScale: Float? = nil, split: SplitRows? = nil) -> [LaunchStep] {
+                     gateScale: Float? = nil, outputScale: Float? = nil, split: SplitRows? = nil, power: Float = 0) -> [LaunchStep] {
         let r = range ?? 0..<w.intermediate
         precondition(r.lowerBound >= 0 && r.upperBound <= w.intermediate, "intermediate range out of bounds")
         precondition(rows <= s.maxTokens && r.count <= s.intermediate, "MLP scratch too small")
@@ -96,26 +96,30 @@ extension Ops {
         func bias(_ b: GPUTensor?, _ y: BufferSlice) {
             if let b { steps.append { try self.addBias(enc, x: y, bias: b, rows: rows) } }
         }
-        func project(_ x: BufferSlice, _ w: GPUTensor, _ y: BufferSlice, split: SplitRows? = nil) {
-            steps.append { try self.linear(enc, x: x, weight: w, out: y, rows: rows, split: split) }
+        func project(_ x: BufferSlice, _ w: GPUTensor, _ y: BufferSlice, split: SplitRows? = nil, power: Float = 0) {
+            steps.append { try self.linear(enc, x: x, weight: w, out: y, rows: rows, split: split, power: power) }
         }
         let act = BufferSlice(s.act)
         if let fullGate = w.gate {
             let gate = fullGate.rows(r), up = w.up.rows(r)
-            if gateScale == nil && !w.hasBias && fusedDecode && usesFastLinear(gate, rows: rows) && usesFastLinear(up, rows: rows)
-                && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize {
+            let kernel = linearKernel(gate, rows: rows)
+            let fuse = gateScale == nil && !w.hasBias && fusedDecode && linearKernel(up, rows: rows) == kernel
+                && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize
+            if fuse && kernel == .decode {
+                steps.append { try self.decodeSwiGLU(enc, x: x, gate: gate, up: up, out: act, rows: rows, activation: activation, power: power) }
+            } else if fuse && kernel == .perRow {
                 steps.append { try self.linearSwiGLU(enc, x: x, gate: gate, up: up, out: act, rows: rows, activation: activation) }
             } else {
                 let g = BufferSlice(s.gate), u = BufferSlice(s.up)
-                project(x, gate, g, split: split)
+                project(x, gate, g, split: split, power: power)
                 bias(w.gateBias, g)
                 if let f = gateScale { steps.append { try self.scale(enc, x: g, by: f, count: rows * r.count) } }
-                project(x, up, u, split: split)
+                project(x, up, u, split: split, power: power)
                 bias(w.upBias, u)
                 steps.append { try self.swiglu(enc, gate: g, up: u, out: act, count: rows * r.count, activation: activation) }
             }
         } else {   // ungated: down(act(up x))
-            project(x, w.up.rows(r), act, split: split)
+            project(x, w.up.rows(r), act, split: split, power: power)
             bias(w.upBias, act)
             steps.append { try self.activate(enc, act, count: rows * r.count, activation: activation) }
         }
@@ -680,7 +684,7 @@ public final class MoEFFN: @unchecked Sendable {
         // expert, its gate. They only read x and meet in the combine; aligned
         // at their ends, so the shared expert runs beside the routed ones.
         var routedLane: [LaunchStep] = [], sharedLane: [LaunchStep] = [], gateLane: [LaunchStep] = []
-        routedLane.append { try ops.linear(enc, x: x, weight: w.router, out: BufferSlice(s.logits), rows: tokens, split: split) }
+        routedLane.append { try ops.linear(enc, x: x, weight: w.router, out: BufferSlice(s.logits), rows: tokens, split: split, power: input?.power ?? 0) }
         if let b = w.routerBias { routedLane.append { try ops.addBias(enc, x: BufferSlice(s.logits), bias: b, rows: tokens) } }
         routedLane.append { [self] in
             try encodeSelect(enc, ops: ops, logits: BufferSlice(s.logits), bias: w.bias,
@@ -847,7 +851,7 @@ public final class MoEFFN: @unchecked Sendable {
         if !oneMore, let shared = w.shared, let ss = s.shared {
             sharedLane = ops.swiGLUSteps(enc, weights: shared, x: x, out: BufferSlice(s.sharedOut), rows: tokens, scratch: ss,
                                          intermediate: w.sharedIntermediate,
-                                         activation: spec.gatedExperts ? .silu : .relu2, split: split)
+                                         activation: spec.gatedExperts ? .silu : .relu2, split: split, power: input?.power ?? 0)
         }
         if let g = w.sharedGate {
             gateLane.append {

@@ -30,6 +30,10 @@ public struct KernelTuning: Sendable, Equatable, Codable {
     public struct Numerics: Sendable, Equatable, Codable {
         /// Linear layers: `Ops.linear`.
         public var linearKernels: KernelFamily = .fast
+        /// Linears of decode-sized steps, and the hyper-connection reads around
+        /// them: `.tensor` runs them on the neural accelerators with float32
+        /// accuracy (core/linear_decode; with `linearKernels` tensor).
+        public var decodeKernels: KernelFamily = .fast
         /// Rows from which `linear` uses the tiled matrix kernel (`linear_mm`).
         public var matmulMinRows = 16
         /// With `linearKernels` tensor: the rows from which a BF16 or int4
@@ -216,6 +220,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         var t = defaults
         t.numerics.expertKernels = .tensor
         t.numerics.linearKernels = .tensor
+        t.numerics.decodeKernels = .tensor
         t.numerics.hyperKernels = .tensor
         t.numerics.deltaNetKernels = .tensor
         t.numerics.tensorHalves = 1
@@ -270,6 +275,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         let maxThreads = device.maxThreadsPerThreadgroup / 32 * 32
         if !device.supports("apple10"), t.numerics.expertKernels == .tensor { t.numerics.expertKernels = .fast }
         if !device.supports("apple10"), t.numerics.linearKernels == .tensor { t.numerics.linearKernels = .fast }
+        if !device.supports("apple10"), t.numerics.decodeKernels == .tensor { t.numerics.decodeKernels = .fast }
         if !device.supports("apple10") { t.numerics.attentionTensorFrom = 0 }
         if !device.supports("apple10"), t.numerics.hyperKernels == .tensor { t.numerics.hyperKernels = .fast }
         if !device.supports("apple10"), t.numerics.deltaNetKernels == .tensor { t.numerics.deltaNetKernels = .fast }
@@ -309,7 +315,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
                           ("routerKernels", p.routerKernels)] {
             try require(k != .tensor, "\(name): no tensor kernels yet")
         }
-        for (name, k) in [("expertKernels", n.expertKernels), ("linearKernels", n.linearKernels),
+        for (name, k) in [("expertKernels", n.expertKernels), ("linearKernels", n.linearKernels), ("decodeKernels", n.decodeKernels),
                           ("hyperKernels", n.hyperKernels), ("deltaNetKernels", n.deltaNetKernels)] {
             try require(k != .tensor || device.supports("apple10"),
                         "\(name) tensor: needs a GPU with neural accelerators (apple10)")

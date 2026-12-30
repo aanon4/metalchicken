@@ -56,6 +56,17 @@ extension KernelLimitsTests {
                 #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(base)_\(d)")
             }
         }
+        for d in ["bf16", "int4"] {
+            for (name, threads) in [("linear_decode", 32 * Ops.decodeRuns), ("linear_decode_swiglu", 32 * Ops.decodeRuns),
+                                    ("hc_down_decode", 32 * Ops.hyperDownRuns), ("hc_up_mix_decode", 256)] {
+                let p = try ctx.pipeline(function: "\(name)_\(d)")
+                #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(name)_\(d)")
+            }
+        }
+        for n in ["n1_f32", "n8_f32", "n1_bf16", "n2_bf16", "n4_bf16", "n8_bf16"] {
+            let p = try ctx.pipeline(function: "hc_norm_decode_\(n)")
+            #expect(p.maxTotalThreadsPerThreadgroup >= Ops.hyperNormThreads && p.threadExecutionWidth == 32, "\(n)")
+        }
         for k in ["k64", "k64_conv_f32", "k64_conv_bf16", "k128", "k128_conv_f32", "k128_conv_bf16"] {
             for (base, threads) in [("deltanet_tensor_prep", 128), ("deltanet_tensor_scan", 64)] {
                 let p = try ctx.pipeline(file: "recurrent/deltanet_tensor", function: "\(base)_\(k)")
