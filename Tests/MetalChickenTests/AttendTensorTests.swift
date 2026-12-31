@@ -56,7 +56,7 @@ import Testing
         /// The kernel, in `chunks`; its rows from `outRow` of the output, the
         /// selection `offset` bytes into its buffer. Positions not reached yet
         /// are NaN in the caches, as are the scratch buffers.
-        func run(chunks: [Int], bf16: Bool = false, outRow: Int = 0, offset: Int = 0, tensor: Int = 16) throws -> [Float] {
+        func run(chunks: [Int], outRow: Int = 0, offset: Int = 0, tensor: Int = 16) throws -> [Float] {
             var t = KernelTuning.builtIn(for: try MetalContext().info)
             t.numerics.tensorHalves = 1
             t.numerics.attentionTensorFrom = tensor
@@ -68,9 +68,9 @@ import Testing
                                      indexer: sh.ratio.map { IndexerSpec(numHeads: 1, numKVHeads: 1, headDim: 32, compressRatio: $0, budget: 64) })
             let scratch = try AttentionScratch(context: ctx, spec: spec, maxTokens: most + outRow, maxPositions: n)
             #expect(ops.usesTensorAttention(spec, tokens: most, ratio: sh.ratio, scratch: scratch))
-            let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim, size = bf16 ? 2 : 4
+            let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim, size = 4
             let cache = try [keys, values].map { a -> (all: Data, buffer: MTLBuffer) in
-                let d = bf16 ? a.map(Fast.bf16Round).withUnsafeBytes { Data($0) } : a.withUnsafeBytes { Data($0) }
+                let d = a.withUnsafeBytes { Data($0) }
                 let b = try ctx.floatBuffer(count: a.count)
                 memset(b.contents(), 0xff, b.length)
                 return (d, b)
@@ -78,7 +78,7 @@ import Testing
             let q = try ctx.floatBuffer(count: (most + outRow) * qRow), out = try ctx.floatBuffer(count: (most + outRow) * qRow)
             let sel = try ctx.floatBuffer(count: (most * n + offset) / 4 + 1), sink = try sinks.map { try ctx.floatBuffer($0) }
             var got: [Float] = [], start = 0
-            defer { #expect(Set(ops.pipelineNames) == Set(Ops.attendPipelines(spec, bf16: bf16)), "the kernels prepared are the ones used") }
+            defer { #expect(Set(ops.pipelineNames) == Set(Ops.attendPipelines(spec)), "the kernels prepared are the ones used") }
             for c in chunks {
                 for (d, b) in cache {
                     let r = start * row * size..<(start + c) * row * size
@@ -101,7 +101,7 @@ import Testing
                     try ops.qsaAttention(enc, q: BufferSlice(q, offset: outRow * qRow * 4), keys: cache[0].buffer, values: cache[1].buffer,
                                          selected: sh.ratio == nil ? nil : sel, out: out, tokens: c, start: start, spec: spec,
                                          ratio: sh.ratio ?? 1, groups: groups, scratch: scratch, outRow: outRow, selectedOffset: offset,
-                                         sinks: sink, bf16: bf16)
+                                         sinks: sink)
                 }
                 let o = out.floats(count: (c + outRow) * qRow)
                 let untouched = o[..<(outRow * qRow)].allSatisfy(\.isNaN)
@@ -195,19 +195,13 @@ import Testing
         }
     }
 
-    /// The same bits wherever its rows and selection lie; a BF16 cache reads as the floats it holds.
+    /// The same bits wherever its rows and selection lie.
     @Test(arguments: [Shape(heads: 16, kvHeads: 2, headDim: 256, ratio: 4), Shape(heads: 64, kvHeads: 8, headDim: 64, ratio: nil, window: 33, sinks: true)])
-    func placeAndCacheFormat(_ sh: Shape) throws {
-        var c = Case(sh, n: 200, pick: { p, g in g == 0 || Fast.selected(pos: p, group: g) })
+    func placeKeepsTheBits(_ sh: Shape) throws {
+        let c = Case(sh, n: 200, pick: { p, g in g == 0 || Fast.selected(pos: p, group: g) })
         let bits = { (x: [Float]) in x.map(\.bitPattern) }
         let want = bits(try c.run(chunks: [90, 110]))
         let moved = bits(try c.run(chunks: [90, 110], outRow: 37, offset: 813))
         #expect(moved == want)
-        let bf = bits(try c.run(chunks: [90, 110], bf16: true))
-        #expect(bf != want)
-        c.keys = c.keys.map { Float(bitPattern: UInt32(Fast.bf16Round($0)) << 16) }
-        c.values = c.values.map { Float(bitPattern: UInt32(Fast.bf16Round($0)) << 16) }
-        let rounded = bits(try c.run(chunks: [90, 110]))
-        #expect(rounded == bf)
     }
 }

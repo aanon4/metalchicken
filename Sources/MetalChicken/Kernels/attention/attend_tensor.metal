@@ -300,6 +300,3 @@ template [[host_name("qsa_attend_" SUFFIX)]] kernel void qsa_attend<KV, SGS>(   
 INSTANTIATE_QSA_ATTEND("d64_f32", LoadF32, float, 2)
 INSTANTIATE_QSA_ATTEND("d128_f32", LoadF32, float, 4)
 INSTANTIATE_QSA_ATTEND("d256_f32", LoadF32, float, 8)
-INSTANTIATE_QSA_ATTEND("d64_bf16", LoadBF16, ushort, 2)
-INSTANTIATE_QSA_ATTEND("d128_bf16", LoadBF16, ushort, 4)
-INSTANTIATE_QSA_ATTEND("d256_bf16", LoadBF16, ushort, 8)

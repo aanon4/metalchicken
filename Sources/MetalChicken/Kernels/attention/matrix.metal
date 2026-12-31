@@ -3,14 +3,14 @@
 
 // ---- prefill: the same partials on simdgroup matrices ------------------------------------
 //
-// qsa_attention_mm writes exactly the partials qsa_attention_split writes
+// qsa_attention_mm writes the same partials as attention/decode.metal
 // (same blocks, same (m, l, o) meaning, merged by qsa_attention_merge), with
 // the dot products on 8x8 simdgroup matrices: one simdgroup per token,
 // whose rows are 8 query heads of the KV head (padded with zero rows when
 // the KV head has fewer; octets in turn when more), so S = Q K^T is
 // 8 x 64 per block and O = P V 8 x headDim. kQSAMMTokens tokens share a
 // threadgroup, so each block of keys and values is read from memory once
-// for all of them. Close to the split kernel, not equal (other sum order);
+// for all of them. Close to the decode kernel, not equal (other sum order);
 // used for prefill chunks only (Ops.matmulMinRows), like the matrix linears,
 // where attention/whole.metal does not run (numerics.attentionWholeFrom).
 // headDim must be a multiple of 8; the caches must hold whole 8-key rows
@@ -20,7 +20,7 @@ constant uint kQSAMMTokens = 4;   // simdgroups (tokens) per threadgroup (Ops.qs
 constant uint kQSAMMCols = 64;    // dims per staged chunk; = kQSASplitKeys (one buffer serves both)
 
 // Grid: (kvHeads, blocks, ceil(tokens / kQSAMMTokens)) x (32 * kQSAMMTokens).
-// KV: the cache's element format (LoadF32 / LoadBF16).
+// KV: the cache's element format (LoadF32).
 template <typename KV>
 kernel void qsa_attention_mm(device const float *q                    [[buffer(0)]],
                              device const typename KV::storage *kCache [[buffer(1)]],
@@ -149,7 +149,4 @@ kernel void qsa_attention_mm(device const float *q                    [[buffer(0
 
 template [[host_name("qsa_attention_mm_f32")]] kernel void qsa_attention_mm<LoadF32>(
     device const float *, device const float *, device const float *, device const uchar *, device float *,
-    device float *, constant QSASplitParams &, uint3, uint, uint);
-template [[host_name("qsa_attention_mm_bf16")]] kernel void qsa_attention_mm<LoadBF16>(
-    device const float *, device const ushort *, device const ushort *, device const uchar *, device float *,
     device float *, constant QSASplitParams &, uint3, uint, uint);

@@ -112,7 +112,7 @@ extension Ops {
         set(enc, UInt32(rank), index: 4)
         set(enc, 1 / Float(n), index: 5)
         enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        enc.setComputePipelineState(try pipeline("hc_up_mix_tensor_\(w.up.int4 == nil ? "bf16" : "int4")"))
+        enc.setComputePipelineState(try pipeline("hc_up_mix_tensor_bf16"))
         bind(enc, low.halves, 0)
         enc.setBuffer(w.up.buffer, offset: w.up.offset, index: 1)
         bind(enc, mixed, 2)

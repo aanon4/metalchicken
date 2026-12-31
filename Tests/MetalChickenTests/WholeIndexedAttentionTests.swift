@@ -45,17 +45,12 @@ import Testing
         try Self.checkBits(sh, positions: n, whole)
     }
 
-    /// Chunks (of 16 tokens and more) and passes change no bit, and a BF16
-    /// cache reads as the floats it holds.
+    /// Chunks (of 16 tokens and more) and passes change no bit.
     static func checkBits(_ sh: Shape, positions n: Int, _ whole: [Float]) throws {
         for (chunks, per) in [([65, 16, 48, 171], nil), ([17, 200, 83], 16), ([n], 16), ([n], 57)] as [([Int], Int?)] {
             let other = try Fast.run(sh, positions: n, chunks: chunks, fast: true, whole: 16, wholeTokens: per)
             #expect(other.map(\.bitPattern) == whole.map(\.bitPattern), "chunks \(chunks), \(per ?? 0) tokens per pass")
         }
-        let bf = try Fast.run(sh, positions: n, chunks: [n], fast: true, cache: .bf16, whole: 16)
-        let rounded = try Fast.run(sh, positions: n, chunks: [n], fast: true, cache: .roundedF32, whole: 16)
-        #expect(bf.map(\.bitPattern) == rounded.map(\.bitPattern), "BF16 cache")
-        #expect(bf != whole || sh.sinkOffset != 0, "the values were rounded")
     }
 
     /// Chunks with 1 to 7 tokens past a multiple of a tile's 32 rows: the last
@@ -86,16 +81,13 @@ import Testing
                               ("own", { _, _ in false })] as [(String, (Int, Int) -> Bool)] {
             // The indexer always picks something: a token that sees no key has no softmax.
             let pick = { (pos: Int, g: Int) in g == 0 || pick(pos, g) }
-            for cache in which == "sparse" ? [Fast.CacheFormat.f32, .bf16] : [.f32] {
-                let want = try Fast.run(sh, positions: n, chunks: [n], fast: true, cache: cache, whole: 16, selected: pick)
-                let sound = want.allSatisfy(\.isFinite) && want.contains { $0 != 0 }
-                #expect(sound)
-                for (c, per) in chunks {
-                    let got = try Fast.run(sh, positions: n, chunks: c, fast: true, cache: cache, whole: 16, wholeTokens: per,
-                                           picked: true, selected: pick)
-                    let same = got.withUnsafeBytes { x in want.withUnsafeBytes { x.elementsEqual($0) } }
-                    #expect(same, "\(which) \(cache) \(c.count) chunks, \(per ?? 0) per pass")
-                }
+            let want = try Fast.run(sh, positions: n, chunks: [n], fast: true, whole: 16, selected: pick)
+            let sound = want.allSatisfy(\.isFinite) && want.contains { $0 != 0 }
+            #expect(sound)
+            for (c, per) in chunks {
+                let got = try Fast.run(sh, positions: n, chunks: c, fast: true, whole: 16, wholeTokens: per, picked: true, selected: pick)
+                let same = got.withUnsafeBytes { x in want.withUnsafeBytes { x.elementsEqual($0) } }
+                #expect(same, "\(which) \(c.count) chunks, \(per ?? 0) per pass")
             }
         }
     }

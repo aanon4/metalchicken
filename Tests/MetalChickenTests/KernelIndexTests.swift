@@ -9,7 +9,7 @@ import Testing
         let files = MetalContext.engineKernelFiles
         #expect(files.count >= 20, "\(files)")
         #expect(files.allSatisfy { f in MetalContext.engineKernelDirectories.contains { f.hasPrefix($0 + "/") } })
-        #expect(!files.contains { $0.hasPrefix("drafts/") || $0.hasPrefix("include/") })
+        #expect(!files.contains { $0.hasPrefix("include/") })
     }
 
     /// Kernel files stay small: one kind of kernel per file, shared pieces in

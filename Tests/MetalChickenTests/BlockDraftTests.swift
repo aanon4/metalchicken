@@ -8,7 +8,7 @@ import Testing
 /// drafts for two test models, with and without convolutions and selector, blocks that see
 /// themselves whole or not, a window shorter than the text.
 @Suite struct BlockDraftTests {
-    static let names = ["qwen4", "qwen4-mean", "llama", "llama-plain"]
+    static let names = ["qwen4", "qwen4-mean", "llama", "llama-plain", "qwen4-wide", "llama-wide"]
     static func directory(_ name: String) -> URL { TestPaths.fixtures.appendingPathComponent("drafts/\(name)") }
 
     struct Reference: Decodable {
@@ -83,11 +83,11 @@ import Testing
         }
     }
 
-    /// Exact keys and values: rounding errors only. As stored (BF16): 256 times those, and a guess may tip.
-    @Test(arguments: names, [false, true]) func matchesReference(name: String, bf16: Bool) throws {
+    /// Rounding errors only, and every guess the same.
+    @Test(arguments: names) func matchesReference(name: String) throws {
         let s = try Setup(name)
         func newCache() throws -> BlockDraftCache {
-            try BlockDraftCache(context: s.ctx, spec: s.draft.spec, maxRows: 64, maxContext: 256, bf16: bf16)
+            try BlockDraftCache(context: s.ctx, spec: s.draft.spec, maxRows: 64, maxContext: 256)
         }
         let scratch = try BlockDraftScratch(context: s.ctx, draft: s.draft, maxRows: 64)
         var worst: (rows: Float, sure: Double) = (0, 0), other = 0
@@ -111,9 +111,11 @@ import Testing
         }
         let p = try s.pass(caches, scratch: scratch)
         for (i, a) in anchors.enumerated() { try check(p, block: i, anchor: a) }
-        print("BLOCK DRAFT \(name) \(bf16 ? "bf16" : "f32") \(worst) \(other)")
-        #expect(worst.rows < (bf16 ? 0.1 : 1e-4) && (bf16 || worst.sure < 1e-4))
-        #expect(other <= (bf16 ? 4 : 0))
+        print("BLOCK DRAFT \(name) \(worst) \(other)")
+        #expect(worst.rows < 1e-4 && worst.sure < 1e-4 && other == 0)
+        if hasNeuralAccelerators {
+            #expect(s.model.ops.pipelineNames.contains { $0.hasPrefix("qsa_attend_step_all") } == name.hasSuffix("-wide"))
+        }
     }
 
     /// The main model beside its draft.
@@ -223,7 +225,7 @@ import Testing
     /// A guess is drawn at its own position, as the token it stands for will be.
     @Test func drawsAtItsPosition() throws {
         let s = try Setup("llama-plain"), scratch = try BlockDraftScratch(context: s.ctx, draft: s.draft, maxRows: 64), v = s.model.arch.vocabSize
-        let cache = try BlockDraftCache(context: s.ctx, spec: s.draft.spec, maxRows: 64, maxContext: 64, bf16: false)
+        let cache = try BlockDraftCache(context: s.ctx, spec: s.draft.spec, maxRows: 64, maxContext: 64)
         try s.fill(cache, to: 9, chunk: 9, scratch: scratch)
         let p = try s.pass([(cache, 9)], scratch: scratch), n = s.draft.spec.guesses
         for seed in 0..<20 {

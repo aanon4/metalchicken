@@ -229,6 +229,4 @@ template [[host_name("hc_up_mix_decode_" NN "_" NAME)]] kernel void hc_up_mix_de
     constant LinearParams &, constant HyperDecodeParams &, device const ushort *, constant DecodePowers &,    \
     device const float4 *, device float *, device float *, device const T *, uint2, uint, uint);
 INSTANTIATE_HC_PRODUCTS("bf16", ushort, "bf16", DecodeBF16)
-INSTANTIATE_HC_PRODUCTS("bf16", ushort, "int4", DecodeInt4)
 INSTANTIATE_HC_PRODUCTS("f32", float, "bf16", DecodeBF16)
-INSTANTIATE_HC_PRODUCTS("f32", float, "int4", DecodeInt4)

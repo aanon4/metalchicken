@@ -104,16 +104,12 @@ final class BlockDraftCache: @unchecked Sendable {
     /// The position of the first row, in whole key blocks.
     private(set) var base = 0
 
-    /// Keys and values are rounded to BF16, or (tests) kept as float32.
-    let bf16: Bool
-
     /// `maxRows`: most tokens of one step.
-    init(context: MetalContext, spec: BlockDraftSpec, maxRows: Int, maxContext: Int, spare: Int = 1024, bf16: Bool = true) throws {
-        self.bf16 = bf16
+    init(context: MetalContext, spec: BlockDraftSpec, maxRows: Int, maxContext: Int, spare: Int = 1024) throws {
         window = spec.window
         let most = Self.capacity(spec, maxRows: max(maxRows, spare), maxContext: maxContext)
         capacity = most - AttentionScratch.splitKeys
-        layers = try (0..<spec.layers).map { _ in try AttentionCache(context: context, spec: spec.attention, maxPositions: most, bf16: bf16) }
+        layers = try (0..<spec.layers).map { _ in try AttentionCache(context: context, spec: spec.attention, maxPositions: most) }
     }
 
     /// Rows for a window, a step and a block.

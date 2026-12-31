@@ -26,8 +26,8 @@ extension Ops {
     }
 
     /// The kernels such a chunk runs (`Model.prepareKernels`).
-    static func attendPipelines(_ a: AttentionSpec, bf16: Bool) -> [String] {
-        (a.indexer == nil ? [] : ["qsa_tile_blocks"]) + ["linear_split_rows", "qsa_attend_d\(a.headDim)_\(bf16 ? "bf16" : "f32")"]
+    static func attendPipelines(_ a: AttentionSpec) -> [String] {
+        (a.indexer == nil ? [] : ["qsa_tile_blocks"]) + ["linear_split_rows", "qsa_attend_d\(a.headDim)_f32"]
     }
 
     /// Whether this shape's prompt chunks may run on the accelerators.
@@ -46,7 +46,7 @@ extension Ops {
     /// `qsaAttention` for such a chunk.
     func encodeTensorAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                                selected: BufferSlice?, out: BufferSlice, tokens n: Int, start: Int, spec a: AttentionSpec,
-                               groups: Int, blocks: MTLBuffer?, sinks: MTLBuffer?, format: String,
+                               groups: Int, blocks: MTLBuffer?, sinks: MTLBuffer?,
                                split: SplitRows? = nil) throws {
         let hd = a.headDim, tile = Self.attendTileTokens(a, ratio: selected == nil ? nil : Self.attendBlock)!
         let tiles = (n + tile - 1) / tile, stride = (start + n) / Self.attendBlock + 2
@@ -64,7 +64,7 @@ extension Ops {
             set(enc, p, index: 2)
             enc.launchThreadgroups(MTLSize(width: tiles, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
-        enc.setComputePipelineState(try hybridPipeline("qsa_attend_d\(hd)_\(format)"))
+        enc.setComputePipelineState(try hybridPipeline("qsa_attend_d\(hd)_f32"))
         bind(enc, halves.halves, 0)
         enc.setBuffer(keys, offset: 0, index: 1)
         enc.setBuffer(values, offset: 0, index: 2)

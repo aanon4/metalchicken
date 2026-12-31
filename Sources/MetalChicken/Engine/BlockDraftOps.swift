@@ -111,7 +111,7 @@ extension Ops {
             { try self.scatterRows(enc, x, width: row, rows: n, targets: sessions.map {
                 let c = $0.cache.layers[layer]
                 return ($0.row, $0.tokens, BufferSlice(to(c), offset: ($0.start - $0.cache.base) * c.keyRowBytes))
-            }, bf16: sessions[0].cache.bf16) }
+            }) }
         }
         var lanes: [[LaunchStep]] = []
         for (i, l) in d.layers.enumerated() {
@@ -234,10 +234,10 @@ extension Ops {
         try headNormRope(enc, q: qRaw, qOut: BufferSlice(t.q), qInStride: hd, qHeads: a.numHeads, k: kRaw, kOut: k, kHeads: a.numKVHeads,
                          qNorm: w.qNorm, kNorm: w.kNorm, rows: rows, headDim: hd, eps: spec.normEps, offset: 0, positions: BufferSlice(s.positions),
                          invFreq: d.invFreq, ropeDim: hd, attnFactor: 1, interleaved: false, longFrom: nil)
-        let caches = blocks.map { $0.cache.layers[layer] }, bf16 = blocks[0].cache.bf16
+        let caches = blocks.map { $0.cache.layers[layer] }
         try scatterRows(enc, k, width: row, rows: 2 * rows,
                         table: BufferSlice(s.targets, offset: layer * 2 * blocks.count * MemoryLayout<ScatterTarget>.stride), count: 2 * blocks.count,
-                        into: caches.flatMap { [$0.keys, $0.values] }, bf16: bf16)
+                        into: caches.flatMap { [$0.keys, $0.values] })
         // What the table says (`draftTables`), as far as the launch must know it.
         let each = spec.causal ? 1 : spec.blockSize
         let sequences = blocks.flatMap { b in

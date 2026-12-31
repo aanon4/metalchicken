@@ -215,4 +215,3 @@ template [[host_name("hc_up_mix_tensor_" SUFFIX)]] kernel void hc_up_mix_tensor<
     device const float *, device const float *, device const half *, device const float *,                     \
     constant HyperTensorParams &, device half *, device float *, device float *, uint2, uint, uint);
 INSTANTIATE_HC_UP_MIX_TENSOR("bf16", XLBF16, ushort)
-INSTANTIATE_HC_UP_MIX_TENSOR("int4", XLInt4, uint)

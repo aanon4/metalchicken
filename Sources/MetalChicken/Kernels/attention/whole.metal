@@ -10,7 +10,7 @@
 // window) near the first key the pass sees, at a multiple of
 // kQSAWholeKeyAlign so that the softmax's lanes, and so its bits, do not
 // depend on it. Requires headDim % 8 == 0 and at least 8 tokens per pass.
-// KV: the cache's element format (LoadF32 / LoadBF16).
+// KV: the cache's element format (LoadF32).
 
 // Grid: (keys / tile, ceil(tokens / tile), heads) x 32.
 template <typename KV>
@@ -100,4 +100,3 @@ template [[host_name("qsa_whole_output_" SUFFIX)]] kernel void qsa_whole_output<
     device const float *, device const ST *, device float *, constant QSAWholeParams &, uint3);
 
 INSTANTIATE_QSA_WHOLE("f32", LoadF32, float)
-INSTANTIATE_QSA_WHOLE("bf16", LoadBF16, ushort)

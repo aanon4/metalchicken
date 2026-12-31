@@ -26,8 +26,8 @@ read it before making structural decisions.
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
   element-wise, `linear_decode` (decode linears on the matrix units), `sample` (samplers), `sample_split` and `argmax_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
-  (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attend_step`, `merge_step` and `indexer_step` (generation steps), `attention_ref`, `split`
-  (split-key decode + merges), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
+  (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attend_step`, `merge_step` and `indexer_step` (generation steps), `attention_ref`, `decode` and `merge`
+  (split-key generation steps), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `router_rank`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked / tensor, Mamba2, Mamba2 chunked), `hyper/` (hyper-
@@ -40,8 +40,7 @@ read it before making structural decisions.
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
   params), `fragment.h` / `whole.h` (8 x 8 cache fragments, whole-key
   attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
-  `blockdraft/` (what only draft models need), `drafts/` (early TensorOps
-  drafts, not compiled, reference only), `basic.metal` (selftest). Each `.metal` file is
+  `blockdraft/` (what only draft models need), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
   function name (`MetalContext.kernelIndex`, scanned from the sources
@@ -59,6 +58,8 @@ read it before making structural decisions.
   file or header over 400 lines); 117 snapshots
   bit-identical. Keep it so: a new kernel family gets its own file, its
   shared parameters a header.
+- `Archive/` (2026-12-31) — kernels nothing runs any more, neither compiled, bundled nor
+  tested: `Archive/README.md` says what each was and how to bring it back.
 - `Sources/MetalChicken/Serving/` — request scheduler (`Scheduler`) and
   the HTTP completions front end (`CompletionServer`, `HTTP.swift`).
   Front ends and generation meet in `Generation.swift` (2026-12-25):
@@ -2221,7 +2222,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   1.8), 512-token prefill 207 -> ~300 tok/s (all 20.5 GB locked: before,
   2.5 GB did not fit the wire limit). Hyper-connection reads int4 too
   (fused `hc_down_inject_int4_*` / `hc_up_mix_r*_int4`, bit-identical to
-  the unfused and dequantised paths, kept and tested) broke the model:
+  the unfused and dequantised paths; in `Archive/` since 2026-12-31, such weights are refused) broke the model:
   transformers on those weights answers "The capital of Germany is" with
   "  .\nA. Birminghan" (KL 2.3 nats from the float-hyper copy; hyper
   reads 4.2 -> 3.7 ms only, latency-bound), so the converter leaves them
@@ -2291,6 +2292,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   With dims per lane as a template parameter (as DeltaNet below): 7.9 ms
   at 1024, 10.6 at 4000; prefill attention 27.5 ms per layer (no reuse
   across tokens).
+  (These products are in `Archive/` since 2026-12-31, `attentionSplitSimdgroups` with them; the merge is `attention/merge`.)
   Decode split shared across the threadgroup (2026-12-26): a block's
   scores ((head, key) pairs) and then its value sums ((head, 32-dim
   slice) pairs, keys in order) are shared by
@@ -2332,7 +2334,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   on 30B). Close to the old kernels (snapshots of the 72 general-path
   attention settings moved by at most 5.5e-6; MLA, Mamba and reference
   settings unchanged).
-  BF16 cache (`numerics.kvCacheBF16`, default off): keys and values
+  BF16 cache (removed 2026-12-31, kernels in `Archive/`; was `numerics.kvCacheBF16`, default off): keys and values
   stored as BF16 (`scatter_rows_bf16`, round to nearest even,
   `bf16_round` in common.h; the single-sequence paths stage k / v in
   float in `AttentionScratch.kv`, then scatter), read as float by every
@@ -2850,7 +2852,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   In real steps after short prompts (profiler) ms per step of 1 / 3 / 8 / 16 / 32 rows 1.17 / 1.32 / 1.33 / 1.65 / 2.57 -> 0.83 / 0.86 / 0.89 / 1.25 / 2.02 (Splash 1.1 /
   1.2 / 1.2 / 1.2).
   When: `decodeKernels` `.tensor`, heads of 64, 128 or 256 in eights per KV head, float32 cache, indexer groups of 4 (`takesStepAttention`); else as
-  before. Also prompt pieces under `matmulMinRows`, and the draft model's pass (not timed by itself).
+  before. Also prompt pieces under `matmulMinRows`. The draft model's pass too, since its cache is
+  float32 ("The draft model's cache in float32", below).
   Predictions against the kernels before (read 8 tokens at a time, 10 texts): KL 0.00007 after 512 tokens (one text), 0.00000 after 4,096 and 12,032, there
   every top token the same. References met (2.7e-5 to 5.4e-5); 1 of 25 replies parts at a near-tie. Only Qwen4 was run.
   Fixture `synthetic-qwen4-wide` (heads of 64: the other Qwen4 fixtures are too narrow for these kernels). `StepAttentionTests`: 41 of 46 mutations
@@ -2872,6 +2875,16 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Splash takes 234 us for its products at 16 rows, but its text chose 47 different experts there, ours 56: at equal choices about 1.1 ms per step are between us, not the
   2.3 the tables show. It gets that by taking other kernels for experts that 3 or more rows chose, with rows in 16 bits: a row's bits then depend on its step.
   Trap: a single timing can be 20% off (121 us once, 99 in nine repeats): repeat before believing or dropping a variant.
+- The draft model's cache in float32, and an archive for kernels nothing runs (2026-12-31; Tim's decision: moved to `Archive/`,
+  not deleted, and no longer tested). The draft's keys and values were BF16, so on M5 Max its pass ran M1 Pro kernels; now it takes the
+  step attention. Same guesses; pass of 1 / 4 chats 1.14 / 2.57 -> 1.10 / 2.56 ms after 350 tokens, 1.27 / 3.15 -> 1.24 / 2.98 after 3,000. The price:
+  its cache takes twice the memory (22 -> 44 MB per served chat), in saved conversations too. The 25 replies are the same, alone and four at once;
+  references met as before. Only Qwen4 was run. Kernels 459 -> 382.
+  Archived: general attention over a BF16 cache (nothing used it any more; `numerics.kvCacheBF16` is gone and an error in a tuning file), the
+  first split-key products (`performance.attentionSplitSimdgroups` with them), 4-bit hyper-connections (refused at load), the early drafts. Head sizes
+  `attention/decode` does not take (not a multiple of 4, or over 256; no model here) run the reference kernel in generation steps, one session at a time.
+  Kernels keep their `KV` template parameter, so that the archived instantiations fit.
+  Draft fixtures `qwen4-wide` and `llama-wide` (heads of 64: the others are too narrow for the step attention).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /
@@ -3408,8 +3421,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   thinking. Greedy thinking loops on Qwen3 (as its card warns).
 - Not yet: steps queued ahead in batched generation, int4 in the MLA
   kernels and the embedding, `language_model.` name prefix (K2.6). (Int4
-  DeltaNet is done; int4 hyper-connections work but broke Qwen4's output,
-  so the converter leaves them float.) All open work is listed in `TODO.md`.
+  DeltaNet is done; int4 hyper-connections broke Qwen4's output and are
+  refused.) All open work is listed in `TODO.md`.
 
 ## Cluster-readiness rules (apply from day one)
 
@@ -3444,7 +3457,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
 - Scheduler: interactive requests first, chunked prefill (4k-16k tokens per
   step), per-step token budget, preemption, prefix caching.
 
-## Early kernel drafts (in `Kernels/drafts/`, never compiled; reference only)
+## Early kernel drafts (in `Archive/Kernels/drafts/`, never compiled; reference only)
 
 Superseded: new TensorOps kernels are written for the engine as it is
 (`moe/experts_tensor.metal` was, 2026-12-27), not from these.

@@ -8,15 +8,13 @@ import Testing
 /// session exactly its solo results; at or above it rows round as matrix
 /// rows do (within tolerance, as other chunkings).
 @Suite struct BatchTests {
-    /// Kernel settings whose per-sequence code paths differ (bf16Cache:
-    /// the fast kernels over BF16 attention caches).
-    enum Kernels: String, CaseIterable, Sendable { case fast, unfused, reference, bf16Cache, overlap }
+    /// Kernel settings whose per-sequence code paths differ.
+    enum Kernels: String, CaseIterable, Sendable { case fast, unfused, reference, overlap }
 
     static func load(_ m: ReferenceHarnessTests.Model, _ k: Kernels) throws -> MetalChicken.Model {
         var t = KernelTuning.defaults
         switch k {
         case .fast: break
-        case .bf16Cache: t.numerics.kvCacheBF16 = true
         case .unfused: t.performance.fusedDecode = false
         case .overlap:   // as the M5 Max runs decode steps
             t.performance.overlappingLaunches = true

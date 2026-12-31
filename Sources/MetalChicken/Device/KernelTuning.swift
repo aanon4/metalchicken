@@ -70,10 +70,6 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// (attention/attend_tensor), where shapes allow and `tensorHalves` is 1 (queries, keys and values are rounded to
         /// halves). 0: never.
         public var attentionTensorFrom = 0
-        /// General attention's KV cache (`AttentionCache`) in BF16 (rounded
-        /// to nearest even when written; read as float), else float32.
-        /// Half the cache memory and the bytes decode reads per key.
-        public var kvCacheBF16 = false
         /// Hyper-connection reads of matrix-sized chunks whose projections
         /// run on tensor kernels: the last block's write, norm, injection
         /// weights and split in one kernel, up projection and mix in another
@@ -131,10 +127,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// Head-batched attention threads per threadgroup below / from `attentionNarrowFrom`.
         public var attentionWideThreads = 512
         public var attentionNarrowThreads = 256
-        /// Indexed split-key attention (attention/split): simdgroups per
-        /// threadgroup sharing a block's scores and value sums.
-        public var attentionSplitSimdgroups = 16
-        /// Indexed split-key attention: threadgroups wanted at least,
+        /// General attention's decode kernel (attention/decode): threadgroups wanted at least,
         /// reached by giving a KV head's query heads to several.
         public var attentionSplitMinThreadgroups = 32
         /// Batched expert tile: rows (slots) per threadgroup (EMM_ROWS).
@@ -301,7 +294,6 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         if !device.supports("apple10"), t.numerics.deltaNetKernels == .tensor { t.numerics.deltaNetKernels = .fast }
         t.performance.attentionWideThreads = min(t.performance.attentionWideThreads, maxThreads)
         t.performance.attentionNarrowThreads = min(t.performance.attentionNarrowThreads, maxThreads)
-        t.performance.attentionSplitSimdgroups = min(t.performance.attentionSplitSimdgroups, maxThreads / 32)
         return t
     }
 
@@ -356,8 +348,6 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.mamba2ChunkFrom >= 0, "mamba2ChunkFrom must be >= 0")
         try require(p.attentionTokensPerGroup >= 1, "attentionTokensPerGroup must be >= 1")
         try require(p.attentionSplitMinThreadgroups >= 1, "attentionSplitMinThreadgroups must be >= 1")
-        try require(p.attentionSplitSimdgroups >= 1 && p.attentionSplitSimdgroups * 32 <= device.maxThreadsPerThreadgroup,
-                    "attentionSplitSimdgroups \(p.attentionSplitSimdgroups): 1 to \(device.maxThreadsPerThreadgroup / 32)")
         try require(p.attentionPairedFrom >= 1 && p.attentionNarrowFrom >= 1, "attention thresholds must be >= 1")
         for (name, threads) in [("attentionWideThreads", p.attentionWideThreads),
                                 ("attentionNarrowThreads", p.attentionNarrowThreads)] {

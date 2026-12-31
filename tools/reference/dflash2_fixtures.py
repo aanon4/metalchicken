@@ -29,6 +29,9 @@ CASES = {
     "llama": ("synthetic-llama", "layers.{id}.output", "none", [0, 1], False, 2048, 6, 2, 8, 4, 1, 16),
     # Neither convolutions nor a selector.
     "llama-plain": ("synthetic-llama", "layers.{id}.output", "none", [0, 1], True, 2048, 4, 0, 0, 2, 2, 32),
+    # Heads as wide as real drafts', for the attention kernels on the neural accelerators.
+    "qwen4-wide": ("synthetic-qwen4", "layers.{next}.attn_in", "next_layer_mix", [0, 2, 3], True, 20, 8, 2, 8, 8, 1, 64),
+    "llama-wide": ("synthetic-llama", "layers.{id}.output", "none", [0, 1], False, 2048, 6, 2, 8, 16, 2, 64),
 }
 
 

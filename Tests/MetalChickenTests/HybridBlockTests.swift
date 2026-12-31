@@ -38,6 +38,28 @@ import Testing
         func positions(_ range: Range<Int>) throws -> MTLBuffer { try ctx.int32Buffer(range.map(Int32.init)) }
     }
 
+    /// 4-bit hyper-connections have no kernels (Archive/Kernels/hyper): refused, by name.
+    @Test func int4HyperConnectionsAreRefused() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("int4-hyper-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = 32, n = 2, rank = 32, ctx = try MetalContext.accurate()
+        func floats(_ name: String, _ shape: [Int]) -> SafeTensorsWriter.Tensor {
+            .init(name: "x.\(name)", dtype: .bf16, shape: shape, data: Data(count: 2 * shape.reduce(1, *)))
+        }
+        func load(int4: Bool) throws -> HyperWeights {
+            var t = [floats("hc_norm.weight", [n * h]), floats("block_inject_weight.weight", [n, n * h]), floats("input_mix_weight_up.weight", [n * h, rank])]
+            t += int4 ? [.init(name: "x.input_mix_weight_down.weight_packed", dtype: .i32, shape: [rank, n * h / 8], data: Data(count: rank * n * h / 2)),
+                         floats("input_mix_weight_down.weight_scale", [rank, n * h / 32])] : [floats("input_mix_weight_down.weight", [rank, n * h])]
+            try SafeTensorsWriter.write(t, to: dir.appendingPathComponent("model.safetensors"))
+            return try HyperWeights(weights: ModelWeights(store: try WeightStore(directory: dir), device: ctx.device), prefix: "x", hidden: h, streams: n,
+                                    rank: rank, inject: true, quantization: .int4Grouped(groupSize: 32, ignore: []))
+        }
+        _ = try load(int4: false)
+        let e = #expect(throws: ConfigError.self) { try load(int4: true) }
+        #expect("\(try #require(e))".contains("hyper-connections must be float"))
+    }
+
     @Test func hyperConnections() throws {
         let s = try Setup()
         guard case .hyper(let n, let rank) = s.arch.residual else { Issue.record("residual"); return }

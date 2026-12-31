@@ -36,11 +36,11 @@ extension Ops {
     func encodeWholeAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                               selected: BufferSlice?, out: BufferSlice, tokens n: Int, start: Int,
                               spec a: AttentionSpec, ratio: Int, groups: Int, scores S: MTLBuffer, scoreBytes: Int,
-                              picks: MTLBuffer?, maxTokens: Int?, sinks: MTLBuffer?, format: String) throws {
+                              picks: MTLBuffer?, maxTokens: Int?, sinks: MTLBuffer?) throws {
         let heads = a.numHeads, hd = a.headDim, align = Self.wholeKeyAlign, block = AttentionScratch.splitKeys
         let rows = MLAAttention.wholeTileRows, cols = MLAAttention.wholeTileCols
-        let ps = try hybridPipeline("qsa_whole_scores_\(format)"), pm = try hybridPipeline("qsa_whole_softmax")
-        let po = try hybridPipeline("qsa_whole_output_\(format)")
+        let ps = try hybridPipeline("qsa_whole_scores_f32"), pm = try hybridPipeline("qsa_whole_softmax")
+        let po = try hybridPipeline("qsa_whole_output_f32")
         let simd = MTLSize(width: 32, height: 1, depth: 1)
         let picks = attentionPickedFrom > 0 && start + n >= attentionPickedFrom && a.slidingWindow == nil && selected != nil && groups > 0
             ? picks : nil
@@ -67,7 +67,7 @@ extension Ops {
             if let picks, tiles * Self.wholePickWords(keys: k.count) * 4 <= picks.length {
                 try encodePickedPass(enc, p, tiles: tiles, q: q.advanced(byBytes: t0 * heads * hd * 4), keys: keys, values: values,
                                      selected: selected!.advanced(byBytes: t0 * groups), out: out.advanced(byBytes: t0 * heads * hd * 4),
-                                     scores: S, picks: picks, sinks: sinks, format: format)
+                                     scores: S, picks: picks, sinks: sinks)
                 continue
             }
             enc.setComputePipelineState(ps)
@@ -96,7 +96,7 @@ extension Ops {
     /// A pass over only the keys its tiles' tokens picked (same bits).
     private func encodePickedPass(_ enc: MTLComputeCommandEncoder, _ p: QSAWholeParams, tiles: Int, q: BufferSlice,
                                   keys: MTLBuffer, values: MTLBuffer, selected: BufferSlice, out: BufferSlice,
-                                  scores S: MTLBuffer, picks: MTLBuffer, sinks: MTLBuffer?, format: String) throws {
+                                  scores S: MTLBuffer, picks: MTLBuffer, sinks: MTLBuffer?) throws {
         let cols = MLAAttention.wholeTileCols, simd = MTLSize(width: 32, height: 1, depth: 1)
         func launch(_ name: String, _ buffers: [BufferSlice], params: Int, _ grid: MTLSize) throws {
             enc.setComputePipelineState(try hybridPipeline(name))
@@ -107,11 +107,11 @@ extension Ops {
         let S = BufferSlice(S), picks = BufferSlice(picks), heads = Int(p.heads)
         try launch("qsa_picked_bits", [selected, picks], params: 2, MTLSize(width: (Int(p.keys) / 8 + 31) / 32, height: tiles, depth: 1))
         try launch("qsa_picked_list", [picks], params: 1, MTLSize(width: tiles, height: 1, depth: 1))
-        try launch("qsa_picked_scores_\(format)", [q, BufferSlice(keys), S, picks], params: 3,
+        try launch("qsa_picked_scores_f32", [q, BufferSlice(keys), S, picks], params: 3,
                    MTLSize(width: Int(p.keys) / cols, height: tiles, depth: heads))
         try launch("qsa_picked_softmax", [selected, S, sinks.map { BufferSlice($0) } ?? S, picks], params: 2,
                    MTLSize(width: Int(p.tokens), height: heads, depth: 1))
-        try launch("qsa_picked_output_\(format)", [S, BufferSlice(values), out, picks], params: 3,
+        try launch("qsa_picked_output_f32", [S, BufferSlice(values), out, picks], params: 3,
                    MTLSize(width: (Int(p.headDim) + cols - 1) / cols, height: tiles, depth: heads))
     }
 }

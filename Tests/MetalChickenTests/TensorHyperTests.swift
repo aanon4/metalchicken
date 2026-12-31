@@ -10,18 +10,18 @@ struct TensorHyperTests {
     struct Shape: Sendable, CustomTestStringConvertible {
         let hidden, streams, rank, rows: Int
         var dtype = DType.bf16                 // norm and inject projection
-        var int4 = false, inject = true, write = true
+        var inject = true, write = true
         var testDescription: String {
-            "\(streams) x \(hidden) rank \(rank) rows \(rows) \(dtype.rawValue)\(int4 ? " int4" : "")"
+            "\(streams) x \(hidden) rank \(rank) rows \(rows) \(dtype.rawValue)"
                 + (inject ? "" : ", no inject") + (write ? "" : ", no write")
         }
     }
     static let shapes: [Shape] = [
         .init(hidden: 2048, streams: 4, rank: 256, rows: 70),              // Qwen4
-        .init(hidden: 2048, streams: 4, rank: 256, rows: 33, int4: true),
+        .init(hidden: 2048, streams: 4, rank: 256, rows: 33),
         .init(hidden: 64, streams: 3, rank: 32, rows: 32),                 // a stream ends inside a simdgroup
         .init(hidden: 96, streams: 3, rank: 64, rows: 9, dtype: .f32),     // fewer rows than a tile
-        .init(hidden: 704, streams: 3, rank: 96, rows: 45, dtype: .f32, int4: true),
+        .init(hidden: 704, streams: 3, rank: 96, rows: 45, dtype: .f32),
         .init(hidden: 3072, streams: 4, rank: 64, rows: 40),               // 8 values of four per thread
         .init(hidden: 4096, streams: 1, rank: 32, rows: 34),
         .init(hidden: 256, streams: 2, rank: 32, rows: 40, inject: false),
@@ -36,12 +36,11 @@ struct TensorHyperTests {
             var rng = SplitMix(seed: seed)
             return (0..<n).map { _ in Float(rng.normal()) * scale }
         }
-        func matrix(_ out: Int, _ inDim: Int, _ seed: UInt64) throws -> GPUTensor {
-            s.int4 ? try Int4LinearTests.weights(ctx, out: out, inDim: inDim, group: 32, seed: seed).int4
-                : FusedKernelTests.weight(ctx, rand(out * inDim, 1 / Float(inDim).squareRoot(), seed), dtype: .bf16, shape: [out, inDim])
+        func matrix(_ out: Int, _ inDim: Int, _ seed: UInt64) -> GPUTensor {
+            FusedKernelTests.weight(ctx, rand(out * inDim, 1 / Float(inDim).squareRoot(), seed), dtype: .bf16, shape: [out, inDim])
         }
         return HyperWeights(norm: FusedKernelTests.weight(ctx, rand(width, 0.1, 1), dtype: s.dtype, shape: [width]),
-                            down: try matrix(s.rank, width, 2), up: try matrix(width, s.rank, 3),
+                            down: matrix(s.rank, width, 2), up: matrix(width, s.rank, 3),
                             inject: s.inject ? FusedKernelTests.weight(ctx, rand(s.streams * width, 0.02, 4), dtype: s.dtype,
                                                                        shape: [s.streams, width]) : nil)
     }

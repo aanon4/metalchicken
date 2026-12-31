@@ -5,12 +5,6 @@ using namespace metal;
 
 // bfloat16 is the top half of a float32: conversion by shifting is exact.
 static inline float bf16(ushort v) { return as_type<float>(uint(v) << 16); }
-// float32 to bfloat16, rounded to nearest even (as torch); NaN stays a quiet NaN.
-static inline ushort bf16_round(float x) {
-    uint u = as_type<uint>(x);
-    if (isnan(x)) return ushort((u >> 16) | 0x40u);
-    return ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-}
 
 static inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float silu_f(float x) { return x * sigmoid_f(x); }

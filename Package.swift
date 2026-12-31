@@ -12,8 +12,7 @@ let package = Package(
         .target(
             name: "MetalChicken",
             // Kernels are shipped as source and compiled at runtime
-            // (MTLDevice.makeLibrary(source:)), so the draft kernels in this
-            // folder are bundled but never compiled until explicitly loaded.
+            // (MTLDevice.makeLibrary(source:)).
             resources: [.copy("Kernels"), .copy("Recipes"), .copy("Instances"), .copy("ChatTemplates"), .copy("Reference")]
         ),
         .executableTarget(

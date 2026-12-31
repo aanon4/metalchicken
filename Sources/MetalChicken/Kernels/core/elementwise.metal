@@ -42,24 +42,6 @@ kernel void scatter_rows(device const float *x              [[buffer(0)]],
     }
 }
 
-// scatter_rows into BF16 targets (a BF16 KV cache), rounded to nearest even.
-kernel void scatter_rows_bf16(device const float *x              [[buffer(0)]],
-                              constant ScatterTarget *targets    [[buffer(1)]],
-                              constant ScatterParams &p          [[buffer(2)]],
-                              uint2 gid [[thread_position_in_grid]])
-{
-    uint i = gid.x, r = gid.y;
-    if (i >= p.width || r >= p.rows) return;
-    for (uint t = 0; t < p.targets; ++t) {
-        ScatterTarget g = targets[t];
-        if (r >= g.srcRow && r < g.srcRow + g.rows) {
-            device ushort *dst = (device ushort *)g.dst;
-            dst[(r - g.srcRow) * p.width + i] = bf16_round(x[r * p.width + i]);
-            return;
-        }
-    }
-}
-
 // out[i] = act(gate[i]) * up[i] (glu_act: 0 SiLU, 1 GELU-tanh)
 kernel void swiglu(device const float *gate [[buffer(0)]],
                    device const float *up   [[buffer(1)]],

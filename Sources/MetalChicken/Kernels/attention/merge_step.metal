@@ -2,7 +2,7 @@
 #include "../include/attend_step.h"
 
 // out [rows, heads, headDim]: the slices of attend_step added up in order, the
-// sink first in the largest score and last in the sum (as split.metal's
+// sink first in the largest score and last in the sum (as merge.metal's
 // merge), times the sigmoid of the gate where there is one (the bits of
 // mul_sigmoid after it). Grid: (heads, rows) x headDim / 4.
 template <bool LISTED>

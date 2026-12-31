@@ -190,4 +190,3 @@ template [[host_name("qsa_picked_output_" SUFFIX)]] kernel void qsa_picked_outpu
     device const float *, device const ST *, device float *, constant QSAWholeParams &, device const uint *, uint3);
 
 INSTANTIATE_QSA_PICKED("f32", LoadF32, float)
-INSTANTIATE_QSA_PICKED("bf16", LoadBF16, ushort)

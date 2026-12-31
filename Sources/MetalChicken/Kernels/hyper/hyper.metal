@@ -54,8 +54,7 @@ kernel void hc_write(device float *streams       [[buffer(0)]],
 // scale_silu), and inject[r, o - rank] = wi[o - rank] . xn[r] for the
 // injectOuts outputs after them (linear_wide): one dispatch, so the tiny
 // inject projection runs alongside the down projection. wd and wi share
-// wStride; wd may be int4 (scales sd, p.groupShift) beside a float wi
-// (LI); p.outDim = rank.
+// wStride and format (sd: scales of an int4 wd, archived); p.outDim = rank.
 // Threadgroups: (rank + injectOuts, ceil(rows / kLinRows)) x kLinWideThreads.
 template <typename L, typename LI>
 kernel void hc_down_inject(device const float *xn                 [[buffer(0)]],
@@ -92,8 +91,8 @@ kernel void hc_down_inject(device const float *xn                 [[buffer(0)]],
 // (linear_fast for the up projection, then hc_mix). One simdgroup per
 // kHcUpOuts consecutive hidden indices j (for each stream s, outputs
 // s*h + j are consecutive: lin_partials_outs) and block of R rows (fixed
-// at compile time, as linear_fast's); p.outDim = streams * hidden; wu may
-// be int4 (scales su, p.groupShift).
+// at compile time, as linear_fast's); p.outDim = streams * hidden (su:
+// scales of an int4 wu, archived).
 // Measured (M1 Pro, Qwen4 hyper read at 8 rows): 4 outputs per simdgroup
 // (as linear_fast) 213 us, 1 output 194 (the old runtime row count: 237).
 // Threadgroups: (ceil(hidden / (kLinOutsPerGroup * kHcUpOuts)), ceil(rows / R)) x (32 * kLinOutsPerGroup).
@@ -142,9 +141,6 @@ template [[host_name(NAME)]] kernel void hc_down_inject<L, LI>(                 
 
 INSTANTIATE_HC_DOWN("hc_down_inject_f32", Load8F32, float, Load8F32, float)
 INSTANTIATE_HC_DOWN("hc_down_inject_bf16", Load8BF16, ushort, Load8BF16, ushort)
-// int4 down projection beside the float inject projection.
-INSTANTIATE_HC_DOWN("hc_down_inject_int4_f32", Load8Int4, uint, Load8F32, float)
-INSTANTIATE_HC_DOWN("hc_down_inject_int4_bf16", Load8Int4, uint, Load8BF16, ushort)
 
 #define INSTANTIATE_HC_UP(SUFFIX, RS, L, T, R)                                                               \
 template [[host_name("hc_up_mix_r" RS "_" SUFFIX)]] kernel void hc_up_mix<L, R>(                           \
@@ -159,7 +155,3 @@ INSTANTIATE_HC_UP("f32", "4", Load8F32, float, 4)
 INSTANTIATE_HC_UP("bf16", "4", Load8BF16, ushort, 4)
 INSTANTIATE_HC_UP("f32", "8", Load8F32, float, 8)
 INSTANTIATE_HC_UP("bf16", "8", Load8BF16, ushort, 8)
-INSTANTIATE_HC_UP("int4", "1", Load8Int4, uint, 1)
-INSTANTIATE_HC_UP("int4", "2", Load8Int4, uint, 2)
-INSTANTIATE_HC_UP("int4", "4", Load8Int4, uint, 4)
-INSTANTIATE_HC_UP("int4", "8", Load8Int4, uint, 8)

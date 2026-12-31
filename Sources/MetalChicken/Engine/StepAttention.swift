@@ -27,8 +27,8 @@ extension Ops {
     }
 
     /// Whether sequences of these layers below `matmulMinRows` tokens run them: by the layer and the settings only.
-    func takesStepAttention(_ a: AttentionSpec, bf16: Bool, scratch s: AttentionScratch) -> Bool {
-        decodeKernels == .tensor && s.kernels != .reference && !bf16 && s.partO != nil && Self.stepAttentionSupported(a)
+    func takesStepAttention(_ a: AttentionSpec, scratch s: AttentionScratch) -> Bool {
+        decodeKernels == .tensor && s.kernels != .reference && s.partO != nil && Self.stepAttentionSupported(a)
             && context.hasDecodeLayout && context.hasAttendLayout
     }
 
@@ -89,7 +89,7 @@ extension Ops {
     /// Whether `attention` over these sequences goes through `stepAttention`.
     func usesStepAttention(_ w: AttentionWeights, sequences: [AttentionSequence], scratch s: AttentionScratch) -> Bool {
         let a = w.spec
-        guard takesStepAttention(a, bf16: sequences.contains { $0.cache.bf16 }, scratch: s), canFuseHeadNormRope(w), a.rope?.longFrom == nil,
+        guard takesStepAttention(a, scratch: s), canFuseHeadNormRope(w), a.rope?.longFrom == nil,
               sequences.count <= min(Self.maxQSASequences, Self.maxScatterTargets), sequences.allSatisfy({ $0.tokens < matmulMinRows }) else { return false }
         guard a.indexer != nil else { return true }
         return w.indexQ != nil && w.indexK != nil && w.indexQNorm != nil && w.indexKNorm != nil

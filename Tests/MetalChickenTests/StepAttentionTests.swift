@@ -27,12 +27,14 @@ import Testing
 
     /// Every part as a sequence of one step, rows side by side after `before` others that stay as they
     /// are. What a row does not see of its cache is NaN if all of the step's rows agree on it.
-    static func run(_ c: Case, _ parts: [Part], before: Int = 0, budget: Int = 64, splitTokens: Int? = nil, gate: [Float]? = nil,
+    /// `follows`: the sequences' table lies in a buffer, and the launch knows only a position past the last row's,
+    /// as when a draft model's pass follows a step whose results are not known.
+    static func run(_ c: Case, _ parts: [Part], follows: Bool = false, before: Int = 0, budget: Int = 64, splitTokens: Int? = nil, gate: [Float]? = nil,
                     listed: Bool? = nil) throws -> [[Float]] {
         let sh = c.sh, ctx = try MetalContext.accurate(), ops = ops(ctx), a = spec(sh, budget: budget)
         let n = parts.reduce(0) { $0 + $1.tokens }, rows = n + before, row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim
         let s = try AttentionScratch(context: ctx, spec: a, maxTokens: rows, maxPositions: c.n, splitTokens: splitTokens)
-        #expect(ops.takesStepAttention(a, bf16: false, scratch: s))
+        #expect(ops.takesStepAttention(a, scratch: s))
         let at = parts.flatMap { p in (0..<p.tokens).map { p.at + $0 } }
         var keys = c.keys, values = c.values
         let last = at.max()!
@@ -61,7 +63,9 @@ import Testing
         // The rows before belong to no sequence.
         let g = try gate.map { try ctx.floatBuffer($0) }
         try ctx.run { enc in
-            try ops.attendStep(enc, q: BufferSlice(q), table: nil, sequences: table, reads: [kb, vb], rows: rows, positions: last + 1,
+            let written = follows ? ctx.device.makeBuffer(bytes: [table[0]] + table, length: (table.count + 1) * MemoryLayout<Ops.QSASequence>.stride)! : nil
+            try ops.attendStep(enc, q: BufferSlice(q), table: written.map { BufferSlice($0, offset: MemoryLayout<Ops.QSASequence>.stride) },
+                               sequences: table, reads: [kb, vb], rows: rows, positions: follows ? min(last + 9, c.n) : last + 1,
                                listed: isListed, out: BufferSlice(out), spec: a, scratch: s, gate: g.map { BufferSlice($0) }, gateStride: sh.headDim,
                                sinks: try c.sinks.map { try ctx.floatBuffer($0) })
         }
@@ -96,6 +100,7 @@ import Testing
         let e = Self.worst(c, all, at)
         #expect(e < 3e-6, "\(c.sh): \(e)")
         #expect(try Self.run(c, parts, budget: budget, splitTokens: 1) == all, "in passes")
+        #expect(try Self.run(c, parts, follows: true, budget: budget) == all, "after a step")
         var row = 0
         for p in parts {
             #expect(try Self.run(c, [p], budget: budget) == Array(all[row..<row + p.tokens]), "the sequence at \(p.at) by itself")

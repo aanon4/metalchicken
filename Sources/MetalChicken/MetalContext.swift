@@ -163,7 +163,7 @@ public final class MetalContext: @unchecked Sendable {
     }
 
     /// Directories of engine kernels under `Kernels/`. `include/` holds shared
-    /// headers; `drafts/` (TensorOps drafts) is not compiled yet.
+    /// headers.
     public static let engineKernelDirectories = ["core", "attention", "mla", "moe", "recurrent", "hyper", "blockdraft"]
 
     /// Engine kernel files ("core/linear", ...), sorted.

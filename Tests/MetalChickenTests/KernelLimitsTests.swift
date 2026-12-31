@@ -59,7 +59,7 @@ extension KernelLimitsTests {
         }
         for (base, threads) in [("hc_norm_split_n1", 512), ("hc_norm_split_n4", 512), ("hc_norm_split_n8", 512),
                                 ("hc_up_mix_tensor", 128)] {
-            for d in ["bf16", base == "hc_up_mix_tensor" ? "int4" : "f32"] {
+            for d in base == "hc_up_mix_tensor" ? ["bf16"] : ["bf16", "f32"] {
                 let p = try ctx.pipeline(file: "hyper/hyper_tensor", function: "\(base)_\(d)")
                 #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(base)_\(d)")
             }
@@ -67,7 +67,7 @@ extension KernelLimitsTests {
         for d in ["bf16", "int4"] {
             for (name, threads) in [("linear_decode", 32 * Ops.decodeRuns), ("linear_decode_swiglu", 32 * Ops.decodeRuns),
                                     ("hc_down_decode_bf16", 32 * Ops.hyperDownRuns), ("hc_down_decode_f32", 32 * Ops.hyperDownRuns),
-                                    ("hc_up_mix_decode_bf16", 256), ("hc_up_mix_decode_f32", 256)] {
+                                    ("hc_up_mix_decode_bf16", 256), ("hc_up_mix_decode_f32", 256)] where d == "bf16" || !name.hasPrefix("hc_") {
                 let p = try ctx.pipeline(function: "\(name)_\(d)")
                 #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(name)_\(d)")
             }

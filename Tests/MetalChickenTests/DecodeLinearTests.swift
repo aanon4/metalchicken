@@ -180,10 +180,9 @@ struct DecodeLinearTests {
 
     static let hyperShapes: [TensorHyperTests.Shape] = [
         .init(hidden: 2048, streams: 4, rank: 256, rows: 9),               // Qwen4
-        .init(hidden: 2048, streams: 4, rank: 256, rows: 3, int4: true),
         .init(hidden: 64, streams: 3, rank: 64, rows: 16),                 // a stream ends inside a simdgroup
         .init(hidden: 96, streams: 3, rank: 64, rows: 8, dtype: .f32),
-        .init(hidden: 704, streams: 3, rank: 96, rows: 5, dtype: .f32, int4: true),
+        .init(hidden: 704, streams: 3, rank: 96, rows: 5, dtype: .f32),
         .init(hidden: 4096, streams: 2, rank: 64, rows: 17),               // four values of four per thread
         .init(hidden: 8192, streams: 1, rank: 64, rows: 2),
         .init(hidden: 256, streams: 2, rank: 64, rows: 7, inject: false),
@@ -217,9 +216,8 @@ struct DecodeLinearTests {
 
     /// Streams of zeros, far from 1 in size, and with one value 30000 times the others, wherever
     /// it lies in the 64 that share a power of two.
-    @Test(arguments: [false, true])
-    func hyperReadsOfExtremeStreams(int4: Bool) throws {
-        let s = TensorHyperTests.Shape(hidden: 256, streams: 4, rank: 64, rows: 12, int4: int4, write: false), width = s.hidden * s.streams
+    @Test func hyperReadsOfExtremeStreams() throws {
+        let s = TensorHyperTests.Shape(hidden: 256, streams: 4, rank: 64, rows: 12, write: false), width = s.hidden * s.streams
         let ctx = try MetalContext(), w = try TensorHyperTests.weights(ctx, s)
         var rng = SplitMix(seed: 9)
         var x = (0..<s.rows * width).map { Float([0, 1e-19, 1e14, 1][min($0 / width, 3)]) * Float(rng.normal()) }

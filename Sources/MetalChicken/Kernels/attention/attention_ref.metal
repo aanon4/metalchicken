@@ -4,7 +4,7 @@
 //
 // Grouped-query attention for every model on the general path: full,
 // sliding-window, with sinks, or limited to the indexer's selected groups
-// (attention/indexer.metal). The oracle for attention/split.metal and
+// (attention/indexer.metal). The oracle for attention/decode.metal, merge.metal and
 // attention/matrix.metal.
 
 struct QSAParams {
@@ -30,7 +30,7 @@ constant uint kQSAMaxDimPerLane = 16;   // headDim <= 512
 // position order. With sinks, head h's sink logit is one more softmax
 // term with a zero value (as transformers: it only adds to the
 // denominator), taken first. One simdgroup per (head, token); lane i owns
-// dims i, i + 32, ... KV: the cache's element format (LoadF32 / LoadBF16).
+// dims i, i + 32, ... KV: the cache's element format (LoadF32).
 template <typename KV>
 kernel void qsa_attention(device const float *q                    [[buffer(0)]],
                           device const typename KV::storage *kCache [[buffer(1)]],
@@ -84,7 +84,4 @@ kernel void qsa_attention(device const float *q                    [[buffer(0)]]
 
 template [[host_name("qsa_attention_f32")]] kernel void qsa_attention<LoadF32>(
     device const float *, device const float *, device const float *, device const uchar *, device float *,
-    constant QSAParams &, device const float *, uint2, uint);
-template [[host_name("qsa_attention_bf16")]] kernel void qsa_attention<LoadBF16>(
-    device const float *, device const ushort *, device const ushort *, device const uchar *, device float *,
     constant QSAParams &, device const float *, uint2, uint);

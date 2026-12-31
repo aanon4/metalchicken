@@ -2,9 +2,8 @@
 
 // ---- indexed attention for decode-sized chunks --------------------------------------------
 //
-// qsa_attention_decode writes the partials qsa_attention_split writes (same
-// 64-key blocks at absolute positions, same (m, l, o), merged by
-// qsa_attention_merge) for chunks below Ops.matmulMinRows, organised for
+// qsa_attention_decode writes the partials that attention/merge.metal reads
+// (64-key blocks at absolute positions) for chunks below Ops.matmulMinRows, organised for
 // memory rather than reductions: one threadgroup of kQSADecodeThreads (=
 // kQSASplitKeys) threads per (KV head, head group, block, token).
 //   1-2. Thread k scores key j0 + k against every head of the group (its
@@ -17,7 +16,7 @@
 //      (DPT dims per thread: dims d, d + 64, ...).
 // Each head's numbers do not depend on which heads share its threadgroup
 // (headGroups), on the token's chunk or on its batch mates: bit-identical
-// for all of them. Close to the split and reference kernels (other sum
+// for all of them. Close to the matrix and reference kernels (other sum
 // orders). headDim % 4 == 0 and <= 64 DPT; NH >= heads per group. One
 // threadgroup buffer of NH x 64 floats holds the staged queries, then the
 // exponentials (small, so many threadgroups fit a core).
@@ -193,7 +192,7 @@ kernel void qsa_attention_decode(device const float *q                   [[buffe
 }
 
 // Several sequences of a batched step, each with its own caches (the
-// QSASequence table of split.metal). Grid: (kvHeads * headGroups, max
+// QSASequence table of include/attention.h). Grid: (kvHeads * headGroups, max
 // blocks, rows) x kQSADecodeThreads.
 template <uint NH, uint DPT, bool GROUPED, typename KV>
 kernel void qsa_attention_decode_multi(device const float *q          [[buffer(0)]],
@@ -249,21 +248,3 @@ INSTANTIATE_QSA_DECODE("g1_d4_f32", 1, 4, true, LoadF32, float)
 INSTANTIATE_QSA_DECODE("g2_d1_f32", 2, 1, true, LoadF32, float)
 INSTANTIATE_QSA_DECODE("g2_d2_f32", 2, 2, true, LoadF32, float)
 INSTANTIATE_QSA_DECODE("g2_d4_f32", 2, 4, true, LoadF32, float)
-INSTANTIATE_QSA_DECODE("h1_d1_bf16", 1, 1, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h1_d2_bf16", 1, 2, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h1_d4_bf16", 1, 4, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h2_d1_bf16", 2, 1, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h2_d2_bf16", 2, 2, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h2_d4_bf16", 2, 4, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h4_d1_bf16", 4, 1, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h4_d2_bf16", 4, 2, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h4_d4_bf16", 4, 4, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h8_d1_bf16", 8, 1, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h8_d2_bf16", 8, 2, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("h8_d4_bf16", 8, 4, false, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("g1_d1_bf16", 1, 1, true, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("g1_d2_bf16", 1, 2, true, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("g1_d4_bf16", 1, 4, true, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("g2_d1_bf16", 2, 1, true, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("g2_d2_bf16", 2, 2, true, LoadBF16, ushort)
-INSTANTIATE_QSA_DECODE("g2_d4_bf16", 2, 4, true, LoadBF16, ushort)
