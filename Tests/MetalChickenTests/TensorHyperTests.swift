@@ -124,7 +124,8 @@ struct TensorHyperTests {
     /// synthetic-qwen4 with its low-rank matrices widened from 16 to 32 (or 64) by
     /// zeros (its rank is below a tile): the same function, so its reference holds.
     static let widened = widened(to: 32)
-    static func widened(to rank: Int) -> URL {
+    /// `change`: what to make of a projection [outputs, inputs] of BF16 values.
+    static func widened(to rank: Int, _ change: (Data, [Int]) throws -> Data = { d, _ in d }) -> URL {
         let source = Qwen4ReferenceTests.weights
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tensor-hyper-\(UUID().uuidString)")
         do {
@@ -148,6 +149,7 @@ struct TensorHyperTests {
                             }
                             shape[1] = rank
                         }
+                        if t.name.contains("input_mix_weight_") { data = try change(data, shape) }
                         return .init(name: t.name, dtype: t.dtype, shape: shape, data: data)
                     }, to: to)
                 } else {

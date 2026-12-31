@@ -129,6 +129,8 @@ public final class MetalContext: @unchecked Sendable {
     var hasDecodeLayout: Bool { hasLaneLayout && hasLayout("linear_decode_layout") }
     /// The same for products of int8 values (include/int8.h).
     var hasInt8Layout: Bool { hasLaneLayout && hasLayout("int8_layout") }
+    /// ... of halves by int8 weights, beside those (hyper/hyper_decode.metal).
+    var hasHyperLayout: Bool { hasDecodeLayout && hasInt8Layout && hasLayout("hc_int8_layout") }
     /// The same for general attention's (attention/attend_tensor.metal).
     var hasAttendLayout: Bool { hasLayout("qsa_attend_layout") }
     /// ... in 8 bits (attention/attend_int8.metal).

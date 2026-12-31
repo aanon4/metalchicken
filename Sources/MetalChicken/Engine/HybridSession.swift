@@ -8,6 +8,9 @@ import Metal
 /// MTP head's stream buffers.
 final class HybridScratch: @unchecked Sendable {
     let streams, mixed, blockOut: MTLBuffer
+    /// The streams in BF16, where prompt chunks' reads run in 8 bits (`Ops.takesInt8Hyper`): then `streams` hold
+    /// such a run's rows only while something else needs them.
+    let streams16: MTLBuffer?
     /// Layers with several or scaled mixers (Falcon-H1): a branch's scaled
     /// input and its output before the sum; nil when no layer needs them.
     let branchIn, branchOut: MTLBuffer?
@@ -40,9 +43,11 @@ final class HybridScratch: @unchecked Sendable {
         let hyperOf: ((BufferSource) throws -> HyperScratch)?
         if case .hyper(_, let rank) = a.residual {
             streams = try ctx.floatBuffer(count: t * n * h)
+            streams16 = m.narrowsHyper ? try ctx.floatBuffer(count: (t * n * h + 1) / 2) : nil
             hyperOf = { try HyperScratch(context: ctx, maxTokens: t, hidden: h, streams: n, rank: rank, from: $0) }
         } else {
             streams = try ctx.floatBuffer(count: 1)
+            streams16 = nil
             hyperOf = nil
         }
         let branched = a.parallelBlocks || a.layers.contains { l in
@@ -210,6 +215,18 @@ extension Batch {
         let x = BufferSlice(self.x)
         func streamRows(_ row: Int) -> BufferSlice { BufferSlice(r.streams, offset: row * sN * h * 4) }
         func rows(_ b: BufferSlice, _ row: Int) -> BufferSlice { b.advanced(byBytes: row * h * 4) }
+        // Runs whose reads are in 8 bits: their streams are in BF16 between the blocks.
+        func narrow(_ run: Run) -> Bool {
+            guard m.narrowsHyper, let w = m.layers.first?.hyper?.attn else { return false }
+            return run.ops.takesInt8Hyper(w, rows: run.tokens, hidden: h, streams: sN)
+        }
+        func narrowRows(_ row: Int) -> BufferSlice { BufferSlice(r.streams16!, offset: row * sN * h * 2) }
+        func toNarrow(_ enc: MTLComputeCommandEncoder, _ runs: [Run]) throws {
+            for run in runs where narrow(run) { try ops.narrowStreams(enc, streamRows(run.row0), to: narrowRows(run.row0), count: run.tokens * sN * h) }
+        }
+        func toWide(_ enc: MTLComputeCommandEncoder, _ runs: [Run]) throws {
+            for run in runs where narrow(run) { try ops.widenStreams(enc, narrowRows(run.row0), to: streamRows(run.row0), count: run.tokens * sN * h) }
+        }
         var segs: [Session.Segment] = []
         var cur = Session.Segment(label: "embed", startsLayer: true)
         cur.add("embed") { enc in
@@ -218,6 +235,7 @@ extension Batch {
             if let w = m.embeddingNormWeight { try ops.rmsNorm(enc, x: x, weight: w, out: x, rows: n, eps: eps) }
             if hyperModel {
                 try ops.hyperExpand(enc, x: x, streams: streams, tokens: n, hidden: h, count: sN)
+                try toNarrow(enc, runs)
             }
         }
         // The rows the blocks still run on: all, until the last layer's FFN,
@@ -226,11 +244,13 @@ extension Batch {
         // Whether y holds a block output not yet added to x (one stream),
         // or not yet written into the streams (hyper-connections).
         var pending = false
+        // After it `streams` hold every live row, the last block's output included.
         func flushStreams() {
-            guard hyperModel, pending else { return }
+            guard hyperModel, pending || live.contains(where: narrow) else { return }
+            let spans = pending ? spans : [], runs = live
             pending = false
-            let spans = spans
             cur.add("hyper write") { enc in
+                try toWide(enc, runs)
                 for s in spans {
                     try ops.hyperWrite(enc, streams: streamRows(s.lowerBound), y: rows(y, s.lowerBound), tokens: s.count, hidden: h,
                                        count: sN, scratch: r.hyper!, injectRow: s.lowerBound)
@@ -246,6 +266,13 @@ extension Batch {
                 pending = false
                 cur.add("hyper read", bytes: hp.byteCount * runs.count) { enc in
                     for run in runs {
+                        if narrow(run) {
+                            try run.ops.int8HyperRead(enc, w: hp, streams: narrowRows(run.row0), mixed: rows(mixed, run.row0), rows: run.tokens,
+                                                      hidden: h, streams: sN, norm: norm, scratch: r.hyper!, injectRow: run.row0,
+                                                      write: write.map { rows($0, run.row0) },
+                                                      split: r.hyperSplit(run, hp, onlySplit: onlySplit))
+                            continue
+                        }
                         try run.ops.hyperRead(enc, w: hp, streams: streamRows(run.row0), mixed: rows(mixed, run.row0),
                                               tokens: run.tokens, hidden: h, count: sN, norm: norm, scratch: r.hyper!,
                                               injectRow: run.row0, write: write.map { rows($0, run.row0) },
@@ -293,9 +320,11 @@ extension Batch {
             pending = true   // the next read writes it
         }
         // Rows a draft model reads, once `read` has brought the residual up to date (`layer`: the block's; at a block's start).
-        func capture(_ source: BlockDraftSpec.Source, _ layer: Int) {
+        // `flushed`: `flushStreams` did, so `streams` are newer than `streams16`.
+        func capture(_ source: BlockDraftSpec.Source, _ layer: Int, flushed: Bool = false) {
             guard draftReads(source, layer: layer) else { return }
             cur.add("draft rows") { enc in
+                if source == .residual, !flushed { try toWide(enc, runs) }
                 try self.captureForDraft(enc, source, layer: layer, x: source == .mixerInput ? mixed : hyperModel ? streams : x,
                                          streams: source == .mixerInput ? 1 : sN, rows: n)
             }
@@ -324,6 +353,7 @@ extension Batch {
                                                 embeddingRow: run.row0, scratch: r.ngram!,
                                                 keep: !run.keeps ? nil : BufferSlice(r.keptNGram!, offset: run.row0 * sN * h * 4))
                     }
+                    try toNarrow(enc, runs)
                 }
             } else if layer.index != m.layers.first!.index {
                 segs.append(cur)
@@ -514,7 +544,7 @@ extension Batch {
                 pending = false
                 cur.add("residual") { enc in try ops.add(enc, x, y, out: x, count: n * h) }
             }
-            capture(.residual, m.layers.count)
+            capture(.residual, m.layers.count, flushed: true)
         }
         let headRows = es.reduce(0) { $0 + $1.headRows }
         if headRows > 0 {

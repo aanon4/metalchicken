@@ -129,3 +129,71 @@ extension Ops {
                                threadsPerThreadgroup: MTLSize(width: 32 * n, height: 1, depth: 1))
     }
 }
+
+/// Mirrors `HyperInt8Params` in hyper/hyper_int8.metal.
+private struct HyperInt8Params {
+    var rows, hidden, streams, rank, write, inject: UInt32
+    var eps, offset: Float
+    var mixed: UInt32, splitScale: Float
+}
+
+/// The same in 8 bits (hyper/hyper_int8.metal), over streams in BF16 (`HybridScratch.streams16`).
+extension Ops {
+    /// Whether such a read of a prompt chunk does so. A step asks once for a run's rows: all its reads must agree.
+    func takesInt8Hyper(_ w: HyperWeights, rows: Int, hidden: Int, streams n: Int) -> Bool {
+        w.codes != nil && hidden % HyperCodes.group == 0 && takesTensorHyper(w, rows: rows, hidden: hidden, streams: n)
+    }
+
+    /// `hyperRead` over BF16 streams.
+    func int8HyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice, rows: Int,
+                       hidden: Int, streams n: Int, norm: NormSpec, scratch s: HyperScratch, injectRow: Int, write y: BufferSlice?,
+                       split: HyperSplit?) throws {
+        guard let weights = w.codes else { preconditionFailure("hyper-connections without weights in 8 bits") }
+        let width = n * hidden, rank = w.down.shape[0], tile = Self.tensorLinearTile, held = max(rows, tile)
+        let largest = split == nil ? nil : w.largestNorm
+        precondition(split == nil || largest != nil, "split rows without a bound")
+        let p = HyperInt8Params(rows: UInt32(rows), hidden: UInt32(hidden), streams: UInt32(n), rank: UInt32(rank), write: y == nil ? 0 : 1,
+                                inject: w.inject == nil ? 0 : 1, eps: norm.eps, offset: norm.weightOffset, mixed: split?.float == false ? 0 : 1,
+                                splitScale: largest.map { Self.boundScale(weight: $0 + abs(norm.weightOffset), dim: hidden) } ?? 0)
+        let codes = BufferSlice(s.xn), scales = codes.advanced(byBytes: held * width)
+        let low = BufferSlice(s.up), lowScales = low.advanced(byBytes: held * rank)
+        let logits = BufferSlice(s.inject, offset: injectRow * n * 4), rowTiles = (rows + tile - 1) / tile
+
+        enc.setComputePipelineState(try pipeline("hc_norm_int8_n\(Self.hyperNormValues(width: width)!)"))
+        let wi = w.inject ?? w.norm
+        for (i, b) in [x, y ?? x, logits, BufferSlice(w.norm.buffer, offset: w.norm.offset),
+                       BufferSlice(wi.buffer, offset: wi.offset), codes, scales].enumerated() { bind(enc, b, i) }
+        set(enc, p, index: 7)
+        enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
+
+        // By the sequences' class of rows: another number of runs gives other bits.
+        let runs = tensorLinearOneRunFrom > 0 && linearClass(rows: rows).tensorRows * rank >= tensorLinearOneRunFrom ? 1 : 4
+        enc.setComputePipelineState(try pipeline("hc_down_int8_r\(runs)"))
+        for (i, b) in [codes, scales, BufferSlice(weights.down.codes), BufferSlice(weights.down.scales), low, lowScales].enumerated() { bind(enc, b, i) }
+        set(enc, p, index: 6)
+        enc.launchThreadgroups(MTLSize(width: rank / tile, height: rowTiles, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 32 * runs, height: 1, depth: 1))
+
+        enc.setComputePipelineState(try pipeline("hc_up_mix_int8"))
+        for (i, b) in [low, lowScales, BufferSlice(weights.up.codes), BufferSlice(weights.up.scales), codes, scales, mixed,
+                       split?.rows.halves ?? mixed, split?.rows.scale ?? mixed, split?.rows.sums ?? mixed].enumerated() { bind(enc, b, i) }
+        set(enc, p, index: 10)
+        enc.launchThreadgroups(MTLSize(width: hidden / tile, height: rowTiles, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 32 * n, height: 1, depth: 1))
+    }
+
+    /// Rows of streams, `count` values, from float32 to BF16, or back.
+    func narrowStreams(_ enc: MTLComputeCommandEncoder, _ x: BufferSlice, to y: BufferSlice, count: Int) throws {
+        try convertStreams(enc, "hc_to_bf16", x, y, count)
+    }
+    func widenStreams(_ enc: MTLComputeCommandEncoder, _ x: BufferSlice, to y: BufferSlice, count: Int) throws {
+        try convertStreams(enc, "hc_from_bf16", x, y, count)
+    }
+    private func convertStreams(_ enc: MTLComputeCommandEncoder, _ kernel: String, _ x: BufferSlice, _ y: BufferSlice, _ count: Int) throws {
+        let p = try pipeline(kernel)
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0)
+        bind(enc, y, 1)
+        grid(enc, p, count)
+    }
+}

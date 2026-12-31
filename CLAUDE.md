@@ -31,7 +31,7 @@ read it before making structural decisions.
   (router and experts, `_ref` / `_fast`, `router_rank`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
   default tiles, `experts_thin`, `experts_lanes` and `experts_int8` (M5 Max prompt chunks)), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked / tensor, Mamba2, Mamba2 chunked), `hyper/` (hyper-
-  connections, `hyper_tensor` for prompt chunks, `hyper_decode` for decode steps, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
+  connections, `hyper_tensor` for prompt chunks, `hyper_decode` for decode steps, `hyper_int8` for chunks in 8 bits, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
   softplus; `load.h` element loaders `LoadF32/BF16/Int4` (int4: plain
   decode, the reference); `load8.h` 8-wide loaders `Load8F32/BF16/Int4`
   (int4: bit-built values); `select.h` the tie rule `better` and the
@@ -39,7 +39,7 @@ read it before making structural decisions.
   reference and fast kernels; `rows.h` (row_sum, also LayerNorm's),
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
   params), `fragment.h` / `whole.h` (8 x 8 cache fragments, whole-key
-  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `lanes.h` / `moe_lanes.h` (operands in registers), `int8.h` (8-bit products), `attend_tensor.h` / `attend_codes.h`, `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
+  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `lanes.h` / `moe_lanes.h` (operands in registers), `int8.h` (8-bit products), `hyper_codes.h` (8-bit hyper-connection weights), `attend_tensor.h` / `attend_codes.h`, `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
   `blockdraft/` (what only draft models need), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
@@ -2918,6 +2918,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Traps: every fixture test passed while the second and later prompts of a step read the wrong queries (a row's offset in the 16-bit rows' length); the 25 replies four at once
   showed it. A batch test needs steps whose chunks share a launch: two or more of one class of rows. A test that compares two runs of the same wrong code passes: compare with
   another format too (`closeToSixteenBits`). Device pointers in an array inside a kernel stay in memory: a quarter slower.
+- Hyper-connections in 8 bits (2026-12-31; Tim's decision; `numerics.hyperBits`, M5 Max 8, others 16; only with `tensorHalves` 1; `include/hyper_codes.h`,
+  `hyper/hyper_int8`, `Engine/HyperCodes.swift`; learnt from Splash). Both projections of every read as int8 with a BF16 scale per 64 values of a row, made from the
+  BF16 weights when a model is loaded: no file changes, +350 MB (the BF16 ones stay mapped and locked) and +1 s of loading (10 s; half of it kernels, half the
+  weights). To save that memory a converter would have to store them: not done.
+  Prompt chunks also hold the streams in BF16 between the blocks (`HybridScratch.streams16`) and multiply the normed values as codes. `streams` (float32) are up to
+  date only after `flushStreams`: n-gram injection, head, MTP head; a draft model that reads the streams gets them from `capture`. A run is narrow or not for a
+  whole step (`takesInt8Hyper`, by its class of rows). Steps (`HyperWalk<DecodeInt8>`): the weights only; one row and many have the same bits.
+  Qwen4 int4-linears, reads in ms per chunk of 512 / 2048 tokens 19.0 / 72.6 -> 11.7 / 43.2 (Splash's 8-bit mode 45 at 2048); whole chunk 105.5 / 325.5 -> 97.7 / 297.8, after 2K /
+  16K 337 / 358 -> 310 / 332. Per step of 1 / 3 / 8 / 16 / 32 rows 2.62 / 2.79 / 2.90 / 2.99 / 3.84 -> 1.90 / 2.12 / 2.26 / 2.36 / 3.18 (Splash 2.1 / 2.2 / 2.2 / 2.4).
+  Quality from full accuracy (32 texts, read after 2,048 and 12,288 tokens; KL, 16 -> 8 bits here, the rest in 8 bits both times): chunks 0.0087 -> 0.0123 and 0.0114 -> 0.0194,
+  steps 0.0087 -> 0.0116 and 0.0092 -> 0.0131. Loss from full accuracy -0.002 to +0.009, within a standard error each; against 16 bits -0.001 to +0.014 (one of
+  four at two standard errors): further away again, but no clear loss. The trial of 2026-12-28 below (+1%) had fewer texts. 20 of 25 replies differ from those at 16 bits;
+  alone, four at once and without drafts they are the same. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
+  No help: writing the streams every second block only (Splash does); tiles in the order of the lanes that load them.
+  Traps: the step's walk with the weights in members of a policy struct took 27 us per read, written out 22. The streams widened again after the last block's write lost it: only a draft
+  that reads the last layer shows that (`draftReadsTheStreams`). `Int8HyperTests`: 40 of 43 mutations in the kernels caught, 13 of 17 in Swift (the others change no result).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /
@@ -2927,7 +2943,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   prompts 4% faster, decode step 9.6 -> 15.7 ms. The 4-bit prompt tiles read
   at 211 GB/s against BF16's 313, so their staging may have room.
 - 8-bit hyper-connections (tried 2026-12-28 on M5 Max, Qwen4
-  int4-linears, dropped): decode step 9.6 -> 8.9 ms GPU (+7% tok/s), but KL
+  int4-linears, dropped then; built 2026-12-31, above): decode step 9.6 -> 8.9 ms GPU (+7% tok/s), but KL
   0.016 from BF16 (rounding alone: 0.0007), 95.4% same top token,
   prediction loss +1% (one scale per 32 values; one per row is worse: KL
   0.020). Real-model tests that hold log-probs: one variant per process,

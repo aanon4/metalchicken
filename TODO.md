@@ -48,8 +48,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
       expert products 116 : 102 : 94, router, choice, lists and sum ~22 : 12.5, hyper-connections 73 : 60 : 45, DeltaNet's rest 26 : 19, attention's rest 19 : 10.5
       (after 2K / 16K tokens 33 / 65 : 23.5 / 30), n-gram 4 : 1.
       8-bit activations and attention: done (2026-12-31, the default; CLAUDE.md): 326 / 338 / 360 ms; of 2048 tokens linears 86, expert products 100, the steps around them 23,
-      hyper-connections 73, DeltaNet's rest 25, attention's rest 15, n-gram 4. Next by size: experts and the steps around them (~23), hyper-connections (~13; Splash writes the
-      streams every second block; streams in 16 bits would halve that traffic, accuracy to be measured).
+      hyper-connections 73, DeltaNet's rest 25, attention's rest 15, n-gram 4.
+      Hyper-connections in 8 bits: done (2026-12-31, CLAUDE.md): 298 / 310 / 332 ms, of 2048 tokens 43 (Splash 45). Next by size against its 8-bit mode: large linears (86 : 71),
+      experts and the steps around them (100 + 23 : 94 + 12.5), DeltaNet's rest 6, attention's rest 4.5, n-gram 3.
+      A converter that stores the 8-bit hyper-connections instead of the BF16 ones would save ~680 MB of memory and 0.5 s of loading: files to convert again, Tim's decision.
       The MTP head over prompt rows (~4% of a served prompt; not with a draft model).
       Not run yet since: real models other than Qwen4 (Tim's decision, for now), and what the
       last layer's shortcut gains there.
@@ -131,10 +133,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
       1 to 3 ahead. Reading alone is ~6.4 ms of the 8.5, so at most ~1 ms is left: the wait between the two products
       (Splash: one launch, down pieces wait on a counter for theirs, for a bounded time), router and choice 0.7.
       Hyper reads (2026-12-31, CLAUDE.md "Hyper-connection reads ... from the limit"): 2.7 / 2.8 / 2.85 / 2.95 / 3.0 / 3.8 ms, 0.75 behind Splash at 8 rows;
-      reading our 16-bit weights alone is 1.7, Splash's 8-bit ones 0.9.
+      reading our 16-bit weights alone is 1.7, Splash's 8-bit ones 0.9. In 8 bits (2026-12-31): 1.9 / 2.0 / 2.1 / 2.25 / 2.35 / 3.1 ms, level with Splash.
       DeltaNet (2026-12-31, CLAUDE.md "DeltaNet in generation steps"): 2.5 / 2.5 / 2.55 / 2.7 / 3.8 / 6.5 ms, 0.7 ahead of Splash at 8 rows, 0.3 behind at 16;
       reading weights and state alone 1.64. Not done: the redo after partly kept guesses (0.5 ms of GPU time per cycle, of which 0.3 moves the state)
-      could be the next step's first tokens instead. Next by size: hyper reads 0.75 (weights), experts 0.3 at 8 rows, 2.3 at 16
+      could be the next step's first tokens instead. Next by size: experts 0.3 at 8 rows, 2.3 at 16
       (2026-12-31: 8.3 / 12.75 / 20.3 ms at 8 / 16 / 32 rows; half of the 2.3 is other text, the rest needs a row's bits to depend on its step; at most ~1 ms per
       16-row step and ~4 per 32 above reading each expert once, CLAUDE.md "Experts at 16 rows").
       Attention (2026-12-31, CLAUDE.md "Attention in generation steps"): 0.83 / 0.84 / 0.86 / 0.89 / 1.25 / 2.02 ms, 0.3 ahead of Splash at 8 rows, level at

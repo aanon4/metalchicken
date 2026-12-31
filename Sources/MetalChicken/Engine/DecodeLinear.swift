@@ -97,6 +97,13 @@ extension Ops {
         let p = HyperDecodeParams(rows: UInt32(rows), hidden: UInt32(hidden), streams: UInt32(n), write: y == nil ? 0 : 1,
                                   inject: w.inject == nil ? 0 : 1, eps: norm.eps, offset: norm.weightOffset, scale: 1 / Float(n))
         let format = w.norm.dtype == .f32 ? "f32" : "bf16"
+        // In 8 bits where every run of the down product has whole groups of 64: the runs of a stream are scaled together.
+        let codes = hidden / Self.hyperDownRuns % HyperCodes.group == 0 ? w.codes : nil
+        func weight(_ kernel: String, _ w: GPUTensor, _ c: HyperCodes?, at index: Int, scales: Int) throws {
+            enc.setComputePipelineState(try c == nil ? weightPipeline("\(kernel)_\(format)", w) : pipeline("\(kernel)_bf16_int8"))
+            enc.setBuffer(c?.codes ?? w.buffer, offset: c == nil ? w.offset : 0, index: index)
+            if let c { enc.setBuffer(c.scales, offset: 0, index: scales) } else { _ = bindScales(enc, w, index: scales) }
+        }
         let norms = { [self] in
             enc.setComputePipelineState(try weightPipeline("hc_norm_decode_n\(Self.decodeNormValues(hidden)!)", w.norm))
             bind(enc, x, 0)
@@ -111,12 +118,10 @@ extension Ops {
                                    threadsPerThreadgroup: MTLSize(width: Self.hyperNormThreads, height: 1, depth: 1))
         }
         let downs = { [self] in
-            enc.setComputePipelineState(try weightPipeline("hc_down_decode_\(format)", w.down))
+            try weight("hc_down_decode", w.down, codes?.down, at: 1, scales: 4)
             bind(enc, x, 0)
-            enc.setBuffer(w.down.buffer, offset: w.down.offset, index: 1)
             bind(enc, BufferSlice(down), 2)
             set(enc, params(w.down), index: 3)
-            _ = bindScales(enc, w.down, index: 4)
             set(enc, DecodePowers(weights: w.down.decodePower, rows: 0), index: 5)
             bind(enc, y ?? x, 6)
             bind(enc, inject, 7)
@@ -128,14 +133,12 @@ extension Ops {
         }
         try enc.launchLanes([downs], [norms])       // the long one first
 
-        enc.setComputePipelineState(try weightPipeline("hc_up_mix_decode_\(format)", w.up))
+        try weight("hc_up_mix_decode", w.up, codes?.up, at: 1, scales: 6)
         bind(enc, BufferSlice(down), 0)
-        enc.setBuffer(w.up.buffer, offset: w.up.offset, index: 1)
         bind(enc, y ?? x, 2)
         bind(enc, mixed, 3)
         set(enc, params(w.up), index: 4)
         set(enc, p, index: 5)
-        _ = bindScales(enc, w.up, index: 6)
         set(enc, DecodePowers(weights: w.up.decodePower, rows: 0), index: 7)
         bind(enc, BufferSlice(s.injectParts), 8)
         bind(enc, inject, 9)

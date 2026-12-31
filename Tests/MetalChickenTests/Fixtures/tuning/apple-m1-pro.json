@@ -11,6 +11,7 @@
     "deltaNetChunkFrom" : 16,
     "deltaNetKernels" : "fast",
     "expertKernels" : "fast",
+    "hyperBits" : 16,
     "hyperKernels" : "fast",
     "linearKernels" : "fast",
     "linearWideRatio" : 8,

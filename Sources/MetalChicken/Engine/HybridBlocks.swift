@@ -236,6 +236,8 @@ public struct HyperWeights: Sendable {
     public let inject: GPUTensor?   // [streams, streams * hidden]
     /// The norm's largest magnitude (nil: not finite), which bounds a read's result.
     let largestNorm: Float?
+    /// The projections in 8 bits (`numerics.hyperBits`).
+    var codes: (down: HyperCodes, up: HyperCodes)?
 
     /// Float only: with 4 bits here Qwen4 broke (its kernels: Archive/Kernels/hyper), so no converter writes them.
     init(weights w: ModelWeights, prefix p: String, hidden: Int, streams: Int, rank: Int, inject: Bool,
@@ -247,6 +249,7 @@ public struct HyperWeights: Sendable {
         guard down.int4 == nil, up.int4 == nil else { throw ConfigError.unsupported("int4 '\(p)': hyper-connections must be float") }
         self.inject = inject ? try w.tensor("\(p).block_inject_weight.weight", shape: [streams, width]) : nil
         largestNorm = norm.largestMagnitude()
+        if let context = w.narrowsHyper { codes = try codes(context) }
     }
 
     init(norm: GPUTensor, down: GPUTensor, up: GPUTensor, inject: GPUTensor?) {
@@ -272,8 +275,9 @@ final class HyperScratch: @unchecked Sendable {
     /// `buffers`: for what only one read uses; the rest is read by later work, or small.
     init(context: MetalContext, maxTokens t: Int, hidden: Int, streams: Int, rank: Int, from buffers: BufferSource? = nil) throws {
         let source = buffers ?? context
-        xn = try source.floatBuffer(count: t * streams * hidden)
-        up = try source.floatBuffer(count: t * streams * hidden)
+        let held = max(t, Ops.tensorLinearTile)              // hyper/hyper_int8's tiles read whole
+        xn = try source.floatBuffer(count: held * streams * hidden)
+        up = try source.floatBuffer(count: held * streams * max(hidden, rank))
         down = try context.floatBuffer(count: t * rank)
         inject = try context.floatBuffer(count: t * streams)
         downParts = rank % Ops.tensorLinearTile == 0 ? try context.floatBuffer(count: t * Ops.hyperDecodeStreams * rank) : nil

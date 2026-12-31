@@ -116,6 +116,8 @@ public final class Model: @unchecked Sendable {
     public let ngram: NGram?
     /// Looped models (`arch.loop`): the steps around each pass.
     public private(set) var loop: LoopWeights? = nil
+    /// Every hyper-connection has its projections in 8 bits too (`numerics.hyperBits`).
+    private(set) var narrowsHyper = false
     public let head: GPUTensor
     let attention: MLAAttention!
     let moe: MoEFFN?
@@ -144,6 +146,7 @@ public final class Model: @unchecked Sendable {
         let store = try WeightStore(directory: directory)
         let bytes = store.files.filter { ModelWeights.staysInMemory($0) && !(draft != nil && $0.url.lastPathComponent.hasPrefix("mtp-")) }
             .reduce(try draft.map(BlockDraft.byteCount) ?? 0) { $0 + $1.mappedByteCount }
+            + (context.tuning.numerics.int8Hyper ? HyperCodes.byteCount(arch) : 0)
         // A small model needs no session reserve.
         let need = bytes < memory.ignoreBelow ? bytes : bytes + ModelCatalog.sessionReserve
         if let why = memory.shortage(adding: need, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
@@ -168,6 +171,7 @@ public final class Model: @unchecked Sendable {
             $0.mixers.contains { if case .gatedDeltaNet = $0.mixer { true } else { false } }
         }
         let w = ModelWeights(store: store, device: context.device)
+        if case .hyper = arch.residual, context.tuning.numerics.int8Hyper, context.hasHyperLayout { w.narrowsHyper = context }
         self.weights = w
         let h = arch.hiddenSize
         let names = arch.names
@@ -261,6 +265,7 @@ public final class Model: @unchecked Sendable {
                                           rank: rank, inject: true, quantization: arch.quantization))
                 return Layer(index: l.index, mixers: mixers, ffn: ffn, attnNorm: nil, ffnNorm: nil, hyper: pair)
             }
+            narrowsHyper = hyperShape != nil && layers.allSatisfy { l in l.hyper.map { $0.attn.codes != nil && $0.ffn.codes != nil } ?? false }
             if let (streams, rank) = hyperShape {
                 finalMixer = try HyperWeights(weights: w, prefix: "\(root)hyper_connection_mixer", hidden: h,
                                               streams: streams, rank: rank, inject: false, quantization: arch.quantization)

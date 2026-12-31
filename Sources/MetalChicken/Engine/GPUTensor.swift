@@ -153,6 +153,8 @@ public final class ModelWeights: @unchecked Sendable {
     private var lockedFiles: Set<ObjectIdentifier> = []
     /// Asked before each file is locked. Set before the weights are used.
     var memory = SystemMemory.current
+    /// Where hyper-connections make their projections in 8 bits, if they do (`numerics.hyperBits`). Set before they are read.
+    var narrowsHyper: MetalContext?
 
     /// Default required offset alignment: Metal's minimum for device buffers.
     public static let defaultAlignment = 4

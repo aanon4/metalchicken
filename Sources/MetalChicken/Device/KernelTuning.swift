@@ -108,6 +108,12 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         public var attentionBits = 16
         /// `attentionBits` where it means anything.
         var int8Attention: Bool { attentionBits == 8 && tensorHalves == 1 }
+        /// Bits per weight of the hyper-connections' projections (made from the BF16 ones when a model is loaded), with
+        /// `tensorHalves` 1: 16, or 8, where shapes allow; prompt chunks then also hold the streams in BF16
+        /// and multiply their normed values as integers (hyper/hyper_int8).
+        public var hyperBits = 16
+        /// `hyperBits` where it means anything.
+        var int8Hyper: Bool { hyperBits == 8 && tensorHalves == 1 && hyperKernels == .tensor && decodeKernels == .tensor }
         /// Tokens from which routed experts run batched by expert; FP4: for
         /// experts in that format (with tensor kernels they are read in
         /// place, which pays earlier).
@@ -246,6 +252,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.tensorHalves = 1
         t.numerics.activationBits = 8
         t.numerics.attentionBits = 8
+        t.numerics.hyperBits = 8
         t.numerics.tensorLinearTallFrom = 1 << 20
         t.numerics.tensorLinearOneRunFrom = 1 << 19
         t.numerics.attentionWholeFrom = 16
@@ -352,6 +359,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.tensorHalves == 1 || n.tensorHalves == 2, "tensorHalves \(n.tensorHalves): 1 or 2")
         try require(n.activationBits == 8 || n.activationBits == 16, "activationBits \(n.activationBits): 8 or 16")
         try require(n.attentionBits == 8 || n.attentionBits == 16, "attentionBits \(n.attentionBits): 8 or 16")
+        try require(n.hyperBits == 8 || n.hyperBits == 16, "hyperBits \(n.hyperBits): 8 or 16")
         try require(n.tensorLinearMinWork >= 1 && n.tensorLinearMinWorkWide >= 1, "tensorLinearMinWork(Wide) must be >= 1")
         try require(n.tensorLinearTallFrom >= 0 && n.tensorLinearOneRunFrom >= 0, "tensorLinearTallFrom and tensorLinearOneRunFrom must be >= 0")
         try require(n.batchedExpertMinTokens >= 1 && n.batchedExpertMinTokensFP4 >= 1, "batchedExpertMinTokens(FP4) must be >= 1")

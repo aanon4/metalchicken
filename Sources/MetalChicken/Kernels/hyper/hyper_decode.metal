@@ -102,6 +102,115 @@ INSTANTIATE_HC_NORM("f32", LoadF32, float, "8", 8)
 // The products, with sums the compiler may regroup.
 #pragma METAL fp math_mode(relaxed)
 #include "../include/decode.h"
+#include "../include/hyper_codes.h"
+
+// Weights in 8 bits (include/hyper_codes.h).
+typedef decltype(metal::declval<thread LaneOp &>().template get_left_input_cooperative_tensor<half, int8_t, float>()) LaneRowsByInt8;
+typedef decltype(metal::declval<thread LaneOp &>().template get_right_input_cooperative_tensor<half, int8_t, float>()) LaneInt8Weights;
+typedef decltype(metal::declval<thread LaneOp &>()
+                     .template get_destination_cooperative_tensor<LaneRowsByInt8, LaneInt8Weights, float>()) LaneInt8Acc;
+struct DecodeInt8 { typedef char storage; };
+
+// decode_walk_scaled over weights W; those in 8 bits have a scale per output and 64
+// values of k, for their sums. Written out: as one of its W's, with the weights in
+// members, it took 27 us per read instead of 22 (M5 Max).
+template <typename W>
+struct HyperWalk {
+    template <typename X>
+    static void run(X load, device const typename W::storage *w, device const ushort *s, constant LinearParams &q, float power,
+                    uint o0, uint part, uint parts, ushort lane, thread float4 *sums) {
+        decode_walk_scaled<W>(load, w, s, q, power, o0, part, parts, lane, sums);
+    }
+};
+template <>
+struct HyperWalk<DecodeInt8> {
+    template <typename X>
+    static void run(X load, device const char *codes, device const ushort *scales, constant LinearParams &q, float,
+                    uint o0, uint part, uint parts, ushort lane, thread float4 *sums) {
+        ushort2 at = lane_at(lane);
+        uint tiles = q.inDim / kHCGroup, from = part * tiles / parts, to = (part + 1) * tiles / parts;
+        device const char *w = codes + ulong(o0) * q.inDim + at.y * kHCGroup + at.x;
+        device const ushort *sp = scales + ulong(o0) * tiles + at.x;
+        LaneOp op;
+        LaneRowsByInt8 l;
+        LaneInt8Weights b0, b1, b2, b3;
+        LaneInt8Acc a;
+        float4 v[2] = {0.0f, 0.0f};
+        for (uint g = from; g < to; ++g) {
+            char4 u[4][4];
+            #pragma clang loop unroll(full)
+            for (ushort j = 0; j < 4; ++j)
+                #pragma clang loop unroll(full)
+                for (ushort t = 0; t < 4; ++t) u[t][j] = *(device const packed_char4 *)(w + g * kHCTile * kHCGroup + 8 * j * kHCGroup + 16 * t);
+            ushort c[8];
+            #pragma clang loop unroll(full)
+            for (ushort j = 0; j < 8; ++j) c[j] = sp[g * kHCTile + j % 4 + 16 * (j / 4)];
+            #pragma clang loop unroll(full)
+            for (ushort j = 0; j < 4; ++j)
+                #pragma clang loop unroll(full)
+                for (ushort i = 0; i < 4; ++i) {
+                    b0[4 * j + i] = u[0][j][i];
+                    b1[4 * j + i] = u[1][j][i];
+                    b2[4 * j + i] = u[2][j][i];
+                    b3[4 * j + i] = u[3][j][i];
+                }
+            float4 f[4];
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < 4; ++i) f[i] = load(g * kHCGroup + 16 * i + at.x);
+            float4 m = max(max(abs(f[0]), abs(f[1])), max(abs(f[2]), abs(f[3])));
+            uint e = as_type<uint>(max(max(m.x, m.y), max(m.z, m.w))) >> 23;     // as decode_walk_scaled
+            e = max(e, simd_shuffle_xor(e, 1));
+            e = clamp(max(e, simd_shuffle_xor(e, 8)), 81u, 201u);
+            float power = as_type<float>((268 - e) << 23), undo = as_type<float>((e - 14) << 23);
+            auto rows = [&](ushort i) {
+                float4 g = f[i] * power;
+                half4 hi = half4(g), lo = half4(g - float4(hi));
+                #pragma clang loop unroll(full)
+                for (ushort n = 0; n < 4; ++n) { l[n] = hi[n]; l[4 + n] = lo[n]; }
+            };
+            xt_clear(a);
+            rows(0); op.run(l, b0, a);
+            rows(1); op.run(l, b1, a);
+            rows(2); op.run(l, b2, a);
+            rows(3); op.run(l, b3, a);
+            #pragma clang loop unroll(full)
+            for (ushort h = 0; h < 2; ++h) {
+                float4 t, by;
+                #pragma clang loop unroll(full)
+                for (ushort i = 0; i < 4; ++i) { t[i] = a[8 * h + i] + a[8 * h + 4 + i]; by[i] = bf16(c[4 * h + i]); }
+                v[h] += t * by * undo;
+            }
+        }
+        sums[0] = v[0];
+        sums[1] = v[1];
+    }
+};
+
+// ok[lane] = 1 where these lie in the registers as lanes.h says (`MetalContext.hasHyperLayout`).
+kernel void hc_int8_layout(device uint *ok [[buffer(0)]], uint lane [[thread_index_in_simdgroup]])
+{
+    LaneRowsByInt8 l;
+    LaneInt8Weights r;
+    LaneInt8Acc a;
+    ushort2 c = lane_at(lane);
+    bool good = l.get_capacity() == 8 && r.get_capacity() == 16 && a.get_capacity() == 16;
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < l.get_capacity(); ++i) {
+        auto at = l.get_multidimensional_index(i);
+        good = good && at[0] == c.x + i % 4 && at[1] == c.y + 8 * (i / 4);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < r.get_capacity(); ++i) {
+        auto at = r.get_multidimensional_index(i);
+        good = good && at[0] == c.x + i % 4 && at[1] == c.y + 8 * (i / 4);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < a.get_capacity(); ++i) {
+        auto at = a.get_multidimensional_index(i);
+        good = good && a.is_valid_element(i) && at[0] == c.x + 16 * (i / 8) + i % 4 && at[1] == c.y + 8 * (i / 4 % 2);
+    }
+    ok[lane] = good;
+}
 
 // Four weights of a norm, from any value on.
 static inline float4 hd_norm4(device const ushort *w, ulong i) {
@@ -132,7 +241,7 @@ kernel void hc_down_decode(device const float *streams          [[buffer(0)]],
     device const float *x = streams + ulong(r) * q.inDim, *add = y + ulong(r) * p.hidden;
     float old = hd_weight(logits, p, r, s);
     float4 sums[2];
-    decode_walk_scaled<W>([&](uint k) {
+    HyperWalk<W>::run([&](uint k) {
         float4 v = float4(*(device const packed_float4 *)(x + k));
         if (p.write) v = hd_added(v, float4(*(device const packed_float4 *)(add + (k - first))), old);
         return v * (p.offset + hd_norm4(norm, k));
@@ -187,7 +296,7 @@ kernel void hc_up_mix_decode(device const float *down               [[buffer(0)]
         return v * (1.0f / (1.0f + exp(-v)));
     };
     float4 sums[2];
-    decode_walk_scaled<W>(low, w, scales, q, powers.weights, sg / 2 * p.hidden + j0, sg % 2, 2, ushort(lane), sums);
+    HyperWalk<W>::run(low, w, scales, q, powers.weights, sg / 2 * p.hidden + j0, sg % 2, 2, ushort(lane), sums);
     part[sg][0][lane] = sums[0];
     part[sg][1][lane] = sums[1];
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -230,3 +339,4 @@ template [[host_name("hc_up_mix_decode_" NN "_" NAME)]] kernel void hc_up_mix_de
     device const float4 *, device float *, device float *, device const T *, uint2, uint, uint);
 INSTANTIATE_HC_PRODUCTS("bf16", ushort, "bf16", DecodeBF16)
 INSTANTIATE_HC_PRODUCTS("f32", float, "bf16", DecodeBF16)
+INSTANTIATE_HC_PRODUCTS("bf16", ushort, "int8", DecodeInt8)

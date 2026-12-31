@@ -25,7 +25,11 @@ extension Model {
         }
         if ops.linearKernels == .tensor, ops.decodeKernels == .tensor {
             let hyper = arch.residual.streams > 1
-            DispatchQueue.global(qos: .userInitiated).async { compile(["linear_decode_int4"] + (hyper ? ["hc_down_decode_bf16"] : [])) }
+            // (One file: which format is quick.)
+            DispatchQueue.global(qos: .userInitiated).async { compile(["linear_decode_int4"] + (hyper ? ["hc_down_decode_bf16_bf16"] : [])) }
+            if hyper, context.tuning.numerics.int8Hyper {
+                DispatchQueue.global(qos: .userInitiated).async { compile(["hc_down_int8_r4"]) }
+            }
         }
         let attention = arch.layers.lazy.flatMap(\.mixers).compactMap { b -> AttentionSpec? in
             if case .attention(let a) = b.mixer { a } else { nil }
