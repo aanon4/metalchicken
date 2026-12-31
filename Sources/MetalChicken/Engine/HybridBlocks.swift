@@ -1529,6 +1529,12 @@ public final class NGramTable: @unchecked Sendable {
             guard info.shape.count == 2, inline || info.shape[1] == g.headDim else {
                 throw EngineError.shapeMismatch(name, expected: [-1, g.headDim], actual: info.shape)
             }
+            // Rows are read here and there: without this macOS reads what lies around each as well.
+            func scattered(_ name: String) throws {
+                let b = try store.bytes(name), page = Int(getpagesize()), from = UInt(bitPattern: b.baseAddress!) / UInt(page) * UInt(page)
+                madvise(UnsafeMutableRawPointer(bitPattern: from), Int(UInt(bitPattern: b.baseAddress!) - from) + b.count, MADV_RANDOM)
+            }
+            try scattered(name)
             var scales: UnsafePointer<Float>? = nil
             switch info.dtype {
             case .bf16, .f32: break
@@ -1540,6 +1546,7 @@ public final class NGramTable: @unchecked Sendable {
                 guard s.shape == [info.shape[0]] || s.shape == [info.shape[0], 1] else {
                     throw EngineError.shapeMismatch(sName, expected: [info.shape[0]], actual: s.shape)
                 }
+                try scattered(sName)
                 scales = try store.bytes(sName).bindMemory(to: Float.self).baseAddress
             default: throw EngineError.unsupportedDType(name, info.dtype)
             }
@@ -1611,14 +1618,28 @@ public final class NGramTable: @unchecked Sendable {
         }
         // Read only; each destination belongs to one item, each item to one lane.
         nonisolated(unsafe) let items = work
-        DispatchQueue.concurrentPerform(iterations: min(items.count, 32)) { lane in
-            var k = lane
-            while k < items.count {
-                self.copyRow(items[k].row, to: items[k].dst)
-                k += 32
-            }
+        Self.inLanes(items.count) { range in
+            for k in range { self.copyRow(items[k].row, to: items[k].dst) }
         }
         startReadsAhead()
+    }
+
+    /// Runs `body` over all of 0 ..< n, in lanes at the same time. Many cold rows are waited for, not computed, and
+    /// Dispatch runs no more lanes than there are cores: large n gets threads of its own (2,048 tokens' rows from
+    /// the SSD of an M5 Max: ~200 ms with 16, ~110 with 64; more are no faster).
+    static func inLanes(_ n: Int, threadsFrom: Int = 2048, _ body: @escaping @Sendable (StrideTo<Int>) -> Void) {
+        let lanes = min(n, n >= threadsFrom ? 64 : 32)
+        guard n >= threadsFrom else {
+            return DispatchQueue.concurrentPerform(iterations: lanes) { body(stride(from: $0, to: n, by: lanes)) }
+        }
+        let done = DispatchGroup()
+        for lane in 0..<lanes {
+            done.enter()
+            let t = Thread { body(stride(from: lane, to: n, by: lanes)); done.leave() }
+            t.qualityOfService = .userInitiated
+            t.start()
+        }
+        done.wait()
     }
 
     /// Says that the tokens at `range` of `sequence` (from its start) come
@@ -1647,9 +1668,9 @@ public final class NGramTable: @unchecked Sendable {
                     (0..<n).flatMap { rows(history: p.baseAddress! + 1, pos: skip + $0) }
                 }
                 aheadLock.withLock { aheadLog?.append(work) }
-                DispatchQueue.concurrentPerform(iterations: min(work.count, 32)) { lane in
+                Self.inLanes(work.count) { range in
                     withUnsafeTemporaryAllocation(of: Float.self, capacity: hd) { unused in
-                        for k in stride(from: lane, to: work.count, by: 32) { copyRow(work[k], to: unused.baseAddress!) }
+                        for k in range { self.copyRow(work[k], to: unused.baseAddress!) }
                     }
                 }
             }

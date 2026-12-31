@@ -5,6 +5,18 @@ import Testing
 /// Reading a prompt's next chunk of n-gram rows ahead: exactly the rows the
 /// later chunks look up, and no token changes.
 @Suite struct NGramReadAheadTests {
+    /// Large lookups run on threads of their own: every item once, all of them before it returns.
+    @Test(arguments: [0, 1, 31, 100, 2047, 2048, 2049, 32768]) func lanesTakeEveryItemOnce(n: Int) {
+        for _ in 0..<5 {
+            let counts = UnsafeMutablePointer<Int32>.allocate(capacity: n + 1)
+            counts.initialize(repeating: 0, count: n + 1)
+            defer { counts.deallocate() }
+            nonisolated(unsafe) let c = counts
+            NGramTable.inLanes(n) { for k in $0 { c[k] += 1 } }
+            #expect((0..<n).allSatisfy { counts[$0] == 1 } && counts[n] == 0)
+        }
+    }
+
     static func model() throws -> MetalChicken.Model {
         try MetalChicken.Model(directory: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4"),
                                context: MetalContext.accurate())

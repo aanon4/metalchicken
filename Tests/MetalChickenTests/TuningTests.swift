@@ -151,7 +151,7 @@ import Testing
         numerics.tensorLinearOneRunFrom = 1 << 19
         numerics.normThreads = 512
         numerics.prefillChunk = 2048
-        numerics.serveChunk = 512
+        numerics.serveChunk = 2048
         #expect(pinned.numerics == numerics)
         try pinned.validate(for: d)
         #expect(KernelTuning.measured(for: d).chip == "Apple M5 Max")

@@ -40,8 +40,11 @@ measurements) on 2026-12-27. Remove an item when it is done.
       9.5 s. Linears in tiles of 64 rows: done (2026-12-30, `core/linear_tall`): 114 / 399 ms, 9.3 s.
       Relaxed maths and less memory traffic in the hyper-connections: done (2026-12-30): 109 / 368 ms, 8K prompt 2.22 s
       (1.76 in chunks of 2048).
-      Next: chunk size (Tim to decide: 1024 or 2048 against pauses of other replies and what
-      follow-up turns read again); the MTP head over prompt rows (~4% of a served prompt).
+      Server chunks of 2048: done (2026-12-30, Tim's decision; CLAUDE.md has the figures): 8K prompt 1.76 s, 33K 7.5.
+      Next: the step's scratch at 2048 tokens takes room for about one more chat. Blocks never run at the same time
+      (n-gram injection, DeltaNet, attention, MoE), so their buffers could share memory; not those the CPU writes ahead (the
+      n-gram rows) or that later blocks read (inject logits, kept rows).
+      The MTP head over prompt rows (~4% of a served prompt; not with a draft model).
       Not run yet since: real models other than Qwen4 (Tim's decision, for now), and what the
       last layer's shortcut gains there.
       Next: the indexer's scores and selection (0.8 ms per layer at 32k); tiles split by

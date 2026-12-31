@@ -725,7 +725,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   command buffer size; a BF16 KV cache (0.254 -> 0.240 ms per attention
   layer at context 8000).
   Server chunks (`numerics.serveChunk`, for `Scheduler.Config`,
-  `metalchicken serve` and the app when none is given: M5 Max 512, others 256;
+  `metalchicken serve` and the app when none is given: M5 Max 512 (2048 since 2026-12-30, below), others 256;
   a chunk saved in the app's settings.json stays). Qwen4 int4-linears, ms at
   chunks 256 / 512 / 1024 / 2048: first token of a 3500-token prompt 2950 /
   2411 / 2287 / 2175 (Moonlight 2003 / 1797 / 1721 / 1682), 300 tokens 300 /
@@ -2749,6 +2749,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Traps: a test that fails under every mutation fails without any: run it unmutated first. Rows of a prompt read in
   chunks and token by token can differ by 10% from the first near-tied expert on (here token 64, beside a key block's edge, which
   looked like a bug): shift the text, or change the chunk, and see whether the place moves.
+- Server chunks of 2048 tokens (2026-12-30; Tim's decision; `numerics.serveChunk`, M5 Max, was 512; others 256): since
+  chats resume where a reply starts or ends, a larger chunk costs a follow-up nothing by itself. What held it back was the n-gram
+  table: a prompt's first chunk waits for its rows, 32,768 cold ones for 2048 tokens. `NGramTable` now says its rows are
+  read here and there (madvise MADV_RANDOM: without it macOS reads around each) and takes large lookups with 64
+  threads (`inLanes`; Dispatch gives no more than there are cores). First token of text not seen before (medians of 5,
+  two runs), at ~1,700 / ~6,800 tokens, ms: chunks of 512 558-627 / 1835-1939 -> 504-540 / 1823-1899, of 2048 726-753 /
+  1968-2011 -> 444-477 / 1495-1560.
+  Qwen4 int4-linears with the draft model, 512 -> 2048: first token of 2K / 8K / 33K tokens 0.58-0.63 / 2.15-2.19 / 8.7-8.8 ->
+  0.47 / 1.76 / 7.5 s; the 25 tasks 82-87 -> 81 s. The price: another chat's reply stops for 0.42-0.46 s per chunk
+  (0.13), and the step's buffers take more memory (very roughly 0.8 GB, worked out, not measured), so fewer chats fit at
+  once on this 36 GB Mac. It varies with what is free: freshly loaded, six short chats still ran together; in the
+  benchmark's four at once about two did (512 and 1024: three to four): 383-390 -> 304-313 tok/s in all, first
+  token 0.17-0.19 -> 1.8-2.0 s. Six chats of 6K tokens passed 31.5 GB wired (512: 30.9; stopped by a guard). The 25 tasks four at
+  once 53-57 -> 59-61 s. Replies can differ from those at 512 (10 of 25 did: rounding), not with or without drafts, nor
+  with what else runs. Only Qwen4 was run.
+  Trap: `withoutActuallyEscaping` around `Thread` blocks traps: a thread may hold its block after it said it was done.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

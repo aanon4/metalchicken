@@ -259,7 +259,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.mamba2ChunkFrom = 40
         t.numerics.normThreads = 512
         t.numerics.prefillChunk = 2048
-        t.numerics.serveChunk = 512
+        t.numerics.serveChunk = 2048
         t.performance.speculativeMaxDecoding = 16   // +4% at 16
         t.performance.headDrafts = 4
         t.performance.secondDraftMaxDecoding = 10
