@@ -101,7 +101,7 @@ public final class Scheduler: @unchecked Sendable {
         public var favouredMaxDecoding: Int?
         /// Step times by rows, to choose the drafts worth checking (empty:
         /// all are); nil: measured (`prepare`) where the device's
-        /// `performance.measuresStepTimes` says so.
+        /// `performance.measuresStepTimes` says so, or the model has a draft model.
         public var decodeStepCosts: [Double]?
         /// Where measured step times are remembered for the next load (nil:
         /// measured every time).
@@ -176,6 +176,8 @@ public final class Scheduler: @unchecked Sendable {
     private let secondDraftsUpTo: Int
     private let thirdDraftsUpTo: Int
     private let headDrafts: Int
+    /// The drafts are a draft model's (`Model.blockDraft`).
+    private let draftsBlocks: Bool
     /// Copied drafts of a request to check in a step, at most.
     private let mostCopied: Int
     /// Step times by rows (nil: check every draft).
@@ -295,15 +297,17 @@ public final class Scheduler: @unchecked Sendable {
         self.onEvent = onEvent
         stepTokens = rows
         sessionLimit = min(config.maxSessions ?? Int.max, rows - chunkTokens)
-        let timed = config.decodeStepCosts != nil || model.context.tuning.performance.measuresStepTimes
+        let timed = config.decodeStepCosts != nil || model.context.tuning.performance.measuresStepTimes || config.speculative && model.blockDraft != nil
         var rc = StepRunner.Config(maxContext: config.maxContext, maxRows: rows, maxSessions: config.maxSessions,
                                    speculative: config.speculative, draftVocabulary: config.draftVocabulary,
                                    prefixCache: config.prefixCache, chunkTokens: chunkTokens,
                                    pauseStore: config.preemption?.store)
         // Beside a head's drafts only where step times choose between them.
-        rc.callerDrafts = config.speculative && config.copiedDrafts && timed && (model.mtp == nil || config.decodeStepCosts != [])
+        rc.callerDrafts = config.speculative && config.copiedDrafts && timed && (model.mtp == nil && model.blockDraft == nil || config.decodeStepCosts != [])
             && (config.speculativeMaxDecoding ?? model.context.tuning.performance.speculativeMaxDecoding) > 0
-        rc.headDrafts = config.headDrafts ?? model.context.tuning.performance.headDrafts
+        // A draft model's guesses come all at once: how many are checked depends on their worth only.
+        let block = config.speculative ? model.blockDraft?.spec.guesses : nil
+        rc.headDrafts = config.headDrafts ?? block ?? model.context.tuning.performance.headDrafts
         rc.memory = config.memory
         rc.sessionBytes = config.sessionBytes
         rc.positionBytes = config.positionBytes
@@ -312,10 +316,11 @@ public final class Scheduler: @unchecked Sendable {
         speculative = runner.speculative
         copiesDrafts = runner.verifies && rc.callerDrafts
         headDrafts = min(rc.headDrafts, runner.maxVerifyTokens - 1)
+        draftsBlocks = block != nil
         mostCopied = min(model.context.tuning.performance.mostCopiedDrafts, runner.maxVerifyTokens - 1)
         secondDraftsUpTo = headDrafts < 2 ? 0
-            : config.secondDraftMaxDecoding ?? runner.defaultSecondDraftMaxDecoding
-        thirdDraftsUpTo = config.thirdDraftMaxDecoding ?? runner.defaultThirdDraftMaxDecoding
+            : config.secondDraftMaxDecoding ?? block.map { _ in Int.max } ?? runner.defaultSecondDraftMaxDecoding
+        thirdDraftsUpTo = config.thirdDraftMaxDecoding ?? block.map { _ in Int.max } ?? runner.defaultThirdDraftMaxDecoding
         stepCosts = config.decodeStepCosts.flatMap { $0.isEmpty ? nil : StepCosts($0) }
         measuresStepTimes = config.decodeStepCosts == nil && runner.defaultMeasuresStepTimes
         byConfidence = speculative && (stepCosts != nil || measuresStepTimes)
@@ -495,7 +500,7 @@ public final class Scheduler: @unchecked Sendable {
             let draft = !verify && make >= 1 && r.maxNewTokens - r.out.count >= 3
             // Further ones: each needs one more to go after this step (a copy
             // being checked mostly goes on).
-            let more = !(verify || draft) || (verify && offers[i]!.copied) ? 0
+            let more = !(verify || draft) || (verify && offers[i]!.copied && !draftsBlocks) ? 0
                 : max(0, min(make - 1, r.maxNewTokens - r.out.count - 3))
             let next = prompting && !last ? r.prompt[r.fed + take[i]] : nil
             // What can be continued from: where the reply starts (not known:
@@ -506,7 +511,7 @@ public final class Scheduler: @unchecked Sendable {
             entries.append(StepManifest.Entry(requestID: r.id, tokens: tokens, startPosition: r.position,
                                               logits: last ? .last : .none, sample: sample, verify: verify,
                                               draft: draft, next: next, moreDrafts: more,
-                                              moreDraftsFrom: more > 0 && byConfidence && stepCosts != nil
+                                              moreDraftsFrom: more > 0 && byConfidence && stepCosts != nil && !draftsBlocks
                                                   ? confidence.secondFrom(sampled: r.sampling != nil) : 0,
                                               mark: mark))
         }

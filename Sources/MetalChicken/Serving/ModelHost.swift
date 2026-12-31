@@ -185,7 +185,8 @@ public final class ModelHost: @unchecked Sendable {
         let budget = Int(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0)
         makeCatalog = catalog ?? { ModelCatalog(gpuBudget: budget) }
         self.instances = instances ?? { try InstanceBook.standard() }
-        makeFetcher = fetcher ?? { try ModelFetcher(instance: $0, format: $1) }
+        makeFetcher = fetcher ?? { try $1 == BlockDraft.folder ? ModelFetcher(draftOf: $0).orThrow(HostError.notOffered("\($0.name):\($1)"))
+            : ModelFetcher(instance: $0, format: $1) }
         tokenizerFor = tokenizer
         var s = Settings()
         if let data = try? Data(contentsOf: settingsFile), let saved = try? JSONDecoder().decode(Settings.self, from: data),
@@ -323,12 +324,16 @@ public final class ModelHost: @unchecked Sendable {
     /// Queues a download of `id` ("instance:format", a verified format of
     /// the instance); refused if the copy is here, nothing if it is queued
     /// or running; a failed one is retried (resuming its partial files).
+    /// "instance:draft" is its draft model, which also follows by itself.
     public func download(_ id: String) throws {
         let parts = id.split(separator: ":", maxSplits: 1).map(String.init)
         guard parts.count == 2, let inst = try instances().instance(named: parts[0]),
-              inst.offeredFormats.contains(parts[1]) else { throw HostError.notOffered(id) }
+              inst.offeredFormats.contains(parts[1]) || parts[1] == BlockDraft.folder && inst.draft != nil else { throw HostError.notOffered(id) }
         let format = parts[1]
-        if makeCatalog().resolve(id)?.id == id { throw HostError.alreadyHere(id) }
+        let catalog = makeCatalog()
+        if catalog.resolve(id)?.id == id || format == BlockDraft.folder && catalog.entry(inst.name)?.draft?.directory != nil {
+            throw HostError.alreadyHere(id)
+        }
         let queued: Bool = lock.withLock {
             if let i = downloads.firstIndex(where: { $0.id == id }) {
                 guard downloads[i].state == .failed else { return false }
@@ -360,6 +365,9 @@ public final class ModelHost: @unchecked Sendable {
                                           cancelled: { [weak self] in self?.lock.withLock { self?.cancelled.contains(id) } ?? true })
                 log?("downloaded \(id) to \(dst.path)")
                 lock.withLock { downloads.removeAll { $0.id == id }; catalogVersion += 1 }
+                if format != BlockDraft.folder, inst.draft != nil, makeCatalog().entry(inst.name)?.draft?.directory == nil {
+                    try? download("\(inst.name):\(BlockDraft.folder)")
+                }
             } catch HubError.cancelled {
                 try? fetcher.discardPartial()
                 log?("download \(id) cancelled")
@@ -385,6 +393,10 @@ public final class ModelHost: @unchecked Sendable {
         guard let copy = makeCatalog().resolve(id), copy.id == id else { throw HostError.unknownModel(id) }
         if lock.withLock({ modelID == id }) { throw HostError.inUse(id) }
         try FileManager.default.removeItem(at: copy.directory)
+        // Its draft model goes with the last copy.
+        if let e = makeCatalog().entry(copy.instance), e.copies.isEmpty, let d = e.draft?.directory {
+            try FileManager.default.removeItem(at: d)
+        }
         let parent = copy.directory.deletingLastPathComponent()
         if (try? FileManager.default.contentsOfDirectory(atPath: parent.path))?.isEmpty == true {
             try? FileManager.default.removeItem(at: parent)

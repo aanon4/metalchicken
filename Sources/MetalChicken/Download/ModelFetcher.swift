@@ -10,6 +10,8 @@ import Foundation
 /// instead of downloaded. Work happens in <format>.partial beside the
 /// destination and resumes from it; the destination appears complete or
 /// not at all.
+///
+/// An instance's draft model is made the same way, into <models>/<instance>/draft (`init(draftOf:)`).
 public final class ModelFetcher: @unchecked Sendable {
     public struct Progress: Sendable, Equatable, Codable {
         public enum Phase: String, Sendable, Codable { case listing, downloading, cloning, checking, converting, finishing, done }
@@ -37,6 +39,10 @@ public final class ModelFetcher: @unchecked Sendable {
     }
 
     public let instance: ModelInstance
+    /// Where its files come from: the instance's, or its draft model's.
+    let repo: String
+    let revision: String
+    private let draft: DraftSource?
     public let format: String
     public let options: ConversionOptions
     public let destination: URL
@@ -51,12 +57,32 @@ public final class ModelFetcher: @unchecked Sendable {
                 recipes: RecipeBook? = nil) throws {
         guard let o = instance.formats[format] else { throw FetchError.unknownFormat(format, instance.formats.keys.sorted()) }
         self.instance = instance
+        (repo, revision, draft) = (instance.repo, instance.revision, nil)
         self.format = format
         options = o
         destination = Self.destination(of: instance.name, format: format, in: modelsDirectory)
         self.hub = hub
         self.hubCache = hubCache
         self.recipes = recipes
+    }
+
+    /// The draft model of an instance that has one.
+    public init?(draftOf instance: ModelInstance, modelsDirectory: URL = ModelCatalog.defaultModelsDirectory,
+                 hub: HubSource = HubClient(), hubCache: URL? = ModelCatalog.defaultHuggingFaceCache) {
+        guard let d = instance.draft else { return nil }
+        self.instance = instance
+        (repo, revision, draft) = (d.repo, d.revision, d)
+        format = BlockDraft.folder
+        options = ConversionOptions(experts: false)
+        destination = Self.destination(of: instance.name, format: format, in: modelsDirectory)
+        self.hub = hub
+        self.hubCache = hubCache
+        recipes = nil
+    }
+
+    /// Whether the draft model of `instance` is there already.
+    public static func hasDraft(_ instance: ModelInstance, in models: URL = ModelCatalog.defaultModelsDirectory) -> Bool {
+        instance.draft?.isSource(of: destination(of: instance.name, format: BlockDraft.folder, in: models)) ?? false
     }
 
     public static func destination(of instance: String, format: String, in models: URL) -> URL {
@@ -85,7 +111,7 @@ public final class ModelFetcher: @unchecked Sendable {
         try fm.createDirectory(at: source, withIntermediateDirectories: true)
         try fm.createDirectory(at: out, withIntermediateDirectories: true)
         progress(Progress(phase: .listing, file: "", done: 0, total: 0))
-        let listing = try hub.files(repo: instance.repo, revision: instance.revision)
+        let listing = try hub.files(repo: repo, revision: revision)
         let byPath = Dictionary(listing.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
 
         // Small files first: config, index, tokenizer and template files.
@@ -106,8 +132,9 @@ public final class ModelFetcher: @unchecked Sendable {
         total += weights.reduce(0) { $0 + $1.size }
 
         let config = try Data(contentsOf: source.appendingPathComponent("config.json"))
-        let plain = Self.isPlain(options: options, config: config)
-        let converter = plain ? nil : try Converter(config: config, options: options, instance: instance, recipes: recipes)
+        let drafting = try draft.map { try BlockDraftConverter(source: $0) }
+        let plain = drafting == nil && Self.isPlain(options: options, config: config)
+        let converter = plain || drafting != nil ? nil : try Converter(config: config, options: options, instance: instance, recipes: recipes)
         let doneFile = staging.appendingPathComponent("done.json")
         var finished = Set((try? JSONDecoder().decode([String].self, from: Data(contentsOf: doneFile))) ?? [])
         for f in weights {
@@ -116,9 +143,10 @@ public final class ModelFetcher: @unchecked Sendable {
             let target = plain ? out : source
             try requireDisk(f.size + (plain ? 0 : f.size))
             try obtain(f, into: target, done: done, total: total, progress: progress, cancelled: cancelled)
-            if let converter {
+            if !plain {
                 progress(Progress(phase: .converting, file: f.path, done: done, total: total))
-                try converter.convert(file: source.appendingPathComponent(f.path), into: out)
+                _ = try converter?.convert(file: source.appendingPathComponent(f.path), into: out)
+                try drafting?.convert(file: source.appendingPathComponent(f.path), into: out)
                 try fm.removeItem(at: source.appendingPathComponent(f.path))
             }
             finished.insert(f.path)
@@ -127,9 +155,11 @@ public final class ModelFetcher: @unchecked Sendable {
         }
 
         progress(Progress(phase: .finishing, file: "", done: total, total: total))
-        let info = ModelCatalog.ConvertedInfo(source: instance.repo, revision: instance.revision, format: format,
+        let info = ModelCatalog.ConvertedInfo(source: repo, revision: revision, format: format,
                                               instance: instance.name)
-        if let converter {
+        if let drafting {
+            try drafting.finish(source: source, into: out, info: info)
+        } else if let converter {
             try converter.finish(source: source, into: out, info: info, chatTemplate: instance.chatTemplate)
         } else {
             for f in small {
@@ -168,7 +198,7 @@ public final class ModelFetcher: @unchecked Sendable {
     /// named by SHA-256 (LFS) or git id.
     func cached(_ file: HubFile) -> URL? {
         guard let cache = hubCache, let id = file.sha256 ?? file.gitOID else { return nil }
-        let blob = cache.appendingPathComponent("models--" + instance.repo.replacingOccurrences(of: "/", with: "--"))
+        let blob = cache.appendingPathComponent("models--" + repo.replacingOccurrences(of: "/", with: "--"))
             .appendingPathComponent("blobs").appendingPathComponent(id).resolvingSymlinksInPath()   // may link elsewhere
         let size = (try? FileManager.default.attributesOfItem(atPath: blob.path)[.size] as? NSNumber)?.int64Value
         return size == file.size ? blob : nil
@@ -197,7 +227,7 @@ public final class ModelFetcher: @unchecked Sendable {
         if offset > file.size { try fm.removeItem(at: part); offset = 0 }
         if offset < file.size {
             progress(Progress(phase: .downloading, file: file.path, done: done + offset, total: total))
-            try hub.download(repo: instance.repo, revision: instance.revision, file: file, to: part, from: offset, progress: { n in
+            try hub.download(repo: repo, revision: revision, file: file, to: part, from: offset, progress: { n in
                 progress(Progress(phase: .downloading, file: file.path, done: done + n, total: total))
             }, cancelled: cancelled)
         }

@@ -20,6 +20,11 @@
     }
   },
   "chatTemplate": "qwen4",
+  "draft": {
+    "repo": "incoai/Qwen4-35B-A3B-DFlash2",
+    "revision": "c57d1bbcaafd9d1f76926faeec721d46328d4272",
+    "config": {"dflash_config": {"target_hidden_reduction": "next_layer_mix"}}
+  },
   "verified": [
     {
       "format": "int4",

@@ -182,4 +182,37 @@ import Testing
             }
         }
     }
+
+    /// The rows its draft model reads: the same from a chunk (whose hyper-connection reads would leave
+    /// only 16-bit rows) as from single tokens. The fixtures' layers are too narrow for that.
+    @Test(.enabled(if: enabled && hasNeuralAccelerators, "set METALCHICKEN_SLOW_TESTS=1; needs an apple10 GPU"), arguments: copies)
+    func draftRowsFromChunks(_ c: Copy) throws {
+        let folder = c.directory.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent(BlockDraft.folder)
+        guard c.folder == "int4-linears", FileManager.default.fileExists(atPath: folder.path) else { return }
+        let model = try MetalChicken.Model(directory: c.directory, context: MetalContext.accurate(), draft: folder), spec = model.blockDraft!.spec
+        let text = "The locks of the old canal were built by hand, and each of them took a crew of forty most of a year. "
+        let tokens = Array(try loadTokenizer(directory: c.directory).encode((0..<12).map { "\($0 + 1). " + ($0 % 3 == 1 ? text.uppercased() : text) }.joined()).prefix(300))
+        try #require(tokens.count == 300)
+        #expect(spec.reads.contains { model.layers[$0.layer].mixers[0].mixer.readsOnlySplit(model.ops, rows: tokens.count) })
+        func rows(_ chunk: Int) throws -> [Float] {
+            let batch = try model.makeBatch(maxRows: 320, maxContext: 320, maxWindow: 1), width = spec.reads.count * spec.hidden
+            try batch.useBlockDraft()
+            let s = try model.makeSession(maxContext: 320, maxWindow: 1, batch: batch)
+            return try stride(from: 0, to: tokens.count, by: chunk).flatMap { at in
+                let piece = Array(tokens[at..<min(at + chunk, tokens.count)])
+                _ = try s.forward(piece)
+                return batch.blockDraft!.read.floats(count: piece.count * width)
+            }
+        }
+        let chunk = try rows(tokens.count), single = try rows(1)
+        // The first 50 tokens: from the 64th on this text has near-tied experts, which rounding decides.
+        let width = spec.reads.count * spec.hidden
+        let errors = (0..<50).map { t in
+            let r = t * width..<(t + 1) * width
+            let e = zip(chunk[r], single[r]).reduce(0.0) { $0 + pow(Double($1.0 - $1.1), 2) }, size = single[r].reduce(0.0) { $0 + pow(Double($1), 2) }
+            return (e / size).squareRoot()
+        }
+        print("DRAFT ROWS of a chunk: relative error at most \(errors.max()!)")
+        #expect(errors.max()! < 1e-3)
+    }
 }

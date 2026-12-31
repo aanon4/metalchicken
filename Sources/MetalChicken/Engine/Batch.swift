@@ -59,6 +59,12 @@ public final class Batch: @unchecked Sendable {
     let slotCount: Int
     /// The MTP head's inputs and drafts (models with a head).
     let mtp: BatchMTPBuffers?
+    /// The draft model's, once asked for (`useBlockDraft`): steps then feed it.
+    var blockDraft: BlockDraftScratch?
+    /// GPU time of the last pass of guesses.
+    var lastDraftSeconds = 0.0
+    /// ... and from its commit to its end.
+    var lastDraftWait = 0.0
     /// The head also reports how sure it is of its drafts (`confidence`).
     var draftConfidence = false
     /// Log-probabilities of sampled tokens, one row per logits row.

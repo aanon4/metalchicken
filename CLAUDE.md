@@ -40,7 +40,7 @@ read it before making structural decisions.
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
   params), `fragment.h` / `whole.h` (8 x 8 cache fragments, whole-key
   attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
-  `drafts/` (early TensorOps
+  `blockdraft/` (what only draft models need), `drafts/` (early TensorOps
   drafts, not compiled, reference only), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
@@ -2711,6 +2711,44 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Traps: a failed build left an old binary running and gave plausible numbers: check the build before
   timing. Repeating a step to time it moves the recurrent state on (`stateIndex`), which looks like different bits.
   35 of 41 mutations caught; the others change no result.
+- Draft models (2026-12-30; Tim's decision: built for any model, for Qwen4 instead of its own head; same tokens;
+  guess trees not wanted for now): DFlash2 (incoai/Qwen4-35B-A3B-DFlash2, Apache-2.0, five layers of its own) reads
+  rows out of the main model and guesses a whole block, here 7 tokens, in one pass, for every chat that wants some.
+  Described by its own config.json (`Config/BlockDraftSpec.swift`: layers read (`target_layer_ids`) and how
+  (`target_hidden_reduction`: "none" for one stream, "stream_mean", "next_layer_mix": the input of the next layer's
+  mixer), block size, window, convolutions over the block, selector; what it does not know is refused). Nothing in the
+  engine names a model: only the instance does ("draft": repo, revision, "config" merged over the draft's; Qwen4's
+  published config does not say how its layers are read). A model without one works as before.
+  `BlockDraft` (weights, a cache of keys and values per session: the last window, moved when full),
+  `BlockDraftOps` (a step ends by adding its rows to the caches; the pass), `BlockDraftSelect` (on the CPU: the best 16
+  ids of each row, then a walk where each guess depends on the one before it; sampled guesses use the noise of the
+  token's own position), `BatchBlockDraft`, `Kernels/blockdraft`, `include/block_draft.h`. The pass runs decode kernels
+  for any number of blocks (`decodeView`), so a guess has the same bits whoever shares it; with kernels picked by rows
+  four chats trapped (`sharedPassKeepsTheBits`). The pass runs after the step, for the outcome known by then; meanwhile
+  the CPU encodes the next steps and sends the redo of partly kept ones. `DraftPlanner` picks how many guesses are
+  checked, of the draft model's or copied ones; step times are always measured with a draft model. Saved
+  conversations hold the draft's last window, and name the draft in their identity. The head is not loaded then.
+  Files: `metalchicken get NAME` and the app fetch it with the model into <Models>/<instance>/draft (converted to int4
+  with fitted scales, 790 -> 405 MB, `Convert/BlockDraftConverter.swift`); `get --draft-only` for a model already
+  here; `--draft-model none|DIR` (generate, serve). `Model.load` (`Engine/InstalledDraft.swift`) takes an installed
+  draft if its repo and revision are the instance's, and goes on without one it cannot read (a line in the log);
+  deleting an instance's last copy deletes it too. The app shows "with draft model" in the model's row, or a button
+  to get it (no tests of the window).
+  Qwen4 int4-linears, M5 Max, 25 tasks (greedy, no thinking), tok/s of generation with its head -> with the draft:
+  new code 193 -> 223, editing 457 -> 500, fixes 196 -> 229, tests 206 -> 266, porting 220 -> 264, chat 141 -> 142,
+  summaries 151 -> 162, JSON 220 -> 303; all, prompts included, 93.4 -> 82.4 s, four at once 64.2 -> 57.7 s (each chat's
+  speed there: chat 58 -> 56, the others +4 to +24%). Every text the same. First token of 8K / 33K tokens 2.21 / 9.06 -> 2.15 / 8.76 s.
+  20.4 GB locked. The pass takes 1.2 ms GPU for one chat, 2.4 for four; a cycle ~18.4 ms, the step 15.5 of it.
+  Checked: PyTorch written from the published code (`tools/reference/dflash2_model.py`; fixtures by
+  `dflash2_fixtures.py`: four tiny drafts for two models). The real draft along 3,153 tokens of four tasks: the published
+  weights give PyTorch's first guess every time and all seven in 99.5%; int4 costs 2% of the tokens kept per step.
+  Only the first 95,744 ids are scored (`BlockDraft.defaultVocabulary`; all: 1% slower; 65,536: 5 to 6% fewer tokens
+  per step). `BlockDraftTests`, `InstalledDraftTests`, `Qwen4ModelTests.draftRowsFromChunks` (opt-in: the fixtures' layers
+  are too narrow for the 16-bit rows of prompt chunks); 39 of 42 mutations caught, the others change no result. Only
+  Qwen4 was run.
+  Traps: a test that fails under every mutation fails without any: run it unmutated first. Rows of a prompt read in
+  chunks and token by token can differ by 10% from the first near-tied expert on (here token 64, beside a key block's edge, which
+  looked like a bug): shift the text, or change the chunk, and see whether the place moves.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

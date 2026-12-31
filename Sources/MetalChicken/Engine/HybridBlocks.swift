@@ -805,8 +805,9 @@ final class AttentionCache: @unchecked Sendable {
         let k = AttentionScratch.splitKeys
         return (n + k - 1) / k * k
     }
-    init(context c: MetalContext, spec a: AttentionSpec, maxPositions: Int) throws {
-        bf16 = c.tuning.numerics.kvCacheBF16
+    /// `bf16` nil: `numerics.kvCacheBF16`.
+    init(context c: MetalContext, spec a: AttentionSpec, maxPositions: Int, bf16 rounded: Bool? = nil) throws {
+        bf16 = rounded ?? c.tuning.numerics.kvCacheBF16
         let e = bf16 ? 2 : 4
         keyRowBytes = a.numKVHeads * a.headDim * e
         indexRowBytes = (a.indexer?.headDim ?? 0) * 4

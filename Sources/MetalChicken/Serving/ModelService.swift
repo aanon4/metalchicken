@@ -17,15 +17,18 @@ public final class ModelService: @unchecked Sendable {
         public var port: UInt16
         public var scheduler: Scheduler.Config
         /// Lock the weights in memory while serving (see
-        /// `ModelWeights.lockGPUFiles`).
+        /// `Model.lockWeights`).
         public var lockWeights: Bool
         /// Seconds without requests before the lock is released; nil: never.
         public var idleUnlockAfter: TimeInterval?
         /// Passes per token of a looped model (Dory2); nil: its description's.
         public var loops: Int?
+        /// The draft model (only with `scheduler.speculative`).
+        public var draft: DraftChoice = .installed
 
         public init(host: String = "127.0.0.1", port: UInt16 = 8080, scheduler: Scheduler.Config = .init(maxContext: Scheduler.Config.defaultContext),
-                    lockWeights: Bool = true, idleUnlockAfter: TimeInterval? = 300, loops: Int? = nil) {
+                    lockWeights: Bool = true, idleUnlockAfter: TimeInterval? = 300, loops: Int? = nil, draft: DraftChoice = .installed) {
+            self.draft = draft
             self.loops = loops
             self.host = host
             self.port = port
@@ -155,12 +158,14 @@ public final class ModelService: @unchecked Sendable {
             tokenCount = 0
         }
         do {
-            let model = try Model(directory: directory, context: MetalContext(), loops: config.loops, options: options, memory: memory)
+            let model = try Model.load(directory: directory, draft: config.scheduler.speculative ? config.draft : .none, context: MetalContext(),
+                                       loops: config.loops, options: options, memory: memory, log: { [log] in log?($0) })
             model.prepareKernels()
+            if let d = model.blockDraft { log?("draft model: \(d.source?.repo ?? d.weights.store.directory.path)") }
             var locked = ModelWeights.LockResult()
-            if config.lockWeights { locked = model.weights.lockGPUFiles() }
+            if config.lockWeights { locked = model.lockWeights() }
             if let why = locked.shortage {
-                model.weights.unlockGPUFiles()
+                model.unlockWeights()
                 throw MetalChickenError.outOfMemory(why)
             }
             let chat = try ChatTemplate.load(directory: directory)
@@ -251,7 +256,7 @@ public final class ModelService: @unchecked Sendable {
             lock.unlock()
             return false
         }
-        c.loaded.model.weights.unlockGPUFiles()
+        c.loaded.model.unlockWeights()
         state.phase = .unlocked
         state.lockedBytes = 0
         state.refusedBytes = 0
@@ -330,9 +335,9 @@ public final class ModelService: @unchecked Sendable {
         guard relock else { return nil }
         // Steps wait for this: pages already in memory lock quickly, the
         // rest are read back from the files first.
-        var r = c.loaded.model.weights.lockGPUFiles()
+        var r = c.loaded.model.lockWeights()
         if r.shortage != nil {
-            c.loaded.model.weights.unlockGPUFiles()
+            c.loaded.model.unlockWeights()
             (r.locked, r.refused) = (0, 0)
         }
         lock.lock()
@@ -362,7 +367,7 @@ public final class ModelService: @unchecked Sendable {
                 self.lock.unlock()
                 return
             }
-            c.loaded.model.weights.unlockGPUFiles()
+            c.loaded.model.unlockWeights()
             self.state.phase = .unlocked
             self.state.lockedBytes = 0
             self.state.refusedBytes = 0
@@ -378,7 +383,7 @@ public final class ModelService: @unchecked Sendable {
         c.finished.wait()
         c.finished.signal()
         c.loaded.server.failOpenRequests(reason)
-        c.loaded.model.weights.unlockGPUFiles()
+        c.loaded.model.unlockWeights()
         lock.withLock { if current === c { current = nil } }
     }
 
@@ -390,7 +395,7 @@ public final class ModelService: @unchecked Sendable {
         guard let c, c.loaded.server === server else { return }
         if let error {
             // A failed step: the server already failed its requests.
-            c.loaded.model.weights.unlockGPUFiles()
+            c.loaded.model.unlockWeights()
             update { s in
                 current = nil
                 s = Status(phase: .failed, model: s.model, directory: s.directory, error: "\(error)")

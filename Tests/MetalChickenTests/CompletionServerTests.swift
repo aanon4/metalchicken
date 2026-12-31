@@ -275,10 +275,13 @@ import Testing
         let (_, atStart) = try await Self.post(running.base, [
             "prompt": prompt, "max_tokens": 30, "temperature": 0, "ignore_eos": true, "stop": text(full[0..<2])])
         #expect(Self.choice(Self.object(atStart))["text"] as? String == "")
-        // The scheduler's requests end too (cancelled when the stop string appears).
+        // The scheduler's requests end too, cancelled when the stop string appears (on a busy machine
+        // one may have made its 30 tokens before the cancel reaches it).
         let deadline = Date().addingTimeInterval(60)   // generous: the suite runs tests in parallel
-        while running.server.finishedCounts[.cancelled] != 3 && Date() < deadline { usleep(10_000) }
-        #expect(running.server.finishedCounts == [.cancelled: 3])
+        func ended() -> Int { running.server.finishedCounts.values.reduce(0, +) }
+        while ended() != 3 && Date() < deadline { usleep(10_000) }
+        let counts = running.server.finishedCounts
+        #expect(ended() == 3 && counts[.cancelled, default: 0] >= 1 && Set(counts.keys).isSubset(of: [.cancelled, .length]), "\(counts)")
         #expect(running.server.backend.counts == (0, 0))
     }
 

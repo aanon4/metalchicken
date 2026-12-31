@@ -31,7 +31,8 @@ public final class StepRunner {
         /// Drafts of the head an entry may check, at most (`callerDrafts`:
         /// `Model.maxVerifyTokens` limits both).
         public var headDrafts = 2
-        /// The head drafts from the first this many token ids (nil or 0: all).
+        /// The head drafts from the first this many token ids (nil or 0: all;
+        /// the default means `BlockDraft.defaultVocabulary` for a draft model).
         public var draftVocabulary: Int?
         /// Prefix caching (nil: off). What is saved depends on `chunkTokens`,
         /// the caller's prompt chunks (see `PrefixCache`).
@@ -92,9 +93,11 @@ public final class StepRunner {
 
     public let model: Model
     public let config: Config
-    /// Whether sessions are speculative (model with an MTP head and
-    /// `Config.speculative`).
+    /// Whether sessions are speculative (model with an MTP head or a draft
+    /// model, and `Config.speculative`).
     public let speculative: Bool
+    /// ... with the model's own head, or a draft model (`Model.blockDraft`), which gives all its guesses at once.
+    private let headed, blockDrafts: Bool
     /// Whether entries may be verify entries: with the head's drafts
     /// (`speculative`) or the caller's (`Config.callerDrafts`).
     public let verifies: Bool
@@ -160,13 +163,17 @@ public final class StepRunner {
         precondition(config.maxContext >= 1 && config.maxRows >= 2, "bad runner config")
         self.model = model
         self.config = config
-        speculative = config.speculative && model.mtp != nil
+        headed = config.speculative && model.mtp != nil
+        blockDrafts = config.speculative && model.blockDraft != nil
+        speculative = headed || blockDrafts
         verifies = speculative || (config.callerDrafts && model.mtp == nil && model.maxVerifyTokens >= 2)
         let v = model.arch.vocabSize
         maxVerifyTokens = config.callerDrafts ? model.maxVerifyTokens : min(model.maxVerifyTokens, config.headDrafts + 1)
-        draftVocabulary = min(config.draftVocabulary.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
+        let scored = config.draftVocabulary == Session.defaultDraftVocabulary && blockDrafts ? BlockDraft.defaultVocabulary : config.draftVocabulary
+        draftVocabulary = min(scored.flatMap { $0 > 0 ? $0 : nil } ?? v, v)
         let allocated = model.context.device.currentAllocatedSize
         batch = try model.makeBatch(maxRows: config.maxRows, maxContext: config.maxContext, maxWindow: 1)
+        if blockDrafts { try batch.useBlockDraft() }
         if verifies && model.keepsRecurrentState && maxVerifyTokens > model.midTokens { try batch.keepInputs() }
         untouchedBatchBytes = config.sessionBytes != nil ? 0 : max(0, model.context.device.currentAllocatedSize - allocated)
         if let pc = config.prefixCache ?? config.pauseStore {
@@ -179,6 +186,7 @@ public final class StepRunner {
             h.update(data: Data(try model.context.numericsFingerprint.utf8))
             h.update(data: Data("chunk \(config.chunkTokens) context \(config.maxContext) speculative \(speculative)".utf8))
             if let l = model.arch.loop { h.update(data: Data("loops \(l.count)".utf8)) }
+            if blockDrafts { h.update(data: try model.blockDraft!.weights.fileIdentity) }
             for (k, v) in model.options.sorted(by: { $0.key < $1.key }) { h.update(data: Data("option \(k) \(v)".utf8)) }
             store = try PrefixCache(config: pc, identity: h.finalize().map { String(format: "%02x", $0) }.joined())
         } else {
@@ -231,8 +239,8 @@ public final class StepRunner {
 
     /// The device's default for how many requests priority may favour.
     public var defaultFavouredMaxDecoding: Int { model.context.tuning.performance.favouredMaxDecoding }
-    /// The device's default: whether to measure step times.
-    var defaultMeasuresStepTimes: Bool { model.context.tuning.performance.measuresStepTimes }
+    /// Whether to measure step times: the device's default, and always for a draft model, whose guesses are many.
+    var defaultMeasuresStepTimes: Bool { model.context.tuning.performance.measuresStepTimes || blockDrafts }
     /// The head reports how sure it is of its drafts.
     var draftConfidence: Bool {
         get { batch.draftConfidence }
@@ -429,6 +437,7 @@ public final class StepRunner {
         h.update(data: try enc.encode(c.tuning.performance))
         h.update(data: Data("\(c.device.name) rows \(rows) speculative \(speculative) drafts \(draftVocabulary)".utf8))
         if let l = model.arch.loop { h.update(data: Data("loops \(l.count)".utf8)) }
+        if blockDrafts { h.update(data: try model.blockDraft!.weights.fileIdentity) }
         for (k, v) in model.options.sorted(by: { $0.key < $1.key }) { h.update(data: Data("option \(k) \(v)".utf8)) }
         return h.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -642,7 +651,7 @@ public final class StepRunner {
             if let lp = e.sample?.logprobs, !(0...TokenLogprobs.maxTop).contains(lp) {
                 throw ManifestError.unsupported("logprobs must be in 0...\(TokenLogprobs.maxTop)")
             }
-            if speculative && e.sample == nil && e.next == nil {
+            if headed && e.sample == nil && e.next == nil {
                 throw ManifestError.unsupported("request \(e.requestID): an unsampled entry of a speculative session needs `next`")
             }
             if e.mark {
@@ -699,7 +708,7 @@ public final class StepRunner {
         // The MTP head's rows (speculative sessions: every entry): drafting
         // entries first, then the rest, which only fill its cache.
         let idx = Array(rows.indices)
-        let order = speculative ? idx.filter { rows[$0].drafts > 0 } + idx.filter { rows[$0].drafts == 0 } : []
+        let order = headed ? idx.filter { rows[$0].drafts > 0 } + idx.filter { rows[$0].drafts == 0 } : []
         var mtpRows = 0, draftCount = 0
         for k in order {
             l.mtpRow[k] = mtpRows
@@ -750,6 +759,8 @@ public final class StepRunner {
         let step: Batch.Prepared
     }
     private var ahead: [Ahead] = []
+    /// Encoding a step takes about this long; the draft model's pass, from its commit on; when the one running should end.
+    private var encodeSeconds = 5e-4, passSeconds = 1e-3, passEnd = 0.0
 
     /// What an entry's step was (tokens, most drafts to check after it), and
     /// what came of it: tokens dropped, then the next entry's tokens.
@@ -771,9 +782,13 @@ public final class StepRunner {
         lastOutcome = [:]
     }
 
-    /// Encodes the likeliest steps after the running step `number - 1` of
-    /// `rows`, until it ends.
-    private func encodeAhead(_ rows: [Row], _ kinds: [Kind], _ l: Layout, number: Int, running: Session.InFlight) {
+    /// Encodes the likeliest steps after step `number - 1` of `rows`, until
+    /// `running` ends: that step, or with `dropped` (how many tokens of each
+    /// entry were, once known) the draft model's pass after it.
+    private func encodeAhead(_ rows: [Row], _ kinds: [Kind], _ l: Layout, number: Int, running: MTLCommandBuffer?, dropped known: [Int]? = nil) {
+        if let known {      // those for another outcome are of no use now
+            ahead.removeAll { a in zip(zip(a.rows, rows), known).contains { $0.0.start != $0.1.start + $0.1.tokens - $1 } }
+        }
         guard stepsAhead > 0, rows.allSatisfy({ $0.sampled && $0.masks.isEmpty }) else { return }
         // Per entry: the next one and the state slot it reads (nil: as the
         // step left it). The likeliest combinations, best first.
@@ -782,11 +797,15 @@ public final class StepRunner {
         for (k, r) in rows.enumerated() {
             let seen = outcomes[kinds[k]] ?? [:], total = seen.values.reduce(0, +)
             var likely: [(dropped: Int, next: Int, weight: Double)] = []
-            for dropped in 0..<(r.verify ? r.tokens : 1) {
+            for dropped in known.map({ $0[k]...$0[k] }) ?? 0...(r.verify ? r.tokens - 1 : 0) {
                 let kept = r.tokens - dropped
                 for next in 1...(1 + kinds[k].most) where r.start + kept + next <= config.maxContext {
                     likely.append((dropped, next, ((seen[Outcome(dropped: dropped, next: next)] ?? 0) + 0.1) / (total + 1)))
                 }
+            }
+            if known != nil {
+                let sum = likely.reduce(0) { $0 + $1.weight }
+                for i in likely.indices { likely[i].weight /= sum }
             }
             // Only the likeliest can be among the likeliest combinations.
             likely.sort { $0.weight > $1.weight }
@@ -806,13 +825,18 @@ public final class StepRunner {
             combined = Array(combined.prefix(stepsAhead))
         }
         for c in combined where c.weight >= leastLikely {
-            guard encodesAheadAlways || running.buffers.last!.status.rawValue < MTLCommandBufferStatus.completed.rawValue else { return }
+            if known != nil, ahead.contains(where: { $0.rows == c.choices.map(\.row) }) { continue }
+            guard encodesAheadAlways || running.map({ $0.status.rawValue < MTLCommandBufferStatus.completed.rawValue }) ?? false else { return }
+            // The draft model's pass is short: what is begun must be done when it ends.
+            let begun = ProcessInfo.processInfo.systemUptime
+            if known != nil, !encodesAheadAlways, begun + encodeSeconds > passEnd { return }
             // A queue has 64 command buffers and waits for one without end:
             // the steps held here never take more than half.
             guard ahead.reduce(0, { $0 + $1.step.bufferCount }) < 32 else { return }
             let next = c.choices.map(\.row)
             // One that has to grow first is encoded then.
             guard next.allSatisfy({ min($0.start + $0.tokens + 1, config.maxContext) <= $0.session.capacity }) else { continue }
+            guard next.allSatisfy({ $0.session.blockDraft?.holds($0.start + $0.tokens + draftRoom) ?? true }) else { continue }
             guard next.reduce(0, { $0 + $1.tokens }) <= config.maxRows,
                   batch.holdsLogitRows(next.reduce(0) { $0 + $1.sampleRows + $1.drafts }) else { continue }
             // The sessions as they will be then.
@@ -831,15 +855,17 @@ public final class StepRunner {
             }) else { return }
             ahead.append(Ahead(rows: next, slots: nl.slots, confidence: draftConfidence, step: step))
             aheadStats.encoded += 1
+            encodeSeconds += 0.1 * (ProcessInfo.processInfo.systemUptime - begun - encodeSeconds)
         }
     }
 
     private func step(_ es: [StepManifest.Entry]) throws -> [EntryResult] {
         let ss = es.map { sessions[$0.requestID]! }
+        for (e, s) in zip(es, ss) where s.blockDraft?.makeRoom(at: s.position, to: s.position + e.tokens.count + draftRoom) == true { ahead = [] }
         let rows = zip(es, ss).map { e, s in
             Row(session: s, id: e.requestID, tokens: e.tokens.count, start: s.position,
                 generated: tracks[e.requestID]!.generated, sampled: e.sample != nil, sampling: e.sample?.params,
-                logprobs: e.sample?.logprobs, masks: e.sample?.masks ?? [], verify: e.verify, draft: e.draft, headed: speculative)
+                logprobs: e.sample?.logprobs, masks: e.sample?.masks ?? [], verify: e.verify, draft: e.draft && headed, headed: headed)
         }
         let slot = steps % 2
         let l = layout(rows, number: steps)
@@ -865,7 +891,7 @@ public final class StepRunner {
         steps += 1
         let kinds = es.map { Kind(tokens: $0.verify ? $0.tokens.count : 1,
                                   most: !speculative || config.callerDrafts ? (verifies ? maxVerifyTokens - 1 : 0) : !($0.verify || $0.draft) ? 0 : min(1 + $0.moreDrafts, maxVerifyTokens - 1)) }
-        encodeAhead(rows, kinds, l, number: steps, running: running)
+        encodeAhead(rows, kinds, l, number: steps, running: running.buffers.last)
         do { try batch.finish(running) } catch { ahead = []; throw error }
 
         // Prompt tokens for the keys of saved states, and the marks.
@@ -906,13 +932,13 @@ public final class StepRunner {
                                redo: be.redo)
                     if be.redo { redo.append((be, kept + 1)) }
                 }
-                if speculative { headDraft(draftIndex[k]! + kept) }
-            } else if e.draft {
+                if headed { headDraft(draftIndex[k]! + kept) }
+            } else if e.draft, headed {
                 headDraft(draftIndex[k]!)
             }
             // The head's row of that draft, run once more on its own output
             // (its position, the next step's first, must be in the caches).
-            if e.moreDrafts > 0, maxVerifyTokens >= 3, s.position < config.maxContext, r.confidence ?? 1 >= e.moreDraftsFrom {
+            if headed, e.moreDrafts > 0, maxVerifyTokens >= 3, s.position < config.maxContext, r.confidence ?? 1 >= e.moreDraftsFrom {
                 let last = mtpRow[k]! + (e.verify ? r.accepted! : e.tokens.count - 1)
                 again.append((results.count, Batch.MTPEntry(session: s, row: last, tokens: 1, start: s.position, headRows: 1,
                                                             draftIndex: again.count, sampling: sm.params), r.draft!))
@@ -924,9 +950,44 @@ public final class StepRunner {
             tracks[e.requestID] = track
             results.append(r)
         }
-        try batch.redo(redo)
+        // The draft model does not need them: its pass goes first, they run while the CPU reads its guesses.
+        if !blockDrafts { try batch.redo(redo) }
         try draftOn(again, es, &results)
+        if blockDrafts {
+            let dropped = zip(es, results).map { $0.verify ? $0.tokens.count - $1.tokens.count : 0 }
+            try guess(es, ss, &results) {
+                passEnd = ProcessInfo.processInfo.systemUptime + passSeconds
+                try batch.redo(redo)
+                redo = []
+                encodeAhead(rows, kinds, l, number: steps, running: $0, dropped: dropped)
+            }
+            try batch.redo(redo)
+        }
         return results
+    }
+
+    /// Positions the draft model needs after a step's.
+    private var draftRoom: Int { model.blockDraft?.spec.blockSize ?? 0 }
+
+    /// The draft model's guesses for the entries that want some.
+    private func guess(_ es: [StepManifest.Entry], _ ss: [Session], _ results: inout [EntryResult],
+                       meanwhile: (MTLCommandBuffer) throws -> Void) throws {
+        let wanting = es.indices.filter { (es[$0].draft || es[$0].verify) && !results[$0].tokens.isEmpty && ss[$0].position < config.maxContext }
+        let found = try batch.guessBlocks(wanting.map {
+            .init(session: ss[$0], anchor: results[$0].tokens.last!, sampling: es[$0].sample?.params, limit: 1 + es[$0].moreDrafts)
+        }, vocabulary: draftVocabulary, meanwhile: meanwhile)
+        if !wanting.isEmpty { passSeconds += 0.1 * (batch.lastDraftWait - passSeconds) }
+        for (k, g) in zip(wanting, found) {
+            guard let first = g.first else { continue }
+            results[k].draft = first.token
+            results[k].moreDrafts = g.dropFirst().map(\.token)
+            if recordDraftLogits {
+                (results[k].draftLogits, results[k].moreDraftLogits) = (first.confidence.hashValue, g.dropFirst().map(\.confidence.hashValue))
+            }
+            guard draftConfidence else { continue }
+            results[k].confidence = first.confidence
+            results[k].moreConfidence = g.dropFirst().map(\.confidence)
+        }
     }
 
     /// Drafts after the first (`Entry.moreDrafts`): the head runs on its own

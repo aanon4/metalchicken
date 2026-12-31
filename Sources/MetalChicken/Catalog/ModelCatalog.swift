@@ -41,6 +41,13 @@ public struct ModelCatalog: Sendable {
         public let options: [ModelOption]
     }
 
+    /// An instance's draft model: same answers, sooner.
+    public struct Draft: Sendable, Equatable, Codable {
+        public let repo: String
+        /// Where it is on this Mac (nil: not here).
+        public let directory: URL?
+    }
+
     /// One instance.
     public struct Entry: Sendable, Equatable, Identifiable, Codable {
         /// The instance's name.
@@ -58,6 +65,8 @@ public struct ModelCatalog: Sendable {
         public let thinking: [ThinkingMode]
         /// Copies here, in format order.
         public let copies: [Copy]
+        /// The model that drafts for it, if its instance names one.
+        public let draft: Draft?
 
         public func copy(format: String) -> Copy? { copies.first { $0.format == format } }
     }
@@ -134,12 +143,17 @@ public struct ModelCatalog: Sendable {
             }
         }
         entries = book.instances.map { i in
+            let places = modelsDirectories.map { ModelFetcher.destination(of: i.name, format: BlockDraft.folder, in: $0) }
             let order = i.formats.keys.sorted()
             return Entry(id: i.name, repo: i.repo, revision: i.revision, recipe: i.recipe, description: i.description,
                          license: i.license, gated: i.gated, formats: i.offeredFormats, thinking: i.thinking,
-                         copies: (found[i.name] ?? []).sorted { (order.firstIndex(of: $0.format) ?? 99) < (order.firstIndex(of: $1.format) ?? 99) })
+                         copies: (found[i.name] ?? []).sorted { (order.firstIndex(of: $0.format) ?? 99) < (order.firstIndex(of: $1.format) ?? 99) },
+                         draft: i.draft.map { d in Draft(repo: d.repo, directory: places.first { d.isSource(of: $0) }) })
         }.sorted { $0.id < $1.id }
     }
+
+    /// An instance by name.
+    public func entry(_ name: String) -> Entry? { entries.first { $0.id == name } }
 
     /// A copy by id: "instance:format", an instance's name (its first
     /// copy that can run here, in format order), or a copy's folder.

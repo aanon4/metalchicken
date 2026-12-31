@@ -68,7 +68,7 @@ extension Batch {
     /// needed, by the head or by the MTP head, which reads every token's streams.
     func headRuns(_ es: [Entry], _ runs: [Run]) -> [Run]? {
         guard shortensLastLayer, collective.worldSize == 1, es.contains(where: { $0.headRows < $0.tokens }),
-              es.allSatisfy({ $0.session.hybrid?.mtp == nil }) else { return nil }
+              es.allSatisfy({ $0.session.hybrid?.mtp == nil }), !draftReadsLastOutput else { return nil }
         return runs.flatMap { run -> [Run] in
             var spans: [Range<Int>] = []
             for e in run.entries where e.headRows > 0 {
@@ -194,7 +194,7 @@ extension Batch {
         precondition(n <= maxRows, "\(n) rows in a step of at most \(maxRows)")
         try ensureLogitRows(nextLogit + mtp.reduce(0) { $0 + $1.headRows })
         var segments = buildSegments(es, slot: slot)
-        segments[segments.count - 1].work += extra
+        segments[segments.count - 1].work += extra + blockDraftWork(es, slot: slot, rows: n)
         segments[segments.count - 1].work += try buildMTPWork(mtp, firstLogitRow: nextLogit, vocabulary: draftVocabulary)
         let ctx = model.context
         var buffers: [MTLCommandBuffer] = [], gates: [Prepared.Gate] = []
@@ -352,6 +352,8 @@ extension Batch {
             cur.add("attention") { enc in
                 try ops.residualNorm(enc, x: BufferSlice(self.x), delta: delta.map { BufferSlice($0) },
                                      weight: layer.attnNorm, out: BufferSlice(self.normed), rows: n, eps: a.rmsNormEps)
+                try self.captureForDraft(enc, .residual, layer: layer.index, x: BufferSlice(self.x), rows: n)
+                try self.captureForDraft(enc, .mixerInput, layer: layer.index, x: BufferSlice(self.normed), rows: n)
                 for run in runs {
                     let sequences = run.entries.map {
                         MLAAttention.Sequence(row: $0.row, tokens: $0.tokens, start: $0.start,
@@ -392,6 +394,13 @@ extension Batch {
             pending = ffnOut
         }
         let headRows = es.reduce(0) { $0 + $1.headRows }
+        if draftReadsLastOutput, let delta = pending {
+            pending = nil
+            cur.add("draft rows") { enc in
+                try ops.add(enc, BufferSlice(self.x), BufferSlice(delta), out: BufferSlice(self.x), count: n * h)
+                try self.captureForDraft(enc, .residual, layer: m.layers.count, x: BufferSlice(self.x), rows: n)
+            }
+        }
         if headRows > 0 {
             let delta = pending
             cur.add("head") { enc in

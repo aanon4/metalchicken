@@ -16,12 +16,15 @@ func usage() -> Never {
                                  whether it runs here; --all lists every
                                  instance; --dir adds a models folder
                                  (also: instances)
-      get <instance> [--format F]  download an instance's files at its revision
+      get <instance> [--format F] [--draft-only]
+                                 download an instance's files at its revision
                                  (checked by hash; cloned from the Hugging
                                  Face cache where it has them) and convert
                                  them to format F (default: its first
                                  verified one) in ~/Library/Application
                                  Support/MetalChicken/Models/<instance>/<F>
+                                 and its draft model, if it has one, in
+                                 .../<instance>/draft (--draft-only: just that)
       convert <src> <dst> [--linears] [--head] [--floats] [--source ORG/NAME@REV]
               [--chat-template NAME]
                                  convert a Hugging Face checkpoint for this
@@ -50,7 +53,7 @@ func usage() -> Never {
                                  those and does nothing else
       tokenize <model-dir> TEXT  print token IDs for TEXT (BOS prepended)
       generate <model-dir> [--] TEXT [-n N] [--no-lock] [--no-speculative] [--draft-vocab K]
-               [--temperature T] [--top-k K] [--top-p P] [--seed S] [--loops N]
+               [--draft-model none|DIR] [--temperature T] [--top-k K] [--top-p P] [--seed S] [--loops N]
                                  continuation of TEXT (default 64 tokens), greedy
                                  unless T > 0 (then sampled, top-k / top-p off by
                                  default, seed random unless given; not speculative);
@@ -58,14 +61,17 @@ func usage() -> Never {
                                  models with an MTP head draft with it (same
                                  tokens, fewer steps), others copy drafts from
                                  the text so far, unless --no-speculative;
-                                 a head drafts from the first K token ids (default 65536,
+                                 the draft model installed with the model
+                                 (metalchicken get) drafts instead of its head,
+                                 unless --draft-model none; DIR: another;
+                                 drafts are among the first K token ids (default 65536,
                                  0: all); models that run layers in a loop
                                  (Dory2) make N passes per token (default:
                                  the model's; also for serve and profile);
                                  options go before "--", if any
       serve <model> [--host H] [--port P] [--context N] [--chunk N] [--sessions N]
             [--name NAME] [--no-lock] [--no-speculative] [--speculate N] [--draft-vocab K]
-            [--no-prefix-cache] [--prefix-cache-mb N] [--prefix-cache-disk-mb N]
+            [--draft-model none|DIR] [--no-prefix-cache] [--prefix-cache-mb N] [--prefix-cache-disk-mb N]
             [--prefix-cache-dir DIR] [--no-preemption] [--time-slice S] [--idle-unlock MIN]
             [--loops N]
                                  HTTP completions server (OpenAI-style
@@ -113,9 +119,9 @@ func usage() -> Never {
 func lockInMemory(_ model: Model) throws {
     let t0 = Date()
     model.prepareKernels()
-    let r = model.weights.lockGPUFiles()
+    let r = model.lockWeights()
     if let why = r.shortage {
-        model.weights.unlockGPUFiles()
+        model.unlockWeights()
         throw MetalChickenError.outOfMemory(why)
     }
     let gb = { (b: Int) in String(format: "%.2f GB", Double(b) / 1e9) }
@@ -149,6 +155,11 @@ func modelDir(_ i: Int) -> URL {
     }
     catalogName = e.instance
     return e.directory
+}
+
+/// --draft-model: "none", a folder, or (nil) the one installed with the model.
+func draftChoice(_ text: String?) -> DraftChoice {
+    text.map { $0 == "none" ? .none : .folder(URL(fileURLWithPath: $0, isDirectory: true)) } ?? .installed
 }
 
 func gpuBudget() -> Int {
@@ -185,6 +196,9 @@ do {
                 print("  \(mark) \(c.id)  \(ModelCatalog.size(c.gpuBytes)) GPU" + (c.verified ? ", verified" : ", not verified")
                       + "  \(c.directory.path)")
                 if let why = c.support.reason { print("      not runnable: \(why)") }
+            }
+            if let d = e.draft, !e.copies.isEmpty {
+                print("    draft model \(d.repo): " + (d.directory?.path ?? "metalchicken get \(e.id) --draft-only"))
             }
             let missing = e.formats.filter { e.copy(format: $0) == nil }
             if !missing.isEmpty { print("    get: " + missing.map { "metalchicken get \(e.id) --format \($0)" }.joined(separator: "; ")) }
@@ -230,19 +244,28 @@ do {
         var format = inst.offeredFormats.first ?? inst.formats.keys.sorted().first!
         if let i = rest.firstIndex(of: "--format"), i + 1 < rest.count { format = rest[i + 1] }
         else if inst.offeredFormats.count > 1 { print("formats: \(inst.offeredFormats.joined(separator: ", ")); getting \(format)") }
-        let fetcher = try ModelFetcher(instance: inst, format: format)
-        final class Last: @unchecked Sendable { var line = ""; var at = Date.distantPast }
-        let last = Last()
-        let t0 = Date()
-        let dst = try fetcher.run(progress: { p in
-            let pct = p.total > 0 ? Int(100 * Double(p.done) / Double(p.total)) : 0
-            let line = "\(p.phase.rawValue) \(p.file)"
-            guard line != last.line || Date().timeIntervalSince(last.at) > 2 else { return }
-            last.line = line
-            last.at = Date()
-            print("[\(pct)%] \(line)  \(ModelCatalog.size(Int(p.done))) of \(ModelCatalog.size(Int(p.total)))  (\(Int(Date().timeIntervalSince(t0)))s)")
-        })
-        print("ready: \(dst.path)")
+        func fetch(_ fetcher: ModelFetcher) throws {
+            final class Last: @unchecked Sendable { var line = ""; var at = Date.distantPast }
+            let last = Last()
+            let t0 = Date()
+            let dst = try fetcher.run(progress: { p in
+                let pct = p.total > 0 ? Int(100 * Double(p.done) / Double(p.total)) : 0
+                let line = "\(p.phase.rawValue) \(p.file)"
+                guard line != last.line || Date().timeIntervalSince(last.at) > 2 else { return }
+                last.line = line
+                last.at = Date()
+                print("[\(pct)%] \(line)  \(ModelCatalog.size(Int(p.done))) of \(ModelCatalog.size(Int(p.total)))  (\(Int(Date().timeIntervalSince(t0)))s)")
+            })
+            print("ready: \(dst.path)")
+        }
+        let draftOnly = rest.contains("--draft-only")
+        if !draftOnly { try fetch(ModelFetcher(instance: inst, format: format)) }
+        if let draft = ModelFetcher(draftOf: inst) {
+            if ModelFetcher.hasDraft(inst) { print("its draft model is here: \(draft.destination.path)") }
+            else { print("its draft model, \(inst.draft!.repo):"); try fetch(draft) }
+        } else if draftOnly {
+            print("\(inst.name) has no draft model"); exit(1)
+        }
     case "convert":
         guard args.count > 2 else { usage() }
         let src = URL(fileURLWithPath: args[1]), dst = URL(fileURLWithPath: args[2])
@@ -261,7 +284,21 @@ do {
         }
         var template: String? = nil
         if let i = rest.firstIndex(of: "--chat-template"), i + 1 < rest.count { template = rest[i + 1] }
-        let conv = try Converter(config: Data(contentsOf: src.appendingPathComponent("config.json")), options: options)
+        let config = try Data(contentsOf: src.appendingPathComponent("config.json"))
+        if BlockDraftConverter.isDraft(config: config) {
+            guard options == ConversionOptions(), template == nil else {
+                throw ConversionError.refused("a draft model is converted one way only (int4, fitted): no options but --source")
+            }
+            let of = try InstanceBook.standard().instances.first { i in
+                i.draft.map { $0.repo.lowercased() == info.source?.lowercased() && $0.revision == info.revision } ?? false
+            }
+            if of == nil { print("no instance names this draft (--source ORG/NAME@REV): converted with its own config.json only") }
+            info.instance = of?.name
+            try BlockDraftConverter(source: of?.draft).convertAll(source: src, into: dst, info: info)
+            print("ready: \(dst.path)")
+            break
+        }
+        let conv = try Converter(config: config, options: options)
         let t0 = Date()
         let st = try conv.convertAll(source: src, into: dst, info: info, chatTemplate: template) { i, n, f in
             print("[\(i)/\(n)] \(f)  (\(Int(Date().timeIntervalSince(t0)))s)")
@@ -373,6 +410,7 @@ do {
         let loops = number("--loops")
         let speculateUpTo = number("--speculate")
         let draftVocab = number("--draft-vocab") ?? Session.defaultDraftVocabulary
+        let draftModel = draftChoice(option("--draft-model"))
         let name = option("--name") ?? catalogName ?? dir.lastPathComponent
         let cacheMB = number("--prefix-cache-mb"), diskMB = number("--prefix-cache-disk-mb")
         let cacheDir = option("--prefix-cache-dir").map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -413,7 +451,7 @@ do {
         serving.stepTimesDirectory = Scheduler.Config.defaultStepTimesDirectory
         let service = ModelService(config: .init(
             host: host, port: UInt16(port), scheduler: serving,
-            lockWeights: lockWeights, idleUnlockAfter: idleMinutes > 0 ? idleMinutes * 60 : nil, loops: loops))
+            lockWeights: lockWeights, idleUnlockAfter: idleMinutes > 0 ? idleMinutes * 60 : nil, loops: loops, draft: draftModel))
         service.log = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         let lockStart = Date()
         try service.load(directory: dir, name: name)
@@ -456,7 +494,7 @@ do {
         FileHandle.standardError.write(Data(("serving \(name) on http://\(host):\(server.port)/v1 "
             + "(context \(context), chunks of \(scheduler.chunkTokens), sessions: \(limit)"
             + (scheduler.runner.verifies
-               ? ", speculative up to \(speculateUpTo ?? model.context.tuning.performance.speculativeMaxDecoding) decoding"
+               ? (model.blockDraft.map { ", draft model \($0.source?.repo ?? $0.weights.store.directory.path)" } ?? "") + ", speculative up to \(speculateUpTo ?? model.context.tuning.performance.speculativeMaxDecoding) decoding"
                : "")
             + (chat == nil ? "; no chat template" : "") + cacheNote
             + (lockWeights ? "; weights unlocked after " + (idleMinutes > 0 ? "\(idleMinutes) min idle" : "never") : "")
@@ -503,6 +541,7 @@ do {
         let topP = value("--top-p").map { Float($0) ?? -1 } ?? 1
         let seedText = value("--seed")
         let loops = value("--loops").flatMap { Int($0) }
+        let draftModel = draftChoice(value("--draft-model"))
         guard temperature >= 0, topK >= 0, topP > 0, topP <= 1 else { usage() }
         var sampling: SamplingParams? = nil
         if temperature > 0 {
@@ -513,7 +552,9 @@ do {
         guard !rest.isEmpty else { usage() }
         let text = rest.joined(separator: " ")
         let ctx = try MetalContext()
-        let model = try Model(directory: dir, context: ctx, loops: loops)
+        let model = try Model.load(directory: dir, draft: allowSpeculative ? draftModel : .none, context: ctx, loops: loops) {
+            FileHandle.standardError.write(Data(($0 + "\n").utf8))
+        }
         if lockWeights { try lockInMemory(model) }
         // Speculative decoding wins when over ~half the drafts are accepted
         // (measured 64-88% on Qwen4 across prose, code, translation, random hex).
@@ -521,16 +562,17 @@ do {
         let tok = try loadTokenizer(directory: dir)
         let prompt = try tok.encode(text, addBOS: true)
         let context = prompt.count + maxTokens + 1
-        // Models without a head: drafts copied from the text so far, where
-        // the scheduler can tell which are worth checking.
+        // With a draft model, or without a head: drafts copied from the text
+        // so far, where the scheduler can tell which are worth checking.
         var copying: Scheduler? = nil
         var emit: (Int) -> Void = { _ in }
-        if allowSpeculative && model.mtp == nil && maxTokens > 0 && model.context.tuning.performance.measuresStepTimes {
+        if allowSpeculative && model.mtp == nil && maxTokens > 0
+            && (model.blockDraft != nil || model.context.tuning.performance.measuresStepTimes) {
             var c = Scheduler.Config(maxContext: context, chunkTokens: min(model.context.tuning.numerics.prefillChunk, context),
                                      maxSessions: 1)
             c.stepTimesDirectory = Scheduler.Config.defaultStepTimesDirectory
             let s = try Scheduler(model: model, config: c) { if case .token(_, let t, _) = $0 { emit(t) } }
-            if s.copiesDrafts { copying = s; try s.prepare() }
+            if s.copiesDrafts || s.speculative { copying = s; try s.prepare() }
         }
         // Stream: re-decode the generated ids and print only the new suffix,
         // so multi-byte characters split across tokens print correctly.

@@ -465,6 +465,7 @@ struct ModelList: View {
                 if let c = copy {
                     Text("\(size(c.gpuBytes))" + (c.verified ? "" : " · not verified")).font(.caption).foregroundStyle(.secondary)
                     if let why = c.support.reason { Text(why).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
+                    if let d = e.draft, c.support.isSupported { draftView(d, id: "\(e.id):draft") }
                 } else if let d = download {
                     downloadView(d)
                 }
@@ -472,6 +473,18 @@ struct ModelList: View {
         }
         // The row's own height, so the left column can fill it (trash at the bottom).
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// Its draft model: here, on its way, or to be had.
+    @ViewBuilder func draftView(_ d: ModelCatalog.Draft, id: String) -> some View {
+        if d.directory != nil {
+            Text("with draft model").font(.caption).foregroundStyle(.secondary).help("\(d.repo): same answers, sooner")
+        } else if let x = snapshot?.downloads.first(where: { $0.id == id }) {
+            downloadView(x)
+        } else {
+            Button("Get its draft model") { run(false) { $0.download(id) } }
+                .controlSize(.small).help("\(d.repo): same answers, sooner")
+        }
     }
 
     @ViewBuilder func downloadView(_ d: ModelHost.Download) -> some View {

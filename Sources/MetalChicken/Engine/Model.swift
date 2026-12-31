@@ -111,6 +111,8 @@ public final class Model: @unchecked Sendable {
     public let finalMixer: HyperWeights?
     /// Multi-token prediction head (hyper-connection models that have one).
     public let mtp: MTPHead?
+    /// A draft model beside this one, in place of its own head (`BlockDraft`).
+    public let blockDraft: BlockDraft?
     public let ngram: NGram?
     /// Looped models (`arch.loop`): the steps around each pass.
     public private(set) var loop: LoopWeights? = nil
@@ -134,22 +136,25 @@ public final class Model: @unchecked Sendable {
     /// Refuses (`MetalChickenError.outOfMemory`) a model the Mac has no free
     /// memory for now, whatever holds it.
     /// `loops`: passes of a looped model (nil: its description's). `options`:
-    /// the user's choices (`ModelArchitecture.options(directory:)`).
-    public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single, loops: Int? = nil,
+    /// the user's choices (`ModelArchitecture.options(directory:)`). `draft`: the
+    /// folder of its draft model; the model's own head is then left out.
+    public convenience init(directory: URL, context: MetalContext, plan: PartitionPlan = .single, loops: Int? = nil, draft: URL? = nil,
                             options: [String: ModelOption.Value] = [:], memory: SystemMemory = .current) throws {
         let arch = try ModelArchitecture.load(directory: directory, options: options)
         let store = try WeightStore(directory: directory)
-        let bytes = store.files.filter { ModelWeights.staysInMemory($0) }.reduce(0) { $0 + $1.mappedByteCount }
+        let bytes = store.files.filter { ModelWeights.staysInMemory($0) && !(draft != nil && $0.url.lastPathComponent.hasPrefix("mtp-")) }
+            .reduce(try draft.map(BlockDraft.byteCount) ?? 0) { $0 + $1.mappedByteCount }
         // A small model needs no session reserve.
         let need = bytes < memory.ignoreBelow ? bytes : bytes + ModelCatalog.sessionReserve
         if let why = memory.shortage(adding: need, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
-        try self.init(arch: arch, store: store, context: context, plan: plan, loops: loops)
+        try self.init(arch: arch, store: store, context: context, plan: plan, loops: loops, draft: draft)
         weights.memory = memory
+        blockDraft?.weights.memory = memory
         self.options = options
     }
 
     public init(arch: ModelArchitecture, store: WeightStore, context: MetalContext,
-                plan: PartitionPlan = .single, loops: Int? = nil) throws {
+                plan: PartitionPlan = .single, loops: Int? = nil, draft: URL? = nil) throws {
         let gaps = arch.unsupportedFeatures
         guard gaps.isEmpty else { throw ConfigError.unsupported(gaps.joined(separator: "; ")) }
         let arch = try arch.unrolled(loops: loops)
@@ -157,6 +162,8 @@ public final class Model: @unchecked Sendable {
         self.plan = plan
         self.context = context
         self.ops = Ops(context: context)
+        guard draft == nil || plan.worldSize == 1 else { throw ConfigError.unsupported("a draft model on several nodes") }
+        blockDraft = try draft.map { try BlockDraft(directory: $0, for: arch, context: context) }
         overlappingLaunches = context.tuning.performance.overlappingLaunches && arch.layers.contains {
             $0.mixers.contains { if case .gatedDeltaNet = $0.mixer { true } else { false } }
         }
@@ -258,7 +265,7 @@ public final class Model: @unchecked Sendable {
                 finalMixer = try HyperWeights(weights: w, prefix: "\(root)hyper_connection_mixer", hidden: h,
                                               streams: streams, rank: rank, inject: false, quantization: arch.quantization)
                 finalNorm = nil
-                mtp = try MTPHead.load(weights: w, arch: arch, plan: plan)
+                mtp = blockDraft != nil ? nil : try MTPHead.load(weights: w, arch: arch, plan: plan)
                 if let g = arch.ngram {
                     let p = "\(root)layers.\(g.layer).ple"
                     ngram = NGram(spec: g, weights: try NGramWeights(weights: w, prefix: p, spec: g, hidden: h,
@@ -428,6 +435,8 @@ public final class Session: @unchecked Sendable {
     var attnScratch: MLAScratch! { batch.attnScratch }
     /// Hyper-connection models: streams, caches and slotted recurrent state.
     let hybrid: HybridResources?
+    /// What the draft model remembers of the sequence (batches with `useBlockDraft`).
+    let blockDraft: BlockDraftCache?
     /// Recurrent-state transitions so far (one per encoded chunk): a chunk
     /// reads slot stateIndex % slots and writes the next one.
     var stateIndex = 0
@@ -483,6 +492,9 @@ public final class Session: @unchecked Sendable {
             hybrid = nil
         }
         generated = try ctx.floatBuffer(count: maxContext)
+        blockDraft = try !speculative || b.blockDraft == nil ? nil
+            : BlockDraftCache(context: ctx, spec: model.blockDraft!.spec, maxRows: b.maxRows, maxContext: maxContext,
+                              spare: model.blockDraft!.spareRows)
     }
 
     /// `positions` rounded up to whole key blocks, at most maxContext.
@@ -519,6 +531,7 @@ public final class Session: @unchecked Sendable {
         stateIndex = 0
         stateFromOverride = nil
         hybrid?.clear(slot: 0)
+        blockDraft?.reset()
     }
 
     func idsSlot(_ s: Int) -> BufferSlice { batch.idsSlot(s) }

@@ -35,6 +35,10 @@ import Foundation
 //                (Off, Low, Medium, High, whatever the
 //                template calls them; Off, On for a switch); the one without "set" is what
 //                it does by default; only modes its own template has
+//   draft        {"repo", "revision", "config"}: a small model that guesses
+//                tokens for this one (`BlockDraftSpec`), downloaded with it;
+//                "config" is merged over the draft's own config.json: what
+//                its producer left out (how it reads this model's layers)
 //   config       values merged over config.json (its text config when
 //                nested) before the recipe reads it: what transformers'
 //                config class derives that the file leaves out (written
@@ -71,6 +75,14 @@ public struct InstanceVerification: Sendable, Equatable {
     public let notes: String?
 }
 
+/// The draft model that belongs to a model.
+public struct DraftSource: Sendable {
+    public let repo: String
+    public let revision: String
+    /// Merged over its config.json (nil: nothing).
+    let config: JSONObject?
+}
+
 /// One published model and how this engine reads it.
 public struct ModelInstance: Sendable {
     public static let format = 1
@@ -91,6 +103,7 @@ public struct ModelInstance: Sendable {
     /// Least first; the default is the one that sets nothing. Empty: nothing to choose.
     public let thinking: [ThinkingMode]
     public let verified: [InstanceVerification]
+    public let draft: DraftSource?
     /// Changes for this model only, as an extending recipe (nil: none).
     let overrides: Recipe.File?
     /// Values merged over config.json's (text) config before reading it.
@@ -139,7 +152,7 @@ public struct ModelInstance: Sendable {
             if let extra = o.keys.sorted().first(where: { !keys.contains($0) }) { throw bad("unknown key '\(at)\(extra)'") }
         }
         try only(top, ["instance", "repo", "revision", "recipe", "description", "license", "gated", "formats",
-                       "chatTemplate", "thinking", "config", "overrides", "verified"], "")
+                       "chatTemplate", "thinking", "draft", "config", "overrides", "verified"], "")
         guard top["instance"] as? Int == Self.format else { throw bad("\"instance\" must be \(Self.format)") }
         func string(_ o: [String: Any], _ k: String, required: Bool = false) throws -> String? {
             guard let v = o[k] else {
@@ -151,9 +164,24 @@ public struct ModelInstance: Sendable {
         }
         self.name = name
         repo = try string(top, "repo", required: true)!
-        guard repo.split(separator: "/").count == 2 else { throw bad("repo: \"org/name\"") }
         revision = try string(top, "revision", required: true)!
-        guard revision.count == 40, revision.allSatisfy(\.isHexDigit) else { throw bad("revision: a 40-digit commit") }
+        func check(_ repo: String, _ revision: String, _ at: String = "") throws {
+            guard repo.split(separator: "/").count == 2 else { throw bad("\(at)repo: \"org/name\"") }
+            guard revision.count == 40, revision.allSatisfy(\.isHexDigit) else { throw bad("\(at)revision: a 40-digit commit") }
+        }
+        try check(repo, revision)
+        if let d = top["draft"] {
+            guard let d = d as? [String: Any] else { throw bad("draft: an object") }
+            try only(d, ["repo", "revision", "config"], "draft.")
+            let r = try string(d, "repo", required: true)!, v = try string(d, "revision", required: true)!
+            try check(r, v, "draft.")
+            // Read again with the order of its keys kept.
+            let kept = ((try JSONObject.parse(data) as? JSONObject)?["draft"] as? JSONObject)?["config"]
+            guard kept == nil || kept is JSONObject else { throw bad("draft.config: an object") }
+            draft = DraftSource(repo: r, revision: v, config: kept as? JSONObject)
+        } else {
+            draft = nil
+        }
         recipe = try string(top, "recipe", required: true)!
         description = try string(top, "description")
         license = try string(top, "license")

@@ -409,13 +409,17 @@ public final class PrefixCache: @unchecked Sendable {
 /// weight file's name, size, modification date and header (values are not
 /// read: changing a file changes its date).
 extension Model {
+    var fileIdentity: Data { get throws { try weights.fileIdentity } }
+}
+
+extension ModelWeights {
     var fileIdentity: Data {
         get throws {
             var h = SHA256()
             let fm = FileManager.default
-            let dir = weights.store.directory
+            let dir = store.directory
             if let c = fm.contents(atPath: dir.appendingPathComponent("config.json").path) { h.update(data: c) }
-            for f in weights.store.files.sorted(by: { $0.url.lastPathComponent < $1.url.lastPathComponent }) {
+            for f in store.files.sorted(by: { $0.url.lastPathComponent < $1.url.lastPathComponent }) {
                 let a = try fm.attributesOfItem(atPath: f.url.path)
                 let size = (a[.size] as? NSNumber)?.intValue ?? 0
                 let date = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
@@ -441,7 +445,10 @@ struct StateCopies: @unchecked Sendable {
 
 extension Session {
     struct StateRegion {
-        let buffer: MTLBuffer, bytes: Int
+        let buffer: MTLBuffer
+        var offset = 0
+        let bytes: Int
+        var contents: UnsafeMutableRawPointer { buffer.contents() + offset }
         /// Overwritten by every token (else rows by position).
         var recurrent = false
     }
@@ -472,6 +479,15 @@ extension Session {
             if slot < r.ngramConv.count { out.append(.init(buffer: r.ngramConv[slot], bytes: r.ngramConv[slot].length, recurrent: true)) }
             if let m = r.mtp { attention(m.cache) }
         }
+        // The draft model's last window: its rows move, so it counts as recurrent.
+        if let d = blockDraft {
+            precondition(d.holds(p), "the draft's cache does not hold position \(p)")
+            for c in d.layers {
+                for b in [c.keys, c.values] {
+                    out.append(.init(buffer: b, offset: (d.firstKept(p) - d.base) * c.keyRowBytes, bytes: d.savedRows * c.keyRowBytes, recurrent: true))
+                }
+            }
+        }
         return out
     }
 
@@ -494,6 +510,7 @@ extension Session {
             buffers += r.ngramConv
             if let m = r.mtp { attention(m.cache) }
         }
+        blockDraft?.layers.forEach(attention)
         for b in buffers { memset(b.contents(), 0x3E, b.length) }   // 0.186 as float
     }
 
@@ -504,7 +521,7 @@ extension Session {
         var d = Data(count: regions.reduce(0) { $0 + $1.bytes })
         d.withUnsafeMutableBytes { out in
             var o = 0
-            for r in regions { memcpy(out.baseAddress! + o, r.buffer.contents(), r.bytes); o += r.bytes }
+            for r in regions { memcpy(out.baseAddress! + o, r.contents, r.bytes); o += r.bytes }
         }
         return d
     }
@@ -525,7 +542,7 @@ extension Session {
                     recurrent.withUnsafeBytes { _ = memcpy(out.baseAddress! + o, $0.baseAddress! + taken, r.bytes) }
                     taken += r.bytes
                 } else {
-                    copies.add(out.baseAddress! + o, r.buffer.contents(), r.bytes)
+                    copies.add(out.baseAddress! + o, r.contents, r.bytes)
                 }
                 o += r.bytes
             }
@@ -540,6 +557,7 @@ extension Session {
     func restore(tokens: [Int], from saved: PrefixCache.Saved) -> Bool {
         reset()
         let n = tokens.count
+        blockDraft.map { $0.reset(from: $0.firstKept(n)) }
         let source = stateRegions(length: saved.length, slot: 0), target = stateRegions(length: n, slot: 0)
         let whole = source.reduce(0) { $0 + $1.bytes }
         let recurrent = source.reduce(0) { $0 + ($1.recurrent ? $1.bytes : 0) }
@@ -550,10 +568,10 @@ extension Session {
             var o = 0, fromCut = whole + (cut ?? 0) * recurrent, copies = StateCopies()
             for (s, t) in zip(source, target) {
                 if s.recurrent && n != saved.length {
-                    copies.add(t.buffer.contents(), src.baseAddress! + fromCut, t.bytes)
+                    copies.add(t.contents, src.baseAddress! + fromCut, t.bytes)
                     fromCut += t.bytes
                 } else {
-                    copies.add(t.buffer.contents(), src.baseAddress! + o, t.bytes)
+                    copies.add(t.contents, src.baseAddress! + o, t.bytes)
                 }
                 o += s.bytes
             }

@@ -275,6 +275,14 @@ extension Batch {
             }
             pending = true   // the next read writes it
         }
+        // Rows a draft model reads, once `read` has brought the residual up to date (`layer`: the block's; at a block's start).
+        func capture(_ source: BlockDraftSpec.Source, _ layer: Int) {
+            guard draftReads(source, layer: layer) else { return }
+            cur.add("draft rows") { enc in
+                try self.captureForDraft(enc, source, layer: layer, x: source == .mixerInput ? mixed : hyperModel ? streams : x,
+                                         streams: source == .mixerInput ? 1 : sN, rows: n)
+            }
+        }
         for layer in m.layers {
             let parallel = a.parallelBlocks && !layer.mixers.isEmpty && layer.ffn != nil
             if let g = m.ngram, g.spec.layer == layer.index {
@@ -401,7 +409,10 @@ extension Batch {
                 }
             }
             if !layer.mixers.isEmpty {
-                read(layer.hyper?.attn, layer.attnNorm, bias: layer.attnNormBias) { layer.mixers[0].mixer.readsOnlySplit($0, rows: $1) }
+                let whole = draftReads(.mixerInput, layer: layer.index)
+                read(layer.hyper?.attn, layer.attnNorm, bias: layer.attnNormBias) { !whole && layer.mixers[0].mixer.readsOnlySplit($0, rows: $1) }
+                capture(.residual, layer.index)
+                capture(.mixerInput, layer.index)
                 condition()
                 if layer.mixers.count == 1, layer.mixers[0].inputScale == nil, layer.mixers[0].outputScale == nil {
                     addMixer(layer.mixers[0].mixer, input: mixed, output: y)
@@ -444,6 +455,7 @@ extension Batch {
                     read(layer.hyper?.ffn, layer.ffnNorm, bias: layer.ffnNormBias) { ops, rows in
                         if case .moe(let w) = ffn { m.moe!.readsOnlySplit(w, ops, tokens: rows) } else { false }
                     }
+                    if layer.mixers.isEmpty { capture(.residual, layer.index) }
                 }
                 condition()
                 let ffnOut = parallel ? BufferSlice(r.branchOut!) : y
@@ -480,6 +492,13 @@ extension Batch {
             }
         }
         flushStreams()
+        if draftReadsLastOutput {
+            if pending {
+                pending = false
+                cur.add("residual") { enc in try ops.add(enc, x, y, out: x, count: n * h) }
+            }
+            capture(.residual, m.layers.count)
+        }
         let headRows = es.reduce(0) { $0 + $1.headRows }
         if headRows > 0 {
             let delta = pending ? y : nil

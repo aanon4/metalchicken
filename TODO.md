@@ -58,6 +58,16 @@ measurements) on 2026-12-27. Remove an item when it is done.
       27 / 24 ms : 88-110 / 60 / 235 (626-2349 with memory full of saved states); writing code 325 :
       175 tok/s, 4 requests 595 : 237; follow-up turns 41-63 ms (one 103) : 106-285, 298-366 after
       a pause of 1.5 s.
+      Again after the 31 copied guesses (fe17d9a): first token of 2K / 8K / 33K 0.30 / 1.13 / 4.36 s : 0.57 / 2.21 /
+      9.03; short coding prompts 327 : 200 tok/s, 4 requests 605 : 338. 25 tasks of our own (greedy, no thinking; tok/s of
+      generation): new code 302 : 193, editing 648 : 456, fixes 283 : 197, tests 365 : 210, porting 349 : 220, chat 172 :
+      140, summaries 233 : 151, JSON 383 : 220; all with prompts 61 : 93 s, four at once 33 : 65 s. (With a 6K context
+      and no prefix cache our editing is 495, not 456: not looked into.) Follow-up turns not run again.
+      With the draft model (2026-12-30, Splash's figures from the same day, not run again): first token of 2K / 8K / 33K
+      0.58 / 2.15 / 8.76 s; short coding prompts 327 : 249 tok/s, 4 requests 605 : 368; the 25 tasks: new code 302 : 223,
+      editing 648 : 500, fixes 283 : 229, tests 365 : 266, porting 349 : 264, chat 172 : 142, summaries 233 : 162, JSON 383 :
+      303; all 61 : 82 s, four at once 33 : 58 s. What is left: its steps of 8 rows take 17 ms, ours ~20 (experts, DeltaNet's
+      recurrence); it checks trees of guesses (Tim: not now); prompts.
 - [ ] The first GPU step after a pause takes ~200 ms longer (Qwen4: 21 tokens 245 ms
       after 1.5 s, 65-80 after 0.15 s; a 512-token chunk 408 for 105). Splash shows none of
       it. Probably the weights' GPU mapping, which macOS gives up when idle (not
@@ -77,7 +87,7 @@ measurements) on 2026-12-27. Remove an item when it is done.
       (2026-12-30, `numerics.decodeKernels`): 8 rows 24.7 -> 20.4 ms, 16 rows 40.2 -> 29.3. Left there: routed
       experts, half of an 8-row step (11.1 ms, Splash 8.0; to try: rows by expert with the decode tile),
       and DeltaNet's recurrence, still once per row. One row costs 0.8 ms more than with the
-      kernels before (hyper reads 0.5, DeltaNet 0.2). The drafter: not started (ask Tim first).
+      kernels before (hyper reads 0.5, DeltaNet 0.2). The drafter: done (2026-12-30, `BlockDraft`).
       Our own head now guesses up to four ahead (2026-12-30): code 181 -> 204 tok/s, prose the same.
       Copied guesses up to 31 ahead, experts read once per 4 rows from 10 rows on (2026-12-30): 16 rows 17.4 ->
       16.0 ms of experts, 32 rows 31 -> 24 (reading each expert once would take ~15). DeltaNet's recurrence
@@ -89,7 +99,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       or counting the queued bytes and waiting only when they are too many.
 - [ ] Then from Splash too: saved states of 19 MiB (int8; ours are 0.5 GB and
       more: disk writes, agents' turns), decode steps of 16 rows (16 ms; ours
-      29), DFlash2 drafts.
+      29).
+- [ ] Draft models, small gains not tried: confidence judged by how deep a guess is (now first, second, later); no
+      pass while a long copy is being checked; the pass committed with the step (at most 0.25 ms).
 - [ ] Qwen4 decode on M5 Max after MoE and DeltaNet (step 9.7 ms GPU):
       lanes for the attention indexer (~9 us per layer, independent of
       q / k / v), hyper reads (2.4 ms). (Time outside the GPU: steps are
