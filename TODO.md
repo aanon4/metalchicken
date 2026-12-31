@@ -67,7 +67,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       With the draft model (2026-12-30, both run again): first token of 2K / 8K / 33K 0.30 / 1.13 / 4.36 : 0.58 / 2.15 /
       8.79 s; short coding prompts 323 : 247 tok/s, 4 requests 586 : 377; follow-up turns 43-48 ms : 91-371; the 25 tasks:
       new code 300 : 222, editing 639 : 495, fixes 306 : 227, tests 382 : 269, porting 335 : 268, chat 178 : 143, summaries
-      238 : 162, JSON 381 : 304; all 59 : 82 s, four at once 33 : 53 s (58 in a run before). What is left: its steps of 8 rows take 17 ms, ours ~20 (experts, DeltaNet's
+      238 : 162, JSON 381 : 304; all 59 : 82 s, four at once 33 : 53 s (58 in a run before). Again with chunks of 2048 and shared scratch (f5a982b; same evening, macOS holding ~1 GB more): 2K / 8K / 33K 0.30 / 1.13 /
+      4.33 : 0.48 / 1.76 / 7.48 s; the 25 tasks 61 : 81 s, four at once 42 : 54 (Splash short of memory; 33 with more free);
+      four short requests 308 : 383 tok/s (Splash ran them in turn; 586 with more free). What is left: its steps of 8 rows take 17 ms, ours ~20 (experts, DeltaNet's
       recurrence); it checks trees of guesses (Tim: not now); prompts.
 - [ ] The first GPU step after a pause takes ~200 ms longer (Qwen4: 21 tokens 245 ms
       after 1.5 s, 65-80 after 0.15 s; a 512-token chunk 408 for 105). Splash shows none of
