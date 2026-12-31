@@ -30,6 +30,8 @@ import Testing
     /// hyper-connection Qwen4 fixtures and the Llama-shaped dense family.
     static let endToEndModels = models + [
         Model(name: Qwen4ReferenceTests.name, weights: Qwen4ReferenceTests.weights, available: true),
+        // Heads wide enough for attention/attend_step.
+        Model(name: "synthetic-qwen4-wide", weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-wide"), available: true),
         Model(name: "synthetic-qwen4-int4", weights: TestPaths.fixtures.appendingPathComponent("models/synthetic-qwen4-int4"),
               available: true),
         // Every Linear int4 (DeltaNet's qkv / z / out, attention, shared experts, MTP) and the head.

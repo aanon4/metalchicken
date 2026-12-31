@@ -37,6 +37,11 @@ extension Model {
                 if a.qkNorm, a.rope != nil { compile(["qsa_prep_d\(a.headDim)_bf16"]) }     // the file; which format is quick
             }
         }
+        if let a = attention, ops.decodeKernels == .tensor, Ops.stepAttentionSupported(a) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                compile(["qsa_attend_step_all_d\(a.headDim)"] + (a.indexer == nil ? [] : ["qsa_attend_step_listed_d\(a.headDim)", "qsa_scores_step"]))
+            }
+        }
         if let moe, moe.expertKernels == .tensor, let format, moe.runsTensor(format) {
             // Which ones may take a question to the GPU (`hasLaneLayout`).
             DispatchQueue.global(qos: .userInitiated).async { [context] in compile(moe.tensorPipelines(format, context)) }

@@ -126,8 +126,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       reading our 16-bit weights alone is 1.7, Splash's 8-bit ones 0.9.
       DeltaNet (2026-12-31, CLAUDE.md "DeltaNet in generation steps"): 2.5 / 2.5 / 2.55 / 2.7 / 3.8 / 6.5 ms, 0.7 ahead of Splash at 8 rows, 0.3 behind at 16;
       reading weights and state alone 1.64. Not done: the redo after partly kept guesses (0.5 ms of GPU time per cycle, of which 0.3 moves the state)
-      could be the next step's first tokens instead. Next by size: hyper reads 0.75 (weights), experts 0.5 at 8 rows, 2.6 at 16; attention's M1 Pro
-      kernels are ~0.55 of its 1.3 ms.
+      could be the next step's first tokens instead. Next by size: hyper reads 0.75 (weights), experts 0.5 at 8 rows, 2.6 at 16.
+      Attention (2026-12-31, CLAUDE.md "Attention in generation steps"): 0.83 / 0.84 / 0.86 / 0.89 / 1.25 / 2.02 ms, 0.3 ahead of Splash at 8 rows, level at
+      16. In long chats 1.9 to 2.0 ms at 8 rows (reading alone 0.8 at 4,000 tokens, 1.5 at 12,000). Left there: the indexer's choice, 12 to 17 us per layer.
 - [ ] Saved states are 0.6 GB at 8K tokens and 1.8 GB at 33K: beside Qwen4 memory soon fills,
       and then storing one holds up the stepping thread (every running reply) for up to ~2 s
       while older ones are written (`PrefixCache.spill` waits, so that no more than one
@@ -138,10 +139,6 @@ measurements) on 2026-12-27. Remove an item when it is done.
       29).
 - [ ] Draft models, small gains not tried: confidence judged by how deep a guess is (now first, second, later); no
       pass while a long copy is being checked; the pass committed with the step (at most 0.25 ms).
-- [ ] Qwen4 decode on M5 Max after MoE and DeltaNet (step 9.7 ms GPU):
-      lanes for the attention indexer (~9 us per layer, independent of
-      q / k / v), hyper reads (2.4 ms). (Time outside the GPU: steps are
-      encoded ahead since 2026-12-28.)
 - [ ] Mamba2 on M5 Max with a real model (switch points and the chunked scan
       were timed on synthetic weights; none is downloaded here).
 - [ ] Measure `performance.overlappingLaunches` and `router_select_flat` on

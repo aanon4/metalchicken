@@ -26,7 +26,7 @@ read it before making structural decisions.
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
   element-wise, `linear_decode` (decode linears on the matrix units), `sample` (samplers), `sample_split` and `argmax_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
-  (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attention_ref`, `split`
+  (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attend_step`, `merge_step` and `indexer_step` (generation steps), `attention_ref`, `split`
   (split-key decode + merges), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `router_rank`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
@@ -2838,6 +2838,26 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   nothing in the block), 16 rows sharing one read of the weights (slower: the caches share it already, 16 rows wait for the matrix units).
   Splash never moves the state for guesses: each row's query is changed so that all read the old state in one product, and the next step
   moves it for the kept ones. Not for us: a row's bits would depend on where its step began.
+- Attention in generation steps, measured from the limit (2026-12-31, M5 Max; `attention/attend_step`, `merge_step`, `indexer_step`,
+  `include/attend_step.h`, `Engine/StepAttention.swift`). The limit, us per Qwen4 layer at 350 / 4,000 / 12,000 tokens of context: reading the
+  weights and what a token sees of the cache 45 / 78 / 151. Before, at 8 rows, 129 / 291 / 607: M1 Pro kernels, a threadgroup per block of 64 keys and token.
+  Now a row's groups of 4 keys (its picks, or all from the window's start) are cut into slices, whose length depends only on that row's own number of
+  groups (`step_slice_groups`), so its bits do not depend on the step. A slice and KV head is one threadgroup on the matrix units (scores and output;
+  16-bit halves hi + lo, float32 accuracy whatever `tensorHalves` says: 1.5e-6; one half would save ~4 us at 2e-4); `qsa_merge_step` adds the slices in
+  order and applies the output gate. The indexer's scores run on the matrix units too, and its choice is written as a list (`qsa_select_step`), so nothing
+  walks keys that were not picked. Launches: q, k, v and the index projections side by side, then norms and ropes, then scores, choice, attend, merge.
+  Whole block, us per layer at 1 / 3 / 8 / 16 / 31 rows: context 350 72 / 77 / 81 / 116 / 194, 4,000 122 / 140 / 194 / 259 / 408, 12,000 129 / 146 / 197 / 266 / 420.
+  In real steps after short prompts (profiler) ms per step of 1 / 3 / 8 / 16 / 32 rows 1.17 / 1.32 / 1.33 / 1.65 / 2.57 -> 0.83 / 0.86 / 0.89 / 1.25 / 2.02 (Splash 1.1 /
+  1.2 / 1.2 / 1.2).
+  When: `decodeKernels` `.tensor`, heads of 64, 128 or 256 in eights per KV head, float32 cache, indexer groups of 4 (`takesStepAttention`); else as
+  before. Also prompt pieces under `matmulMinRows`, and the draft model's pass (not timed by itself).
+  Predictions against the kernels before (read 8 tokens at a time, 10 texts): KL 0.00007 after 512 tokens (one text), 0.00000 after 4,096 and 12,032, there
+  every top token the same. References met (2.7e-5 to 5.4e-5); 1 of 25 replies parts at a near-tie. Only Qwen4 was run.
+  Fixture `synthetic-qwen4-wide` (heads of 64: the other Qwen4 fixtures are too narrow for these kernels). `StepAttentionTests`: 41 of 46 mutations
+  caught, the others give equally right results.
+  No help: launching q / k / v beside the indexer's chain with barriers per buffer.
+  Traps: a head's power of two must be undone by the lane that knows it (other rows' factors gave errors of 1.3); places a token cannot see must load
+  a key that it does see, for a weight of 0 times infinity is not 0.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

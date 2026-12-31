@@ -29,6 +29,7 @@ Models:
                      the prompt length so sparse selection is exercised; the
                      prompt contains EOS so the n-gram history reset is too.
                      Committed to Fixtures/models/synthetic-qwen4/ (BF16).
+  synthetic-qwen4-wide  the same with 16 heads of 64 and a budget of 16 keys.
   synthetic-llama    random dense models of the Llama-shaped family, built with
   synthetic-qwen2    transformers' own classes (committed, BF16): Llama with
   synthetic-qwen3    llama3 rope scaling, GQA and untied head; Qwen2 with q/k/v
@@ -814,9 +815,9 @@ def deterministic_indexer():
     q4.select_topk_indices = select
 
 
-def synthetic_qwen4_model():
+def synthetic_qwen4_model(name="synthetic-qwen4", **shape):
     deterministic_indexer()
-    cfg = Qwen4MoeTextConfig(
+    cfg = Qwen4MoeTextConfig(**{**dict(
         vocab_size=256, hidden_size=64, num_hidden_layers=5,
         layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention",
                      "full_attention"],
@@ -832,7 +833,7 @@ def synthetic_qwen4_model():
                          "mrope_interleaved": True, "mrope_section": [2, 1, 1]},
         max_position_embeddings=512, rms_norm_eps=1e-6, tie_word_embeddings=False,
         bos_token_id=1, eos_token_id=1, pad_token_id=None, output_gate_type="sigmoid",
-    )
+    ), **shape})
     torch.manual_seed(4321)
     model = Qwen4MoeForCausalLM(cfg).to(torch.float32)
     # Re-initialise with useful magnitudes, rounded to bf16 (as synthetic-mla).
@@ -853,7 +854,7 @@ def synthetic_qwen4_model():
             p.copy_(p.to(torch.bfloat16).to(torch.float32))
     model.eval()
 
-    out = FIXTURES / "models" / "synthetic-qwen4"
+    out = FIXTURES / "models" / name
     out.mkdir(parents=True, exist_ok=True)
     for f in out.iterdir():
         f.unlink()
@@ -865,14 +866,14 @@ def synthetic_qwen4_model():
     ids[0, 0] = cfg.bos_token_id
     ids[0, 21] = cfg.eos_token_id   # resets the n-gram history mid-prompt
 
-    out_dir = FIXTURES / "reference" / "synthetic-qwen4"
+    out_dir = FIXTURES / "reference" / name
     out_dir.mkdir(parents=True, exist_ok=True)
     caps = capture_qwen4(model, ids)
     tensors = {"input_ids": ids[0].to(torch.int32).contiguous()}
     tensors.update(caps)
     save_file(tensors, str(out_dir / "forward.safetensors"), metadata={"generator": "make_fixtures.py"})
     manifest = {
-        "model": "synthetic-qwen4",
+        "model": name,
         "transformers_version": transformers.__version__,
         "torch_version": torch.__version__,
         "compute_dtype": "float32",
@@ -892,7 +893,7 @@ def synthetic_qwen4_model():
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     print(f"wrote {out_dir} ({len(tensors)} tensors)")
-    write_greedy("synthetic-qwen4", model, ids[0, :10].tolist(), 24)
+    write_greedy(name, model, ids[0, :10].tolist(), 24)
     add_mtp_head(out, attention_layer=2, hidden=cfg.hidden_size, streams=cfg.hc_count)
 
 
@@ -1676,7 +1677,7 @@ def qwen4_tokenizer(name="qwen4-35b-a3b"):
 
 if __name__ == "__main__":
     torch.set_grad_enabled(False)
-    parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-int4",
+    parts = sys.argv[1:] or ["tiny", "synthetic", "synthetic-int4", "synthetic-qwen4", "synthetic-qwen4-wide", "synthetic-qwen4-int4",
                              "synthetic-llama", "synthetic-qwen2", "synthetic-qwen3", "synthetic-mistral", "synthetic-olmo2", "synthetic-phi3", "synthetic-phi3-longrope", "synthetic-starcoder2",
                              "synthetic-glm", "synthetic-glm4", "synthetic-llama-mlp-bias", "synthetic-cohere",
                              "synthetic-deepseek-v2", "synthetic-deepseek-v2-lite",
@@ -1694,6 +1695,10 @@ if __name__ == "__main__":
         synthetic_int4_model()
     if "synthetic-qwen4" in parts:
         synthetic_qwen4_model()
+    if "synthetic-qwen4-wide" in parts:
+        # Heads as wide as the kernels of attention/attend_step need; 4 groups picked.
+        synthetic_qwen4_model("synthetic-qwen4-wide", num_attention_heads=16, head_dim=64, indexer_n_heads=4, indexer_head_dim=32,
+                              indexer_budget=16)
     if "synthetic-qwen4-int4" in parts:
         synthetic_qwen4_int4_model()
     if "synthetic-qwen4-linears-int4" in parts:

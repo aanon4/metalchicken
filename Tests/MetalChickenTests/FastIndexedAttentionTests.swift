@@ -39,6 +39,7 @@ import Testing
                     cache: CacheFormat = .f32, whole: Int = 0, wholeTokens: Int? = nil, picked: Bool = false,
                     selected: (Int, Int) -> Bool = { selected(pos: $0, group: $1) }) throws -> [Float] {
         let ctx = try MetalContext.accurate(), ops = Ops(context: ctx)
+        ops.decodeKernels = .fast    // StepAttentionTests has the others
         ops.matmulMinRows = matrixRows ?? 16   // whatever this chip's tuning says
         ops.attentionWholeFrom = whole
         ops.attentionPickedFrom = picked ? 1 : 0
