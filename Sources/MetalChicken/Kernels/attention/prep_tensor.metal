@@ -1,6 +1,7 @@
 #include "../include/linear_tensor.h"
 #include "../include/rows.h"
 #include "../include/attend_codes.h"
+#include "../include/int8.h"
 
 // What stands between the linears and the products of a prompt chunk's
 // attention, written as the split rows the next product reads
@@ -86,9 +87,10 @@ struct GateSplitParams { uint width, headDim, gateStride; };   // gateStride: el
 constant constexpr uint kGSGroups = 16;                        // simdgroups per row
 
 // x[r, h, i] sigmoid(g[r, h, i]) as split rows of `width` values:
-// mul_sigmoid and linear_split_rows in one pass, the same bits.
+// mul_sigmoid and linear_split_rows in one pass, the same bits. CODES: in 8 bits instead (include/int8.h),
+// for a projection that reads them so: `split` holds the codes, `scale` their scales.
 // N: values of four per lane (width at most 2048 N). Threadgroups: rows x 512.
-template <uint N>
+template <uint N, bool CODES>
 kernel void qsa_gate_split(device const float *x            [[buffer(0)]],
                            device const float *g            [[buffer(1)]],
                            device half *split               [[buffer(2)]],
@@ -115,6 +117,13 @@ kernel void qsa_gate_split(device const float *x            [[buffer(0)]],
         float4 a = abs(v[i]);
         m = max(m, max(max(a.x, a.y), max(a.z, a.w)));
     }
+    if (CODES) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i)
+            int8_store(v[i], (i * kGSGroups + sg) * 32 + lane, p.width, 1.0f, (device char4 *)split + ulong(r) * cols,
+                       scale + ulong(r) * (p.width / 64), lane);
+        return;
+    }
     m = simd_max(m);
     if (lane == 0) largest[sg] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -138,10 +147,13 @@ INSTANTIATE_QSA_PREP("d64_bf16", LoadBF16, ushort, 64)
 INSTANTIATE_QSA_PREP("d128_bf16", LoadBF16, ushort, 128)
 INSTANTIATE_QSA_PREP("d256_bf16", LoadBF16, ushort, 256)
 
-#define INSTANTIATE_GATE_SPLIT(SUFFIX, N)                                                                  \
-template [[host_name("qsa_gate_split_" SUFFIX)]] kernel void qsa_gate_split<N>(                           \
+#define INSTANTIATE_GATE_SPLIT(NAME, N, CODES)                                                             \
+template [[host_name(NAME)]] kernel void qsa_gate_split<N, CODES>(                                        \
     device const float *, device const float *, device half *, device float *, device float *,            \
     constant GateSplitParams &, uint, uint, uint);
-INSTANTIATE_GATE_SPLIT("n1", 1)
-INSTANTIATE_GATE_SPLIT("n2", 2)
-INSTANTIATE_GATE_SPLIT("n4", 4)
+INSTANTIATE_GATE_SPLIT("qsa_gate_split_n1", 1, false)
+INSTANTIATE_GATE_SPLIT("qsa_gate_split_n2", 2, false)
+INSTANTIATE_GATE_SPLIT("qsa_gate_split_n4", 4, false)
+INSTANTIATE_GATE_SPLIT("qsa_gate_codes_n1", 1, true)
+INSTANTIATE_GATE_SPLIT("qsa_gate_codes_n2", 2, true)
+INSTANTIATE_GATE_SPLIT("qsa_gate_codes_n4", 4, true)

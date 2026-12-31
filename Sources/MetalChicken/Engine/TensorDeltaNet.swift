@@ -81,8 +81,9 @@ extension Ops {
               w.norm.dtype == .bf16 || w.norm.dtype == .f32 else { return false }
         let split = try splitRows(rows: n, inDim: d.valueDim)
         let each = [1, 2, 4].first { 16 * $0 >= d.numValueHeads }!   // kDGGroups
-        enc.setComputePipelineState(try hybridPipeline("deltanet_gate_split_n\(each)_\(w.norm.dtype == .bf16 ? "bf16" : "f32")"))
-        for (i, b) in [BufferSlice(s.core), BufferSlice(s.z), w.norm.slice, split.halves, split.scale, split.sums].enumerated() {
+        let to = rowsTarget(split, for: w.out, rows: n)
+        enc.setComputePipelineState(try hybridPipeline("deltanet_gate_\(to.kind)_n\(each)_\(w.norm.dtype == .bf16 ? "bf16" : "f32")"))
+        for (i, b) in [BufferSlice(s.core), BufferSlice(s.z), w.norm.slice, to.values, to.scales, split.sums].enumerated() {
             bind(enc, b, i)
         }
         set(enc, DeltaGateParams(heads: UInt32(d.numValueHeads), silu: d.outputGate == .silu ? 1 : 0, eps: eps), index: 6)

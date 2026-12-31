@@ -184,6 +184,14 @@ extension Ops {
         return (c.values, c.scales)
     }
 
+    /// Where a kernel that makes rows for w's product alone writes them: as split rows or, if the product
+    /// takes 8 bits, as their codes at once (`kind`; nothing then reads the halves).
+    func rowsTarget(_ s: SplitRows, for w: GPUTensor, rows: Int) -> (kind: String, values: BufferSlice, scales: BufferSlice) {
+        guard usesInt8(w, rows: rows), let c = s.codes else { return ("split", s.halves, s.scale) }
+        (c.written.rows, c.written.width) = (rows, w.shape[1])
+        return ("codes", c.values, c.scales)
+    }
+
     /// The product's kernel and its tile's rows. Int4 weights go through the
     /// matrix registers where their layout is known; up to 16 rows take a
     /// lower tile, whose rows get the same bits.
@@ -218,8 +226,9 @@ extension Ops {
             set(enc, p, index: 3)
             _ = bindScales(enc, w, index: 4)
             bind(enc, codes.scales, 5)
-            return enc.launchThreadgroups(MTLSize(width: (Int(p.outDim) + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
-                                          threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            let across = 4 * tile                         // a threadgroup's 4 simdgroups: tiles side by side
+            return enc.launchThreadgroups(MTLSize(width: (Int(p.outDim) + across - 1) / across, height: (rows + tile - 1) / tile, depth: 1),
+                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         }
         let tall = chosen == nil && usesTallTiles(w, rows: rows), run = chosen == nil && usesOneRun(w, rows: rows)
         let kernel = chosen ?? (tall ? (rows < Self.tensorTileRows ? "linear_tall_short_int4" : "linear_tall_int4", Self.tensorTileRows)

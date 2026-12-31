@@ -2951,6 +2951,23 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   No help: the choice without the reference's bits (saves 0.4 ms per chunk). A scale's place by row instead of by segment: faster alone, not tried in the model.
   Traps: loading a token's choices one by one, or testing each lane's mask while adding up, cost 9 us per layer. The first test ran on a fixture with float experts and never launched the new kernel:
   check `pipelineNames`. 25 of 27 mutations in the kernels caught (the others change no result here), 13 of 13 in Swift.
+- Large linears of prompt chunks in 8 bits, measured from the limit (2026-12-31, M5 Max; `int8_walk` in `include/int8.h`, `core/linear_int8`). Alone, 2048 rows x 2048 -> 8192: the
+  matrix units' products without anything else 92.6 TFLOPS, ours 66.7, now 73.0. Memory is not it (all operands cached: 77): the time goes to unpacking the 4-bit weights and to scaling the
+  int32 sums every 32 values of k. (1) One product over 32 values of k (even and odd nibbles side by side), not two over 16. (2) The sums' two scales applied one after the other, not
+  multiplied first: 32 fewer registers. (3) 32-bit offsets, operands written by component. (4) Four tiles side by side per threadgroup. Rounding differs by 9e-8 from before; a row's bits
+  depend on nothing else. (5) The gates before the output projections write its codes at once (`deltanet_gate_codes_*`, `qsa_gate_codes_*`, `int8_store`; `Ops.rowsTarget` decides), not
+  16-bit rows that `int8_rows` reads again.
+  Qwen4 int4-linears, all large linears in ms per chunk of 2048 tokens 85.6 -> 74.2 (Splash 71), DeltaNet as a whole 94 -> 84, attention 34 -> 30. Whole chunk of 512 / 1024 / 2048 tokens
+  93.9 / 154.3 / 281.8 -> 91.4 / 148.8 / 271.5, of 2048 after 2K / 16K 293 / 315 -> 283 / 307. Generation steps as before.
+  Quality from full accuracy (32 texts, after 2,048 and 12,288 tokens; KL before -> now): chunks 0.0121 -> 0.0113 and 0.0170 -> 0.0161, steps 0.0120 -> 0.0113 and 0.0132 -> 0.0129. One loss change of
+  four was two standard errors (+0.024 +- 0.011, 512 steps); at other places of the same texts with 2,560 steps -0.005 +- 0.005 (before: +0.003 +- 0.004): noise. 10 of 25 replies differ from the build
+  before, none between alone, four at once and without drafts. References as before. Only Qwen4 was run.
+  No help: loading ahead, codes or weights in tile order, scales as halves, other ways to unpack, one activation scale per 64 values with the weights' applied per 32, 8-row tiles. The same
+  loop in the hyper-connections' products: down the same, up + mix 13% slower (left as it was). The experts' products do not change with it.
+  Not done, for memory (Tim's decision): the weights' scales in tile order, ~+3% (2.4 ms a chunk) for 79 MB; the weights as int8 with a scale per 64 values, made when loading,
+  perhaps 13 ms (an estimate) for ~1.3 GB.
+  Traps: the prototype was 10% faster than the same loop in the engine's source until (3): bench the engine's own source. Differences of the first k launches moved 1 to 3 ms between neighbours from run to
+  run: compare blocks, not launches. 29 of 31 mutations caught, the others change no result.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

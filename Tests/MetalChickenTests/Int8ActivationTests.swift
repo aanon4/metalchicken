@@ -136,6 +136,63 @@ struct Int8ActivationTests {
         #expect(y.map { $0.floats(count: 64 * v) } == [alone[0], alone[0], alone[1]])
     }
 
+    struct Gate: Sendable, CustomTestStringConvertible {
+        var heads = 4, headDim = 128, silu: Bool? = nil, norm = DType.bf16, kernel = ""      // silu nil: attention's gate
+        var testDescription: String { "\(kernel) \(heads) x \(headDim) \(silu == true ? "silu" : "sigmoid")" }
+    }
+    static let gates = [Gate(headDim: 256, kernel: "qsa_gate_codes_n1"), Gate(heads: 9, headDim: 256, kernel: "qsa_gate_codes_n2"), Gate(heads: 35, kernel: "qsa_gate_codes_n4"),
+                        Gate(heads: 5, silu: false, kernel: "deltanet_gate_codes_n1_bf16"), Gate(heads: 20, silu: true, kernel: "deltanet_gate_codes_n2_bf16"),
+                        Gate(heads: 36, silu: false, kernel: "deltanet_gate_codes_n4_bf16"), Gate(silu: true, norm: .f32, kernel: "deltanet_gate_codes_n1_f32"),
+                        Gate(heads: 32, silu: false, norm: .f32, kernel: "deltanet_gate_codes_n2_f32"), Gate(heads: 33, silu: true, norm: .f32, kernel: "deltanet_gate_codes_n4_f32")]
+    /// The gates before an output projection write its rows as codes at once: the product is that of
+    /// the gated values, each 64 rounded to their own scale.
+    @Test(arguments: gates) func gatesWriteCodes(_ g: Gate) throws {
+        let ctx = try Self.context(), o = TensorLinearTests.ops(ctx, .tensor), rows = 65, hd = g.headDim, width = g.heads * hd
+        let out = try Int4LinearTests.weights(ctx, out: 512, inDim: width, group: 32, seed: 7).int4, y = try ctx.floatBuffer(count: rows * 512)
+        var x = BatchedExpertTests.input(rows, width, seed: 5)
+        for i in 0..<width { x[2 * width + i] *= 1e5; x[7 * width + i] *= 1e-6; x[4 * width + i] = i < 128 ? 0 : x[4 * width + i] }
+        let z = BatchedExpertTests.input(rows, width, seed: 6).map { 2 * $0 }, norm = (0..<hd).map { Float($0 % 33 - 16) / 8 }, eps: Float = 1e-6
+        let want: [Double]
+        if let silu = g.silu {
+            var d = GatedDeltaNetSpec(numKeyHeads: 1, numValueHeads: g.heads, keyHeadDim: 64, valueHeadDim: hd, convKernel: 4)
+            d.outputGate = silu ? .silu : .sigmoid
+            let any = FusedKernelTests.weight(ctx, norm, dtype: g.norm, shape: [hd])
+            let w = DeltaNetWeights(spec: d, qkv: any, z: any, b: any, a: any, conv: any, aLog: any, dtBias: any, norm: any, out: out)
+            let s = try DeltaNetScratch(context: ctx, spec: d, maxTokens: rows)
+            for (b, v) in [(s.core, x), (s.z, z)] { v.withUnsafeBytes { b.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) } }
+            try ctx.run { let ran = try o.tensorGate($0, w: w, eps: eps, scratch: s, out: BufferSlice(y), rows: rows); #expect(ran) }
+            want = stride(from: 0, to: x.count, by: hd).flatMap { at -> [Double] in
+                let v = x[at..<(at + hd)].map(Double.init), rms = (v.map { $0 * $0 }.reduce(0, +) / Double(hd) + Double(eps)).squareRoot()
+                return (0..<hd).map { let b = Double(z[at + $0]), s = 1 / (1 + exp(-b)); return v[$0] / rms * Double(norm[$0]) * (silu ? b * s : s) }
+            }
+        } else {
+            let a = AttentionSpec(numHeads: g.heads, numKVHeads: 1, headDim: hd, softmaxScale: 1, outputGate: true, qkNorm: false, rope: nil)
+            let w = AttentionWeights(spec: a, q: out, k: out, v: out, o: out, qNorm: nil, kNorm: nil)
+            let xb = try ctx.floatBuffer(x), zb = try ctx.floatBuffer(z)
+            try ctx.run {
+                let ran = try o.gateAndProject($0, w: w, x: BufferSlice(xb), gate: BufferSlice(zb), gateStride: hd, out: BufferSlice(y), rows: rows)
+                #expect(ran)
+            }
+            want = zip(x, z).map { Double($0) / (1 + exp(-Double($1))) }
+        }
+        #expect(o.pipelineNames == [g.kernel, "linear_int8_int4"])
+        // The codes themselves, from the shared scratch, which only the GPU can read.
+        let to = o.rowsTarget(try o.splitRows(rows: rows, inDim: width), for: out, rows: rows)
+        let codes = try ctx.floatBuffer(count: rows * width / 4), scales = try ctx.floatBuffer(count: rows * width / 64)
+        try ctx.run {
+            try o.copy($0, to.values, to: BufferSlice(codes), count: rows * width / 4)
+            try o.copy($0, to.scales, to: BufferSlice(scales), count: rows * width / 64)
+        }
+        let got = Self.decoded((BufferSlice(codes), BufferSlice(scales)), count: want.count)
+        for at in stride(from: 0, to: want.count, by: 64) {
+            let m = want[at..<(at + 64)].map(abs).max()!
+            let off = (at..<(at + 64)).map { abs(got[$0] - want[$0]) }.max()!, top = got[at..<(at + 64)].map(abs).max()!
+            #expect(off <= m * (0.5 / 127 + 1e-5) && abs(top - m) <= 1e-5 * m, "values \(at) on: off by \(off) of \(m)")
+        }
+        let e = Self.error(y.floats(count: rows * 512), Self.product(got, Self.values(out), inner: width), width: 512)
+        #expect(e < 3e-6, "\(e)")
+    }
+
     /// Only long enough chunks, of int4 weights with many outputs, with one product per activation.
     @Test func selection() throws {
         let on = try Self.context(), w = try Self.weights(on, Self.shapes[1])

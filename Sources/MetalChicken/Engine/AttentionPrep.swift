@@ -49,8 +49,9 @@ extension Ops {
         let a = w.spec, width = a.numHeads * a.headDim
         guard usesTensorLinear(w.o, rows: rows), a.headDim % 4 == 0, let n = [1, 2, 4].first(where: { width <= 2048 * $0 }) else { return false }
         let split = try splitRows(rows: rows, inDim: width)
-        enc.setComputePipelineState(try hybridPipeline("qsa_gate_split_n\(n)"))
-        for (i, b) in [x, gate, split.halves, split.scale, split.sums].enumerated() { bind(enc, b, i) }
+        let to = rowsTarget(split, for: w.o, rows: rows)
+        enc.setComputePipelineState(try hybridPipeline("qsa_gate_\(to.kind)_n\(n)"))
+        for (i, b) in [x, gate, to.values, to.scales, split.sums].enumerated() { bind(enc, b, i) }
         set(enc, GateSplitParams(width: UInt32(width), headDim: UInt32(a.headDim), gateStride: UInt32(gateStride)), index: 5)
         enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
         try tensorProduct(enc, split, weight: w.o, out: out,
