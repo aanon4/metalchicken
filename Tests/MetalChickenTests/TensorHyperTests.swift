@@ -48,7 +48,7 @@ struct TensorHyperTests {
 
     /// Rows `range` of the shape's inputs, read by `kernels`; the inject logits sit from row `at`.
     static func run(_ ctx: MetalContext, _ w: HyperWeights, _ s: Shape, _ kernels: KernelFamily, rows range: Range<Int>? = nil,
-                    at: Int = 0, ops: Ops? = nil) throws -> Result {
+                    at: Int = 0, ops: Ops? = nil, streams given: [Float]? = nil) throws -> Result {
         let range = range ?? 0..<s.rows, n = range.count, width = s.streams * s.hidden
         func input(_ cols: Int, _ seed: UInt64) -> [Float] {   // rows of very different sizes
             var rng = SplitMix(seed: seed)
@@ -57,7 +57,7 @@ struct TensorHyperTests {
         }
         let o = ops ?? TensorLinearTests.ops(ctx, .tensor)
         o.hyperKernels = kernels
-        let x = try ctx.floatBuffer(input(width, 5)), y = try ctx.floatBuffer(input(s.hidden, 6))
+        let x = try ctx.floatBuffer(given ?? input(width, 5)), y = try ctx.floatBuffer(input(s.hidden, 6))
         let scratch = try HyperScratch(context: ctx, maxTokens: n + at, hidden: s.hidden, streams: s.streams, rank: s.rank)
         let logits = input(s.streams, 7).map { max(-4, min(4, $0)) }
         let held = scratch.inject.contents().bindMemory(to: Float.self, capacity: (n + at) * s.streams)

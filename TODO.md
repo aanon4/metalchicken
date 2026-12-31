@@ -121,8 +121,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       before anyone knows how sure they are (or 8 rows encoded always and the experts of unwanted ones skipped).
       Experts again (2026-12-30, CLAUDE.md "measured from the limit"): 2.8 / 3.9 / 4.9 / 8.5 / 12.9 / 20.9 ms; 8 rows are 0.5 behind Splash,
       1 to 3 ahead. Reading alone is ~6.4 ms of the 8.5, so at most ~1 ms is left: the wait between the two products
-      (Splash: one launch, down pieces wait on a counter for theirs, for a bounded time), router and choice 0.7. Next by
-      size at 8 rows: hyper reads (1.0 behind).
+      (Splash: one launch, down pieces wait on a counter for theirs, for a bounded time), router and choice 0.7.
+      Hyper reads (2026-12-31, CLAUDE.md "Hyper-connection reads ... from the limit"): 2.7 / 2.8 / 2.85 / 2.95 / 3.0 / 3.8 ms, 0.75 behind Splash at 8 rows;
+      reading our 16-bit weights alone is 1.7, Splash's 8-bit ones 0.9. Next by size: experts 0.5 at 8 rows; at 16 rows experts 2.5, DeltaNet 1.5.
 - [ ] Saved states are 0.6 GB at 8K tokens and 1.8 GB at 33K: beside Qwen4 memory soon fills,
       and then storing one holds up the stepping thread (every running reply) for up to ~2 s
       while older ones are written (`PrefixCache.spill` waits, so that no more than one

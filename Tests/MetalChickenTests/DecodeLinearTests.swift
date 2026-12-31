@@ -215,6 +215,31 @@ struct DecodeLinearTests {
         }
     }
 
+    /// Streams of zeros, far from 1 in size, and with one value 30000 times the others, wherever
+    /// it lies in the 64 that share a power of two.
+    @Test(arguments: [false, true])
+    func hyperReadsOfExtremeStreams(int4: Bool) throws {
+        let s = TensorHyperTests.Shape(hidden: 256, streams: 4, rank: 64, rows: 12, int4: int4, write: false), width = s.hidden * s.streams
+        let ctx = try MetalContext(), w = try TensorHyperTests.weights(ctx, s)
+        var rng = SplitMix(seed: 9)
+        var x = (0..<s.rows * width).map { Float([0, 1e-19, 1e14, 1][min($0 / width, 3)]) * Float(rng.normal()) }
+        for r in 3..<s.rows {
+            for n in 0..<s.streams { x[r * width + n * s.hidden + (r - 3) * 7 + 64 * (n % 3)] = r % 2 == 0 ? 3e4 : -3e4 }
+        }
+        func read(_ k: KernelFamily) throws -> TensorHyperTests.Result {
+            try TensorHyperTests.run(ctx, w, s, .fast, ops: Self.ops(ctx, k), streams: x)
+        }
+        let got = try read(.tensor), want = try read(.reference)
+        #expect(got.streams == x && want.mixed.allSatisfy(\.isFinite))
+        for r in 0..<s.rows {
+            let row = r * s.hidden..<(r + 1) * s.hidden, most = want.mixed[row].map(abs).max()!
+            let c = Comparison(Array(got.mixed[row]), Array(want.mixed[row]), atol: 1e-6 * max(most, 1e-13), rtol: 2e-5)
+            #expect(c.passed, "row \(r), largest \(most): \(c)")
+        }
+        let inject = Comparison(got.inject, want.inject, atol: 3e-5, rtol: 2e-5)
+        #expect(inject.passed, "inject: \(inject)")
+    }
+
     @Test func hyperReadsLeftToTheOthers() throws {
         let ctx = try MetalContext(), o = Self.ops(ctx)
         func takes(_ s: TensorHyperTests.Shape) throws -> Bool {

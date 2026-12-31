@@ -65,7 +65,7 @@ extension Ops {
 
     /// Whether a hyper-connection read of `rows` rows runs its projections on these kernels.
     func takesDecodeHyper(_ w: HyperWeights, rows: Int, hidden: Int, streams n: Int) -> Bool {
-        guard n <= 4, hidden % Self.tensorLinearTile == 0, Self.decodeNormValues(hidden) != nil,
+        guard n <= Self.hyperDecodeStreams, hidden % Self.tensorLinearTile == 0, Self.decodeNormValues(hidden) != nil,
               linearKernel(w.down, rows: rows) == .decode, linearKernel(w.up, rows: rows) == .decode,
               w.norm.int4 == nil, w.norm.dtype == .bf16 || w.norm.dtype == .f32 else { return false }
         guard let i = w.inject else { return true }
@@ -80,11 +80,13 @@ extension Ops {
         var rows, hidden, streams, write, inject: UInt32
         var eps, offset, scale: Float
     }
-    /// kHDThreads, kHDParts and kHDRuns in hyper/hyper_decode.metal.
-    static let hyperNormThreads = 256, hyperDownParts = 4, hyperDownRuns = 4
+    /// kHDThreads and kHDRuns in hyper/hyper_decode.metal.
+    static let hyperNormThreads = 256, hyperDownRuns = 4
+    /// Streams these kernels take at most.
+    static let hyperDecodeStreams = 4
 
-    /// A hyper-connection read (`hyperRead`) in three launches: [write], norm and
-    /// inject logits by stream; the down projection in parts; the rest.
+    /// A hyper-connection read (`hyperRead`): norm and inject logits by stream beside the
+    /// down projection of each stream, not normed yet; then the rest, and the [write].
     func decodeHyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice, rows: Int,
                          hidden: Int, streams n: Int, norm: NormSpec, scratch s: HyperScratch, inject: BufferSlice, write y: BufferSlice?) throws {
         func params(_ w: GPUTensor) -> LinearParams {
@@ -94,34 +96,42 @@ extension Ops {
         guard let down = s.downParts else { preconditionFailure("a rank of whole tiles") }
         let p = HyperDecodeParams(rows: UInt32(rows), hidden: UInt32(hidden), streams: UInt32(n), write: y == nil ? 0 : 1,
                                   inject: w.inject == nil ? 0 : 1, eps: norm.eps, offset: norm.weightOffset, scale: 1 / Float(n))
-        enc.setComputePipelineState(try weightPipeline("hc_norm_decode_n\(Self.decodeNormValues(hidden)!)", w.norm))
-        bind(enc, x, 0)
-        bind(enc, y ?? x, 1)
-        bind(enc, inject, 2)
-        enc.setBuffer(w.norm.buffer, offset: w.norm.offset, index: 3)
-        let wi = w.inject ?? w.norm
-        enc.setBuffer(wi.buffer, offset: wi.offset, index: 4)
-        bind(enc, BufferSlice(s.xn), 5)
-        bind(enc, BufferSlice(s.injectParts), 6)
-        set(enc, p, index: 7)
-        enc.launchThreadgroups(MTLSize(width: n, height: rows, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: Self.hyperNormThreads, height: 1, depth: 1))
+        let format = w.norm.dtype == .f32 ? "f32" : "bf16"
+        let norms = { [self] in
+            enc.setComputePipelineState(try weightPipeline("hc_norm_decode_n\(Self.decodeNormValues(hidden)!)", w.norm))
+            bind(enc, x, 0)
+            bind(enc, y ?? x, 1)
+            bind(enc, inject, 2)
+            enc.setBuffer(w.norm.buffer, offset: w.norm.offset, index: 3)
+            let wi = w.inject ?? w.norm
+            enc.setBuffer(wi.buffer, offset: wi.offset, index: 4)
+            bind(enc, BufferSlice(s.injectParts), 5)
+            set(enc, p, index: 6)
+            enc.launchThreadgroups(MTLSize(width: n, height: rows, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: Self.hyperNormThreads, height: 1, depth: 1))
+        }
+        let downs = { [self] in
+            enc.setComputePipelineState(try weightPipeline("hc_down_decode_\(format)", w.down))
+            bind(enc, x, 0)
+            enc.setBuffer(w.down.buffer, offset: w.down.offset, index: 1)
+            bind(enc, BufferSlice(down), 2)
+            set(enc, params(w.down), index: 3)
+            _ = bindScales(enc, w.down, index: 4)
+            set(enc, DecodePowers(weights: w.down.decodePower, rows: 0), index: 5)
+            bind(enc, y ?? x, 6)
+            bind(enc, inject, 7)
+            enc.setBuffer(w.norm.buffer, offset: w.norm.offset, index: 8)
+            set(enc, p, index: 9)
+            let tiles = groups(w.down.shape[0], rows: rows)
+            enc.launchThreadgroups(MTLSize(width: tiles.width, height: n, depth: tiles.height),
+                                   threadsPerThreadgroup: MTLSize(width: 32 * Self.hyperDownRuns, height: 1, depth: 1))
+        }
+        try enc.launchLanes([downs], [norms])       // the long one first
 
-        enc.setComputePipelineState(try weightPipeline("hc_down_decode", w.down))
-        bind(enc, BufferSlice(s.xn), 0)
-        enc.setBuffer(w.down.buffer, offset: w.down.offset, index: 1)
-        bind(enc, BufferSlice(down), 2)
-        set(enc, params(w.down), index: 3)
-        _ = bindScales(enc, w.down, index: 4)
-        set(enc, DecodePowers(weights: w.down.decodePower, rows: w.rowPower(offset: norm.weightOffset, hidden: hidden)), index: 5)
-        let tiles = groups(w.down.shape[0], rows: rows)
-        enc.launchThreadgroups(MTLSize(width: tiles.width, height: Self.hyperDownParts, depth: tiles.height),
-                               threadsPerThreadgroup: MTLSize(width: 32 * Self.hyperDownRuns, height: 1, depth: 1))
-
-        enc.setComputePipelineState(try weightPipeline("hc_up_mix_decode", w.up))
+        enc.setComputePipelineState(try weightPipeline("hc_up_mix_decode_\(format)", w.up))
         bind(enc, BufferSlice(down), 0)
         enc.setBuffer(w.up.buffer, offset: w.up.offset, index: 1)
-        bind(enc, BufferSlice(s.xn), 2)
+        bind(enc, y ?? x, 2)
         bind(enc, mixed, 3)
         set(enc, params(w.up), index: 4)
         set(enc, p, index: 5)
@@ -129,6 +139,8 @@ extension Ops {
         set(enc, DecodePowers(weights: w.up.decodePower, rows: 0), index: 7)
         bind(enc, BufferSlice(s.injectParts), 8)
         bind(enc, inject, 9)
+        bind(enc, x, 10)
+        enc.setBuffer(w.norm.buffer, offset: w.norm.offset, index: 11)
         enc.launchThreadgroups(groups(hidden, rows: rows), threadsPerThreadgroup: MTLSize(width: 64 * n, height: 1, depth: 1))
     }
 }

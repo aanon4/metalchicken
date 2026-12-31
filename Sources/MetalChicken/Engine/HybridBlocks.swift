@@ -261,7 +261,8 @@ public struct HyperWeights: Sendable {
 final class HyperScratch: @unchecked Sendable {
     let xn, up, down, inject: MTLBuffer
     let low: Ops.SplitRows?          // down as split rows (TensorHyper.swift)
-    /// Sums in parts of decode-sized reads (`Ops.decodeHyperRead`).
+    /// The down projection by stream, and what the norms leave for the second stage of
+    /// decode-sized reads (`Ops.decodeHyperRead`).
     let downParts: MTLBuffer?, injectParts: MTLBuffer
     /// `buffers`: for what only one read uses; the rest is read by later work, or small.
     init(context: MetalContext, maxTokens t: Int, hidden: Int, streams: Int, rank: Int, from buffers: BufferSource? = nil) throws {
@@ -270,8 +271,8 @@ final class HyperScratch: @unchecked Sendable {
         up = try source.floatBuffer(count: t * streams * hidden)
         down = try context.floatBuffer(count: t * rank)
         inject = try context.floatBuffer(count: t * streams)
-        downParts = rank % Ops.tensorLinearTile == 0 ? try context.floatBuffer(count: t * Ops.hyperDownParts * rank) : nil
-        injectParts = try context.floatBuffer(count: t * streams * 4)
+        downParts = rank % Ops.tensorLinearTile == 0 ? try context.floatBuffer(count: t * Ops.hyperDecodeStreams * rank) : nil
+        injectParts = try context.floatBuffer(count: t * streams * 6)
         low = rank % Ops.tensorLinearTile == 0 ? try Ops.SplitRows(context, rows: t, inDim: rank) : nil
     }
 }

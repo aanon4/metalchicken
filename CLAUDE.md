@@ -982,7 +982,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   at a time (texts of 8 prompts x 300 tokens the same with and without drafts, at 1 to 8 chats). For int4 (groups of
   32) and BF16 weights from 64 outputs, inputs in whole 32s; DeltaNet's b / a and other narrow ones keep `linear_wide`.
   Int4: one power of two per matrix (`GPUTensor.decodePower`: the CPU reads its scales once). A hyper read is three
-  launches: write + norm + inject logits by stream, the down product in 4 parts, up + mix; streams keep
+  launches (two stages since 2026-12-31, below): write + norm + inject logits by stream, the down product in 4 parts, up + mix; streams keep
   `hc_write`'s bits (that kernel is compiled with safe maths, the products relaxed).
   Qwen4 int4-linears, GPU ms per step of 1 / 2 / 4 / 8 chats 9.65 / 11.8 / 15.7 / 25.9 -> 10.4 / 12.2 / 15.5 / 21.5 (at 8:
   hyper reads 4.8 -> 3.6, DeltaNet 5.6 -> 4.1, attention 2.3 -> 1.9, head 1.5 -> 0.7; MoE 11.7 -> 11.1, now half of it).
@@ -2808,6 +2808,23 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   reading, partly the wait between the two products (Splash hides it: one launch, down pieces waiting for theirs).
   Traps: the fixtures' experts are 8 at most and their choices 2 or so: test with `topK` 8 what real models do. A failed build in a copy ran the
   tests of the build before.
+- Hyper-connection reads of generation steps, measured from the limit (2026-12-31, M5 Max; `hyper/hyper_decode`,
+  `decode_walk_scaled` in `include/decode.h`). The limit is reading 8.4 MB of BF16 weights per read, 81 reads a step: 21.2 us each, 1.7 ms a
+  step; Splash's are 8-bit, half of that. The products take 5.5 to 7 us with the weights in the cache, so arithmetic is not it.
+  Before: norm 6 + down 14 + up 16 us, one after the other, whatever the rows. Now two stages: a stream's norm is one factor, so the down
+  product runs beside the norm on streams not scaled yet (a part per stream) and the up kernel scales the parts; it also writes the streams, which
+  both of the first stage read. An activation's power of two is found for every 64 values of k while loading: measuring the whole run
+  first held the weights back by 5 us. Per read, alone, at 1 / 8 / 16 rows 35.5 / 36.0 / 36.7 -> 29.0 / 30.2 / 32.2.
+  In real steps (profiler) ms per step of 1 / 3 / 8 / 16 rows 3.07 / 3.17 / 3.20 / 3.25 -> 2.71 / 2.85 / 2.95 / 3.04 (Splash 2.1 / 2.2 / 2.2 / 2.4); the 25 tasks 74.5 -> 72.7 s.
+  Left: ~6 us per read above two launches and the reading, some of it a cache full of what the block before wrote (2 to 4 us). Less than
+  ~1.9 ms a step takes smaller weights (8-bit, tried 2026-12-28 and dropped: KL 0.016, loss +1%).
+  No help: reading the next matrix ahead (0.5 us at best), its cache lines asked for first (slower), more runs, pages touched beforehand (address
+  translation is not the cost). The other decode linears with a power per 64 values: slower (DeltaNet 3.31 -> 3.56 ms), so they keep `decode_walk`.
+  Other bits than before: against the kernels before, read 8 tokens at a time (10 texts, 640 positions) KL under 1e-5, every top token the same; 2 of 25
+  replies part at a near-tie. References met (2.7e-5 to 5.6e-5). Only Qwen4 was run. 21 of 25 mutations caught, the others change no result.
+  Traps: loops over the number of streams (or a test for it) in the up kernel took back all of the gain, 5 us: always four, missing ones with factor
+  0. The prototype on the bench had four fixed: bench the engine's own source before believing a gain. The repeated stream is stored again,
+  so it needs the last one's `old` too: only fixtures with fewer than four streams show it.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

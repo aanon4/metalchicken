@@ -155,6 +155,60 @@ static inline void decode_walk(X load, device const typename W::storage *w, devi
     }
 }
 
+// As decode_walk, with a power of two of the row for every 64 values of k, found
+// while they are loaded: measuring the whole run first held the weights back by
+// 5 us (M5 Max, 8192 values). Weights before activations: they come from further away.
+template <typename W, typename X>
+static inline void decode_walk_scaled(X load, device const typename W::storage *w, device const ushort *s,
+                                      constant LinearParams &p, float weightPower, uint o0, uint run,
+                                      uint runs, ushort lane, thread float4 *sums)
+{
+    ushort2 at = lane_at(lane);
+    uint steps = p.inDim / 32, from = run * steps / runs * 32, to = (run + 1) * steps / runs * 32;
+    W weights(w, s, p, weightPower, o0, at);
+    LaneOp op;
+    typename W::Rows l;
+    typename W::Registers b0, b1, b2, b3;
+    typename W::Sums a;
+    float4 v[2] = {0.0f, 0.0f};
+    for (uint k = from; k < to; k += 64) {
+        bool whole = k + 64 <= to;
+        weights.load(k, b0, b1);
+        if (whole) weights.load(k + 32, b2, b3);
+        float4 f[4];
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < 4; ++i) f[i] = whole || i < 2 ? load(k + 16 * i + at.x) : 0.0f;
+        float4 m = max(max(abs(f[0]), abs(f[1])), max(abs(f[2]), abs(f[3])));
+        uint e = as_type<uint>(max(max(m.x, m.y), max(m.z, m.w))) >> 23;     // biased exponent
+        e = max(e, simd_shuffle_xor(e, 1));          // the four lanes of a row
+        e = clamp(max(e, simd_shuffle_xor(e, 8)), 81u, 201u);
+        // 2^14 / 2^exponent and its inverse
+        float power = as_type<float>((268 - e) << 23), undo = as_type<float>((e - 14) << 23) / weights.scale;
+        auto rows = [&](ushort i) {
+            float4 g = f[i] * power;
+            half4 hi = half4(g), lo = half4(g - float4(hi));
+            #pragma clang loop unroll(full)
+            for (ushort n = 0; n < 4; ++n) { l[n] = hi[n]; l[4 + n] = lo[n]; }
+        };
+        xt_clear(a);
+        rows(0); op.run(l, b0, a);
+        rows(1); op.run(l, b1, a);
+        if (whole) {
+            rows(2); op.run(l, b2, a);
+            rows(3); op.run(l, b3, a);
+        }
+        #pragma clang loop unroll(full)
+        for (ushort h = 0; h < 2; ++h) {
+            float4 t;
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < 4; ++i) t[i] = a[8 * h + i] + a[8 * h + 4 + i];
+            v[h] += t * undo;
+        }
+    }
+    sums[0] = v[0];
+    sums[1] = v[1];
+}
+
 // decode_walk over stored rows of activations; rows past the last repeat it.
 template <typename W>
 static inline void decode_run(device const float *x, device const typename W::storage *w, device const ushort *s,
