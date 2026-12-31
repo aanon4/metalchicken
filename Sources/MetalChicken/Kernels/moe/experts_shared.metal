@@ -15,15 +15,22 @@
 // others, Engine/Overlap.swift). Finding out must be quick, then: 32 tokens have 180
 // such slots of 256.
 //
-// What limits this is reading the weights (M5 Max, 2026-12-30, Qwen4's shape, both
-// products of a layer, us at 1 / 2 / 4 / 8 / 16 / 32 rows of one text): experts_fast 43 /
-// 64 / 109 / 206 / 375 / 721, this 43 / 63 / 99 / 180 / 284 / 471, only reading each expert
-// once 38 / 56 / 87 / 159 / 276. Without unpacking and without the rows it would take 6%
-// less, and the matrix units (tiles of 8 rows x 32) take 53 / 73 / 113 / 200.
+// Up to 8 rows what limits this is reading the weights, from 16 on also the arithmetic
+// (M5 Max, 2026-12-31, Qwen4's shape, both products of a layer, us at 1 / 4 / 8 / 16 / 32
+// rows): experts_fast 43 / 109 / 206 / 375 / 721, this 44 / 99 / 179 / 280 / 459, only
+// reading each expert once 36 / 84 / 175 / 255 / 350. The matrix units (tiles of 4 to 8 rows
+// x 32) take 49 / 108 / 190 / 289 / 413.
 
 constant uint kSharedRows = 4;      // slots per tile; 8 were slower (spills, presumably)
 
 struct SharedParams { uint runs; };   // outputs a simdgroup computes one after another, in OUTS
+
+// The j-th 4-bit value of a word, less 8: 1024 + n put together from its bits, as a half
+// (exact). The products are as with int4_value (load8.h), in fewer registers: 2-3% faster.
+static inline half shared_value(uint word, uint j) {
+    ushort part = j < 4 ? ushort(word) : ushort(word >> 16);
+    return as_type<half>(ushort(0x6400 | ((part >> ushort(4 * (j % 4))) & 15))) - 1032.0h;
+}
 
 // acc[c][r] = row r of x (x[r], `words` words of 8) . row at[c] of matrix c, as moe_gate_up_fast's
 // lanes add it up. All words are loaded before the first product.
@@ -37,13 +44,14 @@ static inline void shared_products(device const uint *const thread *w, device co
         for (uint r = 0; r < R; ++r) acc[c][r] = 0.0f;
     }
     for (uint k = lane; k < words; k += 32) {
-        float4 q[N][2], v[R][2];
+        half4 q[N][2];
+        float4 v[R][2];
         float scale[N], a[N][R];
         #pragma clang loop unroll(full)
         for (uint c = 0; c < N; ++c) {
             uint word = w[c][(at[c] >> 3) + k];
             #pragma clang loop unroll(full)
-            for (uint j = 0; j < 8; ++j) q[c][j / 4][j % 4] = int4_value(word, j);
+            for (uint j = 0; j < 8; ++j) q[c][j / 4][j % 4] = shared_value(word, j);
             scale[c] = bf16(s[c][(at[c] + 8 * k) >> groupShift]);
             #pragma clang loop unroll(full)
             for (uint r = 0; r < R; ++r) a[c][r] = 0.0f;
@@ -58,7 +66,7 @@ static inline void shared_products(device const uint *const thread *w, device co
             #pragma clang loop unroll(full)
             for (uint r = 0; r < R; ++r) {
                 #pragma clang loop unroll(full)
-                for (uint c = 0; c < N; ++c) a[c][r] = fma(q[c][j / 4][j % 4], v[r][j / 4][j % 4], a[c][r]);
+                for (uint c = 0; c < N; ++c) a[c][r] = fma(float(q[c][j / 4][j % 4]), v[r][j / 4][j % 4], a[c][r]);
             }
         }
         #pragma clang loop unroll(full)

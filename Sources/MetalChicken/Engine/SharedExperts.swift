@@ -22,7 +22,7 @@ extension MoEFFN {
         // Longer runs read faster (and fewer threadgroups find nothing to do), but end later: too late for few rows.
         let long = tokens >= 12
         return [("moe_gate_up_shared_int4", x, BufferSlice(s.h), w.localExpertIntermediate / Self.sharedUnits, sharedRuns ?? (long ? 4 : 2)),
-                ("moe_down_shared_int4", BufferSlice(s.h), BufferSlice(s.y), spec.expertDim(hidden: hidden) / Self.sharedOutputs, sharedRuns ?? (long ? 8 : 2)),
+                ("moe_down_shared_int4", BufferSlice(s.h), BufferSlice(s.y), spec.expertDim(hidden: hidden) / Self.sharedOutputs, sharedRuns ?? (long ? 8 : 4)),
         ].map { name, from, to, pieces, runs in {
             enc.setComputePipelineState(try ops.pipeline(name))
             ops.bind(enc, from, 0)

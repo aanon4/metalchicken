@@ -2793,7 +2793,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `StepsAheadTests.piecesKeepTheBits` (every fixture), `BlockDraftTests.earlyGuessesAreTheSame` / `followsAStep`; 9 of 9 mistakes in the kernel caught.
 - Experts in generation steps, measured from the limit (2026-12-30; same bits). The limit is reading each chosen expert once
   (a kernel that only reads, on recorded choices: ~410 GB/s). Both products of a Qwen4 layer, us at 1 / 2 / 4 / 8 / 16 / 32 rows of one text:
-  only reading 38 / 56 / 87 / 159 / 276 / -, before 43 / 64 / 109 / 206 / 375 / 721 (per token), now 43 / 63 / 99 / 180 / 284 / 471. Reading an
+  only reading 38 / 56 / 87 / 159 / 276 / - (not the limit from 16 rows on: see "Experts at 16 rows"), before 43 / 64 / 109 / 206 / 375 / 721 (per token), now 43 / 63 / 99 / 180 / 284 / 471. Reading an
   expert again for every token that chose it costs almost nothing by itself (165 for 159: the caches). Without unpacking the
   weights and without the rows the products take 6% less, so number formats are not the way; tiles of 8 rows on the matrix units: 53 / 73 / 113 / 200.
   (1) `moe/experts_shared`, from 3 rows (`expertSharedFrom`, was 10): each threadgroup looks for its own tile (a lane per token),
@@ -2858,6 +2858,20 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   No help: launching q / k / v beside the indexer's chain with barriers per buffer.
   Traps: a head's power of two must be undone by the lane that knows it (other rows' factors gave errors of 1.3); places a token cannot see must load
   a key that it does see, for a weight of 0 times infinity is not 0.
+- Experts at 16 rows, measured from the limit again (2026-12-31, M5 Max; same bits; `moe/experts_shared`). Both products of a Qwen4 layer, us at 1 / 4 / 8 / 16 / 32
+  rows of one text (8 / 19 / 37 / 56 / 76 different experts): only reading each expert once, with the tiles listed beforehand, 36 / 84 / 175 / 255 / 350; before
+  44 / 100 / 183 / 284 / 472, now 44 / 99 / 179 / 280 / 459. Up to 8 rows memory is the limit, from 16 on also the arithmetic (unpacking, loading rows and
+  multiplying each cost 20 to 40 us there that hide behind the reading below). Changed: 4-bit values are put together as halves (`shared_value`, exact), and down
+  outputs come in runs of 4 below 12 rows (was 2; gate / up stays at 2; 4 and 8 from 12 rows).
+  In real steps (profiler) ms per step of 8 / 16 / 32 rows 8.49 / 12.95 / 20.88 -> 8.27 / 12.75 / 20.33, 1 to 3 rows as before. The 25 replies are the same, alone and four at once;
+  references met as before. Only Qwen4 was run. 6 of 6 mutations caught.
+  No help: tiles sorted beforehand by a launch of their own (saves 7 us, costs 6), both products in one launch (slower from 16 rows), activations read once for several outputs
+  (up to 3 times slower: registers), an output per lane with rows shared by the lanes (slower), tiles of 2, 3 or 8 rows, other group sizes, a table for the
+  4-bit values, matrix units (49 / 108 / 190 / 289 / 413: worth it at 32 rows only, and one row must have the same bits in every step).
+  Around the products: router 7, choice 9.5, shared expert 3, sum 3 us per layer, about as much as Splash.
+  Splash takes 234 us for its products at 16 rows, but its text chose 47 different experts there, ours 56: at equal choices about 1.1 ms per step are between us, not the
+  2.3 the tables show. It gets that by taking other kernels for experts that 3 or more rows chose, with rows in 16 bits: a row's bits then depend on its step.
+  Trap: a single timing can be 20% off (121 us once, 99 in nine repeats): repeat before believing or dropping a variant.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

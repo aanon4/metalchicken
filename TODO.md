@@ -126,7 +126,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       reading our 16-bit weights alone is 1.7, Splash's 8-bit ones 0.9.
       DeltaNet (2026-12-31, CLAUDE.md "DeltaNet in generation steps"): 2.5 / 2.5 / 2.55 / 2.7 / 3.8 / 6.5 ms, 0.7 ahead of Splash at 8 rows, 0.3 behind at 16;
       reading weights and state alone 1.64. Not done: the redo after partly kept guesses (0.5 ms of GPU time per cycle, of which 0.3 moves the state)
-      could be the next step's first tokens instead. Next by size: hyper reads 0.75 (weights), experts 0.5 at 8 rows, 2.6 at 16.
+      could be the next step's first tokens instead. Next by size: hyper reads 0.75 (weights), experts 0.3 at 8 rows, 2.3 at 16
+      (2026-12-31: 8.3 / 12.75 / 20.3 ms at 8 / 16 / 32 rows; half of the 2.3 is other text, the rest needs a row's bits to depend on its step; at most ~1 ms per
+      16-row step and ~4 per 32 above reading each expert once, CLAUDE.md "Experts at 16 rows").
       Attention (2026-12-31, CLAUDE.md "Attention in generation steps"): 0.83 / 0.84 / 0.86 / 0.89 / 1.25 / 2.02 ms, 0.3 ahead of Splash at 8 rows, level at
       16. In long chats 1.9 to 2.0 ms at 8 rows (reading alone 0.8 at 4,000 tokens, 1.5 at 12,000). Left there: the indexer's choice, 12 to 17 us per layer.
 - [ ] Saved states are 0.6 GB at 8K tokens and 1.8 GB at 33K: beside Qwen4 memory soon fills,
