@@ -448,7 +448,11 @@ extension Session {
         let buffer: MTLBuffer
         var offset = 0
         let bytes: Int
-        var contents: UnsafeMutableRawPointer { buffer.contents() + offset }
+        /// (Not every region asked for is there: of a longer or older state only the sizes count.)
+        var contents: UnsafeMutableRawPointer {
+            precondition(offset >= 0 && offset + bytes <= buffer.length, "a state's bytes outside its buffer")
+            return buffer.contents() + offset
+        }
         /// Overwritten by every token (else rows by position).
         var recurrent = false
     }
@@ -481,7 +485,6 @@ extension Session {
         }
         // The draft model's last window: its rows move, so it counts as recurrent.
         if let d = blockDraft {
-            precondition(d.holds(p), "the draft's cache does not hold position \(p)")
             for c in d.layers {
                 for b in [c.keys, c.values] {
                     out.append(.init(buffer: b, offset: (d.firstKept(p) - d.base) * c.keyRowBytes, bytes: d.savedRows * c.keyRowBytes, recurrent: true))

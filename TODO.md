@@ -63,10 +63,10 @@ measurements) on 2026-12-27. Remove an item when it is done.
       generation): new code 302 : 193, editing 648 : 456, fixes 283 : 197, tests 365 : 210, porting 349 : 220, chat 172 :
       140, summaries 233 : 151, JSON 383 : 220; all with prompts 61 : 93 s, four at once 33 : 65 s. (With a 6K context
       and no prefix cache our editing is 495, not 456: not looked into.) Follow-up turns not run again.
-      With the draft model (2026-12-30, Splash's figures from the same day, not run again): first token of 2K / 8K / 33K
-      0.58 / 2.15 / 8.76 s; short coding prompts 327 : 249 tok/s, 4 requests 605 : 368; the 25 tasks: new code 302 : 223,
-      editing 648 : 500, fixes 283 : 229, tests 365 : 266, porting 349 : 264, chat 172 : 142, summaries 233 : 162, JSON 383 :
-      303; all 61 : 82 s, four at once 33 : 58 s. What is left: its steps of 8 rows take 17 ms, ours ~20 (experts, DeltaNet's
+      With the draft model (2026-12-30, both run again): first token of 2K / 8K / 33K 0.30 / 1.13 / 4.36 : 0.58 / 2.15 /
+      8.79 s; short coding prompts 323 : 247 tok/s, 4 requests 586 : 377; follow-up turns 43-48 ms : 91-371; the 25 tasks:
+      new code 300 : 222, editing 639 : 495, fixes 306 : 227, tests 382 : 269, porting 335 : 268, chat 178 : 143, summaries
+      238 : 162, JSON 381 : 304; all 59 : 82 s, four at once 33 : 53 s (58 in a run before). What is left: its steps of 8 rows take 17 ms, ours ~20 (experts, DeltaNet's
       recurrence); it checks trees of guesses (Tim: not now); prompts.
 - [ ] The first GPU step after a pause takes ~200 ms longer (Qwen4: 21 tokens 245 ms
       after 1.5 s, 65-80 after 0.15 s; a 512-token chunk 408 for 105). Splash shows none of

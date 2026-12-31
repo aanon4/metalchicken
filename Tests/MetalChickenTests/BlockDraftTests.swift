@@ -368,6 +368,22 @@ import Testing
         }
     }
 
+    /// Back to where a reply starts, when the saved conversation goes on for longer than a draft's cache holds.
+    @Test(arguments: names) func backToTheStartOfALongReply(name: String) throws {
+        let m = try Self.paired(name, MetalContext.accurate())
+        m.blockDraft!.spareRows = 0
+        let ids = try ReferenceFixture(m.weights.store.directory.lastPathComponent).inputIDs, log = SchedulerTests.Log()
+        let s = try Self.scheduler(m, log, sessions: 1, cache: .init(memoryBytes: 1 << 30, directory: nil, diskBytes: 0, minTokens: 1))
+        let first = SchedulerTests.prompt(ids, 0, 101), split = 98, again = Array(first[...split]) + SchedulerTests.prompt(ids, 5, 25)
+        _ = try s.submit(prompt: first, maxNewTokens: 300, stopAtEOS: false, replyStart: split)
+        try s.runUntilIdle()
+        let b = try s.submit(prompt: again, maxNewTokens: 40, stopAtEOS: false)
+        try s.runUntilIdle()
+        #expect(s.prefixCacheStats!.tokensReused == split)
+        let r = try Self.different(s, b, again, log.tokens[b]!, m)
+        #expect(r.of > 5 && r.0 * 4 < r.of, "\(name): \(r)")
+    }
+
     /// Beside copied drafts: the same tokens, and each time all the draft model's guesses, whatever was checked before.
     @Test(arguments: ["qwen4", "llama"]) func besideCopiedDrafts(name: String) throws {
         let ctx = try MetalContext(tuning: .defaults), m = try Self.paired(name, ctx), plain = try Setup(name, tuning: .defaults).model, guesses = m.blockDraft!.spec.guesses
