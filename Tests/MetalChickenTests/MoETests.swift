@@ -269,23 +269,24 @@ import Testing
             return (Array(UnsafeBufferPointer(start: ip, count: t * c.topK)), wb.floats(count: t * c.topK))
         }
         let ref = try run(.reference)
-        for ranks in [true, false] {   // moe/router_rank where it can, moe/router_fast
-            moe.ranksExperts = ranks
-            let fast = try run(.fast)
-            #expect(fast.0 == ref.0, "\(c.testDescription) indices, ranks \(ranks)")
-            #expect(fast.1 == ref.1, "\(c.testDescription) weights, ranks \(ranks)")
-        }
+        let fast = try run(.fast)      // moe/router_lanes without groups, moe/router_fast
+        #expect(fast.0 == ref.0, "\(c.testDescription) indices")
+        #expect(fast.1 == ref.1, "\(c.testDescription) weights")
+        #expect(ops.pipelineNames.contains { $0.hasPrefix("router_select_lanes") } == (c.topKGroups >= c.groups))
     }
 
     /// Whatever the scores are, topK different experts come out, in order.
-    @Test func brokenScoresStayInRange() throws {
+    @Test(arguments: [false, true]) func brokenScoresStayInRange(softmax: Bool) throws {
         var rows = [[Float]](repeating: (0..<256).map { Float($0 % 7) }, count: 4)
         for i in 100..<120 { rows[0][i] = .nan }
         rows[1] = [Float](repeating: .nan, count: 256)
         rows[2] = [Float](repeating: -.infinity, count: 256)
         rows[3][255] = .infinity; rows[3][31] = .nan
+        let spec = MoESpec(numRoutedExperts: 256, numSharedExperts: 0, topK: 8, expertIntermediateSize: 1,
+                           router: RouterSpec(scoring: softmax ? .softmax : .sigmoid, usesCorrectionBias: false, normalizeTopK: true, routedScalingFactor: 1,
+                                              numGroups: 1, topKGroups: 1, groupScore: .sumOfTopTwo))
         for row in rows {
-            let r = try MoETests.select(MoETests.spec(experts: 256, topK: 8, groups: 1, topKGroups: 1), logits: [row])
+            let r = try MoETests.select(spec, logits: [row])
             #expect(r.indices[0] == Array(Set(r.indices[0])).sorted() && r.indices[0].count == 8)
             #expect(r.indices[0].allSatisfy { (0..<256).contains($0) })
         }

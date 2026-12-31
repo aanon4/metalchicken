@@ -196,7 +196,7 @@ struct Int8ActivationTests {
     }
 
     /// Each token's experts by the loop above: codes of x (a scale per 64) times gate and up,
-    /// codes of h (per 32) times down, summed by the router's weights.
+    /// codes of h (per 32) times down; each output within half a step of its code (per 32), and the codes summed by the router's weights.
     @Test(arguments: layers) func experts(_ l: Layer) throws {
         let ctx = try Self.context(), ops = TensorLinearTests.ops(ctx, .tensor), (entries, spec) = Self.layer(l), w = try Self.load(entries, spec, hidden: l.hidden, ctx)
         let moe = try MoEFFN(spec: spec, hidden: l.hidden), t = l.tokens, width = l.latent ?? l.hidden
@@ -204,10 +204,11 @@ struct Int8ActivationTests {
         moe.expertKernels = .tensor
         moe.batchMinTokens = 1
         let s = try MoEScratch(context: ctx, spec: spec, hidden: l.hidden, maxTokens: t), out = try ctx.floatBuffer(count: t * l.hidden)
-        for b in [s.h, s.y] { memset(b.contents(), 0xff, b.length) }
+        let y8 = try s.lanes.codes(ctx)
+        for b in [s.h, s.y, y8.codes, y8.scales] { memset(b.contents(), 0xff, b.length) }
         let x = BatchedExpertTests.input(t, l.hidden, seed: 10), xb = try ctx.floatBuffer(x)
         try ctx.run { enc in try moe.encode(enc, ops: ops, weights: w, x: BufferSlice(xb), out: BufferSlice(out), tokens: t, scratch: s) }
-        #expect(ops.pipelineNames.isSuperset(of: [l.gated ? "moe_gate_up_codes_int4" : "moe_up_codes_int4", "moe_down_codes_int4", "int8_rows"]))
+        #expect(ops.pipelineNames.isSuperset(of: [l.gated ? "moe_gate_up_codes_int4" : "moe_up_codes_int4", "moe_down_codes_int4", "moe_combine_codes", "int8_rows"]))
         let got = l.latent == nil ? out.floats(count: t * l.hidden) : s.latentSum!.floats(count: t * width)
         let input = try Self.coded(ops, l.latent == nil ? x : s.latentX!.floats(count: t * width), width: width)
         let indices = s.indices.contents().assumingMemoryBound(to: Int32.self), weights = s.weights.floats(count: 2 * t), gates = s.sharedGate.floats(count: t)
@@ -218,18 +219,37 @@ struct Int8ActivationTests {
             let h = up.indices.map { i in gate.map { $0[i] / (1 + exp(-$0[i])) * up[i] } ?? max(up[i], 0) * up[i] }
             return Self.product(Self.rounded(h, group: 32), Self.numbers(entries, "\(name).down_proj")!, inner: l.inter)
         }
-        var want = [Double](repeating: 0, count: t * width)
-        for e in 0..<Self.count {
-            let slots = (0..<2 * t).filter { indices[$0] == e }
-            for (i, v) in output("experts.\(e)", slots.map { $0 / 2 }).enumerated() { want[slots[i / width] / 2 * width + i % width] += Double(weights[slots[i / width]]) * v }
-        }
-        if l.shared {
-            for (i, v) in output(l.sigmoid ? "shared_expert" : "shared_experts", Array(0..<t)).enumerated() {
-                want[i] += v * (l.sigmoid ? 1 / (1 + exp(-Double(gates[i / width]))) : 1)
+        let each = l.shared ? 3 : 2, slotRow = s.slotRow.contents().assumingMemoryBound(to: Int32.self)
+        let codes = y8.codes.contents().assumingMemoryBound(to: Int8.self), scales = y8.scales.contents().assumingMemoryBound(to: UInt16.self)
+        var want = [Double](repeating: 0, count: t * width), off = 0.0, steps = 0.0
+        /// `exact`: the outputs of the tokens' slot k; what is stored for them, times `weight`, joins the sum.
+        func add(_ exact: [Double], slots: [(token: Int, k: Int)], weight: (Int) -> Double) {
+            for (n, slot) in slots.enumerated() {
+                let row = Int(slotRow[slot.token * each + slot.k])
+                for g in stride(from: 0, to: width, by: 32) {
+                    let scale = Double(Float(bitPattern: UInt32(scales[g / 32 * t * each + row]) << 16)), v = exact[(n * width + g)..<(n * width + g + 32)]
+                    let largest = v.map(abs).max()!
+                    steps = max(steps, scale * 127 / largest)
+                    for i in 0..<32 {
+                        let stored = Double(codes[row * width + g + i]) * scale
+                        off = max(off, abs(stored - v[v.startIndex + i]) / (0.5 * scale + 1e-5 * largest))
+                        want[slot.token * width + g + i] += weight(n) * stored
+                    }
+                }
             }
         }
+        for e in 0..<Self.count {
+            let slots = (0..<2 * t).filter { indices[$0] == e }
+            add(output("experts.\(e)", slots.map { $0 / 2 }), slots: slots.map { ($0 / 2, $0 % 2) }) { Double(weights[slots[$0]]) }
+        }
+        if l.shared {
+            add(output(l.sigmoid ? "shared_expert" : "shared_experts", Array(0..<t)), slots: (0..<t).map { ($0, 2) }) {
+                l.sigmoid ? 1 / (1 + exp(-Double(gates[$0]))) : 1
+            }
+        }
+        #expect(off <= 1 && steps < 1.02, "\(off) of half a step, steps \(steps)")
         let e = Self.error(got, want, width: width)
-        #expect(e < 8e-4, "\(e)")          // each of the 2 or 3 slots of y rounded to halves (2.4e-4)
+        #expect(e < 1e-6, "\(e)")
     }
 
     /// A token's bits do not depend on the others, nor on how many of its chunk's rows run.

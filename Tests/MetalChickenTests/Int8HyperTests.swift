@@ -226,7 +226,7 @@ struct Int8HyperTests {
         #expect(o.takesInt8Hyper(w, rows: 512, hidden: 256, streams: 4) && !o.takesInt8Hyper(w, rows: 4, hidden: 256, streams: 4))
         #expect(!o.takesInt8Hyper(try TensorHyperTests.weights(ctx, s), rows: 512, hidden: 256, streams: 4))
         #expect(!o.decodeView().takesInt8Hyper(w, rows: 40, hidden: 256, streams: 4))
-        func narrows(_ change: (inout KernelTuning) -> Void) throws -> Bool { try Self.model(change).narrowsHyper }
+        func narrows(_ change: (inout KernelTuning) -> Void) throws -> Bool { try Self.model(Self.widened, change).narrowsHyper }
         #expect(try narrows { _ in } && !narrows { $0.numerics.hyperBits = 16 } && !narrows { $0.numerics.tensorHalves = 2 })
         #expect(try !narrows { $0.numerics.hyperKernels = .fast } && !narrows { $0.numerics.decodeKernels = .fast })
     }
@@ -235,8 +235,10 @@ struct Int8HyperTests {
 
     /// synthetic-qwen4 with projections of rank 64 (`TensorHyperTests.widened`).
     static let widened = TensorHyperTests.widened(to: 64)
-    static func model(_ change: (inout KernelTuning) -> Void = { _ in }) throws -> MetalChicken.Model {
-        try MetalChicken.Model(directory: widened, context: context(change))
+    /// The same model with 4-bit experts and linears: its chunks' experts leave 8-bit rows (`ExpertSum`).
+    static let widenedInt4 = TensorHyperTests.widened(Qwen4ReferenceTests.weights.deletingLastPathComponent().appendingPathComponent("synthetic-qwen4-linears-int4"), to: 64)
+    static func model(_ dir: URL = widened, _ change: (inout KernelTuning) -> Void = { _ in }) throws -> MetalChicken.Model {
+        try MetalChicken.Model(directory: dir, context: context(change))
     }
     static func ids(_ n: Int, _ i: Int = 0) throws -> [Int] {
         let ids = try ReferenceFixture(Qwen4ReferenceTests.name).inputIDs
@@ -282,9 +284,61 @@ struct Int8HyperTests {
         #expect(model.ops.pipelineNames.contains("hc_down_int8_r4") && !model.ops.pipelineNames.contains("hc_up_mix_tensor_bf16"))
     }
 
+    /// A read that adds up the last block's experts itself (`hc_norm_experts`) gives the bits of a sum of its own before it.
+    @Test func expertsSummedInTheRead() throws {
+        let model = try Self.model(Self.widenedInt4), lengths = [3, 70, 65, 9, 130]
+        func run(_ scratch: ScratchPoolTests.Scratch = .shared) throws -> (logits: [[Float]], kernels: Set<String>) {
+            let batch = try model.makeBatch(maxContext: 400)
+            try ScratchPoolTests.prepare(batch, scratch)
+            let sessions = try lengths.indices.map { try model.makeSession(maxContext: 300, requestID: $0, batch: batch) }
+            let logits = try (0..<2).flatMap { step in
+                try batch.run(StepManifest(step: step, entries: lengths.indices.map {
+                    .init(requestID: $0, tokens: try Self.ids(lengths[$0], $0 + step), startPosition: step * lengths[$0], logits: .all)
+                }), sessions: sessions)
+            }
+            return (logits, model.ops.pipelineNames)
+        }
+        model.moe!.sumsInReads = false
+        let apart = try run()
+        #expect(apart.kernels.contains("moe_combine_codes") && !apart.kernels.contains { $0.hasPrefix("hc_norm_experts") })
+        model.moe!.sumsInReads = true
+        let one = try run()
+        #expect(one.kernels.contains { $0.hasPrefix("hc_norm_experts") })
+        #expect(one.logits == apart.logits)
+        // What the read needs outlives the block that wrote it.
+        #expect(try run(.nans).logits == one.logits && run(.large).logits == one.logits)
+        // Hyper-connections in 16 bits take a sum of its own.
+        let wide = try Self.model(Self.widenedInt4) { $0.numerics.hyperBits = 16 }, tokens = try Self.ids(130)
+        func logits() throws -> [Float] { try wide.makeSession(maxContext: 200).forward(tokens, logits: .all) }
+        let sixteen = try logits()
+        #expect(wide.ops.pipelineNames.contains("moe_combine_codes") && !wide.ops.pipelineNames.contains { $0.hasPrefix("hc_norm_experts") })
+        wide.moe!.sumsInReads = false
+        #expect(try logits() == sixteen)
+        // A shared expert with a launch of its own is no slot of the token's: nothing may be left out.
+        model.moe!.laneSharedExpert = false
+        let solo = try model.makeSession(maxContext: 200).forward(tokens, logits: .all)
+        model.moe!.sumsInReads = false
+        #expect(try model.makeSession(maxContext: 200).forward(tokens, logits: .all) == solo)
+    }
+
+    /// Rows that a draft model reads between two layers hold the experts that the read before them added up.
+    @Test func draftReadsSummedExperts() throws {
+        let m = try BlockDraftTests.changed("qwen4-mean", #""target_layer_ids": \[[^\]]*\]"#, "\"target_layer_ids\": [1, 2]",
+                                            model: Self.widenedInt4, Self.context()), tokens = try Self.ids(100)
+        func rows(_ sums: Bool) throws -> [Float] {
+            m.moe!.sumsInReads = sums
+            let batch = try m.makeBatch(maxRows: 128, maxContext: 128, maxWindow: 1)
+            try batch.useBlockDraft()
+            _ = try m.makeSession(maxContext: 128, maxWindow: 1, batch: batch).forward(tokens, logits: .last)
+            return batch.blockDraft!.read.floats(count: tokens.count * 2 * 64)
+        }
+        let apart = try rows(false)
+        #expect(try rows(true) == apart && apart.contains { $0 != 0 })
+        #expect(m.ops.pipelineNames.contains { $0.hasPrefix("hc_norm_experts") })
+    }
     /// Several chunks of one class, and of others, in a step.
-    @Test func batchedChunksKeepSoloBits() throws {
-        let model = try Self.model(), lengths = [70, 65, 9, 40, 34, 1, 5, 90, 12, 33]
+    @Test(arguments: [widened, widenedInt4]) func batchedChunksKeepSoloBits(_ dir: URL) throws {
+        let model = try Self.model(dir), lengths = [70, 65, 9, 40, 34, 1, 5, 90, 12, 33]
         let batch = try model.makeBatch(maxContext: 400)
         let shared = try lengths.indices.map { try model.makeSession(maxContext: 200, requestID: $0, batch: batch) }
         for step in 0..<2 {

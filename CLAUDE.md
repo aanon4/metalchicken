@@ -28,7 +28,7 @@ read it before making structural decisions.
   general path's attention: `rope` (every model, MLA too), `indexer`
   (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attend_tensor` and `attend_int8` (prompt chunks), `codes` (rows stored in 8 bits), `attend_step`, `merge_step` and `indexer_step` (generation steps), `attention_ref`, `decode` and `merge`
   (split-key generation steps), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
-  (router and experts, `_ref` / `_fast`, `router_rank`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
+  (router and experts, `_ref` / `_fast`, `router_lanes`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
   default tiles, `experts_thin`, `experts_lanes` and `experts_int8` (M5 Max prompt chunks)), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked / tensor, Mamba2, Mamba2 chunked), `hyper/` (hyper-
   connections, `hyper_tensor` for prompt chunks, `hyper_decode` for decode steps, `hyper_int8` for chunks in 8 bits, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
@@ -39,7 +39,7 @@ read it before making structural decisions.
   reference and fast kernels; `rows.h` (row_sum, also LayerNorm's),
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
   params), `fragment.h` / `whole.h` (8 x 8 cache fragments, whole-key
-  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `lanes.h` / `moe_lanes.h` (operands in registers), `int8.h` (8-bit products), `hyper_codes.h` (8-bit hyper-connection weights), `attend_tensor.h` / `attend_codes.h`, `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
+  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `lanes.h` / `moe_lanes.h` (operands in registers), `int8.h` (8-bit products), `hyper_codes.h` (8-bit hyper-connection weights), `expert_sum.h` (experts' 8-bit outputs and their sum), `attend_tensor.h` / `attend_codes.h`, `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
   `blockdraft/` (what only draft models need), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
@@ -658,7 +658,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   the short lanes are encoded first, or they start behind the routed
   experts and end last. Same bits (`OverlapTests.sameBits`: every
   end-to-end fixture and kernel setting).
-  `router_select_flat` (routers without groups, every chip; bit-identical;
+  `router_select_flat` (replaced 2026-12-31 by `router_lanes`; routers without groups, every chip; bit-identical;
   not timed on M1 Pro): only the picked expert's lane rescans, and the
   softmax total loads 32 values at a time: added one by one in index
   order, each add waited for its load (selection alone 22.7 us per layer
@@ -2801,7 +2801,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (1) `moe/experts_shared`, from 3 rows (`expertSharedFrom`, was 10): each threadgroup looks for its own tile (a lane per token),
   so no launch sorts the slots first; a simdgroup computes 2 to 16 outputs one after another (`sharedRuns`): longer stretches of memory, fewer
   threadgroups that find nothing. How fast that search is matters: slots one by one, 8 rows took 194 instead of 182.
-  (2) `moe/router_rank` (every chip, up to 256 experts without groups): all experts ranked at once, not picked one after
+  (2) `moe/router_rank` (replaced 2026-12-31 by `router_lanes`; every chip, up to 256 experts without groups): all experts ranked at once, not picked one after
   another: 12.6 -> 6.2 us per layer at any number of rows.
   Dropped: the shared expert beside the router and the choice, which leave the memory idle: 9 us per layer slower (alone it is a wait of 17 + 11 us).
   Qwen4 int4-linears, experts in ms per step of 1 / 2 / 3 / 8 / 16 / 32 rows 2.93 / 4.04 / 5.17 / 9.62 / 14.1 / 22.1 -> 2.77 / 3.88 / 4.94 / 8.50 / 12.9 / 20.9 (Splash
@@ -2934,6 +2934,23 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   No help: writing the streams every second block only (Splash does); tiles in the order of the lanes that load them.
   Traps: the step's walk with the weights in members of a policy struct took 27 us per read, written out 22. The streams widened again after the last block's write lost it: only a draft
   that reads the last layer shows that (`draftReadsTheStreams`). `Int8HyperTests`: 40 of 43 mutations in the kernels caught, 13 of 17 in Swift (the others change no result).
+- The steps around the experts (2026-12-31; choosing and lists: every chip, same bits, not timed on M1 Pro; the sum: M5 Max, with 8-bit activations and
+  hyper-connections). (1) `moe/router_lanes`: one simdgroup per token holds every score in registers (8, 16 or 32 per lane: up to 1024 experts without groups);
+  replaces `router_rank` and `router_select_flat` (in `Archive/`). (2) `moe/worklist`: a bit per expert and token first, then tiles and slots from the bits: no kernel looks
+  through all slots for an expert's own. A token's choices must be distinct and sorted, whatever the scores (NaN, -infinity). (3) The experts' outputs are int8 with a
+  BF16 scale per 32 values (`moe_down_codes_int4`, `include/expert_sum.h`), and where the next thing is a hyper-connection read in 8 bits it adds them up itself
+  (`hc_norm_experts`, the last run of the step; `MoEFFN.leavesSum`, `ExpertSum`), as the sum is all memory traffic: no float32 row per token written and read again. Else
+  `moe_combine_codes` (n-gram layer or head next, other streams, latent or separate shared experts): the same bits. What the read needs (codes, scales, slotRow, weights,
+  sharedGate) is not in the blocks' shared scratch.
+  Alone, us per Qwen4 layer at 512 / 2048 tokens: choice and lists 57 / 181 -> 15 / 33, sum and norm 154 / 545 -> 75 / 351. In the model, ms per chunk of 2048: router product 2.9, choice 5.0 -> 0.8,
+  lists 2.8 -> 0.9, sum 9.0 -> 3.2: ~20 -> 7.9 (Splash 12.5). Whole chunk of 512 / 1024 / 2048 tokens 97.7 / 162.9 / 297.8 -> 93.9 / 154.3 / 281.8, of 2048 after 2K / 16K 310 / 332 -> 293 / 315.
+  Generation steps as before (their choice of experts is faster alone, not measurably in a step).
+  Quality from full accuracy (32 texts, after 2,048 and 12,288 tokens; KL before -> now): chunks 0.0123 -> 0.0121 and 0.0194 -> 0.0170, steps 0.0116 -> 0.0120 and 0.0131 -> 0.0132, loss changes
+  within a standard error: no measurable difference. With 16 bits everywhere the 25 replies are those of before the 8-bit work; in 8 bits 9 of 25 differ from the build before, none
+  between alone, four at once and without drafts. References as before. Only Qwen4 was run.
+  No help: the choice without the reference's bits (saves 0.4 ms per chunk). A scale's place by row instead of by segment: faster alone, not tried in the model.
+  Traps: loading a token's choices one by one, or testing each lane's mask while adding up, cost 9 us per layer. The first test ran on a fixture with float experts and never launched the new kernel:
+  check `pipelineNames`. 25 of 27 mutations in the kernels caught (the others change no result here), 13 of 13 in Swift.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

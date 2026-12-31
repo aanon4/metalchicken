@@ -144,26 +144,30 @@ extension Ops {
         w.codes != nil && hidden % HyperCodes.group == 0 && takesTensorHyper(w, rows: rows, hidden: hidden, streams: n)
     }
 
-    /// `hyperRead` over BF16 streams.
+    /// `hyperRead` over BF16 streams. `sum`: the last block's output as its experts' rows, instead of `write`.
     func int8HyperRead(_ enc: MTLComputeCommandEncoder, w: HyperWeights, streams x: BufferSlice, mixed: BufferSlice, rows: Int,
                        hidden: Int, streams n: Int, norm: NormSpec, scratch s: HyperScratch, injectRow: Int, write y: BufferSlice?,
-                       split: HyperSplit?) throws {
+                       sum: ExpertSum? = nil, split: HyperSplit?) throws {
         guard let weights = w.codes else { preconditionFailure("hyper-connections without weights in 8 bits") }
         let width = n * hidden, rank = w.down.shape[0], tile = Self.tensorLinearTile, held = max(rows, tile)
         let largest = split == nil ? nil : w.largestNorm
         precondition(split == nil || largest != nil, "split rows without a bound")
-        let p = HyperInt8Params(rows: UInt32(rows), hidden: UInt32(hidden), streams: UInt32(n), rank: UInt32(rank), write: y == nil ? 0 : 1,
+        let p = HyperInt8Params(rows: UInt32(rows), hidden: UInt32(hidden), streams: UInt32(n), rank: UInt32(rank), write: y == nil && sum == nil ? 0 : 1,
                                 inject: w.inject == nil ? 0 : 1, eps: norm.eps, offset: norm.weightOffset, mixed: split?.float == false ? 0 : 1,
                                 splitScale: largest.map { Self.boundScale(weight: $0 + abs(norm.weightOffset), dim: hidden) } ?? 0)
         let codes = BufferSlice(s.xn), scales = codes.advanced(byBytes: held * width)
         let low = BufferSlice(s.up), lowScales = low.advanced(byBytes: held * rank)
         let logits = BufferSlice(s.inject, offset: injectRow * n * 4), rowTiles = (rows + tile - 1) / tile
 
-        enc.setComputePipelineState(try pipeline("hc_norm_int8_n\(Self.hyperNormValues(width: width)!)"))
+        enc.setComputePipelineState(try pipeline("hc_norm_\(sum == nil ? "int8" : "experts")_n\(Self.hyperNormValues(width: width)!)"))
         let wi = w.inject ?? w.norm
-        for (i, b) in [x, y ?? x, logits, BufferSlice(w.norm.buffer, offset: w.norm.offset),
+        for (i, b) in [x, sum.map { BufferSlice($0.codes) } ?? y ?? x, logits, BufferSlice(w.norm.buffer, offset: w.norm.offset),
                        BufferSlice(wi.buffer, offset: wi.offset), codes, scales].enumerated() { bind(enc, b, i) }
         set(enc, p, index: 7)
+        if let sum {
+            for (i, b) in [sum.scales, sum.slotRow, sum.weights, sum.sharedGate].enumerated() { bind(enc, BufferSlice(b), 8 + i) }
+            set(enc, sum.slots, index: 12)
+        }
         enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
 
         // By the sequences' class of rows: another number of runs gives other bits.

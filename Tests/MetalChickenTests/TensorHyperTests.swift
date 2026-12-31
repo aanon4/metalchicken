@@ -125,8 +125,7 @@ struct TensorHyperTests {
     /// zeros (its rank is below a tile): the same function, so its reference holds.
     static let widened = widened(to: 32)
     /// `change`: what to make of a projection [outputs, inputs] of BF16 values.
-    static func widened(to rank: Int, _ change: (Data, [Int]) throws -> Data = { d, _ in d }) -> URL {
-        let source = Qwen4ReferenceTests.weights
+    static func widened(_ source: URL = Qwen4ReferenceTests.weights, to rank: Int, _ change: (Data, [Int]) throws -> Data = { d, _ in d }) -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tensor-hyper-\(UUID().uuidString)")
         do {
             let fm = FileManager.default

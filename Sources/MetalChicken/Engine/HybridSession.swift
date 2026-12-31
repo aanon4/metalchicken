@@ -244,9 +244,12 @@ extension Batch {
         // Whether y holds a block output not yet added to x (one stream),
         // or not yet written into the streams (hyper-connections).
         var pending = false
+        // Its last run's is still that run's experts' rows (`expertSum`).
+        var pendingSum: MoEWeights? = nil
         // After it `streams` hold every live row, the last block's output included.
         func flushStreams() {
             guard hyperModel, pending || live.contains(where: narrow) else { return }
+            precondition(pendingSum == nil, "a block output in pieces that no read takes")
             let spans = pending ? spans : [], runs = live
             pending = false
             cur.add("hyper write") { enc in
@@ -262,14 +265,16 @@ extension Batch {
         func read(_ hp: HyperWeights?, _ w: GPUTensor?, bias: GPUTensor? = nil, onlySplit: @escaping (Ops, Int) -> Bool = { _, _ in false }) {
             let runs = live, spans = spans
             if let hp {
-                let write = pending ? y : nil
+                let write = pending ? y : nil, last = runs.last!.row0, sum = pendingSum
                 pending = false
+                pendingSum = nil
                 cur.add("hyper read", bytes: hp.byteCount * runs.count) { enc in
                     for run in runs {
                         if narrow(run) {
                             try run.ops.int8HyperRead(enc, w: hp, streams: narrowRows(run.row0), mixed: rows(mixed, run.row0), rows: run.tokens,
                                                       hidden: h, streams: sN, norm: norm, scratch: r.hyper!, injectRow: run.row0,
                                                       write: write.map { rows($0, run.row0) },
+                                                      sum: run.row0 == last ? sum.map { try m.moe!.sum($0, m.context, scratch: self.moeScratch!) } : nil,
                                                       split: r.hyperSplit(run, hp, onlySplit: onlySplit))
                             continue
                         }
@@ -328,6 +333,12 @@ extension Batch {
                 try self.captureForDraft(enc, source, layer: layer, x: source == .mixerInput ? mixed : hyperModel ? streams : x,
                                          streams: source == .mixerInput ? 1 : sN, rows: n)
             }
+        }
+        // Whether the next thing after a layer is the next one's hyper read, over the same rows.
+        func readsNext(_ layer: Model.Layer) -> Bool {
+            guard let i = m.layers.firstIndex(where: { $0.index == layer.index }), i + 1 < m.layers.count, m.loop == nil else { return false }
+            let next = m.layers[i + 1]
+            return !next.mixers.isEmpty && next.hyper != nil && m.ngram?.spec.layer != next.index
         }
         for layer in m.layers {
             let parallel = a.parallelBlocks && !layer.mixers.isEmpty && layer.ffn != nil
@@ -508,11 +519,15 @@ extension Batch {
                 let ffnOut = parallel ? BufferSlice(r.branchOut!) : y
                 switch ffn {
                 case .moe(let w):
+                    // The next layer's read adds up the last run's experts itself, if it is in 8 bits.
+                    let leaves = !parallel && layer.ffnOutNorm == nil && a.residualScale == nil && layer.condition == nil && narrow(runs.last!)
+                        && readsNext(layer) && m.moe!.leavesSum(w, runs.last!.ops, tokens: runs.last!.tokens)
+                    if leaves { pendingSum = w }
                     cur.add("MoE", bytes: runs.reduce(0) { $0 + w.bytesRead(tokens: $1.tokens) }) { enc in
                         for run in runs {
                             try m.moe!.encode(enc, ops: run.ops, weights: w, x: rows(mixed, run.row0), out: rows(ffnOut, run.row0),
                                               tokens: run.tokens, scratch: self.moeScratch!,
-                                              input: split(run, layer.hyper?.ffn))
+                                              input: split(run, layer.hyper?.ffn), leavesSum: leaves && run.row0 == runs.last!.row0)
                         }
                     }
                 case .dense(let w):

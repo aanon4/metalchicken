@@ -49,8 +49,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       (after 2K / 16K tokens 33 / 65 : 23.5 / 30), n-gram 4 : 1.
       8-bit activations and attention: done (2026-12-31, the default; CLAUDE.md): 326 / 338 / 360 ms; of 2048 tokens linears 86, expert products 100, the steps around them 23,
       hyper-connections 73, DeltaNet's rest 25, attention's rest 15, n-gram 4.
-      Hyper-connections in 8 bits: done (2026-12-31, CLAUDE.md): 298 / 310 / 332 ms, of 2048 tokens 43 (Splash 45). Next by size against its 8-bit mode: large linears (86 : 71),
-      experts and the steps around them (100 + 23 : 94 + 12.5), DeltaNet's rest 6, attention's rest 4.5, n-gram 3.
+      Hyper-connections in 8 bits: done (2026-12-31, CLAUDE.md): 298 / 310 / 332 ms, of 2048 tokens 43 (Splash 45).
+      Steps around the experts: done (2026-12-31, CLAUDE.md): 282 / 293 / 315 ms, of 2048 tokens 8 (Splash 12.5). Next by size against its 8-bit mode: large linears (86 : 71),
+      DeltaNet's rest 6, attention's rest 4.5, expert products 4, n-gram 3. Small: other blocks' outputs in BF16 into the streams (~1.6 ms by an estimate, not measured).
       A converter that stores the 8-bit hyper-connections instead of the BF16 ones would save ~680 MB of memory and 0.5 s of loading: files to convert again, Tim's decision.
       The MTP head over prompt rows (~4% of a served prompt; not with a draft model).
       Not run yet since: real models other than Qwen4 (Tim's decision, for now), and what the
@@ -153,8 +154,8 @@ measurements) on 2026-12-27. Remove an item when it is done.
       pass while a long copy is being checked; the pass committed with the step (at most 0.25 ms).
 - [ ] Mamba2 on M5 Max with a real model (switch points and the chunked scan
       were timed on synthetic weights; none is downloaded here).
-- [ ] Measure `performance.overlappingLaunches` and `router_select_flat` on
-      the M1 Pro.
+- [ ] Measure `performance.overlappingLaunches` and `router_select_lanes` and the
+      expert lists on the M1 Pro.
 - [ ] Measure `numerics.attentionWholeFrom` on an M1 Pro (off there; no
       neural accelerators needed).
 - [ ] More TensorOps kernels for the M5's GPU neural accelerators (done:

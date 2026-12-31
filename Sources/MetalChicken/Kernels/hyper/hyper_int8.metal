@@ -4,6 +4,7 @@
 #include "../include/hyper_codes.h"
 #include "../include/linear_tensor.h"
 #include "../include/hyper.h"
+#include "../include/expert_sum.h"
 
 // Hyper-connection reads of prompt chunks in 8 bits (`numerics.hyperBits` 8): the normed
 // streams, the down projection's result and both projections' weights as int8, the
@@ -30,23 +31,12 @@ static inline float4 hi_load(device const ushort *p) { return float4(as_type<bfl
 // One row: [the last block's output into the streams], each stream's RMS
 // norm times the norm's weights as codes (a scale per 64 values, the norm's factor in it), and the
 // inject logits. N: values of four per thread (streams * hidden = 4 * 512 * N at most).
-// Threadgroups: rows x 512.
-template <uint N>
-kernel void hc_norm_int8(device ushort *streams             [[buffer(0)]],
-                         device const float *y              [[buffer(1)]],
-                         device float *logits               [[buffer(2)]],
-                         device const ushort *norm          [[buffer(3)]],
-                         device const ushort *wi            [[buffer(4)]],
-                         device char4 *codes                [[buffer(5)]],
-                         device float *scales               [[buffer(6)]],
-                         constant HyperInt8Params &p        [[buffer(7)]],
-                         uint r     [[threadgroup_position_in_grid]],
-                         uint tid   [[thread_index_in_threadgroup]],
-                         uint sg    [[simdgroup_index_in_threadgroup]],
-                         uint lane  [[thread_index_in_simdgroup]])
+// y(i): values 4 i .. 4 i + 3 of that output. Threadgroups: rows x 512.
+template <uint N, typename Output>
+static inline void hi_norm(device ushort *streams, Output y, device float *logits, device const ushort *norm, device const ushort *wi,
+                           device char4 *codes, device float *scales, constant HyperInt8Params &p, threadgroup float4 *squares,
+                           threadgroup float4x4 *dots, uint r, uint tid, uint sg, uint lane)
 {
-    threadgroup float4 squares[kHIThreads / 32];
-    threadgroup float4x4 dots[kHIThreads / 32];
     uint width = p.streams * p.hidden, hidden4 = p.hidden / 4;
     device ushort4 *x = (device ushort4 *)(streams + ulong(r) * width);
     float4 old = 0.0f;
@@ -54,7 +44,8 @@ kernel void hc_norm_int8(device ushort *streams             [[buffer(0)]],
         for (uint s = 0; s < p.streams; ++s) old[s] = 2.0f * sigmoid_f(logits[r * p.streams + s] / float(p.streams));
     float4 v[N], ss = 0.0f;
     float4x4 d = float4x4(0.0f);                      // [stream][logit]
-    uint stream[N];
+    uint stream[N], have = ~0u;
+    float4 output = 0.0f;
     #pragma clang loop unroll(full)
     for (uint i = 0; i < N; ++i) {
         uint at = i * kHIThreads + tid;
@@ -62,9 +53,12 @@ kernel void hc_norm_int8(device ushort *streams             [[buffer(0)]],
         v[i] = 0.0f;
         if (at >= width / 4) continue;
         v[i] = hi_load((device const ushort *)(x + at));
-        ulong from = ulong(r) * hidden4 + at % hidden4;
         if (p.write) {
-            bfloat4 fresh = bfloat4(v[i] + ((device const float4 *)y)[from] * old[stream[i]]);
+            if (at % hidden4 != have) {               // (the streams' same place often is one thread's)
+                have = at % hidden4;
+                output = y(have);
+            }
+            bfloat4 fresh = bfloat4(v[i] + output * old[stream[i]]);
             x[at] = as_type<ushort4>(fresh);
             v[i] = float4(fresh);
         }
@@ -97,6 +91,53 @@ kernel void hc_norm_int8(device ushort *streams             [[buffer(0)]],
     for (uint s = 0; s < p.streams; ++s)
         for (uint i = 0; i < kHIThreads / 32; ++i) t += dots[i][s][tid] * rms[s];
     logits[r * p.streams + tid] = t;
+}
+
+template <uint N>
+kernel void hc_norm_int8(device ushort *streams             [[buffer(0)]],
+                         device const float *y              [[buffer(1)]],
+                         device float *logits               [[buffer(2)]],
+                         device const ushort *norm          [[buffer(3)]],
+                         device const ushort *wi            [[buffer(4)]],
+                         device char4 *codes                [[buffer(5)]],
+                         device float *scales               [[buffer(6)]],
+                         constant HyperInt8Params &p        [[buffer(7)]],
+                         uint r     [[threadgroup_position_in_grid]],
+                         uint tid   [[thread_index_in_threadgroup]],
+                         uint sg    [[simdgroup_index_in_threadgroup]],
+                         uint lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float4 squares[kHIThreads / 32];
+    threadgroup float4x4 dots[kHIThreads / 32];
+    device const float4 *row = (device const float4 *)y + ulong(r) * (p.hidden / 4);
+    hi_norm<N>(streams, [&](uint i) { return row[i]; }, logits, norm, wi, codes, scales, p, squares, dots, r, tid, sg, lane);
+}
+
+// The same where the last block's output is still the experts' rows: moe_combine_codes and
+// hc_norm_int8 in one, without 16 KB per row written and read back.
+template <uint N>
+kernel void hc_norm_experts(device ushort *streams             [[buffer(0)]],
+                            device const char *y               [[buffer(1)]],
+                            device float *logits               [[buffer(2)]],
+                            device const ushort *norm          [[buffer(3)]],
+                            device const ushort *wi            [[buffer(4)]],
+                            device char4 *codes                [[buffer(5)]],
+                            device float *scales               [[buffer(6)]],
+                            constant HyperInt8Params &p        [[buffer(7)]],
+                            device const ushort *yScales       [[buffer(8)]],
+                            device const int *slotRow          [[buffer(9)]],
+                            device const float *weights        [[buffer(10)]],
+                            device const float *sharedGate     [[buffer(11)]],
+                            constant uint3 &slots              [[buffer(12)]],   // routed, shared, gated: ExpertSum
+                            uint r     [[threadgroup_position_in_grid]],
+                            uint tid   [[thread_index_in_threadgroup]],
+                            uint sg    [[simdgroup_index_in_threadgroup]],
+                            uint lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float4 squares[kHIThreads / 32];
+    threadgroup float4x4 dots[kHIThreads / 32];
+    ExpertSum e = {y, yScales, slotRow, weights, sharedGate, p.rows, p.hidden, slots.x, slots.y, slots.z};
+    hi_norm<N>(streams, [&](uint i) { return expert_sum(e, r, 4 * i); }, logits, norm, wi, codes, scales, p, squares, dots, r, tid, sg, lane);
 }
 
 // low = silu(factor * normed . down) as codes, a scale per 32. k in RUNS runs, a simdgroup each,
@@ -212,7 +253,11 @@ kernel void hc_from_bf16(device const bfloat *x [[buffer(0)]], device float *y [
 #define INSTANTIATE_HC_NORM_INT8(NAME, N)                                                                         \
 template [[host_name("hc_norm_int8_" NAME)]] kernel void hc_norm_int8<N>(                                        \
     device ushort *, device const float *, device float *, device const ushort *, device const ushort *,         \
-    device char4 *, device float *, constant HyperInt8Params &, uint, uint, uint, uint);
+    device char4 *, device float *, constant HyperInt8Params &, uint, uint, uint, uint);                          \
+template [[host_name("hc_norm_experts_" NAME)]] kernel void hc_norm_experts<N>(                                  \
+    device ushort *, device const char *, device float *, device const ushort *, device const ushort *,          \
+    device char4 *, device float *, constant HyperInt8Params &, device const ushort *, device const int *,       \
+    device const float *, device const float *, constant uint3 &, uint, uint, uint, uint);
 INSTANTIATE_HC_NORM_INT8("n1", 1)
 INSTANTIATE_HC_NORM_INT8("n4", 4)
 INSTANTIATE_HC_NORM_INT8("n8", 8)

@@ -470,7 +470,7 @@ public final class MoEScratch: @unchecked Sendable {
     let latentX, latentSum: MTLBuffer?
     /// Batched (prefill) path: slots by expert, each expert's range of them,
     /// tiles, indirect dispatch sizes.
-    let slotList, slotRow, slotRanges, tiles, dispatchArgs: MTLBuffer
+    let slotBits, slotList, slotRow, slotRanges, tiles, dispatchArgs: MTLBuffer
     /// TensorOps tiles: the power of two of each input row (tokens, then slots).
     let rowScale: MTLBuffer
     let shared: SwiGLUScratch?
@@ -484,7 +484,8 @@ public final class MoEScratch: @unchecked Sendable {
         let t = maxTokens, k = spec.topK, most = k + (Self.sharedFits(spec) ? 1 : 0)   // slots per token
         logits = try source.floatBuffer(count: t * spec.numRoutedExperts)
         indices = try source.floatBuffer(count: t * k)   // Int32 storage, same size
-        weights = try source.floatBuffer(count: t * k)
+        // Not from `source`, like slotRow and sharedGate: the next block may read them (`ExpertSum`).
+        weights = try context.floatBuffer(count: t * k)
         let slots = t * most + MoEFFN.directRows - 1   // a short last tile reads whole tiles of rows
         h = try source.floatBuffer(count: slots * spec.expertIntermediateSize)
         y = try source.floatBuffer(count: slots * spec.expertDim(hidden: hidden))
@@ -496,9 +497,10 @@ public final class MoEScratch: @unchecked Sendable {
             latentSum = nil
         }
         sharedOut = try source.floatBuffer(count: t * hidden)
-        sharedGate = try source.floatBuffer(count: t)
+        sharedGate = try context.floatBuffer(count: t)
+        slotBits = try source.floatBuffer(count: spec.numRoutedExperts * ((t + 31) / 32))
         slotList = try source.floatBuffer(count: t * most)
-        slotRow = try source.floatBuffer(count: t * most)
+        slotRow = try context.floatBuffer(count: t * most)
         slotRanges = try source.floatBuffer(count: 2 * (spec.numRoutedExperts + 1))
         let rows = min(MoEFFN.batchRows(context), MoEFFN.thinRows)   // the most tiles either shape cuts
         tiles = try source.floatBuffer(count: 4 * ((t * most + rows - 1) / rows + spec.numRoutedExperts + 1))
@@ -609,10 +611,9 @@ public final class MoEFFN: @unchecked Sendable {
     public var sharedFrom: Int
     /// ... each simdgroup computing this many runs of outputs (nil: by the tokens). Bit-identical.
     var sharedRuns: Int?
-    /// Up to `rankRouterMaxExperts` experts without groups are ranked at once
-    /// (moe/router_rank); off: picked one by one. Bit-identical; tests turn it off to compare.
-    var ranksExperts = true
-    static let rankRouterMaxExperts = 256   // kRankExperts in moe/router_rank.metal
+    /// A chunk's experts are added up by the next hyper-connection read where it can
+    /// (`leavesSum`); off: in a launch of its own. Bit-identical; tests turn it off to compare.
+    var sumsInReads = true
     /// Thin tiles stage weights as half when `MoEWeights.halfExactScales`
     /// (bit-identical; tests turn it off to compare).
     public var halfStaging = true
@@ -661,7 +662,7 @@ public final class MoEFFN: @unchecked Sendable {
     /// What the experts of `tokens` tokens run on: any but the reference
     /// kernels, by expert, TensorOps tiles (4-bit experts only: their values
     /// are exact in half), those reading in place (fp4) or through registers (int4).
-    private func kinds(_ w: MoEWeights, _ ops: Ops, tokens: Int) -> (fast: Bool, batched: Bool, tensor: Bool, direct: Bool, lanes: Bool) {
+    func kinds(_ w: MoEWeights, _ ops: Ops, tokens: Int) -> (fast: Bool, batched: Bool, tensor: Bool, direct: Bool, lanes: Bool) {
         let fast = expertKernels != .reference && fastSupported(w.expertFormat, inter: w.localExpertIntermediate)
             && spec.expertDim(hidden: hidden) % 8 == 0
         let batched = fast && (ops.expertBatching ?? (tokens >= batchMinTokens)) && spec.numRoutedExperts <= Self.worklistMaxExperts
@@ -683,16 +684,17 @@ public final class MoEFFN: @unchecked Sendable {
     }
 
     func encode(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MoEWeights, x: BufferSlice,
-                out: BufferSlice, tokens: Int, scratch s: MoEScratch, input: Ops.InputRows?) throws {
+                out: BufferSlice, tokens: Int, scratch s: MoEScratch, input: Ops.InputRows?, leavesSum: Bool = false) throws {
         precondition(tokens <= s.maxTokens, "MoE scratch too small")
         let ed = spec.expertDim(hidden: hidden)
         let (fast, batched, tensor, direct, lanes) = kinds(w, ops, tokens: tokens)
         // moe_*_lanes read x as 16-bit rows, which the router and the shared
         // expert's linears can read too (not LatentMoE: its experts read fc1(x)).
-        let yInverse = lanes ? try s.lanes.yInverse(ops.context) : nil
         let direct16 = lanes && w.latentIn == nil
         let laneRows = lanes ? try (direct16 ? input?.split : nil) ?? s.lanes.rows(ops.context) : nil
         let codes = lanes && runsCodes(w.expertFormat, ops, tokens: tokens)
+        let y8 = codes ? try s.lanes.codes(ops.context) : nil
+        let yInverse = lanes ? try y8?.scales ?? s.lanes.yInverse(ops.context) : nil
         let split = direct16 ? laneRows
             : try ops.inputSplit(enc, input, x: x, rows: tokens, for: [w.router, w.latentIn, w.shared?.gate, w.shared?.up])
         // The shared expert as each token's last slot.
@@ -733,7 +735,6 @@ public final class MoEFFN: @unchecked Sendable {
         var gateUp = ungated ? "moe_up_" : "moe_gate_up_"
         enc.useResources(w.expertBuffers, usage: .read)
         if batched {
-            struct WorklistParams { var slots, experts, gateUpTilesX, downTilesX, tileRows, topK: UInt32 }
             let thin = !tensor && tokens * spec.topK < thinBelow * spec.numRoutedExperts
             if direct { gateUp = "moe_gate_up_" }   // ungated experts: gate = up
             let rows = direct ? Self.directRows : lanes ? Self.laneRows : tensor ? tensorRows : thin ? Self.thinRows : Self.batchRows(ops.context)
@@ -741,37 +742,15 @@ public final class MoEFFN: @unchecked Sendable {
                 : thin ? (ungated ? Self.thinDownOuts : Self.thinGateUpOuts) : Self.batchOuts
             let wideDown = tokens * slotsPerToken >= laneWideDownFrom ? 4 : 1
             let downOuts = direct ? Self.directOuts : lanes ? 2 * Self.laneOuts * wideDown : tensor ? Self.tensorOuts : thin ? Self.thinDownOuts : Self.batchOuts
-            let listed = spec.numRoutedExperts + (oneMore ? 1 : 0)
-            let worklist = WorklistParams(slots: UInt32(tokens * spec.topK), experts: UInt32(listed),
+            let worklist = WorklistParams(tokens: UInt32(tokens), topK: UInt32(spec.topK), experts: UInt32(spec.numRoutedExperts), shared: oneMore ? 1 : 0,
                                           gateUpTilesX: UInt32((w.localExpertIntermediate + gateUpOuts - 1) / gateUpOuts),
-                                          downTilesX: UInt32((ed + downOuts - 1) / downOuts), tileRows: UInt32(rows),
-                                          topK: oneMore ? UInt32(spec.topK) : 0)
-            routedLane.append {
-                enc.setComputePipelineState(try ops.pipeline("moe_worklist_slots"))
-                ops.bind(enc, BufferSlice(s.indices), 0)
-                ops.bind(enc, BufferSlice(s.slotList), 1)
-                ops.bind(enc, BufferSlice(s.slotRanges), 2)
-                ops.set(enc, worklist, index: 3)
-                ops.bind(enc, BufferSlice(s.slotRow), 4)
-                enc.launchThreadgroups(MTLSize(width: listed, height: 1, depth: 1),
-                                       threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-            }
-            routedLane.append {
-                let pw = try ops.pipeline("moe_worklist_tiles")
-                enc.setComputePipelineState(pw)
-                ops.bind(enc, BufferSlice(s.slotRanges), 0)
-                ops.bind(enc, BufferSlice(s.tiles), 1)
-                ops.bind(enc, BufferSlice(s.dispatchArgs), 2)
-                ops.set(enc, worklist, index: 3)
-                enc.launchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                       threadsPerThreadgroup: MTLSize(width: min(256, pw.maxTotalThreadsPerThreadgroup),
-                                                                      height: 1, depth: 1))
-            }
+                                          downTilesX: UInt32((ed + downOuts - 1) / downOuts), tileRows: UInt32(rows))
+            routedLane += worklistSteps(enc, ops, worklist, scratch: s)
             // kXTSimdgroups x 32 (rows / 16 x 2 simdgroups) and kEMMThreads are both 4 per row; kETThreads
             let tg = MTLSize(width: direct ? 32 : lanes ? Self.laneThreads : thin ? Self.thinThreads : 4 * rows, height: 1, depth: 1)
             let kind = direct ? "direct_" : codes ? "codes_" : lanes ? "lanes_" : tensor ? "tensor_r\(rows)_" : !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
             for (name, input, output, argOffset) in [(gateUp + kind, expertX, BufferSlice(s.h), 0),
-                                                      ("moe_down_" + kind, BufferSlice(s.h), BufferSlice(s.y), 12)] {
+                                                      ("moe_down_" + kind, BufferSlice(s.h), BufferSlice(y8?.codes ?? s.y), 12)] {
                 let rowHalves = argOffset != 0 ? BufferSlice(s.h) : BufferSlice(s.y)
                 if direct {   // each slot's input row as halves, by expert: x into y's buffer, h in place
                     routedLane.append { [self] in
@@ -892,9 +871,10 @@ public final class MoEFFN: @unchecked Sendable {
         // and the choice, which leave the memory idle: 9 us a layer slower, M5 Max. One
         // expert is a wait for memory, 17 + 11 us, that nothing else then hides.)
         try enc.launchLanes(gateLane, sharedLane, routedLane)
+        if leavesSum { return }
         // LatentMoE: out = fc2(sum of the routed experts) + shared (transformers' order).
         if let fc2 = w.latentOut, let sum = s.latentSum {
-            try combine(enc, ops: ops, weights: w, out: BufferSlice(sum), width: ed, tokens: tokens, shared: 0, yInverse: yInverse, scratch: s)
+            try combine(enc, ops: ops, weights: w, out: BufferSlice(sum), width: ed, tokens: tokens, shared: 0, yInverse: yInverse, codes: y8?.codes, scratch: s)
             try ops.linear(enc, x: BufferSlice(sum), weight: fc2, out: out, rows: tokens)
             if w.shared != nil {
                 try ops.add(enc, out, BufferSlice(s.sharedOut), out: out, count: tokens * hidden)
@@ -903,16 +883,16 @@ public final class MoEFFN: @unchecked Sendable {
             return
         }
 
-        try combine(enc, ops: ops, weights: w, out: out, width: hidden, tokens: tokens, shared: oneMore ? 2 : w.shared != nil ? 1 : 0, yInverse: yInverse, scratch: s)
+        try combine(enc, ops: ops, weights: w, out: out, width: hidden, tokens: tokens, shared: oneMore ? 2 : w.shared != nil ? 1 : 0, yInverse: yInverse, codes: y8?.codes, scratch: s)
     }
 
     /// out = the routed experts' rows by their weights, plus the shared expert's
     /// (`shared` as in moe_combine_lanes: 0 none, 1 from `sharedOut`, 2 a slot).
     private func combine(_ enc: MTLComputeCommandEncoder, ops: Ops, weights w: MoEWeights, out: BufferSlice, width: Int,
-                         tokens: Int, shared: Int, yInverse: MTLBuffer?, scratch s: MoEScratch) throws {
-        let pc = try ops.pipeline(yInverse != nil ? "moe_combine_lanes" : "moe_combine")
+                         tokens: Int, shared: Int, yInverse: MTLBuffer?, codes: MTLBuffer?, scratch s: MoEScratch) throws {
+        let pc = try ops.pipeline(codes != nil ? "moe_combine_codes" : yInverse != nil ? "moe_combine_lanes" : "moe_combine")
         enc.setComputePipelineState(pc)
-        ops.bind(enc, BufferSlice(s.y), 0)
+        ops.bind(enc, BufferSlice(codes ?? s.y), 0)
         ops.bind(enc, BufferSlice(s.weights), 1)
         ops.bind(enc, BufferSlice(s.sharedOut), 2)
         ops.bind(enc, out, 3)
@@ -938,8 +918,8 @@ public final class MoEFFN: @unchecked Sendable {
         case .fast, .tensor: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts
         }
         // Every group chosen: no groups to rank.
-        let flat = r.topKGroups >= r.numGroups, ranks = fast && flat && ranksExperts && spec.numRoutedExperts <= Self.rankRouterMaxExperts
-        let name = !fast ? "router_select_" : ranks ? "router_select_rank_" : flat ? "router_select_flat_" : "router_select_fast_"
+        let flat = r.topKGroups >= r.numGroups, perLane = [8, 16, 32].first { 32 * $0 >= spec.numRoutedExperts }   // moe/router_lanes
+        let name = !fast ? "router_select_" : flat && perLane != nil ? "router_select_lanes\(perLane!)_" : "router_select_fast_"
         let p: MTLComputePipelineState
         if let bias {
             switch bias.dtype {
@@ -964,7 +944,7 @@ public final class MoEFFN: @unchecked Sendable {
                                   groupMax: r.groupScore == .max ? 1 : 0), index: 4)
         if fast {
             enc.launchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
-                                   threadsPerThreadgroup: MTLSize(width: ranks ? (spec.numRoutedExperts + 31) / 32 * 32 : 32, height: 1, depth: 1))
+                                   threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         } else {
             dispatch3D(enc, p, tokens, 1, 1)
         }

@@ -3,12 +3,13 @@
 #pragma METAL fp math_mode(relaxed)
 #include "../include/int8.h"
 #include "../include/moe_lanes.h"
+#include "../include/expert_sum.h"
 
 // ---- prefill: int4 routed experts with activations in 8 bits (include/int8.h) ----------
 //
-// The tiles, slots and y of moe/experts_lanes.metal (which has the comments), its x and
-// h as codes: x by int8_rows, a scale per 64 values; h here, a scale per 32,
-// measured, an expert's rows side by side in slotList's order and the scales
+// The tiles and slots of moe/experts_lanes.metal (which has the comments), its x, h and
+// y as codes: x by int8_rows, a scale per 64 values; h and y here, a scale per 32,
+// measured, an expert's rows side by side in slotList's order; h's scales
 // after all of its codes. Scale groups of 32.
 
 // h = expert_glu(x . gate, x . up). Threadgroups (indirect): (inter / 32, tiles) x 64, a
@@ -89,9 +90,9 @@ kernel void moe_down_codes_int4(device const char *h                           [
                                 device const ExpertPtrs<uint> *experts         [[buffer(1)]],
                                 device const int *slotList                     [[buffer(2)]],
                                 device const uint4 *tiles                      [[buffer(3)]],
-                                device half *y                                 [[buffer(4)]],
+                                device char *y                                 [[buffer(4)]],
                                 constant ExpertParams &p                       [[buffer(5)]],
-                                device float *yInverse                         [[buffer(8)]],
+                                device ushort *yScales                         [[buffer(8)]],
                                 uint2 tg    [[threadgroup_position_in_grid]],
                                 uint2 grid  [[threadgroups_per_grid]],
                                 uint lane   [[thread_index_in_simdgroup]],
@@ -121,10 +122,45 @@ kernel void moe_down_codes_int4(device const char *h                           [
         #pragma clang loop unroll(full)
         for (ushort c = 0; c < 4; ++c) {
             uint r = at.y + 8 * c;
-            ulong to = tile.y + min(r, n - 1);
-            lane_store_y(y + to * p.hidden, yInverse + lane_segment(to, o0, slots), o0, at, r < n, int8_four(sums, c, 0), int8_four(sums, c, 1));
+            float4 v0 = int8_four(sums, c, 0), v1 = int8_four(sums, c, 1), a = max(abs(v0), abs(v1));
+            float m = max(max(a.x, a.y), max(a.z, a.w));
+            m = max(m, simd_shuffle_xor(m, 1));     // the four lanes that share the row
+            m = max(m, simd_shuffle_xor(m, 8));
+            if (r >= n) continue;
+            bfloat scale = bfloat(m * (1.01f / 127.0f));     // rounded, never less than m / 127
+            float f = m > 0x1p-100f ? 1.0f / float(scale) : 0.0f;
+            ulong row = tile.y + r;
+            device char *to = y + row * p.hidden + o0 + at.x;
+            *(device char4 *)to = char4(rint(v0 * f));
+            *(device char4 *)(to + 16) = char4(rint(v1 * f));
+            if (at.x == 0) yScales[expert_segment(row, o0, slots)] = as_type<ushort>(scale);
         }
     }
+}
+
+// out[t] = the experts' rows by their weights, plus the shared expert's: a slot of each token's (p.topK counts
+// it), or from `shared`. mode as moe_combine_lanes. Threadgroups: (ceil(hidden / 128), tokens) x 32.
+kernel void moe_combine_codes(device const char *y            [[buffer(0)]],
+                              device const float *weights     [[buffer(1)]],
+                              device const float *shared      [[buffer(2)]],
+                              device float *out               [[buffer(3)]],
+                              constant ExpertParams &p        [[buffer(4)]],
+                              constant uint2 &mode            [[buffer(5)]],
+                              device const float *sharedGate  [[buffer(6)]],
+                              device const ushort *yScales    [[buffer(7)]],
+                              device const int *slotRow       [[buffer(8)]],
+                              uint2 tg   [[threadgroup_position_in_grid]],
+                              uint lane  [[thread_index_in_simdgroup]])
+{
+    uint o = 128 * tg.x + 4 * lane, t = tg.y, last = mode.x == 2 ? 1 : 0;
+    if (o >= p.hidden) return;
+    ExpertSum e = {y, yScales, slotRow, weights, sharedGate, p.tokens, p.hidden, p.topK - last, last, mode.y};
+    float4 sum = expert_sum(e, t, o);
+    if (mode.x == 1) {
+        float4 v = *(device const float4 *)(shared + ulong(t) * p.hidden + o);
+        sum += mode.y ? sigmoid_f(sharedGate[t]) * v : v;
+    }
+    *(device float4 *)(out + ulong(t) * p.hidden + o) = sum;
 }
 
 #define INSTANTIATE_CODES(NAME, GATED)                                                                 \
