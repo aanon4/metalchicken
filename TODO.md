@@ -123,7 +123,11 @@ measurements) on 2026-12-27. Remove an item when it is done.
       1 to 3 ahead. Reading alone is ~6.4 ms of the 8.5, so at most ~1 ms is left: the wait between the two products
       (Splash: one launch, down pieces wait on a counter for theirs, for a bounded time), router and choice 0.7.
       Hyper reads (2026-12-31, CLAUDE.md "Hyper-connection reads ... from the limit"): 2.7 / 2.8 / 2.85 / 2.95 / 3.0 / 3.8 ms, 0.75 behind Splash at 8 rows;
-      reading our 16-bit weights alone is 1.7, Splash's 8-bit ones 0.9. Next by size: experts 0.5 at 8 rows; at 16 rows experts 2.5, DeltaNet 1.5.
+      reading our 16-bit weights alone is 1.7, Splash's 8-bit ones 0.9.
+      DeltaNet (2026-12-31, CLAUDE.md "DeltaNet in generation steps"): 2.5 / 2.5 / 2.55 / 2.7 / 3.8 / 6.5 ms, 0.7 ahead of Splash at 8 rows, 0.3 behind at 16;
+      reading weights and state alone 1.64. Not done: the redo after partly kept guesses (0.5 ms of GPU time per cycle, of which 0.3 moves the state)
+      could be the next step's first tokens instead. Next by size: hyper reads 0.75 (weights), experts 0.5 at 8 rows, 2.6 at 16; attention's M1 Pro
+      kernels are ~0.55 of its 1.3 ms.
 - [ ] Saved states are 0.6 GB at 8K tokens and 1.8 GB at 33K: beside Qwen4 memory soon fills,
       and then storing one holds up the stepping thread (every running reply) for up to ~2 s
       while older ones are written (`PrefixCache.spill` waits, so that no more than one

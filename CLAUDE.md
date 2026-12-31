@@ -2825,6 +2825,19 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Traps: loops over the number of streams (or a test for it) in the up kernel took back all of the gain, 5 us: always four, missing ones with factor
   0. The prototype on the bench had four fixed: bench the engine's own source before believing a gain. The repeated stream is stored again,
   so it needs the last one's `old` too: only fixtures with fewer than four streams show it.
+- DeltaNet in generation steps, measured from the limit (2026-12-31, M5 Max; same bits, every chip, not timed on M1 Pro). The limits, us per layer
+  of Qwen4: reading qkv / z / out 23.5 / 12.9 / 12.8, reading and writing the state (4 MB) 9.7, all of it at once 54.5 (1.64 ms a step). Before, at 1 / 8 / 16
+  tokens 86 / 115 / 172, now 84 / 92 / 130. Two kernels were still M1 Pro code and went through the tokens one after another:
+  (1) `deltanet_conv_norm`: a simdgroup per token and block of channels, not one for all tokens (64 simdgroups for 32 cores): 6.9 / 18.7 / 32.1 -> 6.6 / 4.7 / 5.2 us.
+  (2) `deltanet_recurrent_fast`: two state columns per simdgroup share k and q, the next token's inputs are loaded early, and head sizes of whole
+  lanes have kernels of their own (`_whole`: checking at run time cost 1 to 3 us): 10.3 / 18.2 / 31.6 -> 11.2 / 13.5 / 20.6 us. ~0.65 us per token over moving the state is left.
+  (3) z beside qkv, not beside the convolution. The recurrences redone after partly kept guesses (`Batch.redo`) use the same kernels: 1.21 -> 0.90 ms.
+  In real steps (profiler) ms per step of 1 / 3 / 8 / 16 / 32 rows 2.56 / 2.81 / 3.37 / 5.03 / 8.95 -> 2.49 / 2.55 / 2.68 / 3.78 / 6.52 (Splash 3.2 / 3.4 / 3.4 / 3.5). The 25 tasks
+  72.7 -> 70.4 s, four at once 47.0 -> 46.0; every text the same. Only Qwen4 was run. 23 of 25 mutations caught, the others change no result.
+  No help: four columns, four neighbouring rows per lane (also other bits), more simdgroups per threadgroup; for the large products 32 runs of k (2 us alone,
+  nothing in the block), 16 rows sharing one read of the weights (slower: the caches share it already, 16 rows wait for the matrix units).
+  Splash never moves the state for guesses: each row's query is changed so that all read the old state in one product, and the next step
+  moves it for the kept ones. Not for us: a row's bits would depend on where its step began.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

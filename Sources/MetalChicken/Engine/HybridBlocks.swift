@@ -39,8 +39,11 @@ extension Ops {
 
     func hybridPipeline(_ name: String) throws -> MTLComputePipelineState { try pipeline(name) }
 
-    /// State columns per `deltanet_recurrent_fast` threadgroup (= kDNColumnsPerGroup).
-    static let deltaNetColumnsPerGroup = 4
+    /// `deltanet_recurrent_fast`: state columns per simdgroup and simdgroups per threadgroup
+    /// (kDNColumns, kDNColumnGroups).
+    static let deltaNetColumns = 2, deltaNetColumnGroups = 4
+    /// Tokens per `deltanet_conv_norm` threadgroup, a simdgroup each (kDNConvTokens).
+    static let deltaNetConvTokens = 8
     /// Largest key head dim the fast recurrence takes (32 lanes x 8 rows).
     static let deltaNetMaxKeyDim = 256
     /// Chunked recurrence: tokens per group and state columns per
@@ -505,9 +508,7 @@ extension Ops {
         let dp = deltaParams(d, tokens: n)
         let split = try inputSplit(enc, input, x: x, rows: n, for: w.inputLinears)
         let power = input?.power ?? 0
-        try linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n, split: split, power: power)
-        // Independent after qkv: z, the gates (needed by the recurrences) and
-        // each sequence's convolution and recurrence.
+        let qkv: LaunchStep = { try self.linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n, split: split, power: power) }
         let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n, split: split, power: power) }
         // The fused kernels below are bit-identical to the dispatches they replace.
         let fusedGates = canFuseDeltaNetGates(w, tokens: n)
@@ -542,17 +543,19 @@ extension Ops {
         func convolve(_ q: DeltaNetSequence) throws { try deltaNetConvolve(enc, w: w, q, qkv: qkvRows, scratch: s) }
         func recur(_ q: DeltaNetSequence) throws { try deltaNetRecur(enc, w: w, q, beta: betaRows, decay: decayRows, scratch: s) }
         // Decode: every part is one launch, on buffers of its own (chunked
-        // recurrences are two, and share their scratch). z runs beside the
-        // convolutions (M5 Max, Qwen4: 80 us per layer; beside the
-        // recurrence 83, beside qkv 81, no lanes 89).
+        // recurrences are two, and share their scratch). z and the gates need
+        // only x. z runs beside qkv (M5 Max, Qwen4, us per layer at 1 / 8 tokens
+        // 81 / 91; beside the convolutions 83 / 94, beside the recurrence 82 / 95).
         func chunked(_ q: DeltaNetSequence) -> Bool {
             var qp = dp
             qp.tokens = UInt32(q.tokens)
             return usesChunkedDeltaNet(qp)
         }
         if fusedGates && sequences.allSatisfy({ fusedConv($0) && !chunked($0) }) {
-            try enc.launchLanes([[z, {}], [gates, {}]] + sequences.map { q in [{ try convolve(q) }, { try recur(q) }] })
+            try enc.launchLanes([qkv], [z])
+            try enc.launchLanes([[gates, {}]] + sequences.map { q in [{ try convolve(q) }, { try recur(q) }] })
         } else {
+            try qkv()
             try z()
             try gates()
             for q in sequences {
@@ -593,7 +596,9 @@ extension Ops {
             bind(enc, conv, 3); bind(enc, BufferSlice(state.conv[to]), 4)
             bind(enc, qn, 5); bind(enc, kn, 6)
             set(enc, cp, index: 7); set(enc, qp, index: 8)
-            simdgroups(enc, (d.convDim + d.keyHeadDim - 1) / d.keyHeadDim, 1)
+            let per = Self.deltaNetConvTokens
+            enc.launchThreadgroups(MTLSize(width: (d.convDim + d.keyHeadDim - 1) / d.keyHeadDim, height: (q.tokens + per - 1) / per, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 32 * min(q.tokens, per), height: 1, depth: 1))
         } else {
             try causalConv(enc, x: qkv, weight: w.conv, out: conv,
                            stateIn: BufferSlice(state.conv[from]), stateOut: BufferSlice(state.conv[to]),
@@ -674,11 +679,12 @@ extension Ops {
         }
         let fastRecurrent: Bool = switch deltaNetKernels {
         case .reference: false
-        case .fast, .tensor: Int(dp.kDim) <= Self.deltaNetMaxKeyDim
+        case .fast, .tensor: Int(dp.kDim) <= Self.deltaNetMaxKeyDim && Int(dp.vDim) % Self.deltaNetColumns == 0
         }
         // Rows per lane: the smallest instantiated power of two with 32 R >= kDim.
         let rows = [1, 2, 4, 8].first { 32 * $0 >= Int(dp.kDim) } ?? 8
-        let pr = try hybridPipeline(fastRecurrent ? "deltanet_recurrent_fast_r\(rows)" : "deltanet_recurrent")
+        let whole = 32 * rows == Int(dp.kDim) ? "_whole" : ""
+        let pr = try hybridPipeline(fastRecurrent ? "deltanet_recurrent_fast_r\(rows)\(whole)" : "deltanet_recurrent")
         enc.setComputePipelineState(pr)
         for (i, b) in [qn, kn, conv, beta, decay, BufferSlice(stateIn), BufferSlice(stateOut), core].enumerated() {
             bind(enc, b, i)
@@ -689,9 +695,9 @@ extension Ops {
         set(enc, SIMD2<UInt32>(stateMid == nil ? .max : 0, stateMid2 == nil ? .max : 1), index: 10)
         bind(enc, BufferSlice(stateMid2 ?? stateOut), 11)
         if fastRecurrent {
-            let cols = Self.deltaNetColumnsPerGroup
+            let groups = Self.deltaNetColumnGroups, cols = Self.deltaNetColumns * groups
             enc.launchThreadgroups(MTLSize(width: (Int(dp.vDim) + cols - 1) / cols, height: Int(dp.vHeads), depth: 1),
-                                   threadsPerThreadgroup: MTLSize(width: 32 * cols, height: 1, depth: 1))
+                                   threadsPerThreadgroup: MTLSize(width: 32 * groups, height: 1, depth: 1))
         } else {
             grid(enc, pr, Int(dp.vDim), Int(dp.vHeads))
         }

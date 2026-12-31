@@ -291,12 +291,16 @@ import Testing
             let state = try DeltaNetState(context: ctx, spec: d, slots: 2)
             recurrent0.withUnsafeBytes { state.recurrent[0].contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
             conv0.withUnsafeBytes { state.conv[0].contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-            let scratch = try DeltaNetScratch(context: ctx, spec: d, maxTokens: c.tokens)
+            let scratch = try DeltaNetScratch(context: ctx, spec: d, maxTokens: c.tokens + 1)
+            let after = scratch.conv.contents().advanced(by: c.tokens * d.convDim * 4).bindMemory(to: Float.self, capacity: d.convDim)
+            for i in 0..<d.convDim { after[i] = -7 }
             let out = try ctx.floatBuffer(count: c.tokens * h)
             try ctx.run { enc in
                 try ops.deltaNet(enc, w: w, x: BufferSlice(x), out: BufferSlice(out), tokens: c.tokens, state: state,
                                  from: 0, to: 1, eps: 1e-6, scratch: scratch)
             }
+            // The last block of channels may be narrower than a key head.
+            #expect(scratch.conv.floats(count: (c.tokens + 1) * d.convDim)[(c.tokens * d.convDim)...].allSatisfy { $0 == -7 }, "wrote past the rows")
             return out.floats(count: c.tokens * h) + state.conv[1].floats(count: conv0.count)
                 + state.recurrent[1].floats(count: recurrent0.count)
         }
