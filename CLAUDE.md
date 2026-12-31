@@ -28,7 +28,7 @@ read it before making structural decisions.
   general path's attention: `rope` (every model, MLA too), `indexer`
   (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attention_ref`, `split`
   (split-key decode + merges), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
-  (router and experts, `_ref` / `_fast`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
+  (router and experts, `_ref` / `_fast`, `router_rank`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
   default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked / tensor, Mamba2, Mamba2 chunked), `hyper/` (hyper-
   connections, `hyper_tensor` for prompt chunks, `hyper_decode` for decode steps, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
@@ -2696,7 +2696,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `core/argmax_split`: all rows in one launch over every core, by `sampleSplitFrom` as the other samplers.
   (2) Tokens that chose the same expert each read it (32 tokens of code: 92 experts for 256 choices per
   layer, 8 tokens 38 for 64): `moe/experts_shared`, `Engine/SharedExperts.swift`, `performance.expertSharedFrom`
-  tokens (M5 Max 10, others 0 = never; one text breaks even at 6-8, separate chats at 12): tiles of an expert
+  tokens (M5 Max 10, since later that day 3: see "measured from the limit" below; others 0 = never): tiles of an expert
   and up to 4 slots, each word of weights loaded once. The same arithmetic, so experts_fast's bits; int4,
   gated experts only. MoE ms per step at 1 / 8 / 16 / 32 rows 2.93 / 9.87 / 17.4 / 31.2 -> 3.13 / 9.58 / 16.0 / 24.3
   (so not used at 1). Tried: tiles of 8 slots 25.8, 1 output per simdgroup 27.7, on the matrix units with the decode
@@ -2791,6 +2791,23 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   prompts 240 -> 255 tok/s, four at once 383 -> 388; the 25 tasks 80 -> 76 s, four at once 54 -> 49; first token of 2K / 8K / 33K tokens 0.48 / 1.76 / 7.5 ->
   0.46 / 1.70 / 7.1 s; every text the same. Only Qwen4 was run. What is left and what was not built: `TODO.md`.
   `StepsAheadTests.piecesKeepTheBits` (every fixture), `BlockDraftTests.earlyGuessesAreTheSame` / `followsAStep`; 9 of 9 mistakes in the kernel caught.
+- Experts in generation steps, measured from the limit (2026-12-30; same bits). The limit is reading each chosen expert once
+  (a kernel that only reads, on recorded choices: ~410 GB/s). Both products of a Qwen4 layer, us at 1 / 2 / 4 / 8 / 16 / 32 rows of one text:
+  only reading 38 / 56 / 87 / 159 / 276 / -, before 43 / 64 / 109 / 206 / 375 / 721 (per token), now 43 / 63 / 99 / 180 / 284 / 471. Reading an
+  expert again for every token that chose it costs almost nothing by itself (165 for 159: the caches). Without unpacking the
+  weights and without the rows the products take 6% less, so number formats are not the way; tiles of 8 rows on the matrix units: 53 / 73 / 113 / 200.
+  (1) `moe/experts_shared`, from 3 rows (`expertSharedFrom`, was 10): each threadgroup looks for its own tile (a lane per token),
+  so no launch sorts the slots first; a simdgroup computes 2 to 16 outputs one after another (`sharedRuns`): longer stretches of memory, fewer
+  threadgroups that find nothing. How fast that search is matters: slots one by one, 8 rows took 194 instead of 182.
+  (2) `moe/router_rank` (every chip, up to 256 experts without groups): all experts ranked at once, not picked one after
+  another: 12.6 -> 6.2 us per layer at any number of rows.
+  Dropped: the shared expert beside the router and the choice, which leave the memory idle: 9 us per layer slower (alone it is a wait of 17 + 11 us).
+  Qwen4 int4-linears, experts in ms per step of 1 / 2 / 3 / 8 / 16 / 32 rows 2.93 / 4.04 / 5.17 / 9.62 / 14.1 / 22.1 -> 2.77 / 3.88 / 4.94 / 8.50 / 12.9 / 20.9 (Splash
+  3.3 / 4.3 / 5.0 / 8.0 / 10.4). Served: short prompts 255 -> 280 tok/s, four at once 388 -> 392; the 25 tasks 76 -> 74.5 s, four at once
+  49 -> 47.4; every text the same. Only Qwen4 was run. 20 of 24 mutations caught, the others change no result. Left: ~20 us per layer above
+  reading, partly the wait between the two products (Splash hides it: one launch, down pieces waiting for theirs).
+  Traps: the fixtures' experts are 8 at most and their choices 2 or so: test with `topK` 8 what real models do. A failed build in a copy ran the
+  tests of the build before.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

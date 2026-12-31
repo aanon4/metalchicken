@@ -476,23 +476,10 @@ public final class MoEScratch: @unchecked Sendable {
     let shared: SwiGLUScratch?
     /// What only `moe_*_lanes` need: made at their first use.
     let lanes: LaneExpertScratch
-    private let tileLock = NSLock(), tileBytes: Int
-    private var tileBuffer: MTLBuffer?
-
-    /// What only Engine/SharedExperts.swift needs, made at its first use: a tile of 24 bytes per slot, a count per pass.
-    func sharedTiles(_ context: MetalContext) throws -> MTLBuffer {
-        try tileLock.withLock {
-            if let tileBuffer { return tileBuffer }
-            let b = try context.floatBuffer(count: tileBytes / 4)
-            tileBuffer = b
-            return b
-        }
-    }
 
     public init(context: MetalContext, spec: MoESpec, hidden: Int, maxTokens: Int, from buffers: BufferSource? = nil) throws {
         let source = buffers ?? context
         self.maxTokens = maxTokens
-        tileBytes = maxTokens * spec.topK * 24 + (maxTokens * spec.topK / MoEFFN.sharedPass + 1) * 4
         lanes = LaneExpertScratch(slots: maxTokens * (spec.topK + (Self.sharedFits(spec) ? 1 : 0)), hidden: hidden, expertDim: spec.expertDim(hidden: hidden), tokens: maxTokens)
         let t = maxTokens, k = spec.topK, most = k + (Self.sharedFits(spec) ? 1 : 0)   // slots per token
         logits = try source.floatBuffer(count: t * spec.numRoutedExperts)
@@ -619,8 +606,12 @@ public final class MoEFFN: @unchecked Sendable {
     /// Decode-sized steps of at least this many tokens read experts they share
     /// once (Engine/SharedExperts.swift); 0: never. Bit-identical either way.
     public var sharedFrom: Int
-    /// ... in at most this many threadgroups per launch; each takes several pieces of work if there are more.
-    var sharedGroups = 2048
+    /// ... each simdgroup computing this many runs of outputs (nil: by the tokens). Bit-identical.
+    var sharedRuns: Int?
+    /// Up to `rankRouterMaxExperts` experts without groups are ranked at once
+    /// (moe/router_rank); off: picked one by one. Bit-identical; tests turn it off to compare.
+    var ranksExperts = true
+    static let rankRouterMaxExperts = 256   // kRankExperts in moe/router_rank.metal
     /// Thin tiles stage weights as half when `MoEWeights.halfExactScales`
     /// (bit-identical; tests turn it off to compare).
     public var halfStaging = true
@@ -822,7 +813,7 @@ public final class MoEFFN: @unchecked Sendable {
                 }
             }
         } else if fast && sharesReads(w, tokens: tokens) {
-            routedLane += try sharedReads(enc, ops: ops, weights: w, x: expertX, tokens: tokens, scratch: s, params: groupParams)
+            routedLane += sharedReads(enc, ops: ops, weights: w, x: expertX, tokens: tokens, scratch: s, params: groupParams)
         } else if fast {
             let rows = 4   // kRowsPerGroup in include/moe_fast.h
             let tg = MTLSize(width: 32 * rows, height: 1, depth: 1)
@@ -886,7 +877,9 @@ public final class MoEFFN: @unchecked Sendable {
             }
         }
         // The short ones first: behind the routed experts, which fill the
-        // GPU, they would start late and end last.
+        // GPU, they would start late and end last. (The shared expert beside the router
+        // and the choice, which leave the memory idle: 9 us a layer slower, M5 Max. One
+        // expert is a wait for memory, 17 + 11 us, that nothing else then hides.)
         try enc.launchLanes(gateLane, sharedLane, routedLane)
         // LatentMoE: out = fc2(sum of the routed experts) + shared (transformers' order).
         if let fc2 = w.latentOut, let sum = s.latentSum {
@@ -934,7 +927,8 @@ public final class MoEFFN: @unchecked Sendable {
         case .fast, .tensor: fast = spec.numRoutedExperts <= Self.fastRouterMaxExperts
         }
         // Every group chosen: no groups to rank.
-        let name = !fast ? "router_select_" : r.topKGroups >= r.numGroups ? "router_select_flat_" : "router_select_fast_"
+        let flat = r.topKGroups >= r.numGroups, ranks = fast && flat && ranksExperts && spec.numRoutedExperts <= Self.rankRouterMaxExperts
+        let name = !fast ? "router_select_" : ranks ? "router_select_rank_" : flat ? "router_select_flat_" : "router_select_fast_"
         let p: MTLComputePipelineState
         if let bias {
             switch bias.dtype {
@@ -959,7 +953,7 @@ public final class MoEFFN: @unchecked Sendable {
                                   groupMax: r.groupScore == .max ? 1 : 0), index: 4)
         if fast {
             enc.launchThreadgroups(MTLSize(width: tokens, height: 1, depth: 1),
-                                   threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                                   threadsPerThreadgroup: MTLSize(width: ranks ? (spec.numRoutedExperts + 31) / 32 * 32 : 32, height: 1, depth: 1))
         } else {
             dispatch3D(enc, p, tokens, 1, 1)
         }

@@ -38,7 +38,7 @@
     "attentionTokensPerGroup" : 1,
     "attentionWideThreads" : 1024,
     "commandBufferTokenLayers" : 4096,
-    "expertSharedFrom" : 10,
+    "expertSharedFrom" : 3,
     "expertThinBelow" : 24,
     "expertTileK" : 16,
     "expertTileRows" : 16,

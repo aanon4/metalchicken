@@ -219,6 +219,8 @@ import Testing
         .init(experts: 1024, topK: 16, groups: 1, topKGroups: 1, bias: false, ties: true, softmax: true),
         .init(experts: 8, topK: 2, groups: 1, topKGroups: 1, bias: false, ties: true, softmax: true),
         .init(experts: 4, topK: 1, groups: 1, topKGroups: 1, bias: true, ties: false),
+        .init(experts: 250, topK: 16, groups: 1, topKGroups: 1, bias: false, ties: true, softmax: true),
+        .init(experts: 33, topK: 16, groups: 1, topKGroups: 1, bias: true, ties: true),
         .init(experts: 8, topK: 2, groups: 2, topKGroups: 1, bias: true, ties: false),
         .init(experts: 64, topK: 6, groups: 1, topKGroups: 1, bias: true, ties: false),
         .init(experts: 64, topK: 6, groups: 1, topKGroups: 1, bias: false, ties: true),
@@ -266,9 +268,27 @@ import Testing
             let ip = ib.contents().bindMemory(to: Int32.self, capacity: t * c.topK)
             return (Array(UnsafeBufferPointer(start: ip, count: t * c.topK)), wb.floats(count: t * c.topK))
         }
-        let ref = try run(.reference), fast = try run(.fast)
-        #expect(fast.0 == ref.0, "\(c.testDescription) indices")
-        #expect(fast.1 == ref.1, "\(c.testDescription) weights")
+        let ref = try run(.reference)
+        for ranks in [true, false] {   // moe/router_rank where it can, moe/router_fast
+            moe.ranksExperts = ranks
+            let fast = try run(.fast)
+            #expect(fast.0 == ref.0, "\(c.testDescription) indices, ranks \(ranks)")
+            #expect(fast.1 == ref.1, "\(c.testDescription) weights, ranks \(ranks)")
+        }
+    }
+
+    /// Whatever the scores are, topK different experts come out, in order.
+    @Test func brokenScoresStayInRange() throws {
+        var rows = [[Float]](repeating: (0..<256).map { Float($0 % 7) }, count: 4)
+        for i in 100..<120 { rows[0][i] = .nan }
+        rows[1] = [Float](repeating: .nan, count: 256)
+        rows[2] = [Float](repeating: -.infinity, count: 256)
+        rows[3][255] = .infinity; rows[3][31] = .nan
+        for row in rows {
+            let r = try MoETests.select(MoETests.spec(experts: 256, topK: 8, groups: 1, topKGroups: 1), logits: [row])
+            #expect(r.indices[0] == Array(Set(r.indices[0])).sorted() && r.indices[0].count == 8)
+            #expect(r.indices[0].allSatisfy { (0..<256).contains($0) })
+        }
     }
 }
 
@@ -373,17 +393,23 @@ import Testing
     }
 
     /// Tokens that read an expert they share once (moe/experts_shared) get the
-    /// bits of tokens on their own: any number of them, alike or not, more slots than
-    /// one pass sorts, more work than threadgroups, experts another rank owns.
+    /// bits of tokens on their own: any number of them, alike or not, more tokens than
+    /// one tile looks through, any length of runs, experts another rank owns.
     @Test(arguments: GPUOpsTests.moeModels)
     func sharedReadsKeepTheBits(_ model: ReferenceHarnessTests.Model) throws {
         try #require(model.available, "model weights not downloaded")
         let s = try GPUOpsTests.Setup(model)
         guard let layer = s.arch.layers.first(where: { if case .moe = $0.ffn { true } else { false } }),
-              case .moe(let spec) = layer.ffn else { return }
-        let moe = try MoEFFN(spec: spec, hidden: s.hidden)
-        #expect(moe.sharedFrom == 0)
-        for plan in [PartitionPlan.single, PartitionPlan(rank: 1, worldSize: 2)] {
+              case .moe(let own) = layer.ffn else { return }
+        // Choices are looked through eight at a time: also with 8 and more per token, as real models have.
+        let r = own.router, choice = r.topKGroups >= r.numGroups ? own.numRoutedExperts : own.numRoutedExperts / r.numGroups * r.topKGroups
+        let most = min(choice, 16)
+        for (topK, plan) in [(own.topK, PartitionPlan.single), (own.topK, PartitionPlan(rank: 1, worldSize: 2)), (8, .single), (most, .single)]
+        where topK <= choice {
+            var spec = own
+            spec.topK = topK
+            let moe = try MoEFFN(spec: spec, hidden: s.hidden)
+            #expect(moe.sharedFrom == 0)
             // Refused partitions: `partitionedRanksMatch`.
             guard let w = try? MoEWeights(weights: s.weights, layer: layer.index, spec: spec, hidden: s.hidden, plan: plan,
                                           quantization: s.arch.quantization, prefix: s.moePrefix(layer.index), names: s.arch.names)
@@ -399,15 +425,17 @@ import Testing
                     if alike {   // three different rows: every expert chosen many times
                         for i in x.indices { x[i] = x[i % (3 * s.hidden)] }
                     }
-                    func out(_ from: Int, groups: Int = 2048) throws -> [UInt32] {
+                    func out(_ from: Int, runs: Int? = nil) throws -> [UInt32] {
                         moe.sharedFrom = from
-                        moe.sharedGroups = groups
+                        moe.sharedRuns = runs
                         return try Self.run(moe, w, ctx: s.ctx, ops: s.ops, x: x, tokens: t, kernels: .fast, batchMin: .max).map(\.bitPattern)
                     }
                     let own = try out(0)
                     #expect(own.contains { $0 != 0 } || plan.worldSize > 1)
-                    #expect(try out(t) == own, "\(model.name) \(t) tokens, alike \(alike)")
-                    #expect(try out(1, groups: 3) == own, "\(model.name) \(t) tokens, alike \(alike), 3 threadgroups")
+                    #expect(try out(t) == own, "\(model.name) \(t) tokens, best \(topK), alike \(alike)")
+                    for runs in [1, 3, 8] {
+                        #expect(try out(1, runs: runs) == own, "\(model.name) \(t) tokens, best \(topK), alike \(alike), \(runs) runs")
+                    }
                 }
             }
         }

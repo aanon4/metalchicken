@@ -272,7 +272,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.favouredMaxDecoding = 2
         t.performance.sampleSplitFrom = 16384
         t.performance.startLayers = 2                // Qwen4, one chat: the GPU waits 0.55 ms less per step; 1 and 4 the same
-        t.performance.expertSharedFrom = 10          // one text gains from 8, separate chats from 12
+        t.performance.expertSharedFrom = 3           // two rows: no difference
         t.performance.attentionScoreTokens = 64
         t.performance.attentionPickedFrom = 6144
         return t

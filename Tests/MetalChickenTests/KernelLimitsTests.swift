@@ -39,7 +39,7 @@ extension KernelLimitsTests {
 
     @Test func sharedExpertKernelsAllowTheirThreadgroups() throws {
         let ctx = try MetalContext.accurate()
-        for (name, threads) in [("moe_shared_tiles", MoEFFN.sharedPass), ("moe_gate_up_shared_int4", 128), ("moe_down_shared_int4", 128)] {
+        for (name, threads) in [("router_select_rank_f32", 256), ("router_select_rank_bf16", 256), ("moe_gate_up_shared_int4", 128), ("moe_down_shared_int4", 128)] {
             let p = try ctx.pipeline(function: name)
             #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(name)")
         }
