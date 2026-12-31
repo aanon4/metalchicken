@@ -30,7 +30,7 @@ import Testing
     /// `follows`: the sequences' table lies in a buffer, and the launch knows only a position past the last row's,
     /// as when a draft model's pass follows a step whose results are not known.
     static func run(_ c: Case, _ parts: [Part], follows: Bool = false, before: Int = 0, budget: Int = 64, splitTokens: Int? = nil, gate: [Float]? = nil,
-                    listed: Bool? = nil) throws -> [[Float]] {
+                    listed: Bool? = nil, split: Bool = false) throws -> [[Float]] {
         let sh = c.sh, ctx = try MetalContext.accurate(), ops = ops(ctx), a = spec(sh, budget: budget)
         let n = parts.reduce(0) { $0 + $1.tokens }, rows = n + before, row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim
         let s = try AttentionScratch(context: ctx, spec: a, maxTokens: rows, maxPositions: c.n, splitTokens: splitTokens)
@@ -41,6 +41,7 @@ import Testing
         for j in 0..<keys.count / row where !(j <= last && at.contains { c.sees($0, j) }) {
             for d in j * row..<(j + 1) * row { keys[d] = .nan; values[d] = .nan }
         }
+        if split { (keys, values) = (SplitCacheTests.split(keys, width: row), SplitCacheTests.split(values, width: row)) }
         let kb = try ctx.floatBuffer(keys), vb = try ctx.floatBuffer(values)
         let q = try ctx.floatBuffer([Float](repeating: .nan, count: before * qRow) + at.flatMap { c.q[($0 * qRow)..<(($0 + 1) * qRow)] })
         let out = try ctx.floatBuffer([Float](repeating: 7, count: (rows + 1) * qRow))
@@ -67,7 +68,7 @@ import Testing
             try ops.attendStep(enc, q: BufferSlice(q), table: written.map { BufferSlice($0, offset: MemoryLayout<Ops.QSASequence>.stride) },
                                sequences: table, reads: [kb, vb], rows: rows, positions: follows ? min(last + 9, c.n) : last + 1,
                                listed: isListed, out: BufferSlice(out), spec: a, scratch: s, gate: g.map { BufferSlice($0) }, gateStride: sh.headDim,
-                               sinks: try c.sinks.map { try ctx.floatBuffer($0) })
+                               sinks: try c.sinks.map { try ctx.floatBuffer($0) }, splitCache: split)
         }
         let o = out.floats(count: (rows + 1) * qRow)
         #expect(o[..<(before * qRow)].allSatisfy { $0 == 7 } && o[(rows * qRow)...].allSatisfy { $0 == 7 }, "wrote outside its rows")

@@ -55,8 +55,9 @@ import Testing
         }
         /// The kernel, in `chunks`; its rows from `outRow` of the output, the
         /// selection `offset` bytes into its buffer. Positions not reached yet
-        /// are NaN in the caches, as are the scratch buffers.
-        func run(chunks: [Int], outRow: Int = 0, offset: Int = 0, tensor: Int = 16) throws -> [Float] {
+        /// are NaN in the caches, as are the scratch buffers. `split`: a cache of
+        /// split rows, whose second halves (NaN) it must not read.
+        func run(chunks: [Int], outRow: Int = 0, offset: Int = 0, tensor: Int = 16, split: Bool = false) throws -> [Float] {
             var t = KernelTuning.builtIn(for: try MetalContext().info)
             t.numerics.tensorHalves = 1
             t.numerics.attentionTensorFrom = tensor
@@ -70,7 +71,7 @@ import Testing
             #expect(ops.usesTensorAttention(spec, tokens: most, ratio: sh.ratio, scratch: scratch))
             let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim, size = 4
             let cache = try [keys, values].map { a -> (all: Data, buffer: MTLBuffer) in
-                let d = a.withUnsafeBytes { Data($0) }
+                let d = (split ? SplitCacheTests.split(a, width: row, rest: false) : a).withUnsafeBytes { Data($0) }
                 let b = try ctx.floatBuffer(count: a.count)
                 memset(b.contents(), 0xff, b.length)
                 return (d, b)
@@ -78,7 +79,7 @@ import Testing
             let q = try ctx.floatBuffer(count: (most + outRow) * qRow), out = try ctx.floatBuffer(count: (most + outRow) * qRow)
             let sel = try ctx.floatBuffer(count: (most * n + offset) / 4 + 1), sink = try sinks.map { try ctx.floatBuffer($0) }
             var got: [Float] = [], start = 0
-            defer { #expect(Set(ops.pipelineNames) == Set(Ops.attendPipelines(spec)), "the kernels prepared are the ones used") }
+            defer { #expect(Set(ops.pipelineNames) == Set(Ops.attendPipelines(spec, splitCache: split)), "the kernels prepared are the ones used") }
             for c in chunks {
                 for (d, b) in cache {
                     let r = start * row * size..<(start + c) * row * size
@@ -101,7 +102,7 @@ import Testing
                     try ops.qsaAttention(enc, q: BufferSlice(q, offset: outRow * qRow * 4), keys: cache[0].buffer, values: cache[1].buffer,
                                          selected: sh.ratio == nil ? nil : sel, out: out, tokens: c, start: start, spec: spec,
                                          ratio: sh.ratio ?? 1, groups: groups, scratch: scratch, outRow: outRow, selectedOffset: offset,
-                                         sinks: sink)
+                                         sinks: sink, splitCache: split)
                 }
                 let o = out.floats(count: (c + outRow) * qRow)
                 let untouched = o[..<(outRow * qRow)].allSatisfy(\.isNaN)

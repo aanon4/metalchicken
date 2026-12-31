@@ -42,6 +42,27 @@ kernel void scatter_rows(device const float *x              [[buffer(0)]],
     }
 }
 
+// scatter_rows into split rows (include/attention.h, SplitKV): `width` halves, then
+// what rounding left. Width % 4 == 0. Grid: (width / 4, total rows).
+kernel void scatter_rows_split(device const float4 *x             [[buffer(0)]],
+                               constant ScatterTarget *targets    [[buffer(1)]],
+                               constant ScatterParams &p          [[buffer(2)]],
+                               uint2 gid [[thread_position_in_grid]])
+{
+    uint cols = p.width / 4, i = gid.x, r = gid.y;
+    if (i >= cols || r >= p.rows) return;
+    for (uint t = 0; t < p.targets; ++t) {
+        ScatterTarget g = targets[t];
+        if (r >= g.srcRow && r < g.srcRow + g.rows) {
+            device half4 *dst = (device half4 *)g.dst + ulong(r - g.srcRow) * 2 * cols;
+            float4 v = x[ulong(r) * cols + i];
+            dst[i] = half4(v);
+            dst[cols + i] = half4(v - float4(half4(v)));
+            return;
+        }
+    }
+}
+
 // out[i] = act(gate[i]) * up[i] (glu_act: 0 SiLU, 1 GELU-tanh)
 kernel void swiglu(device const float *gate [[buffer(0)]],
                    device const float *up   [[buffer(1)]],

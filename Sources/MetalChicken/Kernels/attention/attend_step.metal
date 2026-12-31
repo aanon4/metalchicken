@@ -23,27 +23,38 @@ typedef decltype(metal::declval<thread StepValueOp &>()
 // The lane whose lane_at is c.
 static inline ushort step_lane(ushort2 c) { return (c.x >> 3 & 1) << 3 | (c.x >> 2 & 1) | (c.y >> 2 & 1) << 4 | (c.y & 3) << 1; }
 
-// acc += (hi and lo rows) x (four float4 of the right operand, as halves and what that left).
+// Four values as halves and what that left.
+struct StepPair { half4 a, b; };
+
+// Four values of a cache row at p: split now, or by whoever stored the row (then
+// the second halves lie `width` further on). The same bits.
+static inline StepPair step_load(device const float *p, uint) {
+    float4 x = *(device const packed_float4 *)p;
+    half4 a = half4(x);
+    return {a, half4(x - float4(a))};
+}
+static inline StepPair step_load(device const half *p, uint width) {
+    return {*(device const half4 *)p, *(device const half4 *)(p + width)};
+}
+
+// acc += (hi and lo rows) x (four such pairs of the right operand).
 template <typename Op, typename Rows, typename Regs, typename Acc>
-static inline void step_product(half4 hi, half4 lo, thread const float4 *x, thread Acc &acc) {
+static inline void step_product(half4 hi, half4 lo, thread const StepPair *x, thread Acc &acc) {
     Op op; Rows l; Regs w;
-    half4 a[4], b[4];
-    #pragma clang loop unroll(full)
-    for (ushort j = 0; j < 4; ++j) { a[j] = half4(x[j]); b[j] = half4(x[j] - float4(a[j])); }
     #pragma clang loop unroll(full)
     for (ushort e = 0; e < 4; ++e) { l[e] = hi[e]; l[4 + e] = lo[e]; }
     #pragma clang loop unroll(full)
-    for (ushort e = 0; e < 16; ++e) w[e] = a[e / 4][e % 4];
+    for (ushort e = 0; e < 16; ++e) w[e] = x[e / 4].a[e % 4];
     op.run(l, w, acc);
     #pragma clang loop unroll(full)
-    for (ushort e = 0; e < 16; ++e) w[e] = b[e / 4][e % 4];
+    for (ushort e = 0; e < 16; ++e) w[e] = x[e / 4].b[e % 4];
     op.run(l, w, acc);
 }
 
 // partO [row, head, slice, HD], partML [row, head, slice, 2]: a slice's
 // unnormalised output, its largest score and the sum of its weights.
-// Grid: (heads / 8, slices, rows) x HD.
-template <uint HD, bool LISTED>
+// KV: float, or half for caches of split rows. Grid: (heads / 8, slices, rows) x HD.
+template <uint HD, bool LISTED, typename KV>
 kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [rows, heads, HD], normed and roped
                             constant QSASequence *seqs  [[buffer(1)]],
                             constant uint &count        [[buffer(2)]],
@@ -69,10 +80,10 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
 
     ushort lane = ushort(li);
     ushort2 at = lane_at(lane);
-    uint head = tg.x * kStepHeads, kv = head / (p.heads / p.kvHeads), stride = p.kvHeads * HD, run = sg % RUNS, tile = sg / RUNS;
+    uint head = tg.x * kStepHeads, kv = head / (p.heads / p.kvHeads), width = p.kvHeads * HD, stride = width * (sizeof(float) / sizeof(KV)), run = sg % RUNS, tile = sg / RUNS;
     device const float *qr = q + ulong((r * p.heads + head + at.y) * HD) + at.x;
-    device const float *keys = (device const float *)s.keys + kv * HD + 64 * run + at.x;
-    device const float *values = (device const float *)s.values + kv * HD + 32 * sg + at.x;
+    device const KV *keys = (device const KV *)s.keys + kv * HD + 64 * run + at.x;
+    device const KV *values = (device const KV *)s.values + kv * HD + 32 * sg + at.x;
     if (sg == 0 && lane < kStepHeads) { top[lane] = -INFINITY; sum[lane] = 0.0f; }
 
     // Each head by a power of two that brings its largest value to [2^10, 2^11).
@@ -103,12 +114,12 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
         {
             LaneAcc scores;
             xt_clear(scores);
-            float4 k[4][4];
+            StepPair k[4][4];
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 4; ++j) {
-                device const float *kp = keys + position(32 * tile + at.y + 8 * j) * stride;
+                device const KV *kp = keys + position(32 * tile + at.y + 8 * j) * stride;
                 #pragma clang loop unroll(full)
-                for (uint i = 0; i < 4; ++i) k[i][j] = *(device const packed_float4 *)(kp + 16 * i);
+                for (uint i = 0; i < 4; ++i) k[i][j] = step_load(kp + 16 * i, width);
             }
             #pragma clang loop unroll(full)
             for (uint i = 0; i < 4; ++i) step_product<LaneOp, LaneRows, LaneWeights>(hi[i], lo[i], k[i], scores);
@@ -147,14 +158,14 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
             float f = shrink[at.y];
             #pragma clang loop unroll(full)
             for (ushort i = 0; i < 16; ++i) acc[i] *= f;
-            float4 v[4][4];
+            StepPair v[4][4];
             #pragma clang loop unroll(full)
             for (uint i = 0; i < 4; ++i) {
                 #pragma clang loop unroll(full)
                 for (uint j = 0; j < 2; ++j) {
-                    device const float *vp = values + position(16 * i + at.y + 8 * j) * stride;
-                    v[i][j] = *(device const packed_float4 *)vp;
-                    v[i][2 + j] = *(device const packed_float4 *)(vp + 16);
+                    device const KV *vp = values + position(16 * i + at.y + 8 * j) * stride;
+                    v[i][j] = step_load(vp, width);
+                    v[i][2 + j] = step_load(vp + 16, width);
                 }
             }
             #pragma clang loop unroll(full)
@@ -182,14 +193,17 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
     }
 }
 
-#define INSTANTIATE_ATTEND_STEP(SUFFIX, HD)                                                                             \
-template [[host_name("qsa_attend_step_all_" SUFFIX)]] kernel void qsa_attend_step<HD, false>(                       \
+#define INSTANTIATE_ATTEND_STEP(SUFFIX, HD, KV)                                                                         \
+template [[host_name("qsa_attend_step_all_" SUFFIX)]] kernel void qsa_attend_step<HD, false, KV>(                   \
     device const float *, constant QSASequence *, constant uint &, device const uint *, device float *,           \
     device float *, constant StepAttendParams &, uint3, uint, uint);                                              \
-template [[host_name("qsa_attend_step_listed_" SUFFIX)]] kernel void qsa_attend_step<HD, true>(                     \
+template [[host_name("qsa_attend_step_listed_" SUFFIX)]] kernel void qsa_attend_step<HD, true, KV>(                 \
     device const float *, constant QSASequence *, constant uint &, device const uint *, device float *,           \
     device float *, constant StepAttendParams &, uint3, uint, uint);
 
-INSTANTIATE_ATTEND_STEP("d64", 64)
-INSTANTIATE_ATTEND_STEP("d128", 128)
-INSTANTIATE_ATTEND_STEP("d256", 256)
+INSTANTIATE_ATTEND_STEP("d64", 64, float)
+INSTANTIATE_ATTEND_STEP("d128", 128, float)
+INSTANTIATE_ATTEND_STEP("d256", 256, float)
+INSTANTIATE_ATTEND_STEP("d64_split", 64, half)
+INSTANTIATE_ATTEND_STEP("d128_split", 128, half)
+INSTANTIATE_ATTEND_STEP("d256_split", 256, half)

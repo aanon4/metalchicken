@@ -30,6 +30,8 @@ public final class Ops: @unchecked Sendable {
     var attentionWholeFrom: Int
     /// Tokens from which general attention runs on the neural accelerators (tests set it).
     var attentionTensorFrom: Int
+    /// New sessions' caches hold split rows where `splitsCache` allows (false in tests only: the same bits).
+    var splitCaches = true
     /// ... over only the keys someone picked, from this context on (0: never; same bits).
     var attentionPickedFrom: Int
     /// `linearKernels` `.tensor`: when `linear_tensor` runs (`usesTensorLinear`).
@@ -651,12 +653,13 @@ public final class Ops: @unchecked Sendable {
 
     /// Copies rows of `x` ([rows, width] floats) to several buffers in one
     /// dispatch: `targets` (source row, row count, destination) cover the
-    /// rows. The destinations are declared resident and written.
+    /// rows. The destinations are declared resident and written. `split`: as
+    /// split rows, in as many bytes (`AttentionCache.split`).
     func scatterRows(_ enc: MTLComputeCommandEncoder, _ x: BufferSlice, width: Int, rows: Int,
-                     targets: [(srcRow: Int, rows: Int, dst: BufferSlice)]) throws {
+                     targets: [(srcRow: Int, rows: Int, dst: BufferSlice)], split: Bool = false) throws {
         guard rows > 0, !targets.isEmpty else { return }
-        precondition(targets.count <= Self.maxScatterTargets, "too many scatter targets")
-        let p = try pipeline("scatter_rows")
+        precondition(targets.count <= Self.maxScatterTargets && (!split || width % 4 == 0), "too many scatter targets, or not whole values of four")
+        let p = try pipeline(split ? "scatter_rows_split" : "scatter_rows")
         enc.setComputePipelineState(p)
         bind(enc, x, 0)
         var table = targets.map {
@@ -665,7 +668,7 @@ public final class Ops: @unchecked Sendable {
         enc.setBytes(&table, length: table.count * MemoryLayout<ScatterTarget>.stride, index: 1)
         set(enc, ScatterParams(width: UInt32(width), rows: UInt32(rows), targets: UInt32(targets.count)), index: 2)
         for t in targets { enc.useResource(t.dst.buffer, usage: .write) }
-        dispatch2D(enc, p, width: width, height: rows)
+        dispatch2D(enc, p, width: split ? width / 4 : width, height: rows)
     }
 
     /// ... with the targets in a buffer, `count` of them inside `buffers`.

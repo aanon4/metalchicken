@@ -803,11 +803,16 @@ final class AttentionCache: @unchecked Sendable {
     /// Bytes per position of keys / values, of raw index keys, and
     /// positions per compressed index key (0: no indexer).
     let keyRowBytes, indexRowBytes, compressRatio: Int
+    /// Keys and values as split rows: a position's values rounded to halves,
+    /// then what that left, in the bytes of its floats. Prompt chunks read
+    /// only the first half (`Ops.splitsCache`).
+    let split: Bool
     static func paddedPositions(_ n: Int) -> Int {
         let k = AttentionScratch.splitKeys
         return (n + k - 1) / k * k
     }
-    init(context c: MetalContext, spec a: AttentionSpec, maxPositions: Int) throws {
+    init(context c: MetalContext, spec a: AttentionSpec, maxPositions: Int, split: Bool = false) throws {
+        self.split = split
         keyRowBytes = a.numKVHeads * a.headDim * 4
         indexRowBytes = (a.indexer?.headDim ?? 0) * 4
         compressRatio = a.indexer?.compressRatio ?? 0
@@ -1062,12 +1067,15 @@ extension Ops {
         // q = q_proj(x) (+ bias), then the per-head norm (from the gated
         // projection's q halves, or in place), then rope.
         let qOut = a.qkNorm ? s.qg : s.q
-        // One sequence's new keys and values: straight into its cache.
+        // One sequence's new keys and values: straight into its cache, unless that takes them split.
+        let splits = sequences.first?.cache.split ?? false
+        precondition(sequences.allSatisfy { $0.cache.split == splits }, "caches of one format")
+        let direct = splits ? nil : sequences.count == 1 ? sequences.first : nil
         func kSlot(_ q: AttentionSequence) -> BufferSlice { BufferSlice(q.cache.keys, offset: q.start * row * 4) }
         func vSlot(_ q: AttentionSequence) -> BufferSlice { BufferSlice(q.cache.values, offset: q.start * row * 4) }
         // One sequence: q, k and v projections in one dispatch where they
         // allow it (k straight into its slot unless it is normed first).
-        if sequences.count == 1, let q = sequences.first {
+        if let q = direct {
             try linears(enc, x: x, [(w.q, BufferSlice(qOut)), (w.k, w.kNorm != nil ? BufferSlice(s.out) : kSlot(q)),
                                     (w.v, vSlot(q))], rows: n, split: split, power: power)
         } else {
@@ -1077,7 +1085,7 @@ extension Ops {
         // One sequence: q and k norms and rope in one dispatch below, where allowed.
         // Chunks on the accelerators: likewise for any sequences, q as their split rows.
         let tensorPrep = usesAttendPrep(w, rows: n, ropeDim: ropeDim, scratch: s)
-        let fusedPrep = !tensorPrep && sequences.count == 1 && canFuseHeadNormRope(w)
+        let fusedPrep = !tensorPrep && direct != nil && canFuseHeadNormRope(w)
         func onAccelerators(_ q: AttentionSequence) -> Bool {
             let ratio = a.indexer.flatMap { (q.start + q.tokens) / $0.compressRatio > 0 ? $0.compressRatio : nil }
             return usesTensorAttention(a, tokens: q.tokens, ratio: ratio, scratch: s)
@@ -1095,19 +1103,19 @@ extension Ops {
         }
         if !fusedPrep && !tensorPrep { try ropeAll(enc, x: BufferSlice(s.q), heads: heads, rowStride: heads * hd) }
         // Keys and values: k_proj (+ bias), [norm], rope; v_proj (+ bias).
-        // One sequence: into its slots (above). Several: computed for all
+        // One sequence: into its slots (above). Several, or split rows: computed for all
         // rows in s.out (the same per-row operations), then scattered to
         // each cache in one dispatch.
-        func scatter(_ width: Int, _ cache: (AttentionCache) -> MTLBuffer) throws {
+        func scatter(_ width: Int, split: Bool = false, _ cache: (AttentionCache) -> MTLBuffer) throws {
             try scatterRows(enc, BufferSlice(s.out), width: width, rows: n, targets: sequences.map {
                 ($0.row, $0.tokens, BufferSlice(cache($0.cache), offset: $0.start * width * 4))
-            })
+            }, split: split)
         }
-        if tensorPrep, sequences.count == 1, let q = sequences.first {
+        if tensorPrep, let q = direct {
             if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
             try prepare(kOut: kSlot(q))
             if let b = w.vBias { try addBias(enc, x: vSlot(q), bias: b, rows: n) }
-        } else if fusedPrep, let q = sequences.first, let r = a.rope {
+        } else if fusedPrep, let q = direct, let r = a.rope {
             let kSlot = kSlot(q)
             let kIn = w.kNorm != nil ? BufferSlice(s.out) : kSlot
             if let b = w.kBias { try addBias(enc, x: kIn, bias: b, rows: n) }
@@ -1117,7 +1125,7 @@ extension Ops {
                              invFreq: invFreq, ropeDim: ropeDim, attnFactor: af, interleaved: r.interleaved,
                              longFrom: longFrom(q))
             if let b = w.vBias { try addBias(enc, x: vSlot(q), bias: b, rows: n) }
-        } else if sequences.count == 1, let q = sequences.first {
+        } else if let q = direct {
             let kSlot = kSlot(q)
             if let kn = w.kNorm {
                 if let b = w.kBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
@@ -1142,10 +1150,10 @@ extension Ops {
                 }
                 try ropeAll(enc, x: BufferSlice(s.out), heads: kvh, rowStride: row)
             }
-            try scatter(row) { $0.keys }
+            try scatter(row, split: splits) { $0.keys }
             try linear(enc, x: x, weight: w.v, out: BufferSlice(s.out), rows: n, split: split, power: power)
             if let b = w.vBias { try addBias(enc, x: BufferSlice(s.out), bias: b, rows: n) }
-            try scatter(row) { $0.values }
+            try scatter(row, split: splits) { $0.values }
         }
 
         var indexer: (ix: IndexerSpec, qn: MTLBuffer, scores: MTLBuffer, sel: MTLBuffer, ikn: GPUTensor)? = nil
@@ -1202,7 +1210,7 @@ extension Ops {
                                  values: q.cache.values, selected: s.selected, out: s.out, tokens: q.tokens,
                                  start: q.start, spec: a, ratio: sel.ratio, groups: sel.groups, scratch: s,
                                  outRow: q.row, selectedOffset: q.row * s.maxGroups, sinks: w.sinks?.buffer,
-                                 split: tensorPrep && onAccelerators(q) ? s.qSplit!.from(q.row * heads) : nil)
+                                 split: tensorPrep && onAccelerators(q) ? s.qSplit!.from(q.row * heads) : nil, splitCache: splits)
             }
         }
         try gateAndOutput(enc, w: w, x: x, out: out, rows: n, scratch: s, split: split, gated: false)
@@ -1273,10 +1281,11 @@ extension Ops {
     /// the block partials on simdgroup matrices (headDim a multiple of 8;
     /// `keys` and `values` padded to whole key blocks, as
     /// `AttentionCache` makes them). Writes from row `outRow` of `out`.
+    /// `splitCache`: the format of `keys` and `values` (`AttentionCache.split`).
     func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                       selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: AttentionSpec,
                       ratio: Int, groups: Int, scratch s: AttentionScratch, outRow: Int = 0,
-                      selectedOffset: Int = 0, sinks: MTLBuffer? = nil, split: SplitRows? = nil) throws {
+                      selectedOffset: Int = 0, sinks: MTLBuffer? = nil, split: SplitRows? = nil, splitCache: Bool = false) throws {
         precondition(a.sinks == (sinks != nil), "attention sinks: spec and weights disagree")
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let outBase = outRow * heads * hd * 4
@@ -1295,15 +1304,16 @@ extension Ops {
                 return try encodeTensorAttention(enc, q: q, keys: keys, values: values,
                                                  selected: useIndexer == 1 ? selected.map { BufferSlice($0, offset: selectedOffset) } : nil,
                                                  out: BufferSlice(out, offset: outBase), tokens: n, start: start, spec: a,
-                                                 groups: groups, blocks: s.tileBlocks, sinks: sinks, split: split)
+                                                 groups: groups, blocks: s.tileBlocks, sinks: sinks, split: split, splitCache: splitCache)
             }
             precondition(split == nil, "q only as split rows")
             if n < matmulMinRows, a.indexer == nil, useIndexer == 0, takesStepAttention(a, scratch: s) {
                 let one = QSASequence(keys: keys.gpuAddress, values: values.gpuAddress, selected: keys.gpuAddress, row0: 0, tokens: UInt32(n),
                                       startPos: UInt32(start), groups: 1, hasIndexer: 0, pad: 0)
                 return try attendStep(enc, q: q, table: nil, sequences: [one], reads: [keys, values], rows: n, positions: start + n, listed: false,
-                                      out: BufferSlice(out, offset: outBase), spec: a, scratch: s, sinks: sinks)
+                                      out: BufferSlice(out, offset: outBase), spec: a, scratch: s, sinks: sinks, splitCache: splitCache)
             }
+            precondition(!splitCache, "a kernel that reads float32 caches")
             if matrix && usesWholeAttention(tokens: n) {
                 return try encodeWholeAttention(enc, q: q, keys: keys, values: values,
                                                 selected: selected.map { BufferSlice($0, offset: selectedOffset) },
@@ -1403,8 +1413,9 @@ extension Ops {
             return try attendStep(enc, q: BufferSlice(s.q), table: written, sequences: sequences.map { QSASequence($0) },
                                   reads: sequences.flatMap { [$0.cache.keys, $0.cache.values] }, rows: n,
                                   positions: sequences.map { $0.start + $0.tokens }.max() ?? 1, listed: false, out: BufferSlice(s.out), spec: a,
-                                  scratch: s, sinks: sinks)
+                                  scratch: s, sinks: sinks, splitCache: sequences[0].cache.split)
         }
+        precondition(sequences.allSatisfy { !$0.cache.split }, "a kernel that reads float32 caches")
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
         let sel = s.selected
         var table: [QSASequence] = []

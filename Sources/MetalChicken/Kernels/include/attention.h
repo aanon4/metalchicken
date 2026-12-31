@@ -48,3 +48,10 @@ static inline uint qsa_window_start(uint pos, constant QSASplitParams &p) {
 // format: LoadF32 (load.h; the BF16 one is archived). Four consecutive elements
 // (index a multiple of 4) as a float4.
 static inline float4 kv_load4(device const float *p, uint i) { return *(device const float4 *)(p + i); }
+
+// Split rows of a cache of keys or values: a position's values rounded to
+// halves, then what that left, in the bytes of float32 rows. The kernels on the
+// matrix units take their operands so: prompt chunks read only the first half,
+// generation steps both (Ops.splitsCache).
+struct SplitKV { typedef half storage; };
+static inline half4 kv_load4(device const half *p, uint i) { return *(device const half4 *)(p + i); }

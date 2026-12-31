@@ -30,15 +30,18 @@ extension Model {
             if case .attention(let a) = b.mixer { a } else { nil }
         }.first
         if let a = attention {
+            // The caches' format as `splitsCache` finds it for every model here; if not, the other kernel compiles when needed.
+            let split = ops.decodeKernels == .tensor && Ops.stepAttentionSupported(a)
             // (`hasTensorAttention` asks the GPU: not on this thread.)
             DispatchQueue.global(qos: .userInitiated).async { [context] in
                 guard Ops.hasTensorAttention(a, context) else { return }
-                compile(Ops.attendPipelines(a))
+                compile(Ops.attendPipelines(a, splitCache: split))
                 if a.qkNorm, a.rope != nil { compile(["qsa_prep_d\(a.headDim)_bf16"]) }     // the file; which format is quick
             }
         }
         if let a = attention, ops.decodeKernels == .tensor, Ops.stepAttentionSupported(a) {
             DispatchQueue.global(qos: .userInitiated).async {
+                // (One file: which format is quick.)
                 compile(["qsa_attend_step_all_d\(a.headDim)"] + (a.indexer == nil ? [] : ["qsa_attend_step_listed_d\(a.headDim)", "qsa_scores_step"]))
             }
         }

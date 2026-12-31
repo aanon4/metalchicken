@@ -32,6 +32,15 @@ extension Ops {
             && context.hasDecodeLayout && context.hasAttendLayout
     }
 
+    /// Whether a sequence's cache of this layer holds split rows (`AttentionCache.split`): if all its tokens go through the
+    /// step kernels or, in larger chunks, the accelerators' (attention/attend_tensor), which are the ones that read them.
+    func splitsCache(_ w: AttentionWeights, scratch s: AttentionScratch) -> Bool {
+        let a = w.spec
+        return splitCaches && takesStepAttention(a, scratch: s) && canFuseHeadNormRope(w) && a.rope?.longFrom == nil
+            && (a.indexer == nil || w.indexQ != nil && w.indexK != nil && w.indexQNorm != nil && w.indexKNorm != nil && s.tileBlocks != nil)
+            && attentionTensorFrom > 0 && attentionTensorFrom <= matmulMinRows && Self.hasTensorAttention(a, context)
+    }
+
     /// UInt32s of a row's list.
     static func stepListStride(_ a: AttentionSpec, maxGroups: Int) -> Int {
         a.indexer.map { min($0.budget / $0.compressRatio, maxGroups) + 2 } ?? 0
@@ -45,7 +54,7 @@ extension Ops {
     /// `listed` those of the rows' lists in the scratch. `positions`: more than any row's position.
     func attendStep(_ enc: MTLComputeCommandEncoder, q: BufferSlice, table: BufferSlice?, sequences: [QSASequence], reads: [MTLBuffer],
                     rows n: Int, positions: Int, listed: Bool, out: BufferSlice, spec a: AttentionSpec, scratch s: AttentionScratch,
-                    gate: BufferSlice? = nil, gateStride: Int = 0, sinks: MTLBuffer? = nil) throws {
+                    gate: BufferSlice? = nil, gateStride: Int = 0, sinks: MTLBuffer? = nil, splitCache: Bool = false) throws {
         let hd = a.headDim, words = listed ? Self.stepListStride(a, maxGroups: s.maxGroups) : 0
         let slots = min(Self.stepSlices, s.maxBlocks)
         let seen = listed ? words * 4 : a.slidingWindow.map { $0 + 8 } ?? positions
@@ -70,7 +79,7 @@ extension Ops {
             let p = StepAttendParams(rows: UInt32(rows), firstRow: UInt32(r), heads: UInt32(a.numHeads), kvHeads: UInt32(a.numKVHeads),
                                      slots: UInt32(slots), listStride: UInt32(words), window: UInt32(a.slidingWindow ?? 0),
                                      sinks: sinks == nil ? 0 : 1, gateStride: UInt32(gate == nil ? 0 : gateStride), scale: a.softmaxScale)
-            enc.setComputePipelineState(try hybridPipeline("qsa_attend_step_\(suffix)_d\(hd)"))
+            enc.setComputePipelineState(try hybridPipeline("qsa_attend_step_\(suffix)_d\(hd)\(splitCache ? "_split" : "")"))
             common(p)
             bind(enc, q, 0)
             enc.setBuffer(partO, offset: 0, index: 4); enc.setBuffer(partML, offset: 0, index: 5)
@@ -108,15 +117,17 @@ extension Ops {
         func lin(_ weight: GPUTensor, _ to: BufferSlice) -> LaunchStep {
             { try self.linear(enc, x: x, weight: weight, out: to, rows: n, split: split, power: power) }
         }
-        // One sequence: into its caches. Several: beside each other in s.out, then scattered.
+        // One sequence: into its caches. Several, or caches of split rows: beside each other in s.out, then scattered.
+        let splits = sequences[0].cache.split, direct = splits ? nil : alone
+        precondition(sequences.allSatisfy { $0.cache.split == splits }, "caches of one format")
         func slot(_ at: Int) -> BufferSlice { BufferSlice(s.out, offset: n * at * 4) }
         let qRaw = BufferSlice(a.qkNorm ? s.qg : s.q), kRaw = slot(0)
-        let v = alone.map { BufferSlice($0.cache.values, offset: $0.start * row * 4) } ?? slot(row)
-        let k = alone.map { BufferSlice($0.cache.keys, offset: $0.start * row * 4) } ?? slot(2 * row)
-        func scatter(_ from: BufferSlice, _ width: Int, _ cache: @escaping (AttentionCache) -> MTLBuffer) -> LaunchStep {
+        let v = direct.map { BufferSlice($0.cache.values, offset: $0.start * row * 4) } ?? slot(row)
+        let k = direct.map { BufferSlice($0.cache.keys, offset: $0.start * row * 4) } ?? slot(2 * row)
+        func scatter(_ from: BufferSlice, _ width: Int, split: Bool = false, _ cache: @escaping (AttentionCache) -> MTLBuffer) -> LaunchStep {
             { try self.scatterRows(enc, from, width: width, rows: n, targets: sequences.map {
                 ($0.row, $0.tokens, BufferSlice(cache($0.cache), offset: $0.start * width * 4))
-            }) }
+            }, split: split) }
         }
         let ratio = a.indexer?.compressRatio ?? 1, budget = (a.indexer?.budget ?? 0) / ratio
         func groups(_ q: AttentionSequence) -> Int { (q.start + q.tokens) / ratio }
@@ -133,9 +144,11 @@ extension Ops {
                                   interleaved: r.interleaved, longFrom: nil)
         }]
         var third: [LaunchStep] = [], scores: [LaunchStep] = [], picks: [LaunchStep] = []
-        if alone == nil {
-            second.append(scatter(v, row) { $0.values })
-            third.append(scatter(k, row) { $0.keys })
+        if direct == nil {
+            second.append(scatter(v, row, split: splits) { $0.values })
+            // One sequence has nothing else to wait for there: beside its scores, if it has any.
+            let keys = scatter(k, row, split: splits) { $0.keys }
+            if alone != nil, !choosing.isEmpty { scores.append(keys) } else { third.append(keys) }
         }
         if let ix = a.indexer, let ik = w.indexK, let iq = w.indexQ, let iqn = w.indexQNorm, let ikn = w.indexKNorm {
             let d = ix.headDim, raw = alone.map { BufferSlice($0.cache.rawIndexKeys!, offset: $0.start * d * 4) } ?? slot(3 * row)
@@ -180,7 +193,7 @@ extension Ops {
         try attendStep(enc, q: BufferSlice(s.q), table: nil, sequences: sequences.map { QSASequence($0) },
                        reads: sequences.flatMap { [$0.cache.keys, $0.cache.values] }, rows: n,
                        positions: sequences.map { $0.start + $0.tokens }.max()!, listed: !choosing.isEmpty, out: BufferSlice(s.out), spec: a, scratch: s,
-                       gate: gated ? BufferSlice(s.qg, offset: hd * 4) : nil, gateStride: 2 * hd, sinks: w.sinks?.buffer)
+                       gate: gated ? BufferSlice(s.qg, offset: hd * 4) : nil, gateStride: 2 * hd, sinks: w.sinks?.buffer, splitCache: splits)
         return gated
     }
 
@@ -205,6 +218,13 @@ extension Ops {
         set(enc, UInt32(stride), index: 3)
         let sgs = min(simdgroups ?? Self.selectSimdgroups(tokens: t, groups: groups), p.maxTotalThreadsPerThreadgroup / 32, 32)
         enc.launchThreadgroups(MTLSize(width: t, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32 * sgs, height: 1, depth: 1))
+    }
+}
+
+extension Model {
+    /// The attention layers of the general path.
+    var attentionWeights: [(layer: Int, weights: AttentionWeights)] {
+        layers.flatMap { l in l.mixers.compactMap { if case .attention(let w) = $0.mixer { (l.index, w) } else { nil } } }
     }
 }
 

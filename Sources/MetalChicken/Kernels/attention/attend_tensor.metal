@@ -13,7 +13,8 @@
 // device memory. (The design is Splash's, github.com/incoai/splash; the code is ours.)
 //
 // The accelerators take 16-bit operands: queries are rounded to halves by
-// linear_split_rows, keys and values as they are loaded (11 bits; they must be
+// linear_split_rows, keys and values as they are loaded, or already in a cache of
+// split rows, which is half the reading and the same bits (11 bits; they must be
 // below 65504, and are far below it in every model here). numerics.tensorHalves 1
 // only: with 2 the float32 kernels of attention/whole.metal run.
 //
@@ -134,7 +135,7 @@ kernel void qsa_attend(device const half *q                      [[buffer(0)]],
     threadgroup half weights[kAttendRows][STEP];
     threadgroup float most[SETS][kAttendRows], part[SETS][kAttendRows];
     threadgroup float ref[kAttendRows], sum[kAttendRows], shrink[kAttendRows];
-    uint kv = tg.x, per = p.heads / p.kvHeads, row = p.kvHeads * HD;
+    uint kv = tg.x, per = p.heads / p.kvHeads, row = p.kvHeads * HD * (sizeof(float) / sizeof(typename KV::storage));
     uint t0 = tg.y * p.tileTokens, live = min(p.tileTokens, p.tokens - t0);
     uint pos0 = p.startPos + t0, last = pos0 + live - 1;
     // The tile's blocks: (block, a bit per token that sees it), nobody past the end.
@@ -241,7 +242,7 @@ kernel void qsa_attend(device const half *q                      [[buffer(0)]],
             for (uint i = 0; i < SETS; ++i) t += part[i][me];
             sum[me] = sum[me] * shrink[me] + t;
         }
-        // Output += weights x values, 16 keys at a time.
+        // Output += weights x values, 16 keys at a time, two such runs loaded together.
         #pragma clang loop unroll(full)
         for (ushort i = 0; i < 2; ++i) {
             float f0 = shrink[at.y + 8 * i], f1 = shrink[at.y + 8 * i + 16];
@@ -252,25 +253,30 @@ kernel void qsa_attend(device const half *q                      [[buffer(0)]],
         }
         AttendOp vo;
         uint left = min(STEP, (n - first) * kAttendBlock);
-        for (uint k = 0; k < left; k += 16) {
-            auto w = vo.template get_right_input_cooperative_tensor<half, half, float>();
+        for (uint from = 0; from < left; from += 32) {
+            half4 y[2][4];
             #pragma clang loop unroll(full)
-            for (ushort j = 0; j < 2; ++j) {
-                uint key = position(first, k + at.y + 8 * j);
+            for (ushort j = 0; j < 4; ++j) {
+                uint key = position(first, from + at.y + 8 * j);
                 key = key <= last ? key : 0;        // not written yet: any that is, its weight is 0
-                Cache y = values + ulong(key) * row;
-                half4 y0 = attend_load(y), y1 = attend_load(y + 16);
-                #pragma clang loop unroll(full)
-                for (ushort e = 0; e < 4; ++e) { w[4 * j + e] = y0[e]; w[8 + 4 * j + e] = y1[e]; }
+                Cache v = values + ulong(key) * row;
+                y[j / 2][j % 2] = attend_load(v);
+                y[j / 2][2 + j % 2] = attend_load(v + 16);
             }
             #pragma clang loop unroll(full)
-            for (ushort z = 0; z < 2; ++z) {
-                auto x = vo.template get_left_input_cooperative_tensor<half, half, float>();
-                half4 x0 = *(threadgroup const half4 *)(weights[at.y + 16 * z] + k + at.x);
-                half4 x1 = *(threadgroup const half4 *)(weights[at.y + 16 * z + 8] + k + at.x);
+            for (ushort u = 0; u < 2; ++u) {
+                auto w = vo.template get_right_input_cooperative_tensor<half, half, float>();
                 #pragma clang loop unroll(full)
-                for (ushort e = 0; e < 4; ++e) { x[e] = x0[e]; x[4 + e] = x1[e]; }
-                if (z == 0) vo.run(x, w, a0); else vo.run(x, w, a1);
+                for (ushort e = 0; e < 16; ++e) w[e] = y[u][e / 4][e % 4];
+                #pragma clang loop unroll(full)
+                for (ushort z = 0; z < 2; ++z) {
+                    auto x = vo.template get_left_input_cooperative_tensor<half, half, float>();
+                    half4 x0 = *(threadgroup const half4 *)(weights[at.y + 16 * z] + from + 16 * u + at.x);
+                    half4 x1 = *(threadgroup const half4 *)(weights[at.y + 16 * z + 8] + from + 16 * u + at.x);
+                    #pragma clang loop unroll(full)
+                    for (ushort e = 0; e < 4; ++e) { x[e] = x0[e]; x[4 + e] = x1[e]; }
+                    if (z == 0) vo.run(x, w, a0); else vo.run(x, w, a1);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -300,3 +306,6 @@ template [[host_name("qsa_attend_" SUFFIX)]] kernel void qsa_attend<KV, SGS>(   
 INSTANTIATE_QSA_ATTEND("d64_f32", LoadF32, float, 2)
 INSTANTIATE_QSA_ATTEND("d128_f32", LoadF32, float, 4)
 INSTANTIATE_QSA_ATTEND("d256_f32", LoadF32, float, 8)
+INSTANTIATE_QSA_ATTEND("d64_split", SplitKV, half, 2)
+INSTANTIATE_QSA_ATTEND("d128_split", SplitKV, half, 4)
+INSTANTIATE_QSA_ATTEND("d256_split", SplitKV, half, 8)

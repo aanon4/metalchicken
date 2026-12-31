@@ -139,13 +139,16 @@ final class HybridResources: @unchecked Sendable {
         let copies = slots + midSlots.count
         self.maxContext = maxContext
         var states: [Int: DeltaNetState] = [:], caches: [Int: AttentionCache] = [:]
+        let attention = Dictionary(uniqueKeysWithValues: m.attentionWeights.map { ($0.layer, $0.weights) })
         // Keyed by layer: a layer has at most one recurrent mixer and one
         // attention mixer (`unsupportedFeatures`).
         for l in a.layers { for b in l.mixers {
             switch b.mixer {
             case .gatedDeltaNet(let d): states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: copies)
             case .mamba2(let m): states[l.index] = try DeltaNetState(context: ctx, spec: m, slots: copies)
-            case .attention(let s): caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: capacity)
+            case .attention(let s):
+                let split = attention[l.index].flatMap { w in scratch.attn.map { m.ops.splitsCache(w, scratch: $0) } } ?? false
+                caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: capacity, split: split)
             case .mla: throw ConfigError.unsupported("MLA layers on the general path")
             }
         } }

@@ -1011,7 +1011,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   2,048), where the 32-token tiles of `whole_picked` needed 9,500. Head sizes 64, 128, 256, up
   to 32 query heads per KV head, indexer groups of 4; else, and at `tensorHalves` 2, the float32
   kernels as before. Queries are split once (`linear_split_rows`), keys and values rounded to
-  halves while loading (the cache stays float32; they must be below 65504). A row's bits depend
+  halves while loading (since 2026-12-31 the cache holds them so, below; they must be below 65504). A row's bits depend
   on the chunk (its tile's keys), not on other sequences.
   Attention per layer and 512-token chunk of Qwen4 int4-linears at 32k tokens of context: the
   products 21.7 -> ~1.9 ms. Whole attention block, ms per layer at 512 / 2048 tokens from an
@@ -2885,6 +2885,20 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `attention/decode` does not take (not a multiple of 4, or over 256; no model here) run the reference kernel in generation steps, one session at a time.
   Kernels keep their `KV` template parameter, so that the archived instantiations fit.
   Draft fixtures `qwen4-wide` and `llama-wide` (heads of 64: the others are too narrow for the step attention).
+- Attention caches of split rows (2026-12-31, M5 Max; same bits; `AttentionCache.split`, `Ops.splitsCache`). The limit of prompt attention
+  (`qsa_attend`) is reading the cache: with every key in the GPU's caches a layer's kernel takes 3.9 ms at 16,000 tokens of context, before 7.1. It
+  read float32 and used halves. Now a position's keys (and values) are stored as `[rounded to halves | what that left]`, in the same bytes, so that
+  growing, pauses and saved files need no change: prompt chunks read only the first part of each row, generation steps both (they split while
+  loading before). `scatter_rows_split` writes them. Values are loaded 32 keys at a time instead of 16.
+  When: only where every kernel that can meet the cache reads it so: chunks on `attend_tensor` (`tensorHalves` 1) from `matmulMinRows` on, and
+  step attention below. Other settings, head shapes and the draft model's cache keep float32; other kernels refuse split caches (preconditions). A new
+  kernel over the cache must handle both, or `splitsCache` must say no.
+  `qsa_attend`, all 10 layers of Qwen4, ms per 2048-token chunk after 0 / 2K / 16K tokens: 15.5 / 36.5 / 71 -> 10 / 24.5 / 39.5 (Splash, 8-bit cache: 8.4 / 19.6 /
+  24.0). Whole chunk 372 / 396-400 / 444 -> 368 / 382 / 411. Served, first token of 2K / 8K / 33K tokens 0.47 / 1.73 / 7.27 -> 0.46 / 1.69 / 6.88 s. Generation steps as
+  before; the 25 replies the same, alone and four at once; references as before. Only Qwen4 was run.
+  `SplitCacheTests` (every fixture; growth, pauses, files, drafts): 24 of 24 mutations caught.
+  No help: each key loaded once per tile (registers), relaxed maths, picks read ahead (~1 ms), four runs of values ahead.
+  Left: with both halves gone 1 byte per value is all that would shrink the reading further (Splash's 8-bit cache; costs accuracy).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /
