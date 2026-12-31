@@ -5,6 +5,12 @@
 // the correctness baseline that optimised TensorOps kernels are checked
 // against, so clarity beats speed here.
 
+// A target of scatter_rows (core/elementwise.metal).
+struct ScatterTarget {
+    ulong dst;        // device float *, row 0 of the destination
+    uint srcRow, rows;
+};
+
 // ---- linear -----------------------------------------------------------------
 
 struct LinearParams {

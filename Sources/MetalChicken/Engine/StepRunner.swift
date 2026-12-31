@@ -175,6 +175,7 @@ public final class StepRunner {
         batch = try model.makeBatch(maxRows: config.maxRows, maxContext: config.maxContext, maxWindow: 1)
         if blockDrafts { try batch.useBlockDraft() }
         if verifies && model.keepsRecurrentState && maxVerifyTokens > model.midTokens { try batch.keepInputs() }
+        if blockDrafts && batch.startLayers > 0 { stepsAhead = 0 }
         untouchedBatchBytes = config.sessionBytes != nil ? 0 : max(0, model.context.device.currentAllocatedSize - allocated)
         if let pc = config.prefixCache ?? config.pauseStore {
             precondition(config.chunkTokens >= 1, "the store needs the chunk size")
@@ -742,10 +743,13 @@ public final class StepRunner {
     /// While a step runs on the GPU, up to this many likely next ones are
     /// encoded (which drafts are kept, how many drafts the caller has checked
     /// next); if the next one is among them it only has to be committed.
-    /// Results do not depend on it. 0: none.
+    /// Results do not depend on it. 0: none, as with a draft model where steps go to the GPU in pieces: the
+    /// next step then depends on how sure the guesses are, so few are right, and pieces wait as little.
     var stepsAhead = 4
     /// ... each at least this likely: with many requests few guesses are right.
     var leastLikely = 0.05
+    /// The draft model's pass is sent behind a step before the step has ended. Tests: false. The guesses are the same.
+    var draftsEarly = true
     /// Tests: go on when the running step has ended.
     var encodesAheadAlways = false
     /// Steps since the start that could have been encoded ahead (all their
@@ -886,11 +890,20 @@ public final class StepRunner {
         let ready = ahead.first { $0.rows == rows && $0.slots == l.slots && $0.confidence == draftConfidence }
         ahead = []
         if ready != nil { aheadStats.hits += 1 }
-        let running = batch.commit(try ready?.step ?? batch.prepareStep(entries, slot: slot, mtp: l.heads,
-                                                                        draftVocabulary: config.draftVocabulary, idsKnown: true))
+        let running = try ready.map { batch.commit($0.step) }
+            ?? batch.startStep(entries, slot: slot, mtp: l.heads, draftVocabulary: config.draftVocabulary)
         steps += 1
         let kinds = es.map { Kind(tokens: $0.verify ? $0.tokens.count : 1,
                                   most: !speculative || config.callerDrafts ? (verifies ? maxVerifyTokens - 1 : 0) : !($0.verify || $0.draft) ? 0 : min(1 + $0.moreDrafts, maxVerifyTokens - 1)) }
+        // The draft model's pass goes right behind the step: the GPU finds where its blocks start. A request
+        // that ends with this step has guessed for nothing.
+        var guessing: Batch.Guessing? = nil, asked: [Int] = []
+        defer { guessing?.buffer.waitUntilCompleted() }     // whatever happens: it uses the sessions
+        if blockDrafts, draftsEarly {
+            asked = es.indices.filter { (es[$0].draft || es[$0].verify) && es[$0].sample != nil }
+            do { guessing = try batch.startGuesses(asked.map { .step(entries[$0], verify: es[$0].verify) }, slot: slot, vocabulary: draftVocabulary) }
+            catch { try? batch.finish(running); throw error }
+        }
         encodeAhead(rows, kinds, l, number: steps, running: running.buffers.last)
         do { try batch.finish(running) } catch { ahead = []; throw error }
 
@@ -955,13 +968,21 @@ public final class StepRunner {
         try draftOn(again, es, &results)
         if blockDrafts {
             let dropped = zip(es, results).map { $0.verify ? $0.tokens.count - $1.tokens.count : 0 }
-            try guess(es, ss, &results) {
-                passEnd = ProcessInfo.processInfo.systemUptime + passSeconds
-                try batch.redo(redo)
-                redo = []
-                encodeAhead(rows, kinds, l, number: steps, running: $0, dropped: dropped)
+            let wanting = es.indices.filter { (es[$0].draft || es[$0].verify) && !results[$0].tokens.isEmpty && ss[$0].position < config.maxContext }
+            if guessing == nil {
+                asked = wanting
+                guessing = try batch.startGuesses(wanting.map { .after(ss[$0], anchor: results[$0].tokens.last!) }, slot: slot, vocabulary: draftVocabulary)
             }
+            let begun = ProcessInfo.processInfo.systemUptime
             try batch.redo(redo)
+            guard let g = guessing else { return results }
+            passEnd = begun + passSeconds
+            encodeAhead(rows, kinds, l, number: steps, running: g.buffer, dropped: dropped)
+            let found = try batch.guesses(g, asked.map { k in
+                !wanting.contains(k) ? nil : .init(session: ss[k], anchor: results[k].tokens.last!, sampling: es[k].sample?.params, limit: 1 + es[k].moreDrafts)
+            })
+            passSeconds += 0.1 * (g.buffer.gpuEndTime - begun - passSeconds)
+            note(asked, found, &results)
         }
         return results
     }
@@ -969,15 +990,9 @@ public final class StepRunner {
     /// Positions the draft model needs after a step's.
     private var draftRoom: Int { model.blockDraft?.spec.blockSize ?? 0 }
 
-    /// The draft model's guesses for the entries that want some.
-    private func guess(_ es: [StepManifest.Entry], _ ss: [Session], _ results: inout [EntryResult],
-                       meanwhile: (MTLCommandBuffer) throws -> Void) throws {
-        let wanting = es.indices.filter { (es[$0].draft || es[$0].verify) && !results[$0].tokens.isEmpty && ss[$0].position < config.maxContext }
-        let found = try batch.guessBlocks(wanting.map {
-            .init(session: ss[$0], anchor: results[$0].tokens.last!, sampling: es[$0].sample?.params, limit: 1 + es[$0].moreDrafts)
-        }, vocabulary: draftVocabulary, meanwhile: meanwhile)
-        if !wanting.isEmpty { passSeconds += 0.1 * (batch.lastDraftWait - passSeconds) }
-        for (k, g) in zip(wanting, found) {
+    /// The draft model's guesses, into the results of their entries.
+    private func note(_ entries: [Int], _ found: [[BlockDraft.Guess]], _ results: inout [EntryResult]) {
+        for (k, g) in zip(entries, found) {
             guard let first = g.first else { continue }
             results[k].draft = first.token
             results[k].moreDrafts = g.dropFirst().map(\.token)

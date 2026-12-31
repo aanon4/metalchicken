@@ -22,6 +22,8 @@ public final class Batch: @unchecked Sendable {
     /// each; 0: one buffer per step). From `performance`; results do not
     /// depend on it.
     public var commandBufferTokenLayers: Int
+    /// See `startStep`.
+    var startLayers: Int
     /// Linears and experts run the kernels of single tokens, however many an
     /// entry has: one session's rows then cost what as many decoding sessions'
     /// do (`StepRunner.measureStepTimes`).
@@ -65,10 +67,6 @@ public final class Batch: @unchecked Sendable {
     let mtp: BatchMTPBuffers?
     /// The draft model's, once asked for (`useBlockDraft`): steps then feed it.
     var blockDraft: BlockDraftScratch?
-    /// GPU time of the last pass of guesses.
-    var lastDraftSeconds = 0.0
-    /// ... and from its commit to its end.
-    var lastDraftWait = 0.0
     /// The head also reports how sure it is of its drafts (`confidence`).
     var draftConfidence = false
     /// Log-probabilities of sampled tokens, one row per logits row.
@@ -90,6 +88,7 @@ public final class Batch: @unchecked Sendable {
         self.maxContext = maxContext
         self.maxWindow = maxWindow
         commandBufferTokenLayers = model.context.tuning.performance.commandBufferTokenLayers
+        startLayers = model.context.tuning.performance.startLayers
         guard let ev = model.context.device.makeSharedEvent() else {
             throw EngineError.bufferCreationFailed("shared event")
         }

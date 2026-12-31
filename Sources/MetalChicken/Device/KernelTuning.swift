@@ -156,6 +156,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// 4096 keeps Qwen4 512-token chunks to ~0.5 s per buffer, and
         /// decode steps whole.
         public var commandBufferTokenLayers = 4096
+        /// Served steps go to the GPU in pieces while the rest is encoded: this
+        /// many layers first (`Batch.startStep`). 0: whole steps.
+        public var startLayers = 0
         /// The scheduler drafts with the MTP head (2-token verify steps)
         /// while at most this many requests are decoding (0: never). The
         /// tokens are the same either way; a verify row costs about what a
@@ -268,6 +271,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.performance.measuresStepTimes = true
         t.performance.favouredMaxDecoding = 2
         t.performance.sampleSplitFrom = 16384
+        t.performance.startLayers = 2                // Qwen4, one chat: the GPU waits 0.55 ms less per step; 1 and 4 the same
         t.performance.expertSharedFrom = 10          // one text gains from 8, separate chats from 12
         t.performance.attentionScoreTokens = 64
         t.performance.attentionPickedFrom = 6144
@@ -377,6 +381,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(p.attentionPickedFrom >= 0, "attentionPickedFrom must be >= 0")
         try require(p.linearLargeTileFrom >= 1, "linearLargeTileFrom must be >= 1")
         try require(p.commandBufferTokenLayers >= 0, "commandBufferTokenLayers must be >= 0")
+        try require(p.startLayers >= 0, "startLayers must be >= 0")
         try require(p.speculativeMaxDecoding >= 0, "speculativeMaxDecoding must be >= 0")
         try require((1...7).contains(p.headDrafts), "headDrafts must be in 1...7")
         try require(p.secondDraftMaxDecoding >= 0, "secondDraftMaxDecoding must be >= 0")

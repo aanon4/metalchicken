@@ -1413,9 +1413,11 @@ extension Ops {
     /// so the results are bit-identical. At short context a sequence's
     /// split fills only (KV heads x blocks) threadgroups; side by side they
     /// fill the GPU.
+    /// `written`: the table of the sequences, in a buffer that the GPU may still
+    /// change; `sequences` then say how far each may reach.
     func qsaAttentionMulti(_ enc: MTLComputeCommandEncoder, sequences: [AttentionSequence],
                            selections: [(ratio: Int, groups: Int)], rows n: Int, spec a: AttentionSpec,
-                           scratch s: AttentionScratch, sinks: MTLBuffer? = nil) throws {
+                           scratch s: AttentionScratch, sinks: MTLBuffer? = nil, table written: BufferSlice? = nil) throws {
         precondition(a.sinks == (sinks != nil), "attention sinks: spec and weights disagree")
         guard let partO = s.partO, let partML = s.partML else { return }
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
@@ -1443,8 +1445,12 @@ extension Ops {
         let bf16 = sequences.first?.cache.bf16 ?? false
         precondition(sequences.allSatisfy { $0.cache.bf16 == bf16 }, "caches of one step share a format")
         let fmt = bf16 ? "bf16" : "f32"
+        func bindTable(_ index: Int) {
+            if let written { return bind(enc, written, index) }
+            enc.setBytes(&table, length: table.count * MemoryLayout<QSASequence>.stride, index: index)
+        }
         bind(enc, BufferSlice(s.q), 0)
-        enc.setBytes(&table, length: table.count * MemoryLayout<QSASequence>.stride, index: 1)
+        bindTable(1)
         enc.setBytes(&count, length: 4, index: 2)
         bind(enc, BufferSlice(partO), 4); bind(enc, BufferSlice(partML), 5)
         if AttentionScratch.decodeSupported(a) {
@@ -1468,7 +1474,7 @@ extension Ops {
         enc.setComputePipelineState(pm)
         bind(enc, BufferSlice(partO), 0); bind(enc, BufferSlice(partML), 1); bind(enc, BufferSlice(s.out), 2)
         set(enc, params, index: 3)
-        enc.setBytes(&table, length: table.count * MemoryLayout<QSASequence>.stride, index: 4)
+        bindTable(4)
         enc.setBytes(&count, length: 4, index: 5)
         enc.setBuffer(sinks ?? partML, offset: 0, index: 6)
         enc.launchThreadgroups(MTLSize(width: heads, height: n, depth: 1),

@@ -15,7 +15,7 @@ import Testing
 
     /// Requests arriving over time, greedy and sampled, one with log-
     /// probabilities; drafts right, wrong and half right in turn.
-    static func run(_ model: MetalChicken.Model, _ ids: [Int], ahead: Int, truth: [Int: [Int]]? = nil, lengths: [Int] = [7, 20, 3, 11], drafts: Int = 2) throws
+    static func run(_ model: MetalChicken.Model, _ ids: [Int], ahead: Int, truth: [Int: [Int]]? = nil, lengths: [Int] = [7, 20, 3, 11], drafts: Int = 2, pieces: Int = 0) throws
         -> (Outcome, steps: Int, hits: Int) {
         let v = model.arch.vocabSize
         var out = Outcome()
@@ -29,6 +29,7 @@ import Testing
             }
         })
         sched.runner.stepsAhead = ahead
+        sched.runner.batch.startLayers = pieces
         sched.runner.leastLikely = 0
         sched.runner.encodesAheadAlways = true
         sched.recordDrafts = true
@@ -48,6 +49,27 @@ import Testing
         out.drafts = sched.draftLog
         out.more = sched.moreDraftsLog
         return (out, sched.runner.aheadStats.steps, sched.runner.aheadStats.hits)
+    }
+
+    /// Steps sent to the GPU in pieces while the rest is encoded (`performance.startLayers`), decode steps and
+    /// prompt chunks: the same bits.
+    @Test(arguments: ReferenceHarnessTests.endToEndModels)
+    func piecesKeepTheBits(_ m: ReferenceHarnessTests.Model) throws {
+        let model = try MetalChicken.Model(directory: m.weights, context: MetalContext.accurate()), ids = try ReferenceFixture(m.name).inputIDs
+        let whole = try Self.run(model, ids, ahead: 0).0, truth = model.mtp == nil ? nil : whole.tokens
+        let plain = truth == nil ? whole : try Self.run(model, ids, ahead: 0, truth: truth).0
+        for (pieces, ahead) in [(1, 0), (2, 3)] {
+            #expect(try Self.run(model, ids, ahead: ahead, truth: truth, pieces: pieces).0 == plain, "\(m.name) \(pieces)")
+        }
+        // The pieces: one layer, four, the rest.
+        let batch = try model.makeBatch(maxContext: 64, maxWindow: 1), s = try model.makeSession(maxContext: 64, maxWindow: 1, batch: batch)
+        for (startLayers, pieces) in [(0, 1), (1, model.layers.count > 5 ? 3 : model.layers.count > 1 ? 2 : 1)] {
+            batch.startLayers = startLayers
+            s.writeInputs(slot: 0, tokens: [ids[0]], startPosition: s.position)
+            let running = try batch.startStep([s.stepEntry(row: 0, tokens: 1, headRows: 1, logitRow: 0, sample: nil)], slot: 0)
+            try batch.finish(running)
+            #expect(running.buffers.count >= pieces && (startLayers > 0 || running.buffers.count <= 2), "\(m.name): \(running.buffers.count)")
+        }
     }
 
     @Test(arguments: ["synthetic-qwen4", "synthetic-qwen4-linears-int4", "synthetic-mla", "synthetic-gpt-oss",

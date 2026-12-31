@@ -56,6 +56,7 @@
     "routerKernels" : "fast",
     "sampleSplitFrom" : 16384,
     "secondDraftMaxDecoding" : 10,
+    "startLayers" : 2,
     "speculativeMaxDecoding" : 16,
     "thirdDraftMaxDecoding" : 5
   }

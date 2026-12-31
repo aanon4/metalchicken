@@ -54,45 +54,79 @@ extension Batch {
         let limit: Int
     }
 
-    /// Guesses for each request, after a finished step whose rejected tokens are rolled back.
-    /// `meanwhile`: work for the CPU while the GPU runs them (called once, with what runs).
-    func guessBlocks(_ all: [BlockRequest], vocabulary: Int, meanwhile: (MTLCommandBuffer) throws -> Void = { _ in }) throws -> [[BlockDraft.Guess]] {
-        guard let s = blockDraft, let d = model.blockDraft, !all.isEmpty else { return all.map { _ in [] } }
-        let b = d.spec.blockSize, most = d.spec.causal ? Ops.maxQSASequences : Ops.maxQSASequences / b
-        var out: [[BlockDraft.Guess]] = []
-        for at in stride(from: 0, to: all.count, by: most) {
-            let es = all[at..<min(at + most, all.count)]
-            let p = try s.pass(model.context, draft: d, blocks: es.count, positions: es.first!.session.blockDraft!.bufferRows, vocabulary: vocabulary)
-            let ids = p.ids.contents().assumingMemoryBound(to: Int32.self), positions = p.positions.contents().assumingMemoryBound(to: Int32.self)
-            for (i, e) in es.enumerated() {
+    /// Where a block starts: after the session's tokens, with a token known already ...
+    enum BlockStart {
+        case after(Session, anchor: Int)
+        /// ... or where the GPU finds it at the end of a step sent before (its entry; `verify`: guesses being checked).
+        case step(Entry, verify: Bool)
+    }
+
+    /// A pass of the draft model on the GPU, for blocks of these sessions. One at a time.
+    struct Guessing {
+        let sessions: [Session]
+        let pass: BlockDraftScratch.Pass
+        let buffer: MTLCommandBuffer
+    }
+
+    /// Sends a pass over a block of guesses for each session. `slot`: the input slot of the step they follow.
+    func startGuesses(_ all: [BlockStart], slot: Int, vocabulary: Int) throws -> Guessing? {
+        guard let s = blockDraft, let d = model.blockDraft, !all.isEmpty else { return nil }
+        let b = d.spec.blockSize
+        let sessions = all.map { switch $0 { case .after(let s, _): s; case .step(let e, _): e.session } }
+        let p = try s.pass(model.context, draft: d, blocks: all.count, positions: sessions[0].blockDraft!.bufferRows, vocabulary: vocabulary)
+        let ids = p.ids.contents().assumingMemoryBound(to: Int32.self), positions = p.positions.contents().assumingMemoryBound(to: Int32.self)
+        let follow = p.follow.contents().assumingMemoryBound(to: Ops.DraftFollow.self)
+        var blocks: [Ops.DraftTokens] = [], rows: [Int] = [], follows = 0
+        for (i, x) in all.enumerated() {
+            let cache = sessions[i].blockDraft!, start: Int
+            switch x {
+            case .after(let s, let anchor):
+                start = s.position
+                rows.append(start - cache.base)
                 for j in 0..<b {
-                    ids[i * b + j] = Int32(j == 0 ? e.anchor : d.spec.maskToken)
-                    positions[i * b + j] = Int32(e.session.position + j)
+                    ids[i * b + j] = Int32(j == 0 ? anchor : d.spec.maskToken)
+                    positions[i * b + j] = Int32(start + j)
                 }
+            case .step(let e, let verify):
+                start = e.start + e.tokens
+                rows.append(0)
+                follows += 1
+                follow[i] = .init(generated: e.session.generated.gpuAddress + UInt64(e.sample!.outIndex * 4), row: UInt32(e.row),
+                                  tokens: UInt32(e.tokens), start: UInt32(e.start), base: UInt32(cache.base), verify: verify ? 1 : 0)
             }
-            guard let cmd = model.context.queue.makeCommandBuffer(), let enc = model.stepEncoder(cmd, tokens: 1) else {
-                throw MetalChickenError.commandBufferFailed("could not create command buffer")
-            }
-            cmd.label = "draft"
-            do {
-                // Decode kernels for any number of blocks: a guess does not depend on what shares the pass.
-                try model.ops.decodeView().draftBlocks(enc, d, model: model, blocks: es.enumerated().map { i, e in
-                    .init(row: i * b, tokens: b, start: e.session.position, cache: e.session.blockDraft!)
-                }, scratch: p)
-            } catch { enc.endEncoding(); throw error }
-            enc.endEncoding()
-            let committed = ProcessInfo.processInfo.systemUptime
-            cmd.commit()
-            let other = at + most >= all.count ? Result { try meanwhile(cmd) } : .success(())
-            cmd.waitUntilCompleted()
-            try other.get()
-            if let e = cmd.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
-            lastDraftSeconds = cmd.gpuEndTime - cmd.gpuStartTime
-            lastDraftWait = cmd.gpuEndTime - committed
-            for (i, e) in es.enumerated() {
-                out.append(d.select(p, block: i, anchor: e.anchor, position: e.session.position, sampling: e.sampling, limit: e.limit))
-            }
+            precondition(cache.holds(start + b), "the draft's cache must have room")
+            blocks.append(.init(row: i * b, tokens: b, start: start, cache: cache))
         }
-        return out
+        precondition(follows == 0 || follows == all.count, "all blocks follow the step, or none")
+        model.ops.draftTables(d, blocks: blocks, rows: rows, scratch: p)
+        guard let cmd = model.context.queue.makeCommandBuffer(), let enc = model.stepEncoder(cmd, tokens: 1) else {
+            throw MetalChickenError.commandBufferFailed("could not create command buffer")
+        }
+        cmd.label = "draft"
+        do {
+            if follows > 0 { try model.ops.draftFollow(enc, d, sessions: sessions, checked: idsSlot(slot), scratch: p) }
+            // Decode kernels for any number of blocks: a guess does not depend on what shares the pass.
+            try model.ops.decodeView().draftBlocks(enc, d, model: model, blocks: blocks, scratch: p)
+        } catch { enc.endEncoding(); throw error }
+        enc.endEncoding()
+        cmd.commit()
+        return Guessing(sessions: sessions, pass: p, buffer: cmd)
+    }
+
+    /// The guesses of a pass, for those of its sessions that want some (nil: none), after the step's rejected tokens are rolled back.
+    func guesses(_ g: Guessing, _ wanted: [BlockRequest?]) throws -> [[BlockDraft.Guess]] {
+        g.buffer.waitUntilCompleted()
+        if let e = g.buffer.error { throw MetalChickenError.commandBufferFailed(e.localizedDescription) }
+        return zip(g.sessions, wanted).enumerated().map { i, x in
+            guard let r = x.1 else { return [] }
+            precondition(r.session === x.0, "guesses of another session")
+            return model.blockDraft!.select(g.pass, block: i, anchor: r.anchor, position: r.session.position, sampling: r.sampling, limit: r.limit)
+        }
+    }
+
+    /// Guesses for each request, after a finished step whose rejected tokens are rolled back.
+    func guessBlocks(_ all: [BlockRequest], vocabulary: Int) throws -> [[BlockDraft.Guess]] {
+        guard let g = try startGuesses(all.map { .after($0.session, anchor: $0.anchor) }, slot: 0, vocabulary: vocabulary) else { return all.map { _ in [] } }
+        return try guesses(g, all)
     }
 }

@@ -30,6 +30,8 @@ final class BlockDraftScratch: @unchecked Sendable {
         let mlp: SwiGLUScratch
         let hidden: MTLBuffer                       // the rows of the guesses after the last norm
         let logits, maxima, projected: MTLBuffer
+        /// Where the blocks' rows lie in each layer's caches (`BlockDraftTables`), and the steps they follow.
+        let sequences, targets, follow: MTLBuffer
         /// Ids scored.
         let vocabulary: Int
 
@@ -47,6 +49,9 @@ final class BlockDraftScratch: @unchecked Sendable {
             logits = try c.floatBuffer(count: rows * v)
             maxima = try c.floatBuffer(count: rows * ((v + Ops.draftMaximaBlock - 1) / Ops.draftMaximaBlock))
             projected = try c.floatBuffer(count: rows * max(s.selectorRank, 1))
+            sequences = try c.floatBuffer(count: s.layers * rows * MemoryLayout<Ops.QSASequence>.stride / 4)
+            targets = try c.floatBuffer(count: s.layers * 2 * n * MemoryLayout<Ops.ScatterTarget>.stride / 4)
+            follow = try c.floatBuffer(count: n * MemoryLayout<Ops.DraftFollow>.stride / 4)
         }
     }
 
@@ -122,7 +127,51 @@ extension Ops {
         try enc.launchLanes(lanes)
     }
 
-    /// Runs `blocks` blocks (ids and positions in `s`): the rows of the guesses
+    /// A block after a step whose results are not known yet (= DraftFollow, block_draft.h).
+    struct DraftFollow {
+        var generated: UInt64
+        var row, tokens, start, base, verify: UInt32
+        var pad: UInt32 = 0
+    }
+
+    /// Writes where each block's rows lie in the caches: its first `rows[b]` rows after the cache's first.
+    func draftTables(_ d: BlockDraft, blocks: [DraftTokens], rows: [Int], scratch s: BlockDraftScratch.Pass) {
+        let causal = d.spec.causal, size = d.spec.blockSize, n = blocks.count, all = n * size
+        let sequences = s.sequences.contents().assumingMemoryBound(to: QSASequence.self)
+        let targets = s.targets.contents().assumingMemoryBound(to: ScatterTarget.self)
+        for l in 0..<d.spec.layers {
+            for (i, b) in blocks.enumerated() {
+                let c = b.cache.layers[l]
+                for (part, buffer) in [c.keys, c.values].enumerated() {
+                    targets[(2 * l + part) * n + i] = ScatterTarget(dst: buffer.gpuAddress + UInt64(rows[i] * c.keyRowBytes),
+                                                                   srcRow: UInt32(part * all + b.row), rows: UInt32(size))
+                }
+                // A causal row looks back from its own position, else every row from the block's last.
+                let each = causal ? 1 : size
+                for j in 0..<each {
+                    sequences[(l * n + i) * each + j] = QSASequence(
+                        keys: c.keys.gpuAddress, values: c.values.gpuAddress, selected: c.keys.gpuAddress, row0: UInt32(b.row + j),
+                        tokens: UInt32(causal ? size : 1), startPos: UInt32(rows[i] + (causal ? 0 : size - 1)), groups: 1, hasIndexer: 0, pad: 0)
+                }
+            }
+        }
+    }
+
+    /// Finds where the blocks start once the step before has sampled (`checked`: its ids) and fills in the ids, the positions and the tables.
+    func draftFollow(_ enc: MTLComputeCommandEncoder, _ d: BlockDraft, sessions: [Session], checked: BufferSlice, scratch s: BlockDraftScratch.Pass) throws {
+        struct Params { var block, mask, layers, blocks, sequences, rowBytes: UInt32 }
+        let spec = d.spec, p = try pipeline("draft_follow")
+        enc.setComputePipelineState(p)
+        for (i, b) in [s.follow, checked.buffer, s.ids, s.positions, s.sequences, s.targets].enumerated() {
+            enc.setBuffer(b, offset: i == 1 ? checked.offset : 0, index: i)
+        }
+        for x in sessions { enc.useResource(x.generated, usage: .read) }
+        set(enc, Params(block: UInt32(spec.blockSize), mask: UInt32(spec.maskToken), layers: UInt32(spec.layers), blocks: UInt32(sessions.count),
+                        sequences: UInt32(spec.causal ? 1 : spec.blockSize), rowBytes: UInt32(sessions[0].blockDraft!.layers[0].keyRowBytes)), index: 6)
+        grid(enc, p, sessions.count)
+    }
+
+    /// Runs `blocks` blocks (ids, positions and tables in `s`; a block's `start`: the last it may have): the rows of the guesses
     /// after the last norm, their logits, the logits' maxima by blocks of ids and their selector rows.
     /// Block b's guess j is row b * blockSize + j. The blocks' own keys and values lie in the caches past their context,
     /// where the next step writes its tokens'.
@@ -185,19 +234,18 @@ extension Ops {
         try headNormRope(enc, q: qRaw, qOut: BufferSlice(t.q), qInStride: hd, qHeads: a.numHeads, k: kRaw, kOut: k, kHeads: a.numKVHeads,
                          qNorm: w.qNorm, kNorm: w.kNorm, rows: rows, headDim: hd, eps: spec.normEps, offset: 0, positions: BufferSlice(s.positions),
                          invFreq: d.invFreq, ropeDim: hd, attnFactor: 1, interleaved: false, longFrom: nil)
-        let targets = blocks.flatMap { b in
-            let c = b.cache.layers[layer], at = (b.start - b.cache.base) * c.keyRowBytes
-            return [(b.row, b.tokens, BufferSlice(c.keys, offset: at)), (rows + b.row, b.tokens, BufferSlice(c.values, offset: at))]
-        }.sorted { $0.0 < $1.0 }
-        try scatterRows(enc, k, width: row, rows: 2 * rows, targets: targets.map { (srcRow: $0.0, rows: $0.1, dst: $0.2) }, bf16: blocks[0].cache.bf16)
-        // A causal row looks back from its own position, else every row from the block's last.
-        let sequences: [AttentionSequence] = blocks.flatMap { b -> [AttentionSequence] in
-            let c = b.cache.layers[layer], start = b.start - b.cache.base
-            return spec.causal ? [AttentionSequence(row: b.row, tokens: b.tokens, start: start, cache: c)]
-                : (0..<b.tokens).map { AttentionSequence(row: b.row + $0, tokens: 1, start: start + b.tokens - 1, cache: c) }
+        let caches = blocks.map { $0.cache.layers[layer] }, bf16 = blocks[0].cache.bf16
+        try scatterRows(enc, k, width: row, rows: 2 * rows,
+                        table: BufferSlice(s.targets, offset: layer * 2 * blocks.count * MemoryLayout<ScatterTarget>.stride), count: 2 * blocks.count,
+                        into: caches.flatMap { [$0.keys, $0.values] }, bf16: bf16)
+        // What the table says (`draftTables`), as far as the launch must know it.
+        let each = spec.causal ? 1 : spec.blockSize
+        let sequences = blocks.flatMap { b in
+            (0..<each).map { AttentionSequence(row: b.row + $0, tokens: b.tokens / each, start: b.start - b.cache.base + (spec.causal ? 0 : b.tokens - 1),
+                                               cache: b.cache.layers[layer]) }
         }
-        precondition(sequences.count <= Self.maxQSASequences, "too many drafts at once")
-        try qsaAttentionMulti(enc, sequences: sequences, selections: sequences.map { _ in (1, 0) }, rows: rows, spec: a, scratch: t)
+        try qsaAttentionMulti(enc, sequences: sequences, selections: sequences.map { _ in (1, 0) }, rows: rows, spec: a, scratch: t,
+                              table: BufferSlice(s.sequences, offset: layer * sequences.count * MemoryLayout<QSASequence>.stride))
         try linear(enc, x: BufferSlice(t.out), weight: w.o, out: out, rows: rows)
     }
 }

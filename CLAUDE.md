@@ -2778,6 +2778,19 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   fixture; the same on the real Qwen4 by hand (chunks of 2048 and decode steps). 3 of 3 mutations caught. Only Qwen4 was run.
   Traps: a guard that stops a script must stop its children too (a test process went on to 33.7 GB); junk copied in 64 KB
   pieces fills memory with encoded launches on a real model (use 64 MB).
+- The GPU waits less between steps (2026-12-30; learnt from Splash; same bits). (1) `Batch.startStep`: a served step goes to the
+  GPU in pieces while the rest is encoded, `performance.startLayers` layers (M5 Max 2, others 0 = whole steps: not measured), then
+  four times as many, then the rest; the n-gram lookup starts when it is reached. More command buffers cost the GPU nothing measurable.
+  (2) With a draft model its pass is sent right behind the step (`StepRunner.draftsEarly`, every chip), before anyone knows which guesses
+  were right: `draft_follow` (`blockdraft/follow.metal`) counts them as the runner does and fills in the ids, the positions and the tables of where
+  the blocks' rows lie in the caches (`Ops.draftTables`: buffers now, not setBytes; the kernels that read them are the same). A request that ends
+  with the step has guessed for nothing. (3) With both, no steps are encoded ahead (`stepsAhead` 0): it gained nothing more and took 5 times
+  the CPU time. Models without a draft model keep 4.
+  Qwen4 int4-linears with its draft model, idle GPU time per cycle at 1 / 2 / 4 chats, ms: whole steps, none ahead 1.46 / 1.63 / 1.90 -> pieces 0.91 /
+  1.02 / 1.23 -> both 0.59 / 0.72 / 0.90 (4 whole steps ahead, as before: 1.83 with one chat); ms per token at 1 chat 3.93 -> 3.64. Served: short
+  prompts 240 -> 255 tok/s, four at once 383 -> 388; the 25 tasks 80 -> 76 s, four at once 54 -> 49; first token of 2K / 8K / 33K tokens 0.48 / 1.76 / 7.5 ->
+  0.46 / 1.70 / 7.1 s; every text the same. Only Qwen4 was run. What is left and what was not built: `TODO.md`.
+  `StepsAheadTests.piecesKeepTheBits` (every fixture), `BlockDraftTests.earlyGuessesAreTheSame` / `followsAStep`; 9 of 9 mistakes in the kernel caught.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

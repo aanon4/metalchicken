@@ -669,6 +669,17 @@ public final class Ops: @unchecked Sendable {
         dispatch2D(enc, p, width: width, height: rows)
     }
 
+    /// ... with the targets in a buffer, `count` of them inside `buffers`.
+    func scatterRows(_ enc: MTLComputeCommandEncoder, _ x: BufferSlice, width: Int, rows: Int, table: BufferSlice, count: Int,
+                     into buffers: [MTLBuffer], bf16: Bool) throws {
+        let p = try pipeline(bf16 ? "scatter_rows_bf16" : "scatter_rows")
+        enc.setComputePipelineState(p)
+        bind(enc, x, 0); bind(enc, table, 1)
+        set(enc, ScatterParams(width: UInt32(width), rows: UInt32(rows), targets: UInt32(count)), index: 2)
+        for b in buffers { enc.useResource(b, usage: .write) }
+        dispatch2D(enc, p, width: width, height: rows)
+    }
+
     /// out = a + b, element-wise over `count` floats.
     struct BiasParams { var cols, rows, stride: UInt32 }
 

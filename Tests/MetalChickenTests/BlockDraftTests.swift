@@ -65,11 +65,9 @@ import Testing
                     pos[i * b + j] = Int32(c.anchor + j)
                 }
             }
-            try ctx.run { enc in
-                try model.ops.draftBlocks(enc, draft, model: model, blocks: caches.enumerated().map { i, c in
-                    .init(row: i * b, tokens: b, start: c.anchor, cache: c.0)
-                }, scratch: p)
-            }
+            let blocks = caches.enumerated().map { i, c in Ops.DraftTokens(row: i * b, tokens: b, start: c.anchor, cache: c.0) }
+            model.ops.draftTables(draft, blocks: blocks, rows: caches.map { $0.anchor - $0.0.base }, scratch: p)
+            try ctx.run { enc in try model.ops.draftBlocks(enc, draft, model: model, blocks: blocks, scratch: p) }
             return p
         }
 
@@ -365,6 +363,87 @@ import Testing
             #expect(of > 40 && wrong * 6 < of, "\(name) \(right): \(wrong) of \(of)")
             #expect(s.verifyLog.contains { $0.drafts == m.blockDraft!.spec.guesses })
             if ahead > 0 { #expect(s.runner.aheadStats.hits > 0) }
+        }
+    }
+
+    /// Where the GPU starts blocks behind a step: the tables are those written for the place the CPU finds, for checks with
+    /// any number of right guesses and for prompt chunks that look like one, also in caches that have moved.
+    @Test(arguments: names) func followsAStep(name: String) throws {
+        let m = try Self.paired(name, MetalContext.accurate()), d = m.blockDraft!, b = d.spec.blockSize, mask = Int32(d.spec.maskToken)
+        d.spareRows = 0
+        let batch = try m.makeBatch(maxRows: 64, maxContext: Self.context, maxWindow: 1)
+        try batch.useBlockDraft()
+        // Tokens, checked or not, right ones, position.
+        let steps = [(8, true, 7, 0), (8, true, 0, 390), (5, true, 3, 64), (1, false, 0, 400), (6, false, 2, 391), (6, false, 6, 11), (2, true, 1, 128)]
+        let sessions = try steps.map { _ in try m.makeSession(maxContext: Self.context, maxWindow: 1, batch: batch) }
+        let p = try batch.blockDraft!.pass(m.context, draft: d, blocks: steps.count, positions: sessions[0].blockDraft!.bufferRows, vocabulary: m.arch.vocabSize)
+        let checked = batch.ids.contents().assumingMemoryBound(to: Int32.self), follow = p.follow.contents().assumingMemoryBound(to: Ops.DraftFollow.self)
+        var row = 3, blocks: [Ops.DraftTokens] = [], rows: [Int] = [], ids: [Int32] = [], positions: [Int32] = [], moved = 0
+        for (i, (n, verify, right, start)) in steps.enumerated() {
+            let cache = sessions[i].blockDraft!, sampled = sessions[i].generated.contents().assumingMemoryBound(to: Int32.self) + 2
+            if !cache.holds(start + n + b) { cache.reset(from: cache.firstKept(start)) }      // as a restored one
+            moved += cache.base > 0 ? 1 : 0
+            for j in 0..<n {
+                sampled[j] = Int32(100 * i + j)
+                checked[row + j] = j == 0 ? 7 : sampled[j - 1] + (j <= right ? 0 : 50)
+            }
+            follow[i] = .init(generated: sessions[i].generated.gpuAddress + 8, row: UInt32(row), tokens: UInt32(n), start: UInt32(start),
+                              base: UInt32(cache.base), verify: verify ? 1 : 0)
+            let at = start + (verify ? right + 1 : n)
+            blocks.append(.init(row: i * b, tokens: b, start: start + n, cache: cache))
+            rows.append(at - cache.base)
+            ids += [sampled[verify ? right : 0]] + Array(repeating: mask, count: b - 1)
+            positions += (0..<b).map { Int32(at + $0) }
+            row += n
+        }
+        #expect(moved > 1 || d.spec.window >= Self.context)
+        func bytes(_ x: MTLBuffer) -> Data { Data(bytes: x.contents(), count: x.length) }
+        for x in [p.sequences, p.targets] { memset(x.contents(), 0, x.length) }
+        m.ops.draftTables(d, blocks: blocks, rows: rows, scratch: p)
+        let want = (bytes(p.sequences), bytes(p.targets))
+        m.ops.draftTables(d, blocks: blocks, rows: steps.map { _ in 0 }, scratch: p)
+        #expect(bytes(p.sequences) != want.0 && bytes(p.targets) != want.1)
+        try m.context.run { enc in try m.ops.draftFollow(enc, d, sessions: sessions, checked: BufferSlice(batch.ids), scratch: p) }
+        #expect(bytes(p.sequences) == want.0 && bytes(p.targets) == want.1)
+        #expect(Array(UnsafeBufferPointer(start: p.ids.contents().assumingMemoryBound(to: Int32.self), count: ids.count)) == ids)
+        #expect(Array(UnsafeBufferPointer(start: p.positions.contents().assumingMemoryBound(to: Int32.self), count: ids.count)) == positions)
+    }
+
+    /// The pass sent behind a step before its results are known starts where the CPU would have it start: the same
+    /// tokens and guesses, to the bit, whichever drafts were right, and with steps sent in pieces.
+    @Test(arguments: names) func earlyGuessesAreTheSame(name: String) throws {
+        let m = try Self.paired(name, MetalContext.accurate()), v = m.arch.vocabSize
+        m.blockDraft!.spareRows = 0
+        let ids = try ReferenceFixture(m.weights.store.directory.lastPathComponent).inputIDs
+        let lengths = [45, 7, 130, 12], new = [60, 330, 40, 90], prompts = lengths.indices.map { SchedulerTests.prompt(ids, $0, lengths[$0]) }
+        func run(early: Bool, pieces: Int, ahead: Int = 0, truth: [Int: [Int]]?) throws -> StepsAheadTests.Outcome {
+            let log = SchedulerTests.Log(), s = try Self.scheduler(m, log, sessions: 3)
+            (s.runner.draftsEarly, s.runner.batch.startLayers, s.runner.stepsAhead) = (early, pieces, ahead)
+            s.runner.encodesAheadAlways = true
+            // Of the guesses after token n, the first n % 9 are right.
+            var asked = 0, from = -1
+            if let truth {
+                s.draftOverride = { id, out in
+                    let n = log.tokens[id]?.count ?? 0
+                    if n != from || out.count == n { (asked, from) = (0, n) } else { asked += 1 }
+                    let t = out.count < truth[id]!.count ? truth[id]![out.count] : 0
+                    return asked < n % 9 ? t : (t + 1) % v
+                }
+            }
+            for i in prompts.indices {
+                _ = try s.submit(prompt: prompts[i], maxNewTokens: new[i], sampling: SchedulerTests.sampling(i, true), stopAtEOS: false)
+                if i % 2 == 1 { _ = try s.step() }
+            }
+            try s.runUntilIdle()
+            let kept = Set(s.verifyLog.map(\.kept))
+            if truth != nil { #expect(kept.isSuperset(of: 0...m.blockDraft!.spec.guesses), "\(name): \(kept)") }
+            return .init(tokens: log.tokens, drafts: s.draftLog, more: s.moreDraftsLog)
+        }
+        let truth = try run(early: false, pieces: 0, truth: nil).tokens
+        let late = try run(early: false, pieces: 0, truth: truth)
+        #expect(late.tokens == truth && late.more.values.contains { $0.count > 20 })
+        for (early, pieces, ahead) in [(true, 0, 0), (true, 1, 0), (true, 2, 4), (false, 1, 0)] {
+            #expect(try run(early: early, pieces: pieces, ahead: ahead, truth: truth) == late, "\(name) \(early) \(pieces) \(ahead)")
         }
     }
 

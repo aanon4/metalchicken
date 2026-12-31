@@ -23,10 +23,6 @@ kernel void copy_floats(device const float *x [[buffer(0)]],
 // session's cache rows): for every target t, rows [srcRow, srcRow + rows)
 // of x go to t.dst (a GPU address; the host declares the buffers with
 // useResource) row by row. Grid: (width, total rows).
-struct ScatterTarget {
-    ulong dst;        // device float *, row 0 of the destination
-    uint srcRow, rows;
-};
 struct ScatterParams { uint width, rows, targets; };
 
 kernel void scatter_rows(device const float *x              [[buffer(0)]],

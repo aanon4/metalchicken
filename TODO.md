@@ -95,6 +95,30 @@ measurements) on 2026-12-27. Remove an item when it is done.
       Copied guesses up to 31 ahead, experts read once per 4 rows from 10 rows on (2026-12-30): 16 rows 17.4 ->
       16.0 ms of experts, 32 rows 31 -> 24 (reading each expert once would take ~15). DeltaNet's recurrence
       (0.2 ms per row) is next.
+      Again with today's kernels and the draft model (2026-12-30, f5a982b; Splash's figures above; the same prompt; parts
+      timed one by one), ours at 1 / 2 / 3 / 8 / 16 / 32 rows: experts 2.9 / 4.0 / 5.2 / 9.6 / 14.1 / 22.1; DeltaNet 2.5 / 2.7 / 2.8 /
+      3.3 / 5.0 / 8.9; hyper reads 3.1 / 3.2 / 3.2 / 3.2 / 3.3 / 3.9; attention 1.2 / 1.2 / 1.3 / 1.3 / 1.7 / 2.6; head 0.7 up to 8,
+      1.3 / 2.5; the draft's pass 1.14. With it 8 rows 19.6 (Splash 17.1), 16 rows 26.6 (19.8). Four prompts x 300 tokens:
+      5.72 tokens a step of 21.2 ms, 3.70 ms a token (was 5.40; Splash 6.25, 17.2, 2.7). Real steps of 8 rows take 21.2 ms,
+      Splash's 16.2: experts 1.6 of the 5, hyper reads 1.0, and about half is outside the parts: Splash runs step, choice of
+      tokens and next guesses in one command buffer (wall = GPU time); here the CPU chooses, redoes the state after partly right
+      guesses and starts the pass. Taken apart (timestamps on the GPU's clock, 486 steps of 8 rows, mean ms): step 18.64 on the
+      GPU (the parts: 18.4), pass 1.14, and 1.6 between: finding or encoding the next step 0.83, waking the CPU twice 0.17,
+      keeping tokens and encoding the pass 0.18, pass sent to started 0.12, choosing guesses 0.08, scheduler 0.05, step sent to started
+      0.17 (0.5 when it waits for the redo, whose own 0.8 otherwise hide behind the CPU). Splash's 17.1 of parts run in 16.2 as
+      one command buffer: 0.9 more. Encoding a step takes 1.8 ms and only 40-60% are ready: `stepsAhead` 4, `leastLikely` 0.05
+      are from before seven guesses. With 8 and 0.01: 91% ready, cycle 19.8 -> 18.9 ms, 3.99 -> 3.83 ms a token (8 prompts, 3
+      rounds), CPU time and texts the same; 12 or 16 no better.
+      With 1 / 2 / 4 / 8 chats (4 ahead) 44 / 23 / 4 / 3% are ready and the GPU waits 0.95 / 0.75 / 1.05 / 1.27 ms a step for encoding, of
+      19.8 / 24.7 / 33.5 / 44.2.
+      Since then steps are sent in pieces and the draft's pass right behind the step (CLAUDE.md, "The GPU waits less between
+      steps"): 0.6 ms idle per cycle of one chat, 0.9 with four. What is left, one chat, ms: CPU awake 0.09, guesses and
+      scheduler 0.09, up to the next step's first piece 0.26 (0.2 of it building the whole step's list of work: could be
+      built layer by layer), piece to GPU 0.10. After half of the steps the GPU is not idle then but redoes the states of partly
+      right guesses, 0.7 ms (Splash works the kept tokens into the next step instead).
+      Not built: guesses chosen on the GPU, so that the next step is sent before the pass has ended. At most ~0.3 of 18.7 ms, as
+      the redo and the n-gram lookup (the CPU needs the ids) stay; and how many guesses to check must then be fixed
+      before anyone knows how sure they are (or 8 rows encoded always and the experts of unwanted ones skipped).
 - [ ] Saved states are 0.6 GB at 8K tokens and 1.8 GB at 33K: beside Qwen4 memory soon fills,
       and then storing one holds up the stepping thread (every running reply) for up to ~2 s
       while older ones are written (`PrefixCache.spill` waits, so that no more than one
