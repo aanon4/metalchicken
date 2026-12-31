@@ -27,7 +27,8 @@ final class HybridScratch: @unchecked Sendable {
     var kept: [Int: Ops.RecurrentInputs] = [:]
     var keptNGram: MTLBuffer? = nil
 
-    init(model m: Model, maxContext: Int, maxRows t: Int) throws {
+    /// `pool`: for the scratch of the blocks; its other users are planned.
+    init(model m: Model, maxContext: Int, maxRows t: Int, pool: ScratchPool) throws {
         let a = m.arch, ctx = m.context, h = a.hiddenSize
         let n = a.residual.streams
         (hidden, streamCount, normOffset) = (h, n, a.norm.weightOffset)
@@ -36,12 +37,13 @@ final class HybridScratch: @unchecked Sendable {
         let tile = Ops.tensorLinearTile
         inputSplit = m.ops.linearKernels == .tensor && h % tile == 0
             ? try Ops.SplitRows(ctx, rows: t + Ops.tensorTileRows, inDim: h) : nil   // the last rows' tile reads whole
+        let hyperOf: ((BufferSource) throws -> HyperScratch)?
         if case .hyper(_, let rank) = a.residual {
             streams = try ctx.floatBuffer(count: t * n * h)
-            hyper = try HyperScratch(context: ctx, maxTokens: t, hidden: h, streams: n, rank: rank)
+            hyperOf = { try HyperScratch(context: ctx, maxTokens: t, hidden: h, streams: n, rank: rank, from: $0) }
         } else {
             streams = try ctx.floatBuffer(count: 1)
-            hyper = nil
+            hyperOf = nil
         }
         let branched = a.parallelBlocks || a.layers.contains { l in
             l.mixers.count > 1 || l.mixers.contains { $0.inputScale != nil || $0.outputScale != nil }
@@ -68,12 +70,24 @@ final class HybridScratch: @unchecked Sendable {
                 throw ConfigError.unsupported("MLA layers on the general path")
             }
         } }
-        product = try deltaSpec.flatMap { $0.isProduct ? try DeltaProductScratch(context: ctx, spec: $0, maxTokens: t) : nil }
-        loop = try a.loop.map { try LoopScratch(context: ctx, spec: $0, hidden: h, maxTokens: t) }
-        delta = try deltaSpec.flatMap { $0.isProduct ? nil : $0 }.map { try DeltaNetScratch(context: ctx, spec: $0, maxTokens: t) }
-        mamba = try mambaSpec.map { try Mamba2Scratch(context: ctx, spec: $0, maxTokens: t) }
-        attn = try attnSpec.map { try AttentionScratch(context: ctx, spec: $0, maxTokens: t, maxPositions: maxContext) }
-        ngram = try a.ngram.map { try NGramScratch(context: ctx, spec: $0, maxTokens: t, hidden: h, streams: n) }
+        loop = try a.loop.map { try LoopScratch(context: ctx, spec: $0, hidden: h, maxTokens: t) }   // kept from layer to layer
+        let productOf = deltaSpec.flatMap { d in !d.isProduct ? nil : { (b: BufferSource) in try DeltaProductScratch(context: ctx, spec: d, maxTokens: t, from: b) } }
+        let deltaOf = deltaSpec.flatMap { d in d.isProduct ? nil : { (b: BufferSource) in try DeltaNetScratch(context: ctx, spec: d, maxTokens: t, from: b) } }
+        let mambaOf = mambaSpec.map { s in { (b: BufferSource) in try Mamba2Scratch(context: ctx, spec: s, maxTokens: t, from: b) } }
+        let attnOf = attnSpec.map { s in { (b: BufferSource) in try AttentionScratch(context: ctx, spec: s, maxTokens: t, maxPositions: maxContext, from: b) } }
+        let ngramOf = a.ngram.map { g in { (b: BufferSource) in try NGramScratch(context: ctx, spec: g, maxTokens: t, hidden: h, streams: n, from: b) } }
+        try hyperOf.map { try pool.plan($0) }
+        try productOf.map { try pool.plan($0) }
+        try deltaOf.map { try pool.plan($0) }
+        try mambaOf.map { try pool.plan($0) }
+        try attnOf.map { try pool.plan($0) }
+        try ngramOf.map { try pool.plan($0) }
+        hyper = try hyperOf.map { try pool.make($0) }
+        product = try productOf.map { try pool.make($0) }
+        delta = try deltaOf.map { try pool.make($0) }
+        mamba = try mambaOf.map { try pool.make($0) }
+        attn = try attnOf.map { try pool.make($0) }
+        ngram = try ngramOf.map { try pool.make($0) }
         if m.mtp != nil {
             mtpA = try ctx.floatBuffer(count: t * n * h)
             mtpB = try ctx.floatBuffer(count: t * n * h)

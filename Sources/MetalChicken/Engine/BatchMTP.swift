@@ -75,7 +75,7 @@ extension Batch {
             throw MetalChickenError.commandBufferFailed("could not create command buffer")
         }
         cmd.label = "further drafts"
-        do { for w in work { try w.body(enc) } } catch { enc.endEncoding(); throw error }
+        do { for w in work { try spoilScratch(enc); try w.body(enc) } } catch { enc.endEncoding(); throw error }
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()

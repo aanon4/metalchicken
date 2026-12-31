@@ -2758,13 +2758,26 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   1968-2011 -> 444-477 / 1495-1560.
   Qwen4 int4-linears with the draft model, 512 -> 2048: first token of 2K / 8K / 33K tokens 0.58-0.63 / 2.15-2.19 / 8.7-8.8 ->
   0.47 / 1.76 / 7.5 s; the 25 tasks 82-87 -> 81 s. The price: another chat's reply stops for 0.42-0.46 s per chunk
-  (0.13), and the step's buffers take more memory (very roughly 0.8 GB, worked out, not measured), so fewer chats fit at
+  (0.13), and (until blocks shared their scratch, next entry) the step's buffers took 1.2 GB more, so fewer chats fit at
   once on this 36 GB Mac. It varies with what is free: freshly loaded, six short chats still ran together; in the
   benchmark's four at once about two did (512 and 1024: three to four): 383-390 -> 304-313 tok/s in all, first
   token 0.17-0.19 -> 1.8-2.0 s. Six chats of 6K tokens passed 31.5 GB wired (512: 30.9; stopped by a guard). The 25 tasks four at
   once 53-57 -> 59-61 s. Replies can differ from those at 512 (10 of 25 did: rounding), not with or without drafts, nor
   with what else runs. Only Qwen4 was run.
   Trap: `withoutActuallyEscaping` around `Thread` blocks traps: a thread may hold its block after it said it was done.
+- Blocks share their scratch (2026-12-30; every chip, same bits; `Engine/ScratchPool.swift`): each block kind (hyper read, DeltaNet /
+  DeltaProduct / Mamba2, attention, n-gram injection, MLP, MoE) had buffers of its own though they run one after another. Now
+  each is planned, then takes its buffers from one set (its k-th largest needs the set's k-th). Not in it: what outlives a block
+  or the CPU writes ahead (streams, block outputs, inject logits, the n-gram rows, kept rows, loop scratch, a draft model's rows),
+  and MLA attention's (not tried). Buffers may be longer than asked for: never size work by `length`
+  (`AttentionScratch.scoreBytes`). New scratch: take `from buffers: BufferSource?` and plan it, or say why not.
+  Qwen4 at context 32768, buffers in memory after a long prompt (`mincore`; Metal wires a buffer at first use), chunks of
+  512 / 2048: 0.54 / 1.72 GB before, 2048 now 0.92. Chunks of 2048, before -> now: four short chats 305 -> 390 tok/s in all, first token
+  1.8 -> 0.16 s (as chunks of 512); the 25 tasks four at once 59-61 -> 54 s, one at a time 81 -> 80; every text the same.
+  `ScratchPoolTests`: own, shared, and with junk in the whole set before every piece of work (`Batch.scratchJunk`), on every
+  fixture; the same on the real Qwen4 by hand (chunks of 2048 and decode steps). 3 of 3 mutations caught. Only Qwen4 was run.
+  Traps: a guard that stops a script must stop its children too (a test process went on to 33.7 GB); junk copied in 64 KB
+  pieces fills memory with encoded launches on a real model (use 64 MB).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

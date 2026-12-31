@@ -47,6 +47,10 @@ public final class Batch: @unchecked Sendable {
     let hybrid: HybridScratch?
     let mlpScratch: SwiGLUScratch?
     let moeScratch: MoEScratch?
+    /// What the blocks' scratch lies in.
+    let scratchPool: ScratchPool
+    /// Tests: `spoilScratch` copies it.
+    var scratchJunk: MTLBuffer?
     let x, normed, attnOut, ffnOut: MTLBuffer
     /// Logits rows ([rows, vocab]): a few to start with (decode, speculative
     /// steps, a chunk's last row), grown when a step asks for more (logits
@@ -75,7 +79,7 @@ public final class Batch: @unchecked Sendable {
     /// States being redone after the last step (`redo`).
     var redoing: MTLCommandBuffer?
 
-    init(model: Model, maxRows: Int, maxContext: Int, maxWindow: Int, collective: Collective) throws {
+    init(model: Model, maxRows: Int, maxContext: Int, maxWindow: Int, collective: Collective, sharesScratch: Bool = true) throws {
         precondition(maxWindow >= 1, "window must be at least 1")
         precondition(collective.rank == model.plan.rank && collective.worldSize == model.plan.worldSize,
                      "collective \(collective.rank)/\(collective.worldSize) does not match plan \(model.plan)")
@@ -92,18 +96,24 @@ public final class Batch: @unchecked Sendable {
         event = ev
         syncQueue = DispatchQueue(label: "metalchicken.sync.rank\(model.plan.rank)", qos: .userInteractive)
         let ctx = model.context, a = model.arch, h = a.hiddenSize
+        let denseInter = a.layers.compactMap { l -> Int? in
+            if case .dense(let i) = l.ffn { return i } else { return nil }
+        }.max()
+        let pool = try ScratchPool(ctx, shares: sharesScratch)
+        scratchPool = pool
+        let mlpOf = denseInter.map { i in { (b: BufferSource) in try SwiGLUScratch(context: ctx, maxTokens: maxRows, intermediate: i, from: b) } }
+        let moeOf = model.moe.map { m in { (b: BufferSource) in try MoEScratch(context: ctx, spec: m.spec, hidden: h, maxTokens: maxRows, from: b) } }
+        try mlpOf.map { try pool.plan($0) }
+        try moeOf.map { try pool.plan($0) }
         if model.isHybrid {
             attnScratch = nil
-            hybrid = try HybridScratch(model: model, maxContext: maxContext, maxRows: maxRows)
+            hybrid = try HybridScratch(model: model, maxContext: maxContext, maxRows: maxRows, pool: pool)
         } else {
             attnScratch = try MLAScratch(context: ctx, spec: model.mla, maxTokens: maxRows, maxContext: maxContext)
             hybrid = nil
         }
-        let denseInter = a.layers.compactMap { l -> Int? in
-            if case .dense(let i) = l.ffn { return i } else { return nil }
-        }.max()
-        mlpScratch = try denseInter.map { try SwiGLUScratch(context: ctx, maxTokens: maxRows, intermediate: $0) }
-        moeScratch = try model.moe.map { try MoEScratch(context: ctx, spec: $0.spec, hidden: h, maxTokens: maxRows) }
+        mlpScratch = try mlpOf.map { try pool.make($0) }
+        moeScratch = try moeOf.map { try pool.make($0) }
         x = try ctx.floatBuffer(count: maxRows * h)
         normed = try ctx.floatBuffer(count: maxRows * h)
         attnOut = try ctx.floatBuffer(count: maxRows * h)

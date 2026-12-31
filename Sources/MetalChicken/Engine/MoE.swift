@@ -50,12 +50,13 @@ public final class SwiGLUScratch: @unchecked Sendable {
     public let maxTokens: Int
     public let intermediate: Int
 
-    public init(context: MetalContext, maxTokens: Int, intermediate: Int) throws {
+    public init(context: MetalContext, maxTokens: Int, intermediate: Int, from buffers: BufferSource? = nil) throws {
+        let source = buffers ?? context
         self.maxTokens = maxTokens
         self.intermediate = intermediate
-        gate = try context.floatBuffer(count: maxTokens * intermediate)
-        up = try context.floatBuffer(count: maxTokens * intermediate)
-        act = try context.floatBuffer(count: maxTokens * intermediate)
+        gate = try source.floatBuffer(count: maxTokens * intermediate)
+        up = try source.floatBuffer(count: maxTokens * intermediate)
+        act = try source.floatBuffer(count: maxTokens * intermediate)
     }
 }
 
@@ -488,35 +489,36 @@ public final class MoEScratch: @unchecked Sendable {
         }
     }
 
-    public init(context: MetalContext, spec: MoESpec, hidden: Int, maxTokens: Int) throws {
+    public init(context: MetalContext, spec: MoESpec, hidden: Int, maxTokens: Int, from buffers: BufferSource? = nil) throws {
+        let source = buffers ?? context
         self.maxTokens = maxTokens
         tileBytes = maxTokens * spec.topK * 24 + (maxTokens * spec.topK / MoEFFN.sharedPass + 1) * 4
         lanes = LaneExpertScratch(slots: maxTokens * (spec.topK + (Self.sharedFits(spec) ? 1 : 0)), hidden: hidden, expertDim: spec.expertDim(hidden: hidden), tokens: maxTokens)
         let t = maxTokens, k = spec.topK, most = k + (Self.sharedFits(spec) ? 1 : 0)   // slots per token
-        logits = try context.floatBuffer(count: t * spec.numRoutedExperts)
-        indices = try context.floatBuffer(count: t * k)   // Int32 storage, same size
-        weights = try context.floatBuffer(count: t * k)
+        logits = try source.floatBuffer(count: t * spec.numRoutedExperts)
+        indices = try source.floatBuffer(count: t * k)   // Int32 storage, same size
+        weights = try source.floatBuffer(count: t * k)
         let slots = t * most + MoEFFN.directRows - 1   // a short last tile reads whole tiles of rows
-        h = try context.floatBuffer(count: slots * spec.expertIntermediateSize)
-        y = try context.floatBuffer(count: slots * spec.expertDim(hidden: hidden))
+        h = try source.floatBuffer(count: slots * spec.expertIntermediateSize)
+        y = try source.floatBuffer(count: slots * spec.expertDim(hidden: hidden))
         if let l = spec.latentSize {
-            latentX = try context.floatBuffer(count: t * l)
-            latentSum = try context.floatBuffer(count: t * l)
+            latentX = try source.floatBuffer(count: t * l)
+            latentSum = try source.floatBuffer(count: t * l)
         } else {
             latentX = nil
             latentSum = nil
         }
-        sharedOut = try context.floatBuffer(count: t * hidden)
-        sharedGate = try context.floatBuffer(count: t)
-        slotList = try context.floatBuffer(count: t * most)
-        slotRow = try context.floatBuffer(count: t * most)
-        slotRanges = try context.floatBuffer(count: 2 * (spec.numRoutedExperts + 1))
+        sharedOut = try source.floatBuffer(count: t * hidden)
+        sharedGate = try source.floatBuffer(count: t)
+        slotList = try source.floatBuffer(count: t * most)
+        slotRow = try source.floatBuffer(count: t * most)
+        slotRanges = try source.floatBuffer(count: 2 * (spec.numRoutedExperts + 1))
         let rows = min(MoEFFN.batchRows(context), MoEFFN.thinRows)   // the most tiles either shape cuts
-        tiles = try context.floatBuffer(count: 4 * ((t * most + rows - 1) / rows + spec.numRoutedExperts + 1))
-        dispatchArgs = try context.floatBuffer(count: 6)
-        rowScale = try context.floatBuffer(count: t * k)
+        tiles = try source.floatBuffer(count: 4 * ((t * most + rows - 1) / rows + spec.numRoutedExperts + 1))
+        dispatchArgs = try source.floatBuffer(count: 6)
+        rowScale = try source.floatBuffer(count: t * k)
         shared = spec.numSharedExperts > 0
-            ? try SwiGLUScratch(context: context, maxTokens: t, intermediate: spec.sharedIntermediateSize) : nil
+            ? try SwiGLUScratch(context: context, maxTokens: t, intermediate: spec.sharedIntermediateSize, from: source) : nil
     }
 
     /// Whether a shared expert has the routed ones' shape (`MoEWeights.laneShared`).

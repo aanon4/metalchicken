@@ -263,9 +263,11 @@ final class HyperScratch: @unchecked Sendable {
     let low: Ops.SplitRows?          // down as split rows (TensorHyper.swift)
     /// Sums in parts of decode-sized reads (`Ops.decodeHyperRead`).
     let downParts: MTLBuffer?, injectParts: MTLBuffer
-    init(context: MetalContext, maxTokens t: Int, hidden: Int, streams: Int, rank: Int) throws {
-        xn = try context.floatBuffer(count: t * streams * hidden)
-        up = try context.floatBuffer(count: t * streams * hidden)
+    /// `buffers`: for what only one read uses; the rest is read by later work, or small.
+    init(context: MetalContext, maxTokens t: Int, hidden: Int, streams: Int, rank: Int, from buffers: BufferSource? = nil) throws {
+        let source = buffers ?? context
+        xn = try source.floatBuffer(count: t * streams * hidden)
+        up = try source.floatBuffer(count: t * streams * hidden)
         down = try context.floatBuffer(count: t * rank)
         inject = try context.floatBuffer(count: t * streams)
         downParts = rank % Ops.tensorLinearTile == 0 ? try context.floatBuffer(count: t * Ops.hyperDownParts * rank) : nil
@@ -416,19 +418,20 @@ public struct DeltaNetWeights: Sendable {
 final class DeltaNetScratch: @unchecked Sendable {
     let qkv, conv, z, a, b, beta, decay, qn, kn, core, normed: MTLBuffer
     let chunk: MTLBuffer   // deltanet_chunk_prep tiles
-    init(context c: MetalContext, spec d: GatedDeltaNetSpec, maxTokens t: Int) throws {
-        qkv = try c.floatBuffer(count: t * d.convDim)
-        conv = try c.floatBuffer(count: t * d.convDim)
-        z = try c.floatBuffer(count: t * d.valueDim)
-        a = try c.floatBuffer(count: t * d.numValueHeads)
-        b = try c.floatBuffer(count: t * d.numValueHeads)
-        beta = try c.floatBuffer(count: t * d.numValueHeads)
-        decay = try c.floatBuffer(count: t * d.numValueHeads)
-        qn = try c.floatBuffer(count: t * d.keyDim)
-        kn = try c.floatBuffer(count: t * d.keyDim)
-        core = try c.floatBuffer(count: t * d.valueDim)
-        normed = try c.floatBuffer(count: t * d.valueDim)
-        chunk = try c.floatBuffer(count: Ops.deltaNetChunkScratchFloats(spec: d, tokens: t))
+    init(context c: MetalContext, spec d: GatedDeltaNetSpec, maxTokens t: Int, from buffers: BufferSource? = nil) throws {
+        let source = buffers ?? c
+        qkv = try source.floatBuffer(count: t * d.convDim)
+        conv = try source.floatBuffer(count: t * d.convDim)
+        z = try source.floatBuffer(count: t * d.valueDim)
+        a = try source.floatBuffer(count: t * d.numValueHeads)
+        b = try source.floatBuffer(count: t * d.numValueHeads)
+        beta = try source.floatBuffer(count: t * d.numValueHeads)
+        decay = try source.floatBuffer(count: t * d.numValueHeads)
+        qn = try source.floatBuffer(count: t * d.keyDim)
+        kn = try source.floatBuffer(count: t * d.keyDim)
+        core = try source.floatBuffer(count: t * d.valueDim)
+        normed = try source.floatBuffer(count: t * d.valueDim)
+        chunk = try source.floatBuffer(count: Ops.deltaNetChunkScratchFloats(spec: d, tokens: t))
     }
 }
 
@@ -868,6 +871,8 @@ final class AttentionScratch: @unchecked Sendable {
     /// Split-key partials for `splitTokens` tokens at a time: per (token,
     /// head, block) the unnormalised output [headDim] and (m, l).
     let partO, partML: MTLBuffer?
+    /// Of `partO`, for the whole-key kernels' scores (the buffer may be longer).
+    let scoreBytes: Int
     /// The keys a pass's tiles need (attention/whole_picked; with an indexer; tests set it).
     var picks: MTLBuffer?
     /// The blocks a tile's tokens picked (attention/attend_tensor; with an indexer).
@@ -946,7 +951,8 @@ final class AttentionScratch: @unchecked Sendable {
     }
 
     init(context c: MetalContext, spec a: AttentionSpec, maxTokens t: Int, maxPositions: Int,
-         splitTokens group: Int? = nil) throws {
+         splitTokens group: Int? = nil, from buffers: BufferSource? = nil) throws {
+        let source = buffers ?? c
         kernels = c.tuning.numerics.attentionKernels
         splitSimdgroups = c.tuning.performance.attentionSplitSimdgroups
         splitMinThreadgroups = c.tuning.performance.attentionSplitMinThreadgroups
@@ -961,33 +967,31 @@ final class AttentionScratch: @unchecked Sendable {
             // Not where every chunk runs on the accelerators, which keep no scores.
             let tensor = Ops.hasTensorAttention(a, c) && c.tuning.numerics.attentionTensorFrom <= c.tuning.numerics.matmulMinRows
             let fit = tensor ? 0 : min(c.tuning.performance.attentionScoreTokens, Self.scoreBudgetBytes / (a.numHeads * maxBlocks * Self.splitKeys * 4))
-            partO = try c.floatBuffer(count: max(a.numHeads * splitTokens * maxBlocks * a.headDim,
-                                                 min(t, max(fit, Ops.wholeMinTokens)) * perRow))
-            partML = try c.floatBuffer(count: splitTokens * a.numHeads * maxBlocks * 2)
+            let floats = max(a.numHeads * splitTokens * maxBlocks * a.headDim, min(t, max(fit, Ops.wholeMinTokens)) * perRow)
+            partO = try source.floatBuffer(count: floats)
+            scoreBytes = floats * 4
+            partML = try source.floatBuffer(count: splitTokens * a.numHeads * maxBlocks * 2)
             let tiles = min(t, max(fit, splitTokens * a.headDim, Ops.wholeMinTokens)) / MLAAttention.wholeTileRows + 1
             picks = tensor || a.indexer == nil || c.tuning.performance.attentionPickedFrom == 0 ? nil
-                : try c.floatBuffer(count: tiles * Ops.wholePickWords(keys: maxBlocks * Self.splitKeys))
+                : try source.floatBuffer(count: tiles * Ops.wholePickWords(keys: maxBlocks * Self.splitKeys))
         } else {
-            maxBlocks = 0; splitTokens = 0; partO = nil; partML = nil; picks = nil
+            maxBlocks = 0; splitTokens = 0; scoreBytes = 0; partO = nil; partML = nil; picks = nil
         }
         tileBlocks = a.indexer != nil && Ops.hasTensorAttention(a, c)
             ? try Ops.attendTileTokens(a, ratio: a.indexer?.compressRatio).map {
-                try c.floatBuffer(count: Ops.attendWords(tokens: t, tile: $0, positions: maxPositions))
+                try source.floatBuffer(count: Ops.attendWords(tokens: t, tile: $0, positions: maxPositions))
             } : nil
-        kv = c.tuning.numerics.kvCacheBF16 ? try c.floatBuffer(count: t * 2 * a.numKVHeads * a.headDim) : nil
-        qSplit = Ops.hasTensorAttention(a, c) ? try Ops.SplitRows(c, rows: t * a.numHeads, inDim: a.headDim) : nil
-        qg = try c.floatBuffer(count: t * a.numHeads * a.headDim * 2)
-        q = try c.floatBuffer(count: t * a.numHeads * a.headDim)
-        out = try c.floatBuffer(count: t * a.numHeads * a.headDim)
+        kv = c.tuning.numerics.kvCacheBF16 ? try source.floatBuffer(count: t * 2 * a.numKVHeads * a.headDim) : nil
+        qSplit = Ops.hasTensorAttention(a, c) ? try Ops.SplitRows(c, rows: t * a.numHeads, inDim: a.headDim, from: source) : nil
+        qg = try source.floatBuffer(count: t * a.numHeads * a.headDim * 2)
+        q = try source.floatBuffer(count: t * a.numHeads * a.headDim)
+        out = try source.floatBuffer(count: t * a.numHeads * a.headDim)
         if let ix = a.indexer {
             maxGroups = max(maxPositions / ix.compressRatio, 1)
-            indexQRaw = try c.floatBuffer(count: t * ix.numHeads * ix.headDim)
-            indexQ = try c.floatBuffer(count: t * ix.numHeads * ix.headDim)
-            scores = try c.floatBuffer(count: t * maxGroups)
-            guard let sel = c.device.makeBuffer(length: t * maxGroups, options: .storageModeShared) else {
-                throw EngineError.bufferCreationFailed("indexer selection")
-            }
-            selected = sel
+            indexQRaw = try source.floatBuffer(count: t * ix.numHeads * ix.headDim)
+            indexQ = try source.floatBuffer(count: t * ix.numHeads * ix.headDim)
+            scores = try source.floatBuffer(count: t * maxGroups)
+            selected = try source.floatBuffer(count: (t * maxGroups + 3) / 4)   // bytes
         } else {
             maxGroups = 0; indexQRaw = nil; indexQ = nil; scores = nil; selected = nil
         }
@@ -1317,7 +1321,7 @@ try groupScores(enc, q: BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), ke
                 return try encodeWholeAttention(enc, q: q, keys: keys, values: values,
                                                 selected: selected.map { BufferSlice($0, offset: selectedOffset) },
                                                 out: BufferSlice(out, offset: outBase), tokens: n, start: start, spec: a,
-                                                ratio: ratio, groups: groups, scores: partO, picks: s.picks, maxTokens: s.wholeTokens,
+                                                ratio: ratio, groups: groups, scores: partO, scoreBytes: s.scoreBytes, picks: s.picks, maxTokens: s.wholeTokens,
                                                 sinks: sinks, format: fmt)
             }
             let decode = !matrix && AttentionScratch.decodeSupported(a)
@@ -1728,16 +1732,17 @@ public struct NGramWeights: Sendable {
 }
 
 final class NGramScratch: @unchecked Sendable {
-    let embedding: MTLBuffer   // [maxTokens, embedDim], written by the CPU
+    let embedding: MTLBuffer   // [maxTokens, embedDim], written by the CPU, maybe while earlier layers run
     let key, query, value, gated, gatedNormed, conv: MTLBuffer
-    init(context c: MetalContext, spec g: NGramSpec, maxTokens t: Int, hidden: Int, streams: Int) throws {
+    init(context c: MetalContext, spec g: NGramSpec, maxTokens t: Int, hidden: Int, streams: Int, from buffers: BufferSource? = nil) throws {
+        let source = buffers ?? c
         embedding = try c.floatBuffer(count: t * g.embedDim)
-        key = try c.floatBuffer(count: t * streams * hidden)
-        query = try c.floatBuffer(count: t * streams * hidden)
-        value = try c.floatBuffer(count: t * hidden)
-        gated = try c.floatBuffer(count: t * streams * hidden)
-        gatedNormed = try c.floatBuffer(count: t * streams * hidden)
-        conv = try c.floatBuffer(count: t * streams * hidden)
+        key = try source.floatBuffer(count: t * streams * hidden)
+        query = try source.floatBuffer(count: t * streams * hidden)
+        value = try source.floatBuffer(count: t * hidden)
+        gated = try source.floatBuffer(count: t * streams * hidden)
+        gatedNormed = try source.floatBuffer(count: t * streams * hidden)
+        conv = try source.floatBuffer(count: t * streams * hidden)
     }
 }
 

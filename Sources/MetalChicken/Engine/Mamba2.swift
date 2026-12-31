@@ -62,16 +62,17 @@ final class Mamba2Scratch: @unchecked Sendable {
     let z, xbc, conv, dtRaw, dt, decay, y, normed: MTLBuffer
     /// The chunked scan's scratch (`Ops.mamba2ChunkScratchFloats`).
     let chunk: MTLBuffer
-    init(context c: MetalContext, spec m: Mamba2Spec, maxTokens t: Int) throws {
-        chunk = try c.floatBuffer(count: Ops.mamba2ChunkScratchFloats(m, tokens: t))
-        z = try c.floatBuffer(count: t * m.innerDim)
-        xbc = try c.floatBuffer(count: t * m.convDim)
-        conv = try c.floatBuffer(count: t * m.convDim)
-        dtRaw = try c.floatBuffer(count: t * m.numHeads)
-        dt = try c.floatBuffer(count: t * m.numHeads)
-        decay = try c.floatBuffer(count: t * m.numHeads)
-        y = try c.floatBuffer(count: t * m.innerDim)
-        normed = try c.floatBuffer(count: t * m.innerDim)
+    init(context c: MetalContext, spec m: Mamba2Spec, maxTokens t: Int, from buffers: BufferSource? = nil) throws {
+        let source = buffers ?? c
+        chunk = try source.floatBuffer(count: Ops.mamba2ChunkScratchFloats(m, tokens: t))
+        z = try source.floatBuffer(count: t * m.innerDim)
+        xbc = try source.floatBuffer(count: t * m.convDim)
+        conv = try source.floatBuffer(count: t * m.convDim)
+        dtRaw = try source.floatBuffer(count: t * m.numHeads)
+        dt = try source.floatBuffer(count: t * m.numHeads)
+        decay = try source.floatBuffer(count: t * m.numHeads)
+        y = try source.floatBuffer(count: t * m.innerDim)
+        normed = try source.floatBuffer(count: t * m.innerDim)
     }
 }
 

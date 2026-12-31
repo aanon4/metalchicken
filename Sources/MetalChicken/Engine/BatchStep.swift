@@ -244,7 +244,7 @@ extension Batch {
             let (cmd, enc) = try newEncoder(groups.count == 1 ? "step" : g[0].label, waitFor: waitFor, in: open)
             if open == nil { buffers.append(cmd) }
             open = nil
-            do { for seg in g { for w in seg.work { try w.body(enc) } } } catch { enc.endEncoding(); throw error }
+            do { for seg in g { for w in seg.work { try spoilScratch(enc); try w.body(enc) } } } catch { enc.endEncoding(); throw error }
             enc.endEncoding()
             if let seg = g.last, syncs(seg) {
                 let reduce = reduces ? seg.allReduce : nil

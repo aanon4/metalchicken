@@ -45,10 +45,10 @@ extension Ops {
         let halves, scale, sums: BufferSlice
         private let rowBytes, groups: Int
 
-        /// In a new buffer of their own.
-        init(_ context: MetalContext, rows: Int, inDim: Int) throws {
+        /// In a buffer of their own.
+        init(_ context: MetalContext, rows: Int, inDim: Int, from buffers: BufferSource? = nil) throws {
             let n = context.tuning.numerics.tensorHalves
-            self.init(try context.floatBuffer(count: Self.bytes(rows: rows, inDim: inDim, halves: n) / 4), rows: rows, inDim: inDim, halves: n)
+            self.init(try (buffers ?? context).floatBuffer(count: Self.bytes(rows: rows, inDim: inDim, halves: n) / 4), rows: rows, inDim: inDim, halves: n)
         }
 
         init(_ buffer: MTLBuffer, rows: Int, inDim: Int, halves n: Int) {

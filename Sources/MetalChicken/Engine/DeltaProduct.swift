@@ -42,22 +42,23 @@ public struct DeltaProductWeights: Sendable {
 /// buffers hold `updates` virtual tokens per row.
 final class DeltaProductScratch: @unchecked Sendable {
     let mixed, conv, z, a, b, beta, decay, qn, kn, values, core, read, normed, chunk: MTLBuffer
-    init(context c: MetalContext, spec d: GatedDeltaNetSpec, maxTokens t: Int) throws {
+    init(context c: MetalContext, spec d: GatedDeltaNetSpec, maxTokens t: Int, from buffers: BufferSource? = nil) throws {
+        let source = buffers ?? c
         let n = t * d.updates
-        mixed = try c.floatBuffer(count: t * d.convDim)
-        conv = try c.floatBuffer(count: t * d.convDim)
-        z = try c.floatBuffer(count: t * d.valueDim)
-        a = try c.floatBuffer(count: t * d.numValueHeads)
-        b = try c.floatBuffer(count: n * d.numValueHeads)
-        beta = try c.floatBuffer(count: n * d.numValueHeads)
-        decay = try c.floatBuffer(count: n * d.numValueHeads)
-        qn = try c.floatBuffer(count: n * d.keyDim)
-        kn = try c.floatBuffer(count: n * d.keyDim)
-        values = try c.floatBuffer(count: n * (2 * d.keyDim + d.valueDim))
-        core = try c.floatBuffer(count: n * d.valueDim)
-        read = try c.floatBuffer(count: t * d.valueDim)
-        normed = try c.floatBuffer(count: t * d.valueDim)
-        chunk = try c.floatBuffer(count: Ops.deltaNetChunkScratchFloats(spec: d, tokens: n))
+        mixed = try source.floatBuffer(count: t * d.convDim)
+        conv = try source.floatBuffer(count: t * d.convDim)
+        z = try source.floatBuffer(count: t * d.valueDim)
+        a = try source.floatBuffer(count: t * d.numValueHeads)
+        b = try source.floatBuffer(count: n * d.numValueHeads)
+        beta = try source.floatBuffer(count: n * d.numValueHeads)
+        decay = try source.floatBuffer(count: n * d.numValueHeads)
+        qn = try source.floatBuffer(count: n * d.keyDim)
+        kn = try source.floatBuffer(count: n * d.keyDim)
+        values = try source.floatBuffer(count: n * (2 * d.keyDim + d.valueDim))
+        core = try source.floatBuffer(count: n * d.valueDim)
+        read = try source.floatBuffer(count: t * d.valueDim)
+        normed = try source.floatBuffer(count: t * d.valueDim)
+        chunk = try source.floatBuffer(count: Ops.deltaNetChunkScratchFloats(spec: d, tokens: n))
     }
 }
 

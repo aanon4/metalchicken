@@ -149,7 +149,7 @@ extension Session {
         // Head inputs: H_t (the streams after the chunk) and token t + 1, t < n - 1.
         writeInputs(slot: 1, tokens: Array(tokens[1...]), startPosition: 0)
         let seg = try buildMTPWork(tokens: n - 1, hidden: BufferSlice(hybrid!.streams), slot: 1, start: 0)
-        try model.context.run { enc in for w in seg.work { try w.body(enc) } }
+        try model.context.run { enc in for w in seg.work { try batch.spoilScratch(enc); try w.body(enc) } }
         let draft = argmaxRows(n - 1)
         // Head row t predicts token t + 2; the main model's prediction for it is row t + 1.
         return (Array(main[1..<(n - 1)]), Array(draft[0..<(n - 2)]))

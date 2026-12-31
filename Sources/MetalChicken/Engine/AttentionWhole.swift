@@ -35,7 +35,7 @@ extension Ops {
     /// kernels' partials, in passes of as many tokens as fit there.
     func encodeWholeAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                               selected: BufferSlice?, out: BufferSlice, tokens n: Int, start: Int,
-                              spec a: AttentionSpec, ratio: Int, groups: Int, scores S: MTLBuffer,
+                              spec a: AttentionSpec, ratio: Int, groups: Int, scores S: MTLBuffer, scoreBytes: Int,
                               picks: MTLBuffer?, maxTokens: Int?, sinks: MTLBuffer?, format: String) throws {
         let heads = a.numHeads, hd = a.headDim, align = Self.wholeKeyAlign, block = AttentionScratch.splitKeys
         let rows = MLAAttention.wholeTileRows, cols = MLAAttention.wholeTileCols
@@ -51,12 +51,12 @@ extension Ops {
         }
         var room = min(n, maxTokens ?? n)
         while room > Self.wholeMinTokens,
-              Self.wholePasses(n, room: room).contains(where: { $0.count * heads * keyRange($0).count * 4 > S.length }) {
+              Self.wholePasses(n, room: room).contains(where: { $0.count * heads * keyRange($0).count * 4 > scoreBytes }) {
             room = max(Self.wholeMinTokens, room * 7 / 8)
         }
         for r in Self.wholePasses(n, room: room) {
             let g = r.count, k = keyRange(r), t0 = r.lowerBound
-            precondition(g >= 8 && g * heads * k.count * 4 <= S.length, "attention scratch too small")
+            precondition(g >= 8 && g * heads * k.count * 4 <= scoreBytes, "attention scratch too small")
             let p = QSAWholeParams(tokens: UInt32(g), heads: UInt32(heads), kvHeads: UInt32(a.numKVHeads),
                                    headDim: UInt32(hd), startPos: UInt32(start + t0), ratio: UInt32(ratio),
                                    hasIndexer: selected != nil && groups > 0 ? 1 : 0, groups: UInt32(max(groups, 1)),

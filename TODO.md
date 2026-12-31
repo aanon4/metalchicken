@@ -41,9 +41,7 @@ measurements) on 2026-12-27. Remove an item when it is done.
       Relaxed maths and less memory traffic in the hyper-connections: done (2026-12-30): 109 / 368 ms, 8K prompt 2.22 s
       (1.76 in chunks of 2048).
       Server chunks of 2048: done (2026-12-30, Tim's decision; CLAUDE.md has the figures): 8K prompt 1.76 s, 33K 7.5.
-      Next: the step's scratch at 2048 tokens takes room for about one more chat. Blocks never run at the same time
-      (n-gram injection, DeltaNet, attention, MoE), so their buffers could share memory; not those the CPU writes ahead (the
-      n-gram rows) or that later blocks read (inject logits, kept rows).
+      Blocks share their scratch: done (2026-12-30): 1.72 -> 0.92 GB at 2048 tokens. Left: MLA attention's scratch.
       The MTP head over prompt rows (~4% of a served prompt; not with a draft model).
       Not run yet since: real models other than Qwen4 (Tim's decision, for now), and what the
       last layer's shortcut gains there.
