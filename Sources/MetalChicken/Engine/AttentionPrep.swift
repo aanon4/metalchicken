@@ -6,7 +6,7 @@ extension Ops {
     struct AttendPrepParams {
         var qHeads, kHeads, qStride, ropeDim: UInt32
         var eps, offset, attnFactor, splitScale: Float
-        var floats: UInt32
+        var floats, codes: UInt32
     }
 
     /// Whether a run of `rows` prepares its heads with `qsa_prep`: by its class
@@ -22,9 +22,9 @@ extension Ops {
     }
 
     /// Every row's q and k heads normed and roped: q into `s.qSplit` (a head
-    /// a row, all with one power of two) and, with `floats`, `s.q`.
+    /// a row, all with one power of two; or `codes`, a scale each) and, with `floats`, `s.q`.
     func attendPrep(_ enc: MTLComputeCommandEncoder, w: AttentionWeights, q: BufferSlice, k: BufferSlice, kOut: BufferSlice, rows: Int,
-                    norm: NormSpec, positions: BufferSlice, invFreq: MTLBuffer, ropeDim: Int, floats: Bool,
+                    norm: NormSpec, positions: BufferSlice, invFreq: MTLBuffer, ropeDim: Int, floats: Bool, codes: Bool = false,
                     scratch s: AttentionScratch) throws {
         let a = w.spec, split = s.qSplit!, qn = w.qNorm!, kn = w.kNorm!, factor = Float(a.rope?.attentionFactor ?? 1)
         // A rotation makes a value at most sqrt(2) times the pair's larger one.
@@ -35,7 +35,7 @@ extension Ops {
         }
         set(enc, AttendPrepParams(qHeads: UInt32(a.numHeads), kHeads: UInt32(a.numKVHeads), qStride: UInt32(a.gateInQ ? 2 * a.headDim : a.headDim),
                                   ropeDim: UInt32(ropeDim), eps: norm.eps, offset: norm.weightOffset, attnFactor: factor,
-                                  splitScale: Self.boundScale(weight: bound, dim: a.headDim), floats: floats ? 1 : 0), index: 10)
+                                  splitScale: Self.boundScale(weight: bound, dim: a.headDim), floats: floats ? 1 : 0, codes: codes ? 1 : 0), index: 10)
         enc.launchThreadgroups(MTLSize(width: a.numHeads + a.numKVHeads, height: rows, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }

@@ -1,5 +1,7 @@
 {
   "numerics" : {
+    "activationBits" : 8,
+    "attentionBits" : 8,
     "attentionKernels" : "fast",
     "attentionTensorFrom" : 24,
     "attentionWholeFrom" : 16,

@@ -37,8 +37,10 @@ static inline StepPair step_load(device const half *p, uint width) {
     return {*(device const half4 *)p, *(device const half4 *)(p + width)};
 }
 
-// acc += (hi and lo rows) x (four such pairs of the right operand).
-template <typename Op, typename Rows, typename Regs, typename Acc>
+static inline StepPair step_load(device const char *p, uint) { return {half4(*(device const char4 *)p), half4(0.0h)}; }
+
+// acc += (hi and lo rows) x (four such pairs of the right operand; ONE: they have no second part).
+template <bool ONE, typename Op, typename Rows, typename Regs, typename Acc>
 static inline void step_product(half4 hi, half4 lo, thread const StepPair *x, thread Acc &acc) {
     Op op; Rows l; Regs w;
     #pragma clang loop unroll(full)
@@ -46,6 +48,7 @@ static inline void step_product(half4 hi, half4 lo, thread const StepPair *x, th
     #pragma clang loop unroll(full)
     for (ushort e = 0; e < 16; ++e) w[e] = x[e / 4].a[e % 4];
     op.run(l, w, acc);
+    if (ONE) return;
     #pragma clang loop unroll(full)
     for (ushort e = 0; e < 16; ++e) w[e] = x[e / 4].b[e % 4];
     op.run(l, w, acc);
@@ -53,7 +56,9 @@ static inline void step_product(half4 hi, half4 lo, thread const StepPair *x, th
 
 // partO [row, head, slice, HD], partML [row, head, slice, 2]: a slice's
 // unnormalised output, its largest score and the sum of its weights.
-// KV: float, or half for caches of split rows. Grid: (heads / 8, slices, rows) x HD.
+// KV: float, half for caches of split rows, or char for codes (a key's scale multiplies its
+// score, a value's its weight; (key, value) scales [positions, kvHeads] at the sequence's
+// `selected`). Grid: (heads / 8, slices, rows) x HD.
 template <uint HD, bool LISTED, typename KV>
 kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [rows, heads, HD], normed and roped
                             constant QSASequence *seqs  [[buffer(1)]],
@@ -67,6 +72,7 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
                             uint sg  [[simdgroup_index_in_threadgroup]])
 {
     constexpr uint RUNS = HD / 64, SGS = HD / 32;
+    constexpr bool CODES = sizeof(KV) == 1;
     threadgroup float4 part[RUNS][2][2][32];
     threadgroup float weights[kStepHeads][64], top[kStepHeads], sum[kStepHeads], shrink[kStepHeads];
     uint r = p.firstRow + tg.z;
@@ -80,7 +86,7 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
 
     ushort lane = ushort(li);
     ushort2 at = lane_at(lane);
-    uint head = tg.x * kStepHeads, kv = head / (p.heads / p.kvHeads), width = p.kvHeads * HD, stride = width * (sizeof(float) / sizeof(KV)), run = sg % RUNS, tile = sg / RUNS;
+    uint head = tg.x * kStepHeads, kv = head / (p.heads / p.kvHeads), width = p.kvHeads * HD, stride = CODES ? width : width * (sizeof(float) / sizeof(KV)), run = sg % RUNS, tile = sg / RUNS;
     device const float *qr = q + ulong((r * p.heads + head + at.y) * HD) + at.x;
     device const KV *keys = (device const KV *)s.keys + kv * HD + 64 * run + at.x;
     device const KV *values = (device const KV *)s.values + kv * HD + 32 * sg + at.x;
@@ -102,6 +108,8 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
     }
     StepValueAcc acc;
     xt_clear(acc);
+    device const float2 *scales = (device const float2 *)s.selected + kv;
+    float widest = 0.0f, fit = 1.0f;     // codes: the values' largest scale so far, the power of two that brings it below 1
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint g0 = first; g0 < end; g0 += kStepGroups) {
@@ -122,7 +130,7 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
                 for (uint i = 0; i < 4; ++i) k[i][j] = step_load(kp + 16 * i, width);
             }
             #pragma clang loop unroll(full)
-            for (uint i = 0; i < 4; ++i) step_product<LaneOp, LaneRows, LaneWeights>(hi[i], lo[i], k[i], scores);
+            for (uint i = 0; i < 4; ++i) step_product<CODES, LaneOp, LaneRows, LaneWeights>(hi[i], lo[i], k[i], scores);
             #pragma clang loop unroll(full)
             for (ushort h = 0; h < 2; ++h) {
                 float4 v;
@@ -132,9 +140,20 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        float change = 1.0f;
         {
             uint2 key = lane + uint2(0, 32);
             bool2 in = bool2(seen(key.x), seen(key.y));
+            float2 ks = 1.0f, vs = 1.0f;
+            if (CODES) {
+                float2 a = scales[position(key.x) * p.kvHeads], b = scales[position(key.y) * p.kvHeads];
+                ks = float2(a.x, b.x);
+                widest = max(widest, simd_max(max(a.y, b.y)));
+                float now = widest > 0.0f ? ldexp(1.0f, -1 - ilogb(widest)) : 1.0f;
+                vs = float2(a.y, b.y) * now;
+                change = now / fit;
+                fit = now;
+            }
             for (uint h = sg; h < kStepHeads; h += SGS) {
                 float2 v = 0.0f;
                 #pragma clang loop unroll(full)
@@ -143,11 +162,13 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
                     #pragma clang loop unroll(full)
                     for (uint u = 0; u < RUNS; ++u) v[i] += part[u][i][key[i] % 32 / 16][from][key[i] & 3];
                 }
+                if (CODES) v *= ks;
                 v = select(float2(-INFINITY), v, in);
                 float was = top[h], now = max(was, simd_max(max(v.x, v.y)));
                 float f = was == -INFINITY ? 1.0f : exp(was - now);
                 float2 e = select(float2(0.0f), exp(v - now), in);
                 float total = simd_sum(e.x) + simd_sum(e.y);
+                if (CODES) e *= vs;
                 weights[h][key.x] = e.x * kStepWeights;
                 weights[h][key.y] = e.y * kStepWeights;
                 if (lane == 0) { top[h] = now; shrink[h] = f; sum[h] = sum[h] * f + total; }
@@ -155,7 +176,7 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         {
-            float f = shrink[at.y];
+            float f = CODES ? shrink[at.y] * change : shrink[at.y];
             #pragma clang loop unroll(full)
             for (ushort i = 0; i < 16; ++i) acc[i] *= f;
             StepPair v[4][4];
@@ -172,7 +193,7 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
             for (uint i = 0; i < 4; ++i) {
                 float4 e = *(threadgroup const float4 *)&weights[at.y][16 * i + at.x];
                 half4 a = half4(e), b = half4(e - float4(a));
-                step_product<StepValueOp, StepValueRows, StepValueRegs>(a, b, v[i], acc);
+                step_product<CODES, StepValueOp, StepValueRows, StepValueRegs>(a, b, v[i], acc);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -184,7 +205,7 @@ kernel void qsa_attend_step(device const float *q       [[buffer(0)]],     // [r
         float4 v;
         #pragma clang loop unroll(full)
         for (ushort i = 0; i < 4; ++i) v[i] = acc[8 * h + i] + acc[8 * h + 4 + i];
-        *(device packed_float4 *)(o + 16 * h) = v * (1.0f / kStepWeights);
+        *(device packed_float4 *)(o + 16 * h) = v * (CODES ? 1.0f / (kStepWeights * fit) : 1.0f / kStepWeights);
     }
     if (sg == 0 && lane < kStepHeads) {
         slot += lane * p.slots;
@@ -207,3 +228,6 @@ INSTANTIATE_ATTEND_STEP("d256", 256, float)
 INSTANTIATE_ATTEND_STEP("d64_split", 64, half)
 INSTANTIATE_ATTEND_STEP("d128_split", 128, half)
 INSTANTIATE_ATTEND_STEP("d256_split", 256, half)
+INSTANTIATE_ATTEND_STEP("d64_codes", 64, char)
+INSTANTIATE_ATTEND_STEP("d128_codes", 128, char)
+INSTANTIATE_ATTEND_STEP("d256_codes", 256, char)

@@ -24,12 +24,12 @@ read it before making structural decisions.
 - `Sources/MetalChicken/` — library (Swift) + `Kernels/` (Metal sources,
   compiled at runtime) as resources: `core/` (embedding, norms, per-row
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
-  element-wise, `linear_decode` (decode linears on the matrix units), `sample` (samplers), `sample_split` and `argmax_split` (over many cores), `logprobs`), `attention/` (the
+  element-wise, `linear_decode` (decode linears on the matrix units), `linear_int8` (8-bit activations), `sample` (samplers), `sample_split` and `argmax_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
-  (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attend_step`, `merge_step` and `indexer_step` (generation steps), `attention_ref`, `decode` and `merge`
+  (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attend_tensor` and `attend_int8` (prompt chunks), `codes` (rows stored in 8 bits), `attend_step`, `merge_step` and `indexer_step` (generation steps), `attention_ref`, `decode` and `merge`
   (split-key generation steps), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `router_rank`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
-  default tiles, `experts_thin`), `recurrent/` (causal conv, DeltaNet
+  default tiles, `experts_thin`, `experts_lanes` and `experts_int8` (M5 Max prompt chunks)), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked / tensor, Mamba2, Mamba2 chunked), `hyper/` (hyper-
   connections, `hyper_tensor` for prompt chunks, `hyper_decode` for decode steps, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
   softplus; `load.h` element loaders `LoadF32/BF16/Int4` (int4: plain
@@ -39,7 +39,7 @@ read it before making structural decisions.
   reference and fast kernels; `rows.h` (row_sum, also LayerNorm's),
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
   params), `fragment.h` / `whole.h` (8 x 8 cache fragments, whole-key
-  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
+  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `lanes.h` / `moe_lanes.h` (operands in registers), `int8.h` (8-bit products), `attend_tensor.h` / `attend_codes.h`, `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
   `blockdraft/` (what only draft models need), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
@@ -2899,6 +2899,25 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `SplitCacheTests` (every fixture; growth, pauses, files, drafts): 24 of 24 mutations caught.
   No help: each key loaded once per tile (registers), relaxed maths, picks read ahead (~1 ms), four runs of values ahead.
   Left: with both halves gone 1 byte per value is all that would shrink the reading further (Splash's 8-bit cache; costs accuracy).
+- Activations and attention in 8 bits (2026-12-31; Tim's decision: the default; M5 Max `numerics.activationBits` and `attentionBits` 8, others 16; only with
+  `tensorHalves` 1; back with {"numerics": {"activationBits": 16, "attentionBits": 16}} in the machine's tuning file, full accuracy with `tensorHalves` 2). The matrix
+  units multiply int8 by int8 about twice as fast as halves, exactly, into int32.
+  Activations (`include/int8.h`, `core/linear_int8`, `moe/experts_int8`): int4 products of prompt chunks of 64 rows and more, from 512 outputs, and the experts: codes with a
+  scale per 64 values (an expert's h: per 32), each 32 values of k scaled as floats. Routers, gates and BF16 products keep halves. The codes are made once
+  from the split rows (`SplitRows.codes`, `Ops.int8Rows`).
+  Attention (`AttentionCache.format` .codes, `attention/codes`, `attend_int8`, `attend_step`'s `_codes`): keys and values are stored as codes with a scale per
+  position, KV head and part (`scales`), so generation steps read rounded ones too; queries and softmax weights are codes in prompt chunks only (a value's scale goes
+  into its weight, so the product needs none per key). A quarter of the cache's memory (32K tokens of Qwen4: 1.3 -> 0.3 GB), of saved chats too. Used where split rows
+  were (`Ops.cacheFormat`: also heads of 64 to 256 without an indexer); draft models' caches stay float32.
+  Qwen4 int4-linears, ms per chunk of 512 / 2048 tokens and of 2048 after 2K / 16K: 113 / 367 / 383 / 412 -> 106 / 326 / 338 / 360 (activations alone 103 / 329 / 345 / 375). Of
+  2048: large linears 109 -> 86, expert products 116 -> 100, attention's kernel after 0 tokens 10.9 -> 6.8. Generation steps as before.
+  Quality from full accuracy (32 texts, read after 2,048 and 12,288 tokens; KL in nats, 16 -> 8 bits): chunks 0.0051 -> 0.0087 and 0.0060 -> 0.0114, steps 0.0050 -> 0.0087 and
+  0.0072 -> 0.0092; loss changes -0.013 to +0.007, within two standard errors. Twice the distance, then, but no measurably worse predictions. Draft guesses are kept as often (70%).
+  20 of 25 replies differ from those at 16 bits; the same with and without drafts, alone and four at once. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
+  `Int8ActivationTests`, `Int8AttentionTests`: 42 of 42 mutations in the kernels caught, 8 of 11 in Swift (the others change no result).
+  Traps: every fixture test passed while the second and later prompts of a step read the wrong queries (a row's offset in the 16-bit rows' length); the 25 replies four at once
+  showed it. A batch test needs steps whose chunks share a launch: two or more of one class of rows. A test that compares two runs of the same wrong code passes: compare with
+  another format too (`closeToSixteenBits`). Device pointers in an array inside a kernel stay in memory: a quarter slower.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

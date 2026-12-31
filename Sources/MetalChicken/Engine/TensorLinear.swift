@@ -40,35 +40,55 @@ extension Ops {
     }
 
     /// Split rows: the halves (`tensorHalves` per value), each row's power of
-    /// two and its groups' sums.
+    /// two and its groups' sums. Beside them room for the rows in 8 bits
+    /// (`int8Rows`), if the settings have such products.
     struct SplitRows {
         let halves, scale, sums: BufferSlice
         private let rowBytes, groups: Int
+        /// The rows as codes and their scales (include/int8.h).
+        fileprivate let codes: Codes?
+        fileprivate struct Codes {
+            let values, scales: BufferSlice
+            /// Rows and values per row that are written: of what the halves hold now.
+            final class Written { var rows = 0, width = 0 }
+            let written = Written()
+            func from(_ row: Int, _ width: Int) -> Codes {
+                Codes(values: values.advanced(byBytes: row * width), scales: scales.advanced(byBytes: row * (width / 64) * 4))
+            }
+        }
 
         /// In a buffer of their own.
         init(_ context: MetalContext, rows: Int, inDim: Int, from buffers: BufferSource? = nil) throws {
-            let n = context.tuning.numerics.tensorHalves
-            self.init(try (buffers ?? context).floatBuffer(count: Self.bytes(rows: rows, inDim: inDim, halves: n) / 4), rows: rows, inDim: inDim, halves: n)
+            let n = context.tuning.numerics
+            self.init(try (buffers ?? context).floatBuffer(count: Self.bytes(rows: rows, inDim: inDim, n) / 4), rows: rows, inDim: inDim, n)
         }
 
-        init(_ buffer: MTLBuffer, rows: Int, inDim: Int, halves n: Int) {
-            (rowBytes, groups) = (inDim * 2 * n, inDim / Ops.tensorLinearTile)
+        init(_ buffer: MTLBuffer, rows: Int, inDim: Int, _ n: KernelTuning.Numerics) {
+            (rowBytes, groups) = (inDim * 2 * n.tensorHalves, inDim / Ops.tensorLinearTile)
             halves = BufferSlice(buffer)
             scale = halves.advanced(byBytes: Self.held(rows) * rowBytes)
             sums = scale.advanced(byBytes: Self.held(rows) * 4)
+            let values = sums.advanced(byBytes: Self.held(rows) * groups * 4)
+            codes = Self.hasCodes(inDim, n) ? Codes(values: values, scales: values.advanced(byBytes: Self.held(rows) * inDim)) : nil
         }
+        private static func hasCodes(_ inDim: Int, _ n: KernelTuning.Numerics) -> Bool { n.int8Activations && inDim % 64 == 0 }
 
         /// A tile reads whole, whatever is past the rows.
         private static func held(_ rows: Int) -> Int { max(rows, Ops.tensorTileRows) }
-        static func bytes(rows: Int, inDim: Int, halves n: Int) -> Int { held(rows) * (inDim * 2 * n + 4 + inDim / Ops.tensorLinearTile * 4) }
+        static func bytes(rows: Int, inDim: Int, _ n: KernelTuning.Numerics) -> Int {
+            held(rows) * (inDim * 2 * n.tensorHalves + 4 + inDim / Ops.tensorLinearTile * 4 + (hasCodes(inDim, n) ? inDim + inDim / 16 : 0))
+        }
 
         /// The rows from `row` on.
         func from(_ row: Int) -> SplitRows { SplitRows(self, row) }
-        private init(_ s: SplitRows, _ row: Int) {
+        /// Codes in the halves' place and their scales in the powers' (`AttentionScratch.qSplit`), from `row` on.
+        func codesInPlace(from row: Int, width: Int) -> SplitRows { SplitRows(self, row, bytes: row * width) }
+        private init(_ s: SplitRows, _ row: Int, bytes: Int? = nil) {
             (rowBytes, groups) = (s.rowBytes, s.groups)
-            halves = s.halves.advanced(byBytes: row * rowBytes)
+            halves = s.halves.advanced(byBytes: bytes ?? row * rowBytes)
             scale = s.scale.advanced(byBytes: row * 4)
             sums = s.sums.advanced(byBytes: row * groups * 4)
+            codes = s.codes?.from(row, groups * Ops.tensorLinearTile)
         }
     }
 
@@ -111,8 +131,8 @@ extension Ops {
 
     /// Where a call's split rows go (in the model's `tensorScratch`: until the next call).
     func splitRows(rows: Int, inDim: Int) throws -> SplitRows {
-        let n = context.tuning.numerics.tensorHalves
-        return SplitRows(try tensorScratch(bytes: SplitRows.bytes(rows: rows, inDim: inDim, halves: n)), rows: rows, inDim: inDim, halves: n)
+        let n = context.tuning.numerics
+        return SplitRows(try tensorScratch(bytes: SplitRows.bytes(rows: rows, inDim: inDim, n)), rows: rows, inDim: inDim, n)
     }
 
     /// x's rows [rows, width], side by side, as halves.
@@ -130,8 +150,38 @@ extension Ops {
         bind(enc, s.scale, 2)
         bind(enc, s.sums, 3)
         set(enc, p, index: 4)
+        s.codes?.written.rows = 0
         enc.launchFirst(MTLSize(width: Int(p.rows), height: 1, depth: 1),
                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+    }
+
+    /// Rows of one sequence, and outputs, from which int4 products take activations in 8 bits.
+    static let int8MinRows = 64, int8MinOutputs = 512
+
+    /// Whether products of `rows` rows of `width` values may: by the sequences' class of
+    /// rows, as `usesTensorLinear`.
+    func takesInt8Rows(_ rows: Int, width: Int) -> Bool {
+        context.tuning.numerics.int8Activations && width % 64 == 0 && linearClass(rows: rows).tensorRows >= Self.int8MinRows && context.hasInt8Layout
+    }
+
+    /// Whether `tensorProduct` on this weight does.
+    func usesInt8(_ w: GPUTensor, rows: Int) -> Bool {
+        w.int4?.groupSize == 32 && w.shape[0] >= Self.int8MinOutputs && w.shape[0] % 4 == 0 && takesInt8Rows(rows, width: w.shape[1])
+    }
+
+    /// Split rows as codes and their scales (core/linear_int8.metal), once for all who read them.
+    func int8Rows(_ enc: MTLComputeCommandEncoder, _ s: SplitRows, rows: Int, width: Int) throws -> (values: BufferSlice, scales: BufferSlice) {
+        guard let c = s.codes else { preconditionFailure("split rows without room for codes") }
+        if c.written.rows == 0 {
+            (c.written.rows, c.written.width) = (rows, width)
+            enc.setComputePipelineState(try pipeline("int8_rows"))
+            for (i, b) in [s.halves, c.values, c.scales].enumerated() { bind(enc, b, i) }
+            set(enc, UInt32(width), index: 3)
+            bind(enc, s.scale, 4)
+            enc.launchFirst(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        }
+        precondition(c.written.rows >= rows && c.written.width == width, "codes of other rows")
+        return (c.values, c.scales)
     }
 
     /// The product's kernel and its tile's rows. Int4 weights go through the
@@ -159,6 +209,18 @@ extension Ops {
     func tensorProduct(_ enc: MTLComputeCommandEncoder, _ s: SplitRows, weight w: GPUTensor, out: BufferSlice,
                        params p: LinearParams, kernel chosen: (name: String, tileRows: Int)? = nil) throws {
         let rows = Int(p.rows)
+        if chosen == nil, usesInt8(w, rows: rows) {
+            let codes = try int8Rows(enc, s, rows: rows, width: Int(p.inDim)), tile = Self.tensorLinearTile
+            enc.setComputePipelineState(try pipeline(rows < tile ? "linear_int8_short_int4" : "linear_int8_int4"))
+            bind(enc, codes.values, 0)
+            enc.setBuffer(w.buffer, offset: w.offset, index: 1)
+            bind(enc, out, 2)
+            set(enc, p, index: 3)
+            _ = bindScales(enc, w, index: 4)
+            bind(enc, codes.scales, 5)
+            return enc.launchThreadgroups(MTLSize(width: (Int(p.outDim) + tile - 1) / tile, height: (rows + tile - 1) / tile, depth: 1),
+                                          threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        }
         let tall = chosen == nil && usesTallTiles(w, rows: rows), run = chosen == nil && usesOneRun(w, rows: rows)
         let kernel = chosen ?? (tall ? (rows < Self.tensorTileRows ? "linear_tall_short_int4" : "linear_tall_int4", Self.tensorTileRows)
             : run ? (rows < Self.tensorLinearTile ? "linear_tensor_run_short_bf16" : "linear_tensor_run_bf16", Self.tensorLinearTile)

@@ -468,6 +468,7 @@ extension Session {
         func attention(_ c: AttentionCache) {
             out.append(.init(buffer: c.keys, bytes: p * c.keyRowBytes))
             out.append(.init(buffer: c.values, bytes: p * c.keyRowBytes))
+            if let s = c.scales { out.append(.init(buffer: s, bytes: p * c.scaleRowBytes)) }
             if let raw = c.rawIndexKeys, let ik = c.indexKeys {
                 out.append(.init(buffer: raw, bytes: p * c.indexRowBytes))
                 out.append(.init(buffer: ik, bytes: p / c.compressRatio * c.indexRowBytes))
@@ -505,7 +506,7 @@ extension Session {
         batch.settle()
         var buffers: [MTLBuffer] = cache?.layers ?? []
         func attention(_ c: AttentionCache) {
-            buffers += [c.keys, c.values] + [c.rawIndexKeys, c.indexKeys].compactMap { $0 }
+            buffers += [c.keys, c.values] + [c.scales, c.rawIndexKeys, c.indexKeys].compactMap { $0 }
         }
         if let r = hybrid {
             for d in r.deltaStates.values { buffers += d.recurrent + d.conv }

@@ -46,7 +46,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       6.9 s. Splash's profiler, ms: 318 / 326 / 320 with 16-bit activations, 252 / 256 / 267 with 8-bit ones (its default). By part, 2048 tokens from an
       empty context, ours : Splash 16-bit : 8-bit: large linears 109 : 108 : 71 (at 95% of the matrix units' limit: only 8-bit activations go further),
       expert products 116 : 102 : 94, router, choice, lists and sum ~22 : 12.5, hyper-connections 73 : 60 : 45, DeltaNet's rest 26 : 19, attention's rest 19 : 10.5
-      (after 2K / 16K tokens 33 / 65 : 23.5 / 30), n-gram 4 : 1. Next by size: experts and the steps around them (~23), hyper-connections (~13; Splash writes the
+      (after 2K / 16K tokens 33 / 65 : 23.5 / 30), n-gram 4 : 1.
+      8-bit activations and attention: done (2026-12-31, the default; CLAUDE.md): 326 / 338 / 360 ms; of 2048 tokens linears 86, expert products 100, the steps around them 23,
+      hyper-connections 73, DeltaNet's rest 25, attention's rest 15, n-gram 4. Next by size: experts and the steps around them (~23), hyper-connections (~13; Splash writes the
       streams every second block; streams in 16 bits would halve that traffic, accuracy to be measured).
       The MTP head over prompt rows (~4% of a served prompt; not with a draft model).
       Not run yet since: real models other than Qwen4 (Tim's decision, for now), and what the

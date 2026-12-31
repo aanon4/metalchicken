@@ -189,7 +189,7 @@ public final class StepRunner {
             if let l = model.arch.loop { h.update(data: Data("loops \(l.count)".utf8)) }
             if blockDrafts { h.update(data: try model.blockDraft!.weights.fileIdentity) }
             // Their caches' format, which a setting outside the numerics can change.
-            if let s = batch.hybrid?.attn { h.update(data: Data("split \(model.attentionWeights.map { model.ops.splitsCache($0.weights, scratch: s) })".utf8)) }
+            if let s = batch.hybrid?.attn { h.update(data: Data("caches \(model.attentionWeights.map { model.ops.cacheFormat($0.weights, scratch: s) })".utf8)) }
             for (k, v) in model.options.sorted(by: { $0.key < $1.key }) { h.update(data: Data("option \(k) \(v)".utf8)) }
             store = try PrefixCache(config: pc, identity: h.finalize().map { String(format: "%02x", $0) }.joined())
         } else {

@@ -19,7 +19,8 @@ extension Model {
                 compile(["linear_split_rows"] + [(false, 32), (true, 16), (true, 32)].map {
                     Ops.tensorProductKernel(int4: $0.0, rows: $0.1, context).name
                 } + (context.tuning.numerics.tensorLinearTallFrom > 0 ? ["linear_tall_int4"] : [])
-                    + (context.tuning.numerics.tensorLinearOneRunFrom > 0 ? ["linear_tensor_run_bf16"] : []))
+                    + (context.tuning.numerics.tensorLinearOneRunFrom > 0 ? ["linear_tensor_run_bf16"] : [])
+                    + (context.tuning.numerics.int8Activations ? ["linear_int8_int4"] : []))
             }
         }
         if ops.linearKernels == .tensor, ops.decodeKernels == .tensor {
@@ -30,12 +31,12 @@ extension Model {
             if case .attention(let a) = b.mixer { a } else { nil }
         }.first
         if let a = attention {
-            // The caches' format as `splitsCache` finds it for every model here; if not, the other kernel compiles when needed.
-            let split = ops.decodeKernels == .tensor && Ops.stepAttentionSupported(a)
+            // The caches' format as `cacheFormat` finds it for every model here; if not, the other kernel compiles when needed.
+            let narrow = ops.decodeKernels == .tensor && Ops.stepAttentionSupported(a)
             // (`hasTensorAttention` asks the GPU: not on this thread.)
             DispatchQueue.global(qos: .userInitiated).async { [context] in
                 guard Ops.hasTensorAttention(a, context) else { return }
-                compile(Ops.attendPipelines(a, splitCache: split))
+                compile(Ops.attendPipelines(a, format: !narrow ? .floats : context.tuning.numerics.int8Attention ? .codes : .split))
                 if a.qkNorm, a.rope != nil { compile(["qsa_prep_d\(a.headDim)_bf16"]) }     // the file; which format is quick
             }
         }

@@ -30,8 +30,8 @@ public final class Ops: @unchecked Sendable {
     var attentionWholeFrom: Int
     /// Tokens from which general attention runs on the neural accelerators (tests set it).
     var attentionTensorFrom: Int
-    /// New sessions' caches hold split rows where `splitsCache` allows (false in tests only: the same bits).
-    var splitCaches = true
+    /// New sessions' caches hold 16- or 8-bit rows where `cacheFormat` allows (false in tests only).
+    var narrowCaches = true
     /// ... over only the keys someone picked, from this context on (0: never; same bits).
     var attentionPickedFrom: Int
     /// `linearKernels` `.tensor`: when `linear_tensor` runs (`usesTensorLinear`).
@@ -654,7 +654,7 @@ public final class Ops: @unchecked Sendable {
     /// Copies rows of `x` ([rows, width] floats) to several buffers in one
     /// dispatch: `targets` (source row, row count, destination) cover the
     /// rows. The destinations are declared resident and written. `split`: as
-    /// split rows, in as many bytes (`AttentionCache.split`).
+    /// split rows, in as many bytes (`AttentionCache.Format.split`).
     func scatterRows(_ enc: MTLComputeCommandEncoder, _ x: BufferSlice, width: Int, rows: Int,
                      targets: [(srcRow: Int, rows: Int, dst: BufferSlice)], split: Bool = false) throws {
         guard rows > 0, !targets.isEmpty else { return }

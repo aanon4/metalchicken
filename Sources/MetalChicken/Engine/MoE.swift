@@ -598,7 +598,8 @@ public final class MoEFFN: @unchecked Sendable {
         if case .fp4 = format { return ["moe_split_rows", "moe_gate_up_direct_fp4", "moe_down_direct_fp4"] }
         let gateUp = !spec.gatedExperts && ungatedKernels ? "moe_up_" : "moe_gate_up_"
         let kind = runsLanes(format, context) ? "lanes" : "tensor_r\(tensorRows)"
-        return (kind == "lanes" ? ["linear_split_rows", "moe_lane_bounds", "moe_combine_lanes"] : ["moe_row_scale"]) + [gateUp, "moe_down_"].map { "\($0)\(kind)_\(format.kernelSuffix)" }
+        let codes = kind == "lanes" && format.groupSize == 32 && context.tuning.numerics.int8Activations && context.hasInt8Layout ? [gateUp + "codes_int4", "int8_rows"] : []
+        return codes + (kind == "lanes" ? ["linear_split_rows", "moe_lane_bounds", "moe_combine_lanes"] : ["moe_row_scale"]) + [gateUp, "moe_down_"].map { "\($0)\(kind)_\(format.kernelSuffix)" }
     }
     /// Batched chunks whose average slots per expert (tokens x topK / experts)
     /// are below this use thin tiles; 0: never. Bit-identical either way.
@@ -669,6 +670,11 @@ public final class MoEFFN: @unchecked Sendable {
         return (fast, batched, tensor, direct, tensor && !direct && runsLanes(w.expertFormat, ops.context))
     }
 
+    /// Whether experts on lanes take their activations in 8 bits (moe/experts_int8).
+    func runsCodes(_ format: ExpertFormat, _ ops: Ops, tokens: Int) -> Bool {
+        format.groupSize == 32 && ops.takesInt8Rows(tokens, width: spec.expertDim(hidden: hidden))
+    }
+
     /// Whether everything here reads x's split rows (written before: `InputRows.ready`), nothing x itself.
     func readsOnlySplit(_ w: MoEWeights, _ ops: Ops, tokens: Int) -> Bool {
         guard kinds(w, ops, tokens: tokens).lanes, w.latentIn == nil, w.sharedGate.map(ops.takesOneSplit) ?? true else { return false }
@@ -686,6 +692,7 @@ public final class MoEFFN: @unchecked Sendable {
         let yInverse = lanes ? try s.lanes.yInverse(ops.context) : nil
         let direct16 = lanes && w.latentIn == nil
         let laneRows = lanes ? try (direct16 ? input?.split : nil) ?? s.lanes.rows(ops.context) : nil
+        let codes = lanes && runsCodes(w.expertFormat, ops, tokens: tokens)
         let split = direct16 ? laneRows
             : try ops.inputSplit(enc, input, x: x, rows: tokens, for: [w.router, w.latentIn, w.shared?.gate, w.shared?.up])
         // The shared expert as each token's last slot.
@@ -719,7 +726,7 @@ public final class MoEFFN: @unchecked Sendable {
         }
         if spec.expertActivation == .relu2Ungated { groupParams.act = 2 }
         if direct16, input?.ready == true { groupParams.xLength = 1 }
-        let bounds = lanes ? try w.laneBounds(ops, params: groupParams) : nil
+        let bounds = lanes && !codes ? try w.laneBounds(ops, params: groupParams) : nil
         if oneMore { groupParams.topK = UInt32(slotsPerToken) }
         let suffix = w.expertFormat.kernelSuffix
         let ungated = ungatedKernels && !spec.gatedExperts
@@ -762,7 +769,7 @@ public final class MoEFFN: @unchecked Sendable {
             }
             // kXTSimdgroups x 32 (rows / 16 x 2 simdgroups) and kEMMThreads are both 4 per row; kETThreads
             let tg = MTLSize(width: direct ? 32 : lanes ? Self.laneThreads : thin ? Self.thinThreads : 4 * rows, height: 1, depth: 1)
-            let kind = direct ? "direct_" : lanes ? "lanes_" : tensor ? "tensor_r\(rows)_" : !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
+            let kind = direct ? "direct_" : codes ? "codes_" : lanes ? "lanes_" : tensor ? "tensor_r\(rows)_" : !thin ? "mm_" : halfStaging && w.halfExactScalesOrStartCheck() ? "thinh_" : "thin_"
             for (name, input, output, argOffset) in [(gateUp + kind, expertX, BufferSlice(s.h), 0),
                                                       ("moe_down_" + kind, BufferSlice(s.h), BufferSlice(s.y), 12)] {
                 let rowHalves = argOffset != 0 ? BufferSlice(s.h) : BufferSlice(s.y)
@@ -793,16 +800,20 @@ public final class MoEFFN: @unchecked Sendable {
                     }
                 }
                 routedLane.append {
+                    let x8 = codes && argOffset == 0 ? try ops.int8Rows(enc, laneRows!, rows: tokens, width: ed) : nil
                     let pm = try ops.pipeline(name + suffix)
                     enc.setComputePipelineState(pm)
-                    if let yInverse, let laneRows, let bounds {   // x's powers of two (and h's, with the bounds), y's
+                    if codes, let yInverse {
+                        if let x8 { ops.bind(enc, x8.scales, 6) }
+                        ops.bind(enc, BufferSlice(yInverse), 8)
+                    } else if let yInverse, let laneRows, let bounds {   // x's powers of two (and h's, with the bounds), y's
                         ops.bind(enc, laneRows.scale, 6)
                         ops.bind(enc, BufferSlice(bounds), 7)
                         if argOffset != 0 { ops.bind(enc, BufferSlice(yInverse), 8) }
                     } else if tensor {
                         ops.bind(enc, BufferSlice(s.rowScale), 6)
                     }
-                    ops.bind(enc, direct ? rowHalves : argOffset == 0 ? laneRows?.halves ?? input : input, 0)
+                    ops.bind(enc, direct ? rowHalves : argOffset == 0 ? x8?.values ?? laneRows?.halves ?? input : input, 0)
                     enc.setBuffer(w.expertTable, offset: 0, index: 1)
                     ops.bind(enc, BufferSlice(s.slotList), 2)
                     ops.bind(enc, BufferSlice(s.tiles), 3)

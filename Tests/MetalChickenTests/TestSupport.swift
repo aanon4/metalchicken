@@ -6,9 +6,11 @@ import Testing
 extension MetalContext {
     /// This Mac's kernels at float32 accuracy (`numerics.tensorHalves` 2), as
     /// comparisons with transformers need; `MetalContext()` may round activations.
+    /// With 1, in 16 bits whatever this Mac's tuning says (8: Int8ActivationTests, Int8AttentionTests).
     static func accurate(tensorHalves: Int = 2) throws -> MetalContext {
         var t = KernelTuning.builtIn(for: try MetalContext().info)
         t.numerics.tensorHalves = tensorHalves
+        (t.numerics.activationBits, t.numerics.attentionBits) = (16, 16)
         return try MetalContext(tuning: t)
     }
 }

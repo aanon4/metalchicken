@@ -147,8 +147,8 @@ final class HybridResources: @unchecked Sendable {
             case .gatedDeltaNet(let d): states[l.index] = try DeltaNetState(context: ctx, spec: d, slots: copies)
             case .mamba2(let m): states[l.index] = try DeltaNetState(context: ctx, spec: m, slots: copies)
             case .attention(let s):
-                let split = attention[l.index].flatMap { w in scratch.attn.map { m.ops.splitsCache(w, scratch: $0) } } ?? false
-                caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: capacity, split: split)
+                let format = attention[l.index].flatMap { w in scratch.attn.map { m.ops.cacheFormat(w, scratch: $0) } } ?? .floats
+                caches[l.index] = try AttentionCache(context: ctx, spec: s, maxPositions: capacity, format: format)
             case .mla: throw ConfigError.unsupported("MLA layers on the general path")
             }
         } }

@@ -1,5 +1,6 @@
 #include "../include/linear_tensor.h"
 #include "../include/rows.h"
+#include "../include/attend_codes.h"
 
 // What stands between the linears and the products of a prompt chunk's
 // attention, written as the split rows the next product reads
@@ -12,6 +13,7 @@ struct AttendPrepParams {
     float eps, offset, attnFactor;
     float splitScale;    // the bound's power of two for q's rows; 0: no split rows
     uint floats;         // 1: q in float32 too
+    uint codes;          // 1: q in 8 bits (include/attend_codes.h) in place of split rows, its scales in place of the power
 };
 
 // One head of one token: its RMS norm and rope (pairs i, i + ropeDim / 2), as
@@ -72,9 +74,11 @@ kernel void qsa_prep(device const float *qSrc              [[buffer(0)]],
             continue;
         }
         if (p.floats) ((device float4 *)(qDst + ulong(row) * HD))[at] = v[i];
-        if (p.splitScale != 0.0f) ((device half4 *)(split + ulong(row) * HD))[at] = half4(v[i] * p.splitScale);
+        if (p.splitScale != 0.0f && !p.codes) ((device half4 *)(split + ulong(row) * HD))[at] = half4(v[i] * p.splitScale);
     }
-    if (isQ && lane == 0 && p.splitScale != 0.0f) scale[row] = p.splitScale;
+    float unit = p.splitScale;
+    if (isQ && p.codes) unit = store_codes<N>(v, (device char4 *)split + ulong(row) * F, F, lane);
+    if (isQ && lane == 0 && (p.codes || unit != 0.0f)) scale[row] = unit;
 }
 
 struct GateSplitParams { uint width, headDim, gateStride; };   // gateStride: elements between g's heads

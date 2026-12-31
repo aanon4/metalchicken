@@ -127,8 +127,12 @@ public final class MetalContext: @unchecked Sendable {
     var hasLaneLayout: Bool { hasLayout("moe_lane_layout") }
     /// ... and with BF16 weights in them (core/linear_decode.metal).
     var hasDecodeLayout: Bool { hasLaneLayout && hasLayout("linear_decode_layout") }
+    /// The same for products of int8 values (include/int8.h).
+    var hasInt8Layout: Bool { hasLaneLayout && hasLayout("int8_layout") }
     /// The same for general attention's (attention/attend_tensor.metal).
     var hasAttendLayout: Bool { hasLayout("qsa_attend_layout") }
+    /// ... in 8 bits (attention/attend_int8.metal).
+    var hasInt8AttendLayout: Bool { hasAttendLayout && hasInt8Layout && hasLayout("qsa_attend_int8_layout") }
 
     private func hasLayout(_ kernel: String) -> Bool {
         laneLock.withLock {
@@ -177,8 +181,8 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Files using Metal 4 TensorOps: compiled only for `KernelFamily.tensor`,
     /// which `KernelTuning.validate(for:)` allows on GPUs with neural accelerators.
-    static let tensorKernelFiles: Set<String> = ["attention/attend_tensor", "attention/prep_tensor", "core/linear_decode", "core/linear_lanes", "core/linear_tall", "core/linear_tensor", "hyper/hyper_decode", "hyper/hyper_tensor",
-                                                  "moe/experts_tensor", "moe/experts_direct", "moe/experts_lanes",
+    static let tensorKernelFiles: Set<String> = ["attention/attend_int8", "attention/attend_tensor", "attention/prep_tensor", "core/linear_decode", "core/linear_int8", "core/linear_lanes", "core/linear_tall", "core/linear_tensor", "hyper/hyper_decode", "hyper/hyper_tensor",
+                                                  "moe/experts_tensor", "moe/experts_direct", "moe/experts_int8", "moe/experts_lanes",
                                                   "recurrent/deltanet_gate_tensor", "recurrent/deltanet_tensor"]
 
     /// The engine kernel files this device can use.

@@ -1,7 +1,7 @@
 import Metal
 
 /// General attention of prompt chunks on the neural accelerators
-/// (attention/attend_tensor.metal).
+/// (attention/attend_tensor.metal, attention/attend_int8.metal).
 extension Ops {
     static let attendRows = 32, attendBlock = 4   // kAttendRows, kAttendBlock
 
@@ -26,8 +26,16 @@ extension Ops {
     }
 
     /// The kernels such a chunk runs (`Model.prepareKernels`).
-    static func attendPipelines(_ a: AttentionSpec, splitCache: Bool) -> [String] {
-        (a.indexer == nil ? [] : ["qsa_tile_blocks"]) + ["linear_split_rows", "qsa_attend_d\(a.headDim)_\(splitCache ? "split" : "f32")"]
+    static func attendPipelines(_ a: AttentionSpec, format: AttentionCache.Format) -> [String] {
+        (a.indexer == nil ? [] : ["qsa_tile_blocks"])
+            + (format == .codes ? ["scatter_codes_d\(a.headDim)"] : ["linear_split_rows"]) + [attendKernel(a, format)]
+    }
+    private static func attendKernel(_ a: AttentionSpec, _ format: AttentionCache.Format) -> String {
+        switch format {
+        case .floats: "qsa_attend_d\(a.headDim)_f32"
+        case .split: "qsa_attend_d\(a.headDim)_split"
+        case .codes: "qsa_attend_int8_d\(a.headDim)"
+        }
     }
 
     /// Whether this shape's prompt chunks may run on the accelerators.
@@ -43,11 +51,11 @@ extension Ops {
             && Self.attendTileTokens(a, ratio: ratio) != nil && Self.hasTensorAttention(a, context)
     }
 
-    /// `qsaAttention` for such a chunk.
+    /// `qsaAttention` for such a chunk. `split`: q in 16 bits, or for a cache of codes in 8 (`AttentionScratch.qSplit`).
     func encodeTensorAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                                selected: BufferSlice?, out: BufferSlice, tokens n: Int, start: Int, spec a: AttentionSpec,
                                groups: Int, blocks: MTLBuffer?, sinks: MTLBuffer?,
-                               split: SplitRows? = nil, splitCache: Bool = false) throws {
+                               split: SplitRows? = nil, format: AttentionCache.Format = .floats, scales: MTLBuffer? = nil) throws {
         let hd = a.headDim, tile = Self.attendTileTokens(a, ratio: selected == nil ? nil : Self.attendBlock)!
         let tiles = (n + tile - 1) / tile, stride = (start + n) / Self.attendBlock + 2
         let p = AttendParams(tokens: UInt32(n), heads: UInt32(a.numHeads), kvHeads: UInt32(a.numKVHeads), headDim: UInt32(hd),
@@ -55,7 +63,11 @@ extension Ops {
                              tileTokens: UInt32(tile), listStride: UInt32(stride), window: UInt32(a.slidingWindow ?? 0),
                              sinks: sinks == nil ? 0 : 1, scale: a.softmaxScale)
         let halves = try split ?? splitRows(rows: n * a.numHeads, inDim: hd)
-        if split == nil { try encodeSplit(enc, x: q, into: halves, rows: n * a.numHeads, width: hd) }
+        if split == nil, format == .codes {
+            try storeCodes(enc, q, headDim: hd, heads: a.numHeads, rows: n, scaleStride: 1, targets: [(0, n, halves.halves, halves.scale)])
+        } else if split == nil {
+            try encodeSplit(enc, x: q, into: halves, rows: n * a.numHeads, width: hd)
+        }
         if let selected {
             precondition(blocks.map { tiles * stride * 4 <= $0.length } ?? false, "attention scratch too small")
             enc.setComputePipelineState(try hybridPipeline("qsa_tile_blocks"))
@@ -64,7 +76,7 @@ extension Ops {
             set(enc, p, index: 2)
             enc.launchThreadgroups(MTLSize(width: tiles, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
-        enc.setComputePipelineState(try hybridPipeline("qsa_attend_d\(hd)_\(splitCache ? "split" : "f32")"))
+        enc.setComputePipelineState(try hybridPipeline(Self.attendKernel(a, format)))
         bind(enc, halves.halves, 0)
         enc.setBuffer(keys, offset: 0, index: 1)
         enc.setBuffer(values, offset: 0, index: 2)
@@ -73,6 +85,7 @@ extension Ops {
         enc.setBuffer(selected == nil ? keys : blocks, offset: 0, index: 5)
         enc.setBuffer(sinks ?? keys, offset: 0, index: 6)
         bind(enc, halves.scale, 7)
+        if format == .codes { enc.setBuffer(scales!, offset: 0, index: 8) }
         enc.launchThreadgroups(MTLSize(width: a.numKVHeads, height: tiles, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1))
     }

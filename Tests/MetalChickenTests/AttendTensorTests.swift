@@ -55,9 +55,9 @@ import Testing
         }
         /// The kernel, in `chunks`; its rows from `outRow` of the output, the
         /// selection `offset` bytes into its buffer. Positions not reached yet
-        /// are NaN in the caches, as are the scratch buffers. `split`: a cache of
-        /// split rows, whose second halves (NaN) it must not read.
-        func run(chunks: [Int], outRow: Int = 0, offset: Int = 0, tensor: Int = 16, split: Bool = false) throws -> [Float] {
+        /// are NaN in the caches, as are the scratch buffers. Caches of split rows have
+        /// NaN in the second halves, which it must not read.
+        func run(chunks: [Int], outRow: Int = 0, offset: Int = 0, tensor: Int = 16, format: AttentionCache.Format = .floats) throws -> [Float] {
             var t = KernelTuning.builtIn(for: try MetalContext().info)
             t.numerics.tensorHalves = 1
             t.numerics.attentionTensorFrom = tensor
@@ -69,20 +69,23 @@ import Testing
                                      indexer: sh.ratio.map { IndexerSpec(numHeads: 1, numKVHeads: 1, headDim: 32, compressRatio: $0, budget: 64) })
             let scratch = try AttentionScratch(context: ctx, spec: spec, maxTokens: most + outRow, maxPositions: n)
             #expect(ops.usesTensorAttention(spec, tokens: most, ratio: sh.ratio, scratch: scratch))
-            let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim, size = 4
-            let cache = try [keys, values].map { a -> (all: Data, buffer: MTLBuffer) in
-                let d = (split ? SplitCacheTests.split(a, width: row, rest: false) : a).withUnsafeBytes { Data($0) }
-                let b = try ctx.floatBuffer(count: a.count)
+            let row = sh.kvHeads * sh.headDim, qRow = sh.heads * sh.headDim, codes = format == .codes
+            let coded = codes ? Int8AttentionTests.codes(keys: keys, values: values, sh) : nil
+            // Each with its bytes per position.
+            let cache = try (coded.map { [($0.keys, row), ($0.values, row), ($0.scales, sh.kvHeads * 8)] } ?? [keys, values].map { a in
+                ((format == .split ? SplitCacheTests.split(a, width: row, rest: false) : a).withUnsafeBytes { Data($0) }, row * 4)
+            }).map { d, bytes -> (all: Data, bytes: Int, buffer: MTLBuffer) in
+                let b = try ctx.floatBuffer(count: (d.count + 3) / 4)
                 memset(b.contents(), 0xff, b.length)
-                return (d, b)
+                return (d, bytes, b)
             }
             let q = try ctx.floatBuffer(count: (most + outRow) * qRow), out = try ctx.floatBuffer(count: (most + outRow) * qRow)
             let sel = try ctx.floatBuffer(count: (most * n + offset) / 4 + 1), sink = try sinks.map { try ctx.floatBuffer($0) }
             var got: [Float] = [], start = 0
-            defer { #expect(Set(ops.pipelineNames) == Set(Ops.attendPipelines(spec, splitCache: split)), "the kernels prepared are the ones used") }
+            defer { #expect(Set(ops.pipelineNames) == Set(Ops.attendPipelines(spec, format: format)), "the kernels prepared are the ones used") }
             for c in chunks {
-                for (d, b) in cache {
-                    let r = start * row * size..<(start + c) * row * size
+                for (d, bytes, b) in cache {
+                    let r = start * bytes..<(start + c) * bytes
                     d.withUnsafeBytes { b.contents().advanced(by: r.lowerBound).copyMemory(from: $0.baseAddress! + r.lowerBound, byteCount: r.count) }
                 }
                 self.q[(start * qRow)..<((start + c) * qRow)].withUnsafeBytes { (q.contents() + outRow * qRow * 4).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
@@ -102,7 +105,7 @@ import Testing
                     try ops.qsaAttention(enc, q: BufferSlice(q, offset: outRow * qRow * 4), keys: cache[0].buffer, values: cache[1].buffer,
                                          selected: sh.ratio == nil ? nil : sel, out: out, tokens: c, start: start, spec: spec,
                                          ratio: sh.ratio ?? 1, groups: groups, scratch: scratch, outRow: outRow, selectedOffset: offset,
-                                         sinks: sink, splitCache: split)
+                                         sinks: sink, format: format, scales: codes ? cache[2].buffer : nil)
                 }
                 let o = out.floats(count: (c + outRow) * qRow)
                 let untouched = o[..<(outRow * qRow)].allSatisfy(\.isNaN)

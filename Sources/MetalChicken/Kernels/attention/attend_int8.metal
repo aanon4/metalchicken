@@ -1,0 +1,268 @@
+#include "../include/attend_tensor.h"
+#include "../include/int8.h"
+#include "../include/attend_codes.h"
+
+// attention/attend_tensor in 8 bits (`numerics.attentionBits`): queries, keys,
+// values and softmax weights are codes, which the matrix units multiply twice as
+// fast as halves, and the cache is a quarter of the reading. The same tiles, steps
+// and online softmax. A query's scale is per head; a key's and a value's per position
+// and head (`scales`); a weight's per row and 32 keys, after the values' scales are
+// multiplied into the weights, so that the products need no scale per key.
+
+typedef decltype(metal::declval<thread AttendOp &>().template get_left_input_cooperative_tensor<int8_t, int8_t, int>()) AttendRows8;
+typedef decltype(metal::declval<thread AttendOp &>().template get_right_input_cooperative_tensor<int8_t, int8_t, int>()) AttendValues8;
+typedef decltype(metal::declval<thread AttendOp &>()
+                     .template get_destination_cooperative_tensor<AttendRows8, AttendValues8, int>()) AttendAcc8;
+
+// As qsa_attend_layout, for these types (the scores' product: int8_layout).
+kernel void qsa_attend_int8_layout(device uint *ok [[buffer(0)]], uint lane [[thread_index_in_simdgroup]])
+{
+    AttendOp op;
+    auto l = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+    auto r = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
+    AttendAcc8 a;
+    ushort2 c = lane_at(lane);
+    bool good = l.get_capacity() == 8 && r.get_capacity() == 16 && a.get_capacity() == 16;
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < l.get_capacity(); ++i) {
+        auto at = l.get_multidimensional_index(i);
+        good = good && at[0] == c.x + i % 4 && at[1] == c.y + 8 * (i / 4);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < r.get_capacity(); ++i) {
+        auto at = r.get_multidimensional_index(i);
+        good = good && at[0] == c.x + 16 * (i / 8) + i % 4 && at[1] == c.y + 8 * (i / 4 % 2);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < a.get_capacity(); ++i) {
+        auto at = a.get_multidimensional_index(i);
+        good = good && at[0] == c.x + 16 * (i / 8) + i % 4 && at[1] == c.y + 8 * (i / 4 % 2);
+    }
+    ok[lane] = good;
+}
+
+// Lanes, rows and steps as qsa_attend. q: codes [tokens, heads, headDim], a scale per
+// head in qScales; the caches' codes [positions, kvHeads, headDim] with (key, value)
+// scales [positions, kvHeads]. Grid: (kvHeads, tiles) x 32 SGS.
+template <uint SGS>
+kernel void qsa_attend_int8(device const char *q             [[buffer(0)]],
+                            device const char *kCache        [[buffer(1)]],
+                            device const char *vCache        [[buffer(2)]],
+                            device float *out                [[buffer(3)]],
+                            constant AttendParams &p         [[buffer(4)]],
+                            device const uint *lists         [[buffer(5)]],
+                            device const float *sinks        [[buffer(6)]],
+                            device const float *qScales      [[buffer(7)]],
+                            device const float2 *scales      [[buffer(8)]],
+                            uint2 tg   [[threadgroup_position_in_grid]],
+                            uint lane  [[thread_index_in_simdgroup]],
+                            uint sg    [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint HD = 32 * SGS, SETS = SGS / 2, STEP = 32 * SETS;
+    threadgroup char weights[kAttendRows][STEP];
+    threadgroup float unit[kAttendRows][SETS];            // what a weight of 1 stands for
+    threadgroup float most[SETS][kAttendRows], part[SETS][kAttendRows];
+    threadgroup float ref[kAttendRows], sum[kAttendRows], shrink[kAttendRows];
+    uint kv = tg.x, per = p.heads / p.kvHeads, row = p.kvHeads * HD;
+    uint t0 = tg.y * p.tileTokens, live = min(p.tileTokens, p.tokens - t0);
+    uint pos0 = p.startPos + t0, last = pos0 + live - 1;
+    // The tile's blocks: (block, a bit per token that sees it), nobody past the end.
+    device const uint *list = lists + ulong(tg.y) * p.listStride;
+    uint b0 = p.window != 0 && pos0 + 1 > p.window ? (pos0 + 1 - p.window) / kAttendBlock : 0;
+    uint n = p.hasIndexer ? list[0] : last / kAttendBlock + 1 - b0;
+    auto block = [&](uint i) {
+        if (i >= n) return uint2(0);
+        if (!p.hasIndexer) return uint2(b0 + i, ~0u);
+        uint e = list[1 + i];
+        return uint2(e >> 8, e & 255);
+    };
+    auto position = [&](uint first, uint key) { return block(first + key / kAttendBlock).x * kAttendBlock + key % kAttendBlock; };
+
+    // This lane's part: scores of rows r and keys k0 + at.x (+ 16) .., four each.
+    ushort2 at = lane_at(lane);
+    uint set = sg / 2, k0 = 32 * set, me = 32 * sg + lane;
+    uint2 r = at.y + uint2(0, 8) + 16 * (sg % 2), tok = min(r / per, live - 1), head = kv * per + r % per;
+    uint2 pos = pos0 + tok, lo = select(uint2(0), pos + 1 - p.window, p.window != 0 && pos + 1 > p.window);
+    uint2 qr = (t0 + tok) * p.heads + head;
+    device const char *q0 = q + qr.x * HD + at.x, *q1 = q + qr.y * HD + at.x;
+    float2 scale = p.scale * float2(qScales[qr.x], qScales[qr.y]);
+    device const char *keys = kCache + kv * HD + at.x, *values = vCache + kv * HD + 32 * sg + at.x;
+
+    if (me < kAttendRows) {
+        ref[me] = p.sinks ? sinks[kv * per + me % per] : -INFINITY;
+        sum[me] = p.sinks ? 1.0f : 0.0f;
+    }
+    float y0[16], y1[16];       // the output's sums, rows 0-15 and 16-31
+    #pragma clang loop unroll(full)
+    for (ushort e = 0; e < 16; ++e) y0[e] = y1[e] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint first = 0; first < n; first += STEP / kAttendBlock) {
+        // Scores.
+        Int8Op op;
+        Int8Acc s;
+        xt_clear(s);
+        device const char *kp[4];
+        #pragma clang loop unroll(full)
+        for (ushort j = 0; j < 4; ++j) kp[j] = keys + ulong(position(first, k0 + at.y + 8 * j)) * row;
+        #pragma clang loop unroll_count(4)
+        for (uint d = 0; d < HD; d += 16) {
+            auto x = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+            auto w = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
+            char4 x0 = *(device const char4 *)(q0 + d), x1 = *(device const char4 *)(q1 + d);
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < 4; ++i) { x[i] = x0[i]; x[4 + i] = x1[i]; }
+            #pragma clang loop unroll(full)
+            for (ushort j = 0; j < 4; ++j) {
+                char4 y = *(device const char4 *)(kp[j] + d);
+                #pragma clang loop unroll(full)
+                for (ushort i = 0; i < 4; ++i) w[4 * j + i] = y[i];
+            }
+            op.run(x, w, s);
+        }
+        // Largest score of each row, then its weights and their sum.
+        float4 v[2][2];
+        bool4 seen[2][2];
+        float4 vs[2];
+        #pragma clang loop unroll(full)
+        for (ushort h = 0; h < 2; ++h) {
+            uint2 b = block(first + (k0 + at.x + 16 * h) / kAttendBlock);
+            uint4 j = b.x * kAttendBlock + uint4(0, 1, 2, 3);
+            float4 ks;
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < 4; ++i) {
+                float2 both = scales[min(j[i], last) * p.kvHeads + kv];    // (past the last: nobody's, not written yet)
+                ks[i] = both.x;
+                vs[h][i] = both.y;
+            }
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < 2; ++i) {
+                ushort e = 8 * h + 4 * i;
+                seen[h][i] = j >= lo[i] && j <= pos[i] && bool4((b.y >> tok[i]) & 1);
+                v[h][i] = float4(s[e], s[e + 1], s[e + 2], s[e + 3]) * ks * scale[i];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < 2; ++i) {
+            float4 m4 = max(select(float4(-INFINITY), v[0][i], seen[0][i]), select(float4(-INFINITY), v[1][i], seen[1][i]));
+            float m = max(max(m4.x, m4.y), max(m4.z, m4.w));
+            m = max(m, simd_shuffle_xor(m, 1));
+            m = max(m, simd_shuffle_xor(m, 8));
+            if (at.x == 0) most[set][r[i]] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (me < kAttendRows) {
+            float m = ref[me];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < SETS; ++i) m = max(m, most[i][me]);
+            shrink[me] = ref[me] == -INFINITY ? 0.0f : exp(ref[me] - m);
+            ref[me] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < 2; ++i) {
+            float t = 0;
+            float4 wv[2];                                       // weights, in the values' own scales
+            #pragma clang loop unroll(full)
+            for (ushort h = 0; h < 2; ++h) {
+                float4 w = select(float4(0.0f), exp(v[h][i] - ref[r[i]]), seen[h][i]);
+                t += (w.x + w.y) + (w.z + w.w);
+                wv[h] = w * vs[h];
+            }
+            float4 m4 = max(wv[0], wv[1]);
+            float m = max(max(m4.x, m4.y), max(m4.z, m4.w));
+            m = max(m, simd_shuffle_xor(m, 1));
+            m = max(m, simd_shuffle_xor(m, 8));
+            float f = code_factor(m);
+            #pragma clang loop unroll(full)
+            for (ushort h = 0; h < 2; ++h) *(threadgroup char4 *)(weights[r[i]] + k0 + at.x + 16 * h) = char4(rint(wv[h] * f));
+            if (at.x == 0) unit[r[i]][set] = m / 127.0f;
+            t += simd_shuffle_xor(t, 1);
+            t += simd_shuffle_xor(t, 8);
+            if (at.x == 0) part[set][r[i]] = t;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (me < kAttendRows) {
+            float t = 0;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < SETS; ++i) t += part[i][me];
+            sum[me] = sum[me] * shrink[me] + t;
+        }
+        // Output += weights x values, 16 keys at a time, two such runs loaded together.
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < 2; ++i) {
+            float f0 = shrink[at.y + 8 * i], f1 = shrink[at.y + 8 * i + 16];
+            #pragma clang loop unroll(full)
+            for (ushort h = 0; h < 2; ++h)
+                #pragma clang loop unroll(full)
+                for (ushort e = 0; e < 4; ++e) { y0[8 * h + 4 * i + e] *= f0; y1[8 * h + 4 * i + e] *= f1; }
+        }
+        AttendOp vo;
+        AttendAcc8 a0, a1;
+        uint left = min(STEP, (n - first) * kAttendBlock);
+        for (uint from = 0; from < left; from += 32) {
+            xt_clear(a0);
+            xt_clear(a1);
+            char4 y[2][4];
+            #pragma clang loop unroll(full)
+            for (ushort j = 0; j < 4; ++j) {
+                uint key = position(first, from + at.y + 8 * j);
+                key = key <= last ? key : 0;        // not written yet: any that is, its weight is 0
+                device const char *v = values + ulong(key) * row;
+                y[j / 2][j % 2] = *(device const char4 *)v;
+                y[j / 2][2 + j % 2] = *(device const char4 *)(v + 16);
+            }
+            #pragma clang loop unroll(full)
+            for (ushort u = 0; u < 2; ++u) {
+                auto w = vo.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
+                #pragma clang loop unroll(full)
+                for (ushort e = 0; e < 16; ++e) w[e] = y[u][e / 4][e % 4];
+                #pragma clang loop unroll(full)
+                for (ushort z = 0; z < 2; ++z) {
+                    auto x = vo.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+                    char4 x0 = *(threadgroup const char4 *)(weights[at.y + 16 * z] + from + 16 * u + at.x);
+                    char4 x1 = *(threadgroup const char4 *)(weights[at.y + 16 * z + 8] + from + 16 * u + at.x);
+                    #pragma clang loop unroll(full)
+                    for (ushort e = 0; e < 4; ++e) { x[e] = x0[e]; x[4 + e] = x1[e]; }
+                    if (z == 0) vo.run(x, w, a0); else vo.run(x, w, a1);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < 2; ++i) {
+                float s0 = unit[at.y + 8 * i][from / 32], s1 = unit[at.y + 8 * i + 16][from / 32];
+                #pragma clang loop unroll(full)
+                for (ushort h = 0; h < 2; ++h)
+                    #pragma clang loop unroll(full)
+                    for (ushort e = 0; e < 4; ++e) {
+                        ushort c = 8 * h + 4 * i + e;
+                        y0[c] = fma(float(a0[c]), s0, y0[c]);
+                        y1[c] = fma(float(a1[c]), s1, y1[c]);
+                    }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort z = 0; z < 4; ++z) {
+        uint i = at.y + 8 * z, t = i / per;
+        if (t >= live) continue;
+        float f = 1.0f / sum[i];
+        device float *o = out + ((t0 + t) * p.heads + kv * per + i % per) * HD + 32 * sg + at.x;
+        #pragma clang loop unroll(full)
+        for (ushort h = 0; h < 2; ++h) {
+            ushort e = 8 * h + 4 * (z % 2);
+            float4 y;
+            #pragma clang loop unroll(full)
+            for (ushort c = 0; c < 4; ++c) y[c] = z < 2 ? y0[e + c] : y1[e + c];
+            *(device float4 *)(o + 16 * h) = y * f;
+        }
+    }
+}
+
+#define INSTANTIATE_QSA_ATTEND_INT8(SUFFIX, SGS)                                                              \
+template [[host_name("qsa_attend_int8_" SUFFIX)]] kernel void qsa_attend_int8<SGS>(                           \
+    device const char *, device const char *, device const char *, device float *, constant AttendParams &,   \
+    device const uint *, device const float *, device const float *, device const float2 *, uint2, uint, uint);
+
+INSTANTIATE_QSA_ATTEND_INT8("d64", 2)
+INSTANTIATE_QSA_ATTEND_INT8("d128", 4)
+INSTANTIATE_QSA_ATTEND_INT8("d256", 8)

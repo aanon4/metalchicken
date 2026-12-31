@@ -3,7 +3,7 @@ import Metal
 import Testing
 @testable import MetalChicken
 
-/// Attention caches of split rows (`AttentionCache.split`): the bits of
+/// Attention caches of split rows (`AttentionCache.Format.split`): the bits of
 /// float32 caches from every kernel that reads them, and from whole requests.
 @Suite struct SplitCacheTests {
     typealias Shape = FastIndexedAttentionTests.Shape
@@ -45,22 +45,23 @@ import Testing
     func promptChunks(_ sh: Shape) throws {
         let c = AttendTensorTests.Case(sh, n: 401, pick: { p, g in g == 0 || FastIndexedAttentionTests.selected(pos: p, group: g) })
         let chunks = [66, 17, 230, 88]
-        #expect(try Self.bits(c.run(chunks: chunks, split: true)) == Self.bits(c.run(chunks: chunks)))
+        #expect(try Self.bits(c.run(chunks: chunks, format: .split)) == Self.bits(c.run(chunks: chunks)))
     }
 
     @Test(arguments: StepAttentionTests.shapes) func steps(_ sh: Shape) throws {
         let c = StepAttentionTests.Case(sh, n: 1500, pick: StepAttentionTests.pick)
         let parts = [StepAttentionTests.Part(at: 0, tokens: 3), .init(at: 61, tokens: 6), .init(at: 1277, tokens: 8)]
         let plain = try StepAttentionTests.run(c, parts, budget: 1500)
-        #expect(try StepAttentionTests.run(c, parts, budget: 1500, split: true).map(Self.bits) == plain.map(Self.bits))
+        #expect(try StepAttentionTests.run(c, parts, budget: 1500, format: .split).map(Self.bits) == plain.map(Self.bits))
     }
 
-    /// This chip's own settings, with caches of either format.
+    /// This chip's own settings in 16 bits, with caches of either format.
     static func model(_ m: ReferenceHarnessTests.Model, split: Bool, _ change: (inout KernelTuning) -> Void = { _ in }) throws -> MetalChicken.Model {
         var t = KernelTuning.builtIn(for: try MetalContext().info)
+        t.numerics.attentionBits = 16
         change(&t)
         let model = try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t))
-        model.ops.splitCaches = split
+        model.ops.narrowCaches = split
         return model
     }
     static let models = ReferenceHarnessTests.endToEndModels.filter { m in ["synthetic-qwen4-wide", "synthetic-qwen3", "synthetic-gpt-oss"].contains(m.name) }
@@ -72,7 +73,7 @@ import Testing
             let model = try Self.model(wide, split: true, change)
             ops(model.ops)
             let r = try model.makeSession(maxContext: 64).hybrid!
-            return r.attnCaches.values.map(\.split) + [r.mtp?.cache.split].compactMap { $0 }
+            return r.attnCaches.values.map { $0.format == .split } + [r.mtp.map { $0.cache.format == .split }].compactMap { $0 }
         }
         let m5 = try MetalContext().tuning.numerics.attentionTensorFrom > 0
         let own = try splits { _ in }
