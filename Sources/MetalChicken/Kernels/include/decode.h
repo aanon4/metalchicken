@@ -243,13 +243,12 @@ static inline float4 decode_pair(float4 a, float4 b) {
 }
 
 // Kinds of tiles, kernels of their own: what a kernel could also do costs registers, 4 to 7% of a one-token step.
-constant constexpr ushort kTileOne = 0;      // up to 8 rows (two halves: every number), kDecodeRuns simdgroups
+constant constexpr ushort kTileOne = 0;      // up to 8 rows (two halves: every number)
 constant constexpr ushort kTileTwo = 1;      // 16 rows
-constant constexpr ushort kTilePairs = 2;    // 16 rows by half the simdgroups: faster where there are many tiles
 
-// A tile of x w^T (rows from r0) by all simdgroups of a threadgroup. v[i]: of row r0 + y + 8 i (the second not with
+// A tile of x w^T (rows from r0) by kDecodeRuns simdgroups. v[i]: of row r0 + y + 8 i (the second not with
 // kTileOne) the first two simdgroups get the products as decode_walk lays them out (h = sg), the others nothing.
-// The runs are added in pairs, then the pairs in order, so a simdgroup may take a pair: the same bits for every kind.
+// The runs are added in pairs, then the pairs in order, so a simdgroup may take a pair (decode_tile_ready).
 template <ushort KIND, typename W>
 static inline void decode_tile(device const float *x, device const typename W::storage *w, device const ushort *s,
                                constant LinearParams &p, float weightPower, float rowPower, uint r0, uint o0, uint sg, uint lane,
@@ -262,21 +261,6 @@ static inline void decode_tile(device const float *x, device const typename W::s
     ulong second = ulong(min(r + 8, last) - min(r, last)) * p.inStride;
     auto load = [&](ushort i, uint k) { return float4(*(device const packed_float4 *)(row + (i == 0 ? 0 : second) + k)); };
     float4 a[4];
-    if (KIND == kTilePairs) {
-        float4 b[4];
-        decode_walk<ROWS, W>(load, w, s, p, weightPower, rowPower, o0, 2 * sg, kDecodeRuns, ushort(lane), a);
-        decode_walk<ROWS, W>(load, w, s, p, weightPower, rowPower, o0, 2 * sg + 1, kDecodeRuns, ushort(lane), b);
-        #pragma clang loop unroll(full)
-        for (uint i = 0; i < 2 * ROWS; ++i) part[2 * sg + i / 2][i % 2][lane] = decode_pair(a[i], b[i]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg >= 2) return;
-        #pragma clang loop unroll(full)
-        for (uint i = 0; i < ROWS; ++i) {
-            v[i] = part[i][sg][lane];
-            for (uint q = 1; q < kDecodeRuns / 2; ++q) v[i] = decode_pair(v[i], part[2 * q + i][sg][lane]);
-        }
-        return;
-    }
     decode_walk<ROWS, W>(load, w, s, p, weightPower, rowPower, o0, sg, kDecodeRuns, ushort(lane), a);
     // Eight rows after the other: both at once do not fit the threadgroup memory.
     #pragma clang loop unroll(full)
@@ -289,4 +273,76 @@ static inline void decode_tile(device const float *x, device const typename W::s
         v[i] = decode_pair(part[0][sg][lane], part[1][sg][lane]);
         for (uint q = 2; q < kDecodeRuns; q += 2) v[i] = decode_pair(v[i], decode_pair(part[q][sg][lane], part[q + 1][sg][lane]));
     }
+}
+
+// ---- activations prepared once (linear_decode_rows): one product per activation only ----
+//
+// Every tile of 32 outputs measured, scaled and rounded the same rows again, and that, not memory, held the matrix
+// units at 20 of their 50 TFLOPS with 32 rows. Prepared, x is [rows, inDim] halves, each run of k times its own power of
+// two, and undo [rows, kDecodeRuns] the powers' inverses: decode_walk's numbers, so its bits.
+
+// As decode_walk for 16 rows, of a run.
+template <typename W>
+static inline void decode_walk_ready(device const half *x, device const float *undo, device const typename W::storage *w, device const ushort *s,
+                                     constant LinearParams &p, float weightPower, uint r0, uint o0, uint run, ushort lane, thread float4 *sums)
+{
+    ushort2 at = lane_at(lane);
+    uint steps = p.inDim / 32, from = run * steps / kDecodeRuns * 32, to = (run + 1) * steps / kDecodeRuns * 32, last = p.rows - 1;
+    uint2 r = min(uint2(r0 + at.y, r0 + at.y + 8), last);           // rows past the last repeat it
+    device const half *x0 = x + ulong(r.x) * p.inDim + at.x, *x1 = x + ulong(r.y) * p.inDim + at.x;
+    W weights(w, s, p, weightPower, o0, at);
+    LaneOp op;
+    typename W::Rows l;
+    typename W::Registers b0, b1, b2, b3;
+    typename W::Sums a;
+    xt_clear(a);
+    auto rows = [&](uint k) {
+        half4 h0 = half4(*(device const packed_half4 *)(x0 + k)), h1 = half4(*(device const packed_half4 *)(x1 + k));
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < 4; ++i) { l[i] = h0[i]; l[4 + i] = h1[i]; }
+    };
+    uint k = from;
+    for (; k + 64 <= to; k += 64) {
+        weights.load(k, b0, b1);
+        weights.load(k + 32, b2, b3);
+        rows(k); op.run(l, b0, a);
+        rows(k + 16); op.run(l, b1, a);
+        rows(k + 32); op.run(l, b2, a);
+        rows(k + 48); op.run(l, b3, a);
+    }
+    for (; k < to; k += 32) {
+        weights.load(k, b0, b1);
+        rows(k); op.run(l, b0, a);
+        rows(k + 16); op.run(l, b1, a);
+    }
+    float back = 1.0f / weights.scale;
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < 2; ++i) {
+        float u = undo[r[i] * kDecodeRuns + run] * back;
+        #pragma clang loop unroll(full)
+        for (ushort h = 0; h < 2; ++h) {
+            float4 v;
+            #pragma clang loop unroll(full)
+            for (ushort j = 0; j < 4; ++j) v[j] = a[8 * h + 4 * i + j];
+            sums[2 * i + h] = v * u;
+        }
+    }
+}
+
+// A tile of 16 such rows by kDecodeRuns / 2 simdgroups, a pair of runs each. The first four get v: of row
+// r0 + y + 8 (sg / 2) outputs o0 + x + 16 (sg % 2) and the three after; the others nothing.
+template <typename W>
+static inline void decode_tile_ready(device const half *x, device const float *undo, device const typename W::storage *w, device const ushort *s,
+                                     constant LinearParams &p, float weightPower, uint r0, uint o0, uint sg, uint lane,
+                                     threadgroup float4 (*part)[4][32], thread float4 &v)
+{
+    float4 a[4], b[4];
+    decode_walk_ready<W>(x, undo, w, s, p, weightPower, r0, o0, 2 * sg, ushort(lane), a);
+    decode_walk_ready<W>(x, undo, w, s, p, weightPower, r0, o0, 2 * sg + 1, ushort(lane), b);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < 4; ++i) part[sg][i][lane] = decode_pair(a[i], b[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg >= 4) return;
+    v = part[0][sg][lane];
+    for (uint q = 1; q < kDecodeRuns / 2; ++q) v = decode_pair(v, part[q][sg][lane]);
 }

@@ -20,9 +20,9 @@ public final class Ops: @unchecked Sendable {
     /// BF16 and int4 weights, and per-row kernels for the smaller ones;
     /// `.reference` forces the reference `linear` kernel.
     public var linearKernels: KernelFamily
-    /// Rows and outputs from which decode linears with one product per activation take half the simdgroups per tile. The same
-    /// bits for any value (tests set it). M5 Max, 2048 x 8192, us at 16 / 32 rows 34.1 / 61.6 -> 32.6 / 49.7; 512 outputs 5.9 -> 6.5 at 16.
-    var decodePairsFrom = (rows: 9, outputs: 2048)
+    /// Rows, and outputs of all products that read them, from which decode linears with one product per activation have
+    /// their rows prepared by a launch of its own (`decodeRows`). The same bits for any value (tests set it).
+    var decodeRowsFrom = (rows: 9, outputs: 2048)
     /// Linears below the tensor kernels' sizes: `.tensor` runs `linear_decode`
     /// where it can (`takesDecodeLinear`), else per-row kernels.
     public var decodeKernels: KernelFamily
@@ -108,7 +108,7 @@ public final class Ops: @unchecked Sendable {
         let v = Ops(context: context, cache: cache)
         v.linearKernels = linearKernels
         v.decodeKernels = decodeKernels
-        v.decodePairsFrom = decodePairsFrom
+        v.decodeRowsFrom = decodeRowsFrom
         v.matmulMinRows = matmulMinRows
         v.attentionWholeFrom = attentionWholeFrom
         v.attentionTensorFrom = attentionTensorFrom
@@ -462,9 +462,9 @@ public final class Ops: @unchecked Sendable {
     }
 
     /// `split`: x's rows, already split for `linear_tensor` (used if that is the kernel).
-    /// `power`: a power of two known to suit x's rows (`decodeLinear`; 0: none).
+    /// `power`: a power of two known to suit x's rows (`decodeLinear`; 0: none). `ready`: x's rows, prepared for `linear_decode`.
     func linear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice,
-                rows: Int, inStride: Int? = nil, outStride: Int? = nil, split: SplitRows?, power: Float = 0) throws {
+                rows: Int, inStride: Int? = nil, outStride: Int? = nil, split: SplitRows?, power: Float = 0, ready: DecodeRows? = nil) throws {
         let outDim = w.shape[0], inDim = w.shape[1]
         let kernel = linearKernel(w, rows: rows)
         let mm = kernel == .matrix, wide = kernel == .wide, fast = kernel == .perRow
@@ -474,7 +474,7 @@ public final class Ops: @unchecked Sendable {
                                   inStride: UInt32(inStride ?? inDim), outStride: UInt32(outStride ?? outDim),
                                   wStride: UInt32(w.rowStride), groupShift: shift)
         if kernel == .tensor { return try tensorLinear(enc, x: x, weight: w, out: out, params: params, ready: split) }
-        if kernel == .decode { return try decodeLinear(enc, x: x, weight: w, out: out, params: params, power: power) }
+        if kernel == .decode { return try decodeLinear(enc, x: x, weight: w, out: out, params: params, power: power, ready: ready) }
         let fastRows = Ops.linearFastBlockRows(rows)
         let p = try weightPipeline(large ? "linear_mm64" : mm ? "linear_mm" : wide ? "linear_wide"
                                    : fast ? "linear_fast_r\(fastRows)" : "linear", w)
@@ -547,8 +547,9 @@ public final class Ops: @unchecked Sendable {
                  rows: Int, split: SplitRows?, power: Float = 0) throws {
         let w0 = parts[0].weight
         if parts.allSatisfy({ linearKernel($0.weight, rows: rows) == .decode }) {   // a launch each, side by side
+            let ready = try decodeRows(enc, x: x, rows: rows, for: parts.map(\.weight), power: power)
             return try enc.launchLanes(parts.map { part in
-                [{ try self.linear(enc, x: x, weight: part.weight, out: part.out, rows: rows, split: nil, power: power) }]
+                [{ try self.linear(enc, x: x, weight: part.weight, out: part.out, rows: rows, split: nil, power: power, ready: ready) }]
             })
         }
         guard fusedDecode, parts.count >= 2, parts.count <= 3, parts.allSatisfy({

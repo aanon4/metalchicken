@@ -15,7 +15,7 @@
 // More runs (32) do not fit the threadgroup memory. A row's weights read whole
 // and shuffled to their lanes: a fifth slower.
 
-// y = x w^T. Threadgroups: (ceil(out / 32), ceil(rows / kDecodeTileRows)) x 512 (kTilePairs: 256).
+// y = x w^T. Threadgroups: (ceil(out / 32), ceil(rows / kDecodeTileRows)) x 512.
 template <typename W, ushort KIND>
 kernel void linear_decode(device const float *x                 [[buffer(0)]],
                           device const typename W::storage *w   [[buffer(1)]],
@@ -39,7 +39,7 @@ kernel void linear_decode(device const float *x                 [[buffer(0)]],
         if (r < p.rows) *(device packed_float4 *)(y + ulong(r) * p.outStride + o0 + at.x + 16 * sg) = v[i];
     }
 }
-// kTileTwo and kTilePairs: for one product per activation only.
+// kTileTwo: for one product per activation only.
 #define INSTANTIATE_LINEAR_DECODE(NAME, W, KIND)                                                            \
 template [[host_name(NAME)]] kernel void linear_decode<W, KIND>(                                             \
     device const float *, device const W::storage *, device float *, constant LinearParams &, device const ushort *, \
@@ -48,11 +48,9 @@ INSTANTIATE_LINEAR_DECODE("linear_decode_int4", DecodeInt4, kTileOne)
 INSTANTIATE_LINEAR_DECODE("linear_decode_bf16", DecodeBF16, kTileOne)
 INSTANTIATE_LINEAR_DECODE("linear_decode_two_int4", DecodeInt4, kTileTwo)
 INSTANTIATE_LINEAR_DECODE("linear_decode_two_bf16", DecodeBF16, kTileTwo)
-INSTANTIATE_LINEAR_DECODE("linear_decode_pairs_int4", DecodeInt4, kTilePairs)
-INSTANTIATE_LINEAR_DECODE("linear_decode_pairs_bf16", DecodeBF16, kTilePairs)
 
 // y = act(x gate^T) * (x up^T), the products as linear_decode's (the same bits),
-// one after the other. Threadgroups: (ceil(out / 32), ceil(rows / kDecodeTileRows)) x 512 (kTilePairs: 256).
+// one after the other. Threadgroups: (ceil(out / 32), ceil(rows / kDecodeTileRows)) x 512.
 template <typename W, ushort KIND>
 kernel void linear_decode_swiglu(device const float *x                      [[buffer(0)]],
                                  device const typename W::storage *wg       [[buffer(1)]],
@@ -91,8 +89,96 @@ INSTANTIATE_DECODE_SWIGLU("linear_decode_swiglu_int4", DecodeInt4, kTileOne)
 INSTANTIATE_DECODE_SWIGLU("linear_decode_swiglu_bf16", DecodeBF16, kTileOne)
 INSTANTIATE_DECODE_SWIGLU("linear_decode_swiglu_two_int4", DecodeInt4, kTileTwo)
 INSTANTIATE_DECODE_SWIGLU("linear_decode_swiglu_two_bf16", DecodeBF16, kTileTwo)
-INSTANTIATE_DECODE_SWIGLU("linear_decode_swiglu_pairs_int4", DecodeInt4, kTilePairs)
-INSTANTIATE_DECODE_SWIGLU("linear_decode_swiglu_pairs_bf16", DecodeBF16, kTilePairs)
+
+// ---- rows prepared once for every product that reads them (decode_walk_ready) ----------
+//
+// M5 Max, 2027-01-01, int4, us at 16 / 32 rows, a tile preparing its own rows (linear_decode_two) -> this:
+// 512 x 2048 (outputs x inputs) 6.8 / 6.8 -> 5.4 / 5.4, 2048 x 2048 11.9 / 17.6 -> 9.5 / 11.4, 8192 x 2048 37.7 / 63.1 -> 30.5 / 38.6,
+// 2048 x 4096 21.8 / 35.5 -> 16.8 / 19.8, 95744 x 2048 382 / 743 -> 316 / 418. Tiles of 32 rows that load the weights
+// once: slower (registers); the row groups of a tile's outputs one after another: no difference.
+
+// x [rows, inStride] -> halves [rows, inDim], run by run of k times a power of two, and the powers' inverses [rows, kDecodeRuns].
+// Threadgroups: rows x 32 kDecodeRuns, a simdgroup per run.
+kernel void linear_decode_rows(device const float *x             [[buffer(0)]],
+                               device half *halves               [[buffer(1)]],
+                               device float *undo                [[buffer(2)]],
+                               constant LinearParams &p          [[buffer(3)]],
+                               constant float &known             [[buffer(4)]],
+                               uint row   [[threadgroup_position_in_grid]],
+                               uint run   [[simdgroup_index_in_threadgroup]],
+                               uint lane  [[thread_index_in_simdgroup]])
+{
+    device const float *v = x + ulong(row) * p.inStride;
+    uint steps = p.inDim / 32, from = run * steps / kDecodeRuns * 32, to = (run + 1) * steps / kDecodeRuns * 32;
+    float power = known;
+    if (known == 0.0f) {
+        float m = 0.0f;
+        for (uint k = from + lane; k < to; k += 32) m = max(m, abs(v[k]));     // NaNs are left out
+        power = decode_power(simd_max(m), 14);
+    }
+    for (uint k = from + lane; k < to; k += 32) halves[ulong(row) * p.inDim + k] = half(v[k] * power);
+    if (lane == 0) undo[row * kDecodeRuns + run] = 1.0f / power;
+}
+
+// y = x w^T. Threadgroups: (ceil(out / 32), ceil(rows / 16)) x 256.
+template <typename W>
+kernel void linear_decode_ready(device const half *x                  [[buffer(0)]],
+                                device const typename W::storage *w   [[buffer(1)]],
+                                device float *y                       [[buffer(2)]],
+                                constant LinearParams &p              [[buffer(3)]],
+                                device const ushort *s                [[buffer(4)]],
+                                constant DecodePowers &powers         [[buffer(5)]],
+                                device const float *undo              [[buffer(6)]],
+                                uint2 tg   [[threadgroup_position_in_grid]],
+                                uint sg    [[simdgroup_index_in_threadgroup]],
+                                uint lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float4 part[kDecodeRuns / 2][4][32];
+    uint o0 = min(tg.x * 32, p.outDim - 32), r0 = tg.y * 16;
+    float4 v;
+    decode_tile_ready<W>(x, undo, w, s, p, powers.weights, r0, o0, sg, lane, part, v);
+    ushort2 at = lane_at(lane);
+    uint r = r0 + at.y + 8 * (sg / 2);
+    if (sg < 4 && r < p.rows) *(device packed_float4 *)(y + ulong(r) * p.outStride + o0 + at.x + 16 * (sg % 2)) = v;
+}
+
+// y = act(x gate^T) * (x up^T). Threadgroups as linear_decode_ready's.
+template <typename W>
+kernel void linear_decode_swiglu_ready(device const half *x                       [[buffer(0)]],
+                                       device const typename W::storage *wg       [[buffer(1)]],
+                                       device const typename W::storage *wu       [[buffer(2)]],
+                                       device float *y                            [[buffer(3)]],
+                                       constant LinearParams &p                   [[buffer(4)]],
+                                       device const ushort *gateScales            [[buffer(5)]],
+                                       device const ushort *upScales              [[buffer(6)]],
+                                       constant DecodePowers &powers              [[buffer(7)]],
+                                       device const float *undo                   [[buffer(8)]],
+                                       uint2 tg   [[threadgroup_position_in_grid]],
+                                       uint sg    [[simdgroup_index_in_threadgroup]],
+                                       uint lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float4 part[kDecodeRuns / 2][4][32];
+    uint o0 = min(tg.x * 32, p.outDim - 32), r0 = tg.y * 16;
+    float4 g, u;
+    decode_tile_ready<W>(x, undo, wg, gateScales, p, powers.weights, r0, o0, sg, lane, part, g);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    decode_tile_ready<W>(x, undo, wu, upScales, p, powers.second, r0, o0, sg, lane, part, u);
+    ushort2 at = lane_at(lane);
+    uint r = r0 + at.y + 8 * (sg / 2);
+    if (sg >= 4 || r >= p.rows) return;
+    #pragma clang loop unroll(full)
+    for (ushort j = 0; j < 4; ++j) g[j] = glu_act(g[j], p.activation);
+    *(device packed_float4 *)(y + ulong(r) * p.outStride + o0 + at.x + 16 * (sg % 2)) = g * u;
+}
+#define INSTANTIATE_DECODE_READY(NAME, SWIGLU, W)                                                           \
+template [[host_name(NAME)]] kernel void linear_decode_ready<W>(                                             \
+    device const half *, device const W::storage *, device float *, constant LinearParams &, device const ushort *, \
+    constant DecodePowers &, device const float *, uint2, uint, uint);                                      \
+template [[host_name(SWIGLU)]] kernel void linear_decode_swiglu_ready<W>(                                    \
+    device const half *, device const W::storage *, device const W::storage *, device float *, constant LinearParams &, \
+    device const ushort *, device const ushort *, constant DecodePowers &, device const float *, uint2, uint, uint);
+INSTANTIATE_DECODE_READY("linear_decode_ready_int4", "linear_decode_swiglu_ready_int4", DecodeInt4)
+INSTANTIATE_DECODE_READY("linear_decode_ready_bf16", "linear_decode_swiglu_ready_bf16", DecodeBF16)
 
 // ok[lane] = 1 where bfloat weights and the rows beside them lie in the registers as lanes.h says.
 kernel void linear_decode_layout(device uint *ok [[buffer(0)]], uint lane [[thread_index_in_simdgroup]])

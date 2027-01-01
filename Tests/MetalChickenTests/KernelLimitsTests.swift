@@ -65,14 +65,16 @@ extension KernelLimitsTests {
             }
         }
         for d in ["bf16", "int4"] {
-            for (name, threads) in [("linear_decode", 32 * Ops.decodeRuns), ("linear_decode_swiglu", 32 * Ops.decodeRuns), ("linear_decode_two", 32 * Ops.decodeRuns), ("linear_decode_pairs", 16 * Ops.decodeRuns),
-                                    ("linear_decode_swiglu_two", 32 * Ops.decodeRuns), ("linear_decode_swiglu_pairs", 16 * Ops.decodeRuns),
+            for (name, threads) in [("linear_decode", 32 * Ops.decodeRuns), ("linear_decode_swiglu", 32 * Ops.decodeRuns), ("linear_decode_two", 32 * Ops.decodeRuns), ("linear_decode_ready", 16 * Ops.decodeRuns),
+                                    ("linear_decode_swiglu_two", 32 * Ops.decodeRuns), ("linear_decode_swiglu_ready", 16 * Ops.decodeRuns),
                                     ("hc_down_decode_bf16", 32 * Ops.hyperDownRuns), ("hc_down_decode_f32", 32 * Ops.hyperDownRuns),
                                     ("hc_up_mix_decode_bf16", 256), ("hc_up_mix_decode_f32", 256)] where d == "bf16" || !name.hasPrefix("hc_") {
                 let p = try ctx.pipeline(function: "\(name)_\(d)")
                 #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(name)_\(d)")
             }
         }
+        let prepare = try ctx.pipeline(function: "linear_decode_rows")
+        #expect(prepare.maxTotalThreadsPerThreadgroup >= 32 * Ops.decodeRuns && prepare.threadExecutionWidth == 32)
         for n in ["n1_f32", "n8_f32", "n1_bf16", "n2_bf16", "n4_bf16", "n8_bf16"] {
             let p = try ctx.pipeline(function: "hc_norm_decode_\(n)")
             #expect(p.maxTotalThreadsPerThreadgroup >= Ops.hyperNormThreads && p.threadExecutionWidth == 32, "\(n)")

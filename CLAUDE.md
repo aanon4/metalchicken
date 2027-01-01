@@ -3054,7 +3054,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `WeightPartsTests`, `Qwen4ModelTests.unreadWeightsAreLetGo` (opt-in: the fixtures are too narrow): 9 of 10 mutations caught, the other changed no result and its code is gone.
 - One product per activation in generation steps too (2027-01-01; `numerics.decodeHalves`, M5 Max 1, others 2; only with `tensorHalves` 1; `include/decode.h`, `core/linear_decode`): the decode linears' 16-row product holds 16 rows
   rounded to halves, not 8 rows and what their rounding left. Hyper-connections, attention's own products and the experts keep their kernels. A row still has the same bits in a step of any size: 16 runs of k, added in pairs, then the pairs in
-  order. Three kinds of tiles, kernels of their own: up to 8 rows (`linear_decode`), 16 (`_two`), and 16 by half the simdgroups, each a pair of runs (`_pairs`, from 2048 outputs), which fits all sums into the threadgroup memory at once.
+  order. Three kinds of tiles, kernels of their own: up to 8 rows (`linear_decode`), 16 (`_two`), and 16 by half the simdgroups, each a pair of runs (`_pairs`, from 2048 outputs), which fits all sums into the threadgroup memory at once (`_ready` since, next entry).
   Alone, int4, us at 8 / 16 / 32 rows: 2048 x 8192 28.7 / 41.6 / 71.5 -> 26.7 / 31.1 / 43.0, the head 297 / 532 / 1044 -> 274 / 316 / 464.
   Qwen4 int4-linears, a whole cycle (step, draft pass, redo) by the GPU's clock at 1 / 3 / 8 / 16 / 32 rows, ms: 10.1 / 12.6 / 16.4 / 22.9 / 36.2 -> 10.1 / 12.6 / 16.3 / 22.0 / 32.9 (Splash 11.1 / 13.3 / 16.5 / 19.8). At 16 rows DeltaNet
   3.84 -> 3.34, head 1.33 -> 0.85, attention 1.19 -> 1.06; what is left to Splash there is the experts (12.5 : 10.4). Served, one chat: no difference; four at once, short prompts 441 / 422 -> 455 / 446 tok/s, the 25 tasks 48.8 -> 48.5 s (nothing measurable).
@@ -3063,6 +3063,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `metalchicken draft` now always runs at `tensorHalves` 2: it compares with transformers, and refused right recipes otherwise.
   No help: 8 runs of k (one row 10% slower where there are 4096 outputs). Traps: a kernel that could do several kinds of tiles cost one-token steps 4 to 7% by its registers alone; relaxed maths regroups the sum of pairs unless told not to (`decode_pair`).
   25 of 27 mutations caught, the others only guard reads past the last row.
+- Activations of generation steps prepared once (2027-01-01, M5 Max; same bits; `linear_decode_rows`, `linear_decode_ready`, `decode_walk_ready` in `include/decode.h`, `Ops.decodeRows`). With 32 rows the decode linears ran at 20 of the matrix units' 50 TFLOPS,
+  and not for memory: every tile of 32 outputs measured, scaled and rounded the same rows again (256 times for 8192 outputs). Now a launch does it once for all products that read them, run of k by run of k, so the bits are `decode_walk`'s. From 9 rows and 2048 outputs in
+  all (`decodeRowsFrom`; the same bits for any value, ~2.5 us a launch); in a lane, where a step is one launch, only what was prepared before it. Alone, int4, us at 16 / 32 rows: 8192 x 2048 (outputs x inputs) 35.0 / 52.6 -> 30.5 / 38.6, 2048 x 4096 20.3 / 30.4 -> 16.8 / 19.8,
+  95744 x 2048 357 / 578 -> 316 / 418.
+  Qwen4 int4-linears, real steps of four chats (27 rows), ms: DeltaNet 5.20 -> 4.53, head 1.47 -> 1.03, attention 1.47 -> 1.22, the draft model's pass 2.35 -> 1.78 (Splash 1.33); one chat (8 rows) as before. Served, four chats (old and new in turn, twice): a cycle 31.8 -> 30.9 ms,
+  the 25 tasks 44.3 -> 43.1 and 43.4 s, short prompts 483 / 486 -> 496 / 493 tok/s. Every reply the same. References as before. Only Qwen4 was run.
+  No help: tiles of 32 rows that load the weights once for two products (registers: slower than twice 16), the row groups of a tile's outputs one after another (no difference), 4 runs per simdgroup.
+  Traps: the time at the step sizes that are replayed (27 rows) is not the gain served (22 on average, many of 16). A test that compares two runs of the same wrong rows passes: the draft's context is compared with one token at a time (`contextOfChecksKeepsTheBits`).
+  25 of 28 mutations in the kernels caught, 10 of 13 in Swift; the others change no result.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

@@ -113,16 +113,17 @@ extension Ops {
                 return ($0.row, $0.tokens, BufferSlice(to(c), offset: ($0.start - $0.cache.base) * c.keyRowBytes))
             }) }
         }
+        let ready = try decodeRows(enc, x: x, rows: n, for: d.layers.flatMap { [$0.attention.k, $0.attention.v] })
         var lanes: [[LaunchStep]] = []
         for (i, l) in d.layers.enumerated() {
             let k = BufferSlice(s.keys[i]), v = BufferSlice(s.values[i])
             lanes.append([
-                { try self.linear(enc, x: x, weight: l.attention.k, out: k, rows: n, split: split) },
+                { try self.linear(enc, x: x, weight: l.attention.k, out: k, rows: n, split: split, ready: ready) },
                 { try self.normRows(enc, x: k, weight: l.attention.kNorm!, out: k, rows: n * kvh, dim: hd, eps: spec.normEps, offset: 0) },
                 { try self.ropeHalf(enc, x: k, positions: positions, invFreq: d.invFreq, rows: n, heads: kvh, headStride: hd, dim: hd, rowStride: row) },
                 store(k, { $0.keys }, i),
             ])
-            lanes.append([{ try self.linear(enc, x: x, weight: l.attention.v, out: v, rows: n, split: split) }, store(v, { $0.values }, i)])
+            lanes.append([{ try self.linear(enc, x: x, weight: l.attention.v, out: v, rows: n, split: split, ready: ready) }, store(v, { $0.values }, i)])
         }
         try enc.launchLanes(lanes)
     }
@@ -201,15 +202,15 @@ extension Ops {
         // Every row but the first, which holds a token known already.
         let v = s.vocabulary, n = rows - 1, hidden = BufferSlice(s.hidden, offset: h * 4), logits = BufferSlice(s.logits, offset: v * 4)
         try rmsNorm(enc, x: x.advanced(byBytes: h * 4), weight: d.norm, out: hidden, rows: n, eps: eps)
-        var lanes: [[LaunchStep]] = [[
-            { try self.linear(enc, x: hidden, weight: v == m.head.shape[0] ? m.head : m.head.rows(0..<v), out: logits, rows: n) },
-        ]]
+        let head = v == m.head.shape[0] ? m.head : m.head.rows(0..<v)
+        let ready = try decodeRows(enc, x: hidden, rows: n, for: [head, d.selector?.projection])
+        var lanes: [[LaunchStep]] = [[{ try self.linear(enc, x: hidden, weight: head, out: logits, rows: n, split: nil, ready: ready) }]]
         if let f = m.arch.logitScale { lanes[0].append { try self.scale(enc, x: logits, by: f, count: n * v) } }
         if let c = m.arch.finalLogitSoftcap { lanes[0].append { try self.softcap(enc, x: logits, cap: c, count: n * v) } }
         let maxima = BufferSlice(s.maxima, offset: (v + Self.draftMaximaBlock - 1) / Self.draftMaximaBlock * 4)
         lanes[0].append { try self.draftMaxima(enc, logits: logits, out: maxima, rows: n, vocabulary: v) }
         if let sel = d.selector {
-            lanes.append([{ try self.linear(enc, x: hidden, weight: sel.projection, out: BufferSlice(s.projected, offset: spec.selectorRank * 4), rows: n) }])
+            lanes.append([{ try self.linear(enc, x: hidden, weight: sel.projection, out: BufferSlice(s.projected, offset: spec.selectorRank * 4), rows: n, split: nil, ready: ready) }])
         }
         try enc.launchLanes(lanes)
     }

@@ -115,8 +115,10 @@ extension Ops {
         let a = w.spec, hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads, row = kvh * hd, r = a.rope!
         let alone = sequences.count == 1 ? sequences[0] : nil
         func stage(_ launches: [LaunchStep]) throws { if !launches.isEmpty { try enc.launchLanes(launches.map { [$0] }) } }
+        var ready: DecodeRows?, readers: [GPUTensor] = []
         func lin(_ weight: GPUTensor, _ to: BufferSlice) -> LaunchStep {
-            { try self.linear(enc, x: x, weight: weight, out: to, rows: n, split: split, power: power) }
+            readers.append(weight)
+            return { try self.linear(enc, x: x, weight: weight, out: to, rows: n, split: split, power: power, ready: ready) }
         }
         // One sequence: into its caches. Several, or caches in 16 or 8 bits: beside each other in s.out, then scattered.
         let format = sequences[0].cache.format, direct = format == .floats ? alone : nil
@@ -191,6 +193,7 @@ extension Ops {
                 }
             }
         }
+        ready = try decodeRows(enc, x: x, rows: n, for: readers, power: power)
         try stage(first); try stage(biases); try stage(second); try stage(third); try stage(scores); try stage(picks)
 
         // The gate with the merge, unless it is made later or a chunk's output projection takes it with its rows (`gateAndProject`).

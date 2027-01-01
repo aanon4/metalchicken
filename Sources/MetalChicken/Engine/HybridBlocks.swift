@@ -512,8 +512,9 @@ extension Ops {
         let split = try inputSplit(enc, input, x: x, rows: n, for: w.inputLinears)
         let power = input?.power ?? 0
         if keep == nil, try narrowDeltaNet(enc, w: w, x: x, split: split, out: out, rows: n, sequences: sequences, eps: eps, scratch: s) { return }
-        let qkv: LaunchStep = { try self.linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n, split: split, power: power) }
-        let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n, split: split, power: power) }
+        var ready: DecodeRows?
+        let qkv: LaunchStep = { try self.linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n, split: split, power: power, ready: ready) }
+        let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n, split: split, power: power, ready: ready) }
         // The fused kernels below are bit-identical to the dispatches they replace.
         let fusedGates = canFuseDeltaNetGates(w, tokens: n)
         func gates() throws {
@@ -548,6 +549,7 @@ extension Ops {
             return usesChunkedDeltaNet(qp)
         }
         if fusedGates && sequences.allSatisfy({ fusedConv($0) && !chunked($0) }) {
+            ready = try decodeRows(enc, x: x, rows: n, for: [w.qkv, w.z], power: power)
             try enc.launchLanes([qkv], [z])
             try enc.launchLanes([[gates, {}]] + sequences.map { q in [{ try convolve(q) }, { try recur(q) }] })
         } else {

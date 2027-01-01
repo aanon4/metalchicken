@@ -151,12 +151,17 @@ import Testing
     }
 
     /// Many conversations in one pass, as the M5 Max runs them, each with the bits it has alone.
-    @Test(arguments: names) func sharedPassKeepsTheBits(name: String) throws {
+    @Test(arguments: names, [2, 1]) func sharedPassKeepsTheBits(name: String, halves: Int) throws {
         var t = try MetalContext.accurate().tuning
+        if halves == 1 {
+            guard try MetalContext().info.supports("apple10") else { return }
+            t = try DecodeLinearTests.context(halves: 1).tuning
+        }
         t.numerics.tensorLinearMinWork = 1024
         t.numerics.tensorLinearMinWorkWide = 1024
         t.numerics.matmulMinRows = 9
         let ctx = try MetalContext(tuning: t), m = try Self.paired(name, ctx), text = try Setup(name).text, spec = m.blockDraft!.spec
+        m.ops.decodeRowsFrom.outputs = 0
         let batch = try m.makeBatch(maxRows: 64, maxContext: 64, maxWindow: 1)
         try batch.useBlockDraft()
         let all = try (0..<16).map { i in
@@ -169,6 +174,30 @@ import Testing
         for n in [2, 4, 5, 9, 16] {
             #expect(try batch.guessBlocks(Array(all.prefix(n)), vocabulary: m.arch.vocabSize) == Array(alone.prefix(n)), "\(name) \(n)")
         }
+    }
+
+    /// With one product per activation and rows prepared for the decode linears: what the draft keeps of a step that checks many
+    /// guesses is what it keeps of its tokens one at a time, so it guesses the same.
+    @Test(arguments: names) func contextOfChecksKeepsTheBits(name: String) throws {
+        guard try MetalContext().info.supports("apple10") else { return }
+        let ctx = try DecodeLinearTests.context(halves: 1), m = try Self.paired(name, ctx), text = try Setup(name).text, spec = m.blockDraft!.spec
+        m.ops.decodeRowsFrom.outputs = 0
+        let batch = try m.makeBatch(maxRows: 64, maxContext: 64, maxWindow: 1)
+        try batch.useBlockDraft()
+        if m.keepsRecurrentState { try batch.keepInputs() }
+        func guesses(_ n: Int, atOnce: Bool) throws -> [[BlockDraft.Guess]] {
+            let s = try m.makeSession(maxContext: 64, requestID: n, maxWindow: 1, batch: batch), t = (0..<(5 + n)).map { text[(n + $0) % text.count] }
+            for x in t[..<(atOnce ? 5 : 5 + n)] { _ = try s.forward([x]) }
+            if atOnce {
+                try batch.ensureLogitRows(n)
+                s.writeInputs(slot: 0, row: 0, tokens: Array(t[5...]), startPosition: 5)
+                try batch.finish(batch.encodeStep([s.stepEntry(tokens: n, headRows: n, sample: nil, rollback: true)], slot: 0))
+            }
+            #expect(s.position == 5 + n)
+            return try batch.guessBlocks([.init(session: s, anchor: text[5], sampling: nil, limit: spec.guesses)], vocabulary: m.arch.vocabSize)
+        }
+        for n in [7, 9, 16, 32] { #expect(try guesses(n, atOnce: true) == guesses(n, atOnce: false), "\(name) \(n)") }
+        #expect(m.ops.pipelineNames.contains("linear_decode_rows"))
     }
 
     // MARK: Choosing

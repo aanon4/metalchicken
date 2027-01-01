@@ -80,7 +80,9 @@ struct DecodeLinearTests {
         var x = BatchedExpertTests.input(s.rows, h, seed: 4)
         for i in x.indices { x[i] *= [1, 1e-6, 300, 1e4, 1][i / h % 5] }
         let o = Self.ops(one), all = try TensorLinearTests.run(o, w1, x, rows: s.rows, gap: 8)
-        #expect(o.pipelineNames == ["linear_decode\(s.rows <= 8 ? "" : v >= 2048 ? "_pairs" : "_two")_\(s.group == nil ? "bf16" : "int4")"])
+        let format = s.group == nil ? "bf16" : "int4"
+        #expect(Set(o.pipelineNames) == (s.rows <= 8 ? ["linear_decode_\(format)"] : v >= 2048 ? ["linear_decode_rows", "linear_decode_ready_\(format)"]
+                                         : ["linear_decode_two_\(format)"]))
         #expect(try all == TensorLinearTests.run(Self.ops(two), w2, x.map(Self.rounded), rows: s.rows))
         #expect(try all != TensorLinearTests.run(Self.ops(two), w2, x, rows: s.rows))
         for n in 1...s.rows {
@@ -88,14 +90,13 @@ struct DecodeLinearTests {
             let part = try TensorLinearTests.run(o, w1, Array(x[(first * h)...]), rows: n)
             #expect(part == Array(all[(first * v)...]), "\(n) rows")
         }
-        for from in [0, 1000] {      // half the simdgroups per tile always, or never
-            o.decodePairsFrom = (from, 0)
+        for from in [0, 1000] {      // rows prepared always, or never
+            o.decodeRowsFrom = (from, 0)
             for n in [1, 8, 9, s.rows] where n <= s.rows {
-                #expect(try TensorLinearTests.run(o, w1, Array(x[..<(n * h)]), rows: n) == Array(all[..<(n * v)]), "\(n) rows, pairs from \(from)")
+                #expect(try TensorLinearTests.run(o, w1, Array(x[..<(n * h)]), rows: n) == Array(all[..<(n * v)]), "\(n) rows, prepared from \(from)")
             }
         }
-        let kinds = Set(o.pipelineNames.map { $0.dropLast(5) })
-        #expect(s.rows <= 8 ? kinds == ["linear_decode"] : kinds == ["linear_decode", "linear_decode_two", "linear_decode_pairs"])
+        #expect(Set(o.pipelineNames) == Set(["linear_decode_rows", "linear_decode_ready_\(format)", "linear_decode_\(format)"] + (s.rows <= 8 ? [] : ["linear_decode_two_\(format)"])))
         func known(_ c: MetalContext, _ w: GPUTensor, _ x: [Float], rows: Int) throws -> [Float] {
             let y = try c.floatBuffer(count: rows * v), b = try c.floatBuffer(x), o = Self.ops(c)
             try c.run { enc in try o.linear(enc, x: BufferSlice(b), weight: w, out: BufferSlice(y), rows: rows, split: nil, power: 16) }
@@ -152,6 +153,40 @@ struct DecodeLinearTests {
         try check(even, power: 64, 1e-5)
     }
 
+    /// Rows prepared once (`decodeRows`) give each product the bits it has when its tiles prepare them: runs of zeros, of values far
+    /// apart, infinities and NaNs; more runs than blocks of k; several products of one preparation, and one in a lane, which makes none.
+    /// Also with a power known beforehand, here one so small that halves lose bits by it.
+    @Test(arguments: [nil, 32] as [Int?], [32, 224, 544, 2048])
+    func preparedRows(group: Int?, inDim h: Int) throws {
+        let free = try preparedRows(group: group, inDim: h, power: 0), known = try preparedRows(group: group, inDim: h, power: 0x1p-10)
+        #expect(free != known)
+    }
+    private func preparedRows(group: Int?, inDim h: Int, power: Float) throws -> [UInt32] {
+        let ctx = try Self.context(halves: 1), rows = 27, outs = [64, 290, 512]
+        var x = BatchedExpertTests.input(rows, h, seed: 9)
+        let sizes: [Float] = power == 0 ? [1, 1e-20, 3e4, 1e12] : [1, 1e-2, 30, 0.1]
+        for i in x.indices { x[i] *= sizes[(i / h + i % h / 32) % 4] }
+        for k in 0..<h where k % 64 < 32 { x[2 * h + k] = 0 }
+        for k in 0..<h { x[3 * h + k] = 0 }
+        (x[5 * h + 7], x[11 * h + h - 1], x[26 * h]) = (.infinity, .nan, -.infinity)
+        let ws = try outs.map { try Self.weight(ctx, .init(out: $0, inDim: h, rows: rows, group: group), seed: UInt64($0)) }, xb = try ctx.floatBuffer(x)
+        func run(_ prepared: Bool, lanes: Bool = false) throws -> (bits: [[UInt32]], names: Set<String>) {
+            let o = Self.ops(ctx), ys = try outs.map { try ctx.floatBuffer([Float](repeating: -7, count: rows * $0 + 8)) }
+            o.decodeRowsFrom = (prepared ? 1 : 1000, 0)
+            try ctx.run { enc in
+                if lanes { try enc.launchLanes(zip(ws, ys).map { w, y in [{ try o.linear(enc, x: BufferSlice(xb), weight: w, out: BufferSlice(y), rows: rows, split: nil, power: power) }] }) }
+                else { try o.linears(enc, x: BufferSlice(xb), zip(ws, ys).map { ($0, BufferSlice($1)) }, rows: rows, split: nil, power: power) }
+            }
+            for (y, v) in zip(ys, outs) { #expect(y.floats(count: rows * v + 8)[(rows * v)...].allSatisfy { $0 == -7 }) }
+            return (zip(ys, outs).map { y, v in y.floats(count: rows * v).map { $0.isNaN ? 1 : $0.bitPattern } }, o.pipelineNames)
+        }
+        let own = try run(false), ready = try run(true), lane = try run(true, lanes: true), f = group == nil ? "bf16" : "int4"
+        #expect(own.names == ["linear_decode_two_\(f)"] && lane.names == own.names && ready.names == ["linear_decode_rows", "linear_decode_ready_\(f)"])
+        for (i, v) in outs.enumerated() { #expect(own.bits[i] == ready.bits[i] && own.bits[i] == lane.bits[i], "\(v) outputs") }
+        #expect(own.bits[0].contains { $0 != 1 && Float(bitPattern: $0) != 0 } && own.bits[0].contains(1))
+        return own.bits[0]
+    }
+
     /// gate, up and their product in one launch, a row's bits the same in any number of rows.
     @Test(arguments: [nil, 32] as [Int?], [Activation.silu, .geluTanh])
     func swiGLU(group: Int?, activation: Activation) throws {
@@ -182,7 +217,7 @@ struct DecodeLinearTests {
         }
         let all = try fused(s.rows), c = Comparison(all, want, atol: group == nil ? 2e-6 : 1e-4, rtol: 1e-5)
         #expect(c.passed, "\(c)")
-        if halves == 1 { for from in [0, 1000] { o.decodePairsFrom = (from, 0); #expect(try fused(s.rows) == all) } }
+        if halves == 1 { for from in [0, 1000] { o.decodeRowsFrom = (from, 0); #expect(try fused(s.rows) == all) } }
         for n in 1..<s.rows { #expect(try fused(n, from: s.rows - n) == Array(all[((s.rows - n) * s.out)...]), "\(n) rows") }
     }
 

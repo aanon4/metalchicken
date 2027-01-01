@@ -32,18 +32,44 @@ extension Ops {
                 height: (rows + tile - 1) / tile, depth: 1)
     }
     /// Which kernel (the kinds of tiles in include/decode.h: the same bits), and its threads: tiles of more than 8 rows have kernels of their own.
-    private func tile(_ outputs: Int, rows: Int) -> (kernel: String, threads: MTLSize) {
-        guard linearTileRows == 16, rows > 8 else { return ("", MTLSize(width: 32 * Self.decodeRuns, height: 1, depth: 1)) }
-        let pairs = rows >= decodePairsFrom.rows && outputs >= decodePairsFrom.outputs
-        return pairs ? ("_pairs", MTLSize(width: 16 * Self.decodeRuns, height: 1, depth: 1)) : ("_two", MTLSize(width: 32 * Self.decodeRuns, height: 1, depth: 1))
+    private func tile(rows: Int, ready: Bool) -> (kernel: String, threads: MTLSize) {
+        if ready { return ("_ready", MTLSize(width: 16 * Self.decodeRuns, height: 1, depth: 1)) }
+        return (linearTileRows == 16 && rows > 8 ? "_two" : "", MTLSize(width: 32 * Self.decodeRuns, height: 1, depth: 1))
     }
 
-    /// y = x w^T. `power`: a power of two that suits every row of x (`boundScale`); 0: measured.
+    /// Rows prepared once for all decode linears that read them: halves after a power of two per run of k, and the powers' inverses.
+    struct DecodeRows {
+        let halves, undo: BufferSlice
+    }
+
+    /// Prepares x's rows (a launch; in the model's `tensorScratch`: until the next call) if the decode linears among `weights`
+    /// gain by it, else nil: then each tile sees to its own. The bits are the same.
+    func decodeRows(_ enc: MTLComputeCommandEncoder, x: BufferSlice, rows: Int, for weights: [GPUTensor?], power: Float = 0,
+                    inStride: Int? = nil) throws -> DecodeRows? {
+        guard linearTileRows == 16, rows >= max(decodeRowsFrom.rows, 1) else { return nil }
+        let readers = weights.compactMap { $0 }.filter { linearKernel($0, rows: rows) == .decode }
+        guard let inDim = readers.first?.shape[1], readers.reduce(0, { $0 + $1.shape[0] }) >= decodeRowsFrom.outputs else { return nil }
+        precondition(readers.allSatisfy { $0.shape[1] == inDim }, "products over one input")
+        let halves = BufferSlice(try tensorScratch(bytes: rows * (inDim * 2 + Self.decodeRuns * 4)))
+        let r = DecodeRows(halves: halves, undo: halves.advanced(byBytes: rows * inDim * 2))
+        enc.setComputePipelineState(try pipeline("linear_decode_rows"))
+        bind(enc, x, 0); bind(enc, r.halves, 1); bind(enc, r.undo, 2)
+        let n = UInt32(inDim)
+        set(enc, LinearParams(rows: UInt32(rows), inDim: n, outDim: n, inStride: UInt32(inStride ?? inDim), outStride: n, wStride: n, groupShift: 0), index: 3)
+        set(enc, power, index: 4)
+        enc.launchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32 * Self.decodeRuns, height: 1, depth: 1))
+        return r
+    }
+
+    /// y = x w^T. `power`: a power of two that suits every row of x (`boundScale`); 0: measured. Without `ready` rows
+    /// it prepares them itself, where that pays and the launch need not be a single one (in a lane).
     func decodeLinear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice, params p: LinearParams,
-                      power: Float) throws {
-        let tile = tile(Int(p.outDim), rows: Int(p.rows))
+                      power: Float, ready: DecodeRows? = nil) throws {
+        let ready = try ready ?? (Overlap.stage == nil ? decodeRows(enc, x: x, rows: Int(p.rows), for: [w], power: power, inStride: Int(p.inStride)) : nil)
+        let tile = tile(rows: Int(p.rows), ready: ready != nil)
         enc.setComputePipelineState(try weightPipeline("linear_decode\(tile.kernel)", w))
-        bind(enc, x, 0)
+        bind(enc, ready?.halves ?? x, 0)
+        if let ready { bind(enc, ready.undo, 6) }
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
         bind(enc, out, 2)
         set(enc, p, index: 3)
@@ -54,13 +80,15 @@ extension Ops {
 
     /// out = act(x gate^T) * (x up^T) in one launch, the bits of three.
     func decodeSwiGLU(_ enc: MTLComputeCommandEncoder, x: BufferSlice, gate: GPUTensor, up: GPUTensor, out: BufferSlice, rows: Int,
-                      activation: Activation, power: Float) throws {
+                      activation: Activation, power: Float, ready: DecodeRows? = nil) throws {
         precondition(gate.shape == up.shape && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize,
                      "unsupported fused SwiGLU")
         let n = UInt32(gate.shape[1]), m = UInt32(gate.shape[0])
-        let tile = tile(Int(m), rows: rows)
+        let ready = try ready ?? (Overlap.stage == nil ? decodeRows(enc, x: x, rows: rows, for: [gate, up], power: power) : nil)
+        let tile = tile(rows: rows, ready: ready != nil)
         enc.setComputePipelineState(try weightPipeline("linear_decode_swiglu\(tile.kernel)", gate))
-        bind(enc, x, 0)
+        bind(enc, ready?.halves ?? x, 0)
+        if let ready { bind(enc, ready.undo, 8) }
         enc.setBuffer(gate.buffer, offset: gate.offset, index: 1)
         enc.setBuffer(up.buffer, offset: up.offset, index: 2)
         bind(enc, out, 3)

@@ -158,6 +158,7 @@ import Testing
         t.performance.mostCopiedDrafts = 31
         let model = try MetalChicken.Model(directory: m.weights, context: MetalContext(tuning: t))
         #expect(model.maxVerifyTokens == 32)
+        model.ops.decodeRowsFrom.outputs = 0        // the fixtures' products are too small to have their rows prepared
         let ids = try ReferenceFixture(m.name).inputIDs, context = 72, v = model.arch.vocabSize
         let tokens = (0..<44).map { ids[($0 * 5 + 2) % ids.count] }, chunk = (0..<33).map { ids[($0 * 3 + 1) % ids.count] }
         func same(_ a: ArraySlice<Float>, _ b: [Float]) -> Bool { a.elementsEqual(b) { $0.bitPattern == $1.bitPattern } }
@@ -191,6 +192,7 @@ import Testing
                 #expect(try same(s.forward([tokens[5 + keep]])[...], single[keep]), "\(m.name) after \(keep) of \(n)")
             }
         }
+        if m5 && m.name == "synthetic-qwen4-wide" { #expect(model.ops.pipelineNames.contains("linear_decode_rows")) }
     }
 
     /// Copies as found, with step times: same tokens; checked where longer
