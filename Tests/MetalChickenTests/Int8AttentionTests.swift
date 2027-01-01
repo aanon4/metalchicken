@@ -308,20 +308,24 @@ import Testing
         }
     }
 
-    /// Chunks and generation steps of whole models against the same with caches in 16 bits.
+    /// Chunks and generation steps of whole models against the same with caches in 16 bits. The median of several texts:
+    /// now and then a near-tied expert goes the other way (one part in fifty, with one or two products per activation), 0.06 instead of 0.001.
     @Test(arguments: ["qwen4"] + plain) func closeToSixteenBits(_ type: String) throws {
         let made = type == "qwen4" ? nil : try Self.plainModel(type)
         defer { if let made { try? FileManager.default.removeItem(at: made.dir) } }
         let m = try made?.model ?? #require(SplitCacheTests.models.first { $0.name == "synthetic-qwen4-wide" })
-        func logits(_ bits: Int) throws -> [[Float]] {
-            let model = try Self.model(m) { $0.numerics.attentionBits = bits }
-            let s = try model.makeSession(maxContext: 192), t = (0..<120).map { $0 * 17 % 190 + 2 }
+        let models = try [16, 8].map { bits in try Self.model(m) { $0.numerics.attentionBits = bits } }
+        func logits(_ model: MetalChicken.Model, _ step: Int) throws -> [[Float]] {
+            let s = try model.makeSession(maxContext: 192), t = (0..<120).map { $0 * step % 190 + 2 }
             return [try s.forward(Array(t[..<90]))] + (try [90..<91, 91..<97, 97..<98, 98..<120].map { try s.forward(Array(t[$0])) })
         }
-        for (i, (x, y)) in zip(try logits(16), try logits(8)).enumerated() {
-            func size(_ v: [Float]) -> Double { (v.reduce(0.0) { $0 + Double($1 * $1) } / Double(v.count)).squareRoot() }
-            let e = size(zip(x, y).map { $0 - $1 }) / size(x)
-            #expect(e > 0 && e < 0.03, "\(m.name), part \(i): \(e)")
+        func size(_ v: [Float]) -> Double { (v.reduce(0.0) { $0 + Double($1 * $1) } / Double(v.count)).squareRoot() }
+        let errors = try [17, 19, 23, 29, 31].map { step in
+            zip(try logits(models[0], step), try logits(models[1], step)).map { x, y in size(zip(x, y).map { $0 - $1 }) / size(x) }
+        }
+        for i in errors[0].indices {
+            let e = errors.map { $0[i] }.sorted()
+            #expect(e[0] > 0 && e[2] < (type == "qwen4" ? 0.005 : 0.03), "\(m.name), part \(i): \(e)")
         }
     }
 

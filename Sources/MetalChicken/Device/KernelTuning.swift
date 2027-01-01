@@ -96,6 +96,11 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// half and the half that rounding left (float32 accuracy); 1: the
         /// rounded one only (faster, off by ~4e-4 of a product).
         public var tensorHalves = 2
+        /// As `tensorHalves`, for the linears of generation steps (core/linear_decode), where that is 1: 1 takes 16 rows for
+        /// the time of 8. A row has the same bits in a step of any size either way.
+        public var decodeHalves = 2
+        /// `decodeHalves` where it means anything.
+        var decodeProducts: Int { tensorHalves == 1 ? decodeHalves : 2 }
         /// Bits per activation of int4 products in prompt chunks (rows of one sequence:
         /// `Ops.int8MinRows`), with `tensorHalves` 1: 16, halves as above, or 8, integers with a scale
         /// per 64 values (core/linear_int8, moe/experts_int8), where shapes allow.
@@ -258,6 +263,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.hyperKernels = .tensor
         t.numerics.deltaNetKernels = .tensor
         t.numerics.tensorHalves = 1
+        t.numerics.decodeHalves = 1
         t.numerics.activationBits = 8
         t.numerics.attentionBits = 8
         t.numerics.attentionSmallTilesFrom = 8192
@@ -332,6 +338,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
     public var kernelMacros: [String: NSObject] {
         ["ROW_THREADS": "\(numerics.normThreads)u" as NSString,
          "XT_HALVES": "\(numerics.tensorHalves)" as NSString,
+         "XD_HALVES": "\(numerics.decodeProducts)" as NSString,
          "EMM_ROWS": "\(performance.expertTileRows)u" as NSString,
          "EMM_K": "\(performance.expertTileK)u" as NSString,
          "LIN_FAST_OUTS": "\(performance.linearFastOuts)u" as NSString,
@@ -367,6 +374,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         // Decode steps of a few tokens must give the bits of one at a time.
         try require(n.tensorLinearMinRows > 8, "tensorLinearMinRows must be > 8")
         try require(n.tensorHalves == 1 || n.tensorHalves == 2, "tensorHalves \(n.tensorHalves): 1 or 2")
+        try require(n.decodeHalves == 1 || n.decodeHalves == 2, "decodeHalves \(n.decodeHalves): 1 or 2")
         try require(n.activationBits == 8 || n.activationBits == 16, "activationBits \(n.activationBits): 8 or 16")
         try require(n.attentionBits == 8 || n.attentionBits == 16, "attentionBits \(n.attentionBits): 8 or 16")
         try require(n.attentionSmallTilesFrom >= 0, "attentionSmallTilesFrom \(n.attentionSmallTilesFrom): 0 or more")

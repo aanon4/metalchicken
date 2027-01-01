@@ -6,10 +6,12 @@ import Metal
 /// depend on how many rows a step has, so steps that check drafts still give
 /// the tokens of one token at a time.
 extension Ops {
-    /// kDecodeRuns in include/decode.h: simdgroups per tile.
+    /// kDecodeRuns in include/decode.h: runs of k per tile.
     static let decodeRuns = 16
-    /// Rows of a tile.
+    /// Rows of a tile of the hyper-connections' kernels, and of the linears' with two products per activation ...
     static let decodeTileRows = 8
+    /// ... or as many as `numerics.decodeHalves` lets the linears have (kDecodeTileRows in include/decode.h).
+    private var linearTileRows: Int { 16 / context.tuning.numerics.decodeProducts }
     /// Outputs from which these kernels are used (fewer do not fill the GPU:
     /// `linear_wide` is faster).
     static let decodeMinOutputs = 64
@@ -25,23 +27,29 @@ extension Ops {
         }
     }
 
-    private func groups(_ outputs: Int, rows: Int) -> MTLSize {
+    private func groups(_ outputs: Int, rows: Int, of tile: Int = Ops.decodeTileRows) -> MTLSize {
         MTLSize(width: (outputs + Self.tensorLinearTile - 1) / Self.tensorLinearTile,
-                height: (rows + Self.decodeTileRows - 1) / Self.decodeTileRows, depth: 1)
+                height: (rows + tile - 1) / tile, depth: 1)
     }
-    private var decodeThreads: MTLSize { MTLSize(width: 32 * Self.decodeRuns, height: 1, depth: 1) }
+    /// Which kernel (the kinds of tiles in include/decode.h: the same bits), and its threads: tiles of more than 8 rows have kernels of their own.
+    private func tile(_ outputs: Int, rows: Int) -> (kernel: String, threads: MTLSize) {
+        guard linearTileRows == 16, rows > 8 else { return ("", MTLSize(width: 32 * Self.decodeRuns, height: 1, depth: 1)) }
+        let pairs = rows >= decodePairsFrom.rows && outputs >= decodePairsFrom.outputs
+        return pairs ? ("_pairs", MTLSize(width: 16 * Self.decodeRuns, height: 1, depth: 1)) : ("_two", MTLSize(width: 32 * Self.decodeRuns, height: 1, depth: 1))
+    }
 
     /// y = x w^T. `power`: a power of two that suits every row of x (`boundScale`); 0: measured.
     func decodeLinear(_ enc: MTLComputeCommandEncoder, x: BufferSlice, weight w: GPUTensor, out: BufferSlice, params p: LinearParams,
                       power: Float) throws {
-        enc.setComputePipelineState(try weightPipeline("linear_decode", w))
+        let tile = tile(Int(p.outDim), rows: Int(p.rows))
+        enc.setComputePipelineState(try weightPipeline("linear_decode\(tile.kernel)", w))
         bind(enc, x, 0)
         enc.setBuffer(w.buffer, offset: w.offset, index: 1)
         bind(enc, out, 2)
         set(enc, p, index: 3)
         _ = bindScales(enc, w, index: 4)
         set(enc, DecodePowers(weights: w.decodePower, rows: power), index: 5)
-        enc.launchThreadgroups(groups(Int(p.outDim), rows: Int(p.rows)), threadsPerThreadgroup: decodeThreads)
+        enc.launchThreadgroups(groups(Int(p.outDim), rows: Int(p.rows), of: linearTileRows), threadsPerThreadgroup: tile.threads)
     }
 
     /// out = act(x gate^T) * (x up^T) in one launch, the bits of three.
@@ -50,7 +58,8 @@ extension Ops {
         precondition(gate.shape == up.shape && gate.dtype == up.dtype && gate.rowStride == up.rowStride && gate.int4?.groupSize == up.int4?.groupSize,
                      "unsupported fused SwiGLU")
         let n = UInt32(gate.shape[1]), m = UInt32(gate.shape[0])
-        enc.setComputePipelineState(try weightPipeline("linear_decode_swiglu", gate))
+        let tile = tile(Int(m), rows: rows)
+        enc.setComputePipelineState(try weightPipeline("linear_decode_swiglu\(tile.kernel)", gate))
         bind(enc, x, 0)
         enc.setBuffer(gate.buffer, offset: gate.offset, index: 1)
         enc.setBuffer(up.buffer, offset: up.offset, index: 2)
@@ -60,7 +69,7 @@ extension Ops {
         set(enc, LinearParams(rows: UInt32(rows), inDim: n, outDim: m, inStride: n, outStride: m, wStride: UInt32(gate.rowStride),
                               groupShift: shift, activation: activation.kernelCode), index: 4)
         set(enc, DecodePowers(weights: gate.decodePower, second: up.decodePower, rows: power), index: 7)
-        enc.launchThreadgroups(groups(Int(m), rows: rows), threadsPerThreadgroup: decodeThreads)
+        enc.launchThreadgroups(groups(Int(m), rows: rows, of: linearTileRows), threadsPerThreadgroup: tile.threads)
     }
 
     /// Whether a hyper-connection read of `rows` rows runs its projections on these kernels. In 8 bits any number

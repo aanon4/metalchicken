@@ -20,6 +20,9 @@ public final class Ops: @unchecked Sendable {
     /// BF16 and int4 weights, and per-row kernels for the smaller ones;
     /// `.reference` forces the reference `linear` kernel.
     public var linearKernels: KernelFamily
+    /// Rows and outputs from which decode linears with one product per activation take half the simdgroups per tile. The same
+    /// bits for any value (tests set it). M5 Max, 2048 x 8192, us at 16 / 32 rows 34.1 / 61.6 -> 32.6 / 49.7; 512 outputs 5.9 -> 6.5 at 16.
+    var decodePairsFrom = (rows: 9, outputs: 2048)
     /// Linears below the tensor kernels' sizes: `.tensor` runs `linear_decode`
     /// where it can (`takesDecodeLinear`), else per-row kernels.
     public var decodeKernels: KernelFamily
@@ -105,6 +108,7 @@ public final class Ops: @unchecked Sendable {
         let v = Ops(context: context, cache: cache)
         v.linearKernels = linearKernels
         v.decodeKernels = decodeKernels
+        v.decodePairsFrom = decodePairsFrom
         v.matmulMinRows = matmulMinRows
         v.attentionWholeFrom = attentionWholeFrom
         v.attentionTensorFrom = attentionTensorFrom

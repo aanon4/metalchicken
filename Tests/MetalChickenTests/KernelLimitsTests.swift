@@ -65,7 +65,8 @@ extension KernelLimitsTests {
             }
         }
         for d in ["bf16", "int4"] {
-            for (name, threads) in [("linear_decode", 32 * Ops.decodeRuns), ("linear_decode_swiglu", 32 * Ops.decodeRuns),
+            for (name, threads) in [("linear_decode", 32 * Ops.decodeRuns), ("linear_decode_swiglu", 32 * Ops.decodeRuns), ("linear_decode_two", 32 * Ops.decodeRuns), ("linear_decode_pairs", 16 * Ops.decodeRuns),
+                                    ("linear_decode_swiglu_two", 32 * Ops.decodeRuns), ("linear_decode_swiglu_pairs", 16 * Ops.decodeRuns),
                                     ("hc_down_decode_bf16", 32 * Ops.hyperDownRuns), ("hc_down_decode_f32", 32 * Ops.hyperDownRuns),
                                     ("hc_up_mix_decode_bf16", 256), ("hc_up_mix_decode_f32", 256)] where d == "bf16" || !name.hasPrefix("hc_") {
                 let p = try ctx.pipeline(function: "\(name)_\(d)")

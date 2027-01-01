@@ -81,6 +81,7 @@ import Testing
         #expect(invalid { $0.numerics.normThreads = 384 } && invalid { $0.numerics.normThreads = 1024 })   // 512 threads here
         #expect(invalid { $0.numerics.serveChunk = 0 } && invalid { $0.performance.attentionPickedFrom = -1 } && invalid { $0.numerics.prefillChunk = 0 } && invalid { $0.performance.sampleSplitFrom = -1 } && invalid { $0.performance.expertSharedFrom = -1 })
         #expect(invalid { $0.numerics.tensorHalves = 0 } && invalid { $0.numerics.tensorHalves = 3 } && !invalid { $0.numerics.tensorHalves = 1 })
+        #expect(invalid { $0.numerics.decodeHalves = 0 } && invalid { $0.numerics.decodeHalves = 3 } && !invalid { $0.numerics.decodeHalves = 1 })
         #expect(invalid { $0.numerics.activationBits = 4 } && !invalid { $0.numerics.activationBits = 8 })
         #expect(invalid { $0.numerics.linearCodesMB = -1 } && !invalid { $0.numerics.linearCodesMB = 2048 })
         #expect(invalid { $0.numerics.hyperBits = 4 } && !invalid { $0.numerics.hyperBits = 8 })
@@ -141,6 +142,7 @@ import Testing
         numerics.decodeKernels = .tensor
         numerics.deltaNetKernels = .tensor
         numerics.tensorHalves = 1
+        numerics.decodeHalves = 1
         numerics.activationBits = 8
         numerics.hyperBits = 8
         numerics.linearCodesMB = 2048

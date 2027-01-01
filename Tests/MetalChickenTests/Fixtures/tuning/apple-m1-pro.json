@@ -9,6 +9,7 @@
     "batchedExpertMinTokens" : 16,
     "batchedExpertMinTokensFP4" : 16,
     "decodeKernels" : "fast",
+    "decodeHalves" : 2,
     "deltaNetChunkFrom" : 16,
     "deltaNetKernels" : "fast",
     "expertKernels" : "fast",

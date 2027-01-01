@@ -63,7 +63,7 @@ measurements) on 2026-12-27. Remove an item when it is done.
       Memory that could still go: the token embedding (1.0 GB, wired whenever the GPU works: the CPU would have to fetch its rows; it knows a step's ids, but not the draft pass's first token, which the GPU picks: waiting for it costs some of the 0.3 ms per
       step that sending the pass early gained; not measured); two of a chat's four copies of the recurrent state (~130 MB per chat: partly kept steps of 2 and 3 tokens would be redone as longer ones are, ~0.9 ms each).
       Guess trees (replayed 2027-01-01 on 30 replies, 11,341 tokens, the draft's best 16 candidates per position): with today's step times +1% on code, +3% on other tasks at best; always checking 16 rows would lose 22-24%. They would pay (+3 to 5%) once a cycle of 16 rows
-      took 18 ms, as Splash's; it takes 24. Cheaper 16-row steps come first.
+      took 18 ms (Splash 19.8); it takes 22.0 (2027-01-01, was 22.9; the "24" used for the replay was a single step). Cheaper 16-row steps come first.
       The MTP head over prompt rows (~4% of a served prompt; not with a draft model).
       Not run yet since: real models other than Qwen4 (Tim's decision, for now), and what the
       last layer's shortcut gains there.

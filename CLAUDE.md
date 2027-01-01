@@ -978,7 +978,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   others `.fast`; `include/decode.h`, `core/linear_decode`, `hyper/hyper_decode`, `Engine/DecodeLinear.swift`; learnt
   from Splash): steps of several rows (drafts being checked, several chats) for little more than one. A tile is one
   16 x 32 x 16 product whose rows 0-7 are 8 activation rows rounded to half and rows 8-15 what that left: float32
-  accuracy (2e-7) whatever `tensorHalves` says, 8 rows for the price of one. k in 16 runs, a simdgroup each, added in
+  accuracy (2e-7) whatever `tensorHalves` says, 8 rows for the price of one (linears on M5 Max: 16 rows, rounded, since 2027-01-01, `decodeHalves` below). k in 16 runs, a simdgroup each, added in
   order. Every step size runs the same kernel, so a row keeps its bits and drafts still give the tokens of one token
   at a time (texts of 8 prompts x 300 tokens the same with and without drafts, at 1 to 8 chats). For int4 (groups of
   32) and BF16 weights from 64 outputs, inputs in whole 32s; DeltaNet's b / a and other narrow ones keep `linear_wide`.
@@ -3052,6 +3052,17 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   The rest of what is wired is read: the files' other tensors, the 8-bit large linears (1.3 GB; chunks) beside their int4 form (steps), the 8-bit hyper-connections (0.35), sessions, scratch. Two parts are larger than they must be (`TODO.md`): the token embedding (1.0 GB, not locked, but wired while
   the GPU works, for a few rows a step) and the recurrent state's four copies per chat (~265 MB).
   `WeightPartsTests`, `Qwen4ModelTests.unreadWeightsAreLetGo` (opt-in: the fixtures are too narrow): 9 of 10 mutations caught, the other changed no result and its code is gone.
+- One product per activation in generation steps too (2027-01-01; `numerics.decodeHalves`, M5 Max 1, others 2; only with `tensorHalves` 1; `include/decode.h`, `core/linear_decode`): the decode linears' 16-row product holds 16 rows
+  rounded to halves, not 8 rows and what their rounding left. Hyper-connections, attention's own products and the experts keep their kernels. A row still has the same bits in a step of any size: 16 runs of k, added in pairs, then the pairs in
+  order. Three kinds of tiles, kernels of their own: up to 8 rows (`linear_decode`), 16 (`_two`), and 16 by half the simdgroups, each a pair of runs (`_pairs`, from 2048 outputs), which fits all sums into the threadgroup memory at once.
+  Alone, int4, us at 8 / 16 / 32 rows: 2048 x 8192 28.7 / 41.6 / 71.5 -> 26.7 / 31.1 / 43.0, the head 297 / 532 / 1044 -> 274 / 316 / 464.
+  Qwen4 int4-linears, a whole cycle (step, draft pass, redo) by the GPU's clock at 1 / 3 / 8 / 16 / 32 rows, ms: 10.1 / 12.6 / 16.4 / 22.9 / 36.2 -> 10.1 / 12.6 / 16.3 / 22.0 / 32.9 (Splash 11.1 / 13.3 / 16.5 / 19.8). At 16 rows DeltaNet
+  3.84 -> 3.34, head 1.33 -> 0.85, attention 1.19 -> 1.06; what is left to Splash there is the experts (12.5 : 10.4). Served, one chat: no difference; four at once, short prompts 441 / 422 -> 455 / 446 tok/s, the 25 tasks 48.8 -> 48.5 s (nothing measurable).
+  Quality from full accuracy (32 texts, steps after 2,048 and 12,288 tokens; KL two products -> one): 0.0113 -> 0.0119 and 0.0111 -> 0.0113, loss changes within a standard error: no measurable difference. 19 of 25 replies differ from those with two
+  products, none between alone, four at once and without drafts. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
+  `metalchicken draft` now always runs at `tensorHalves` 2: it compares with transformers, and refused right recipes otherwise.
+  No help: 8 runs of k (one row 10% slower where there are 4096 outputs). Traps: a kernel that could do several kinds of tiles cost one-token steps 4 to 7% by its registers alone; relaxed maths regroups the sum of pairs unless told not to (`decode_pair`).
+  25 of 27 mutations caught, the others only guard reads past the last row.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

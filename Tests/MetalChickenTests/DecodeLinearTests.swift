@@ -40,11 +40,11 @@ struct DecodeLinearTests {
         return w
     }
 
-    /// Float32 accuracy whatever `numerics.tensorHalves` says, and the same bits for a
+    /// Float32 accuracy with two products per activation, and the same bits for a
     /// row in every number of rows, wherever it lies.
     @Test(arguments: shapes)
     func matchesReference(_ s: Shape) throws {
-        let ctx = try MetalContext(), w = try Self.weight(ctx, s), h = w.shape[1], v = w.shape[0]
+        let ctx = try MetalContext.accurate(), w = try Self.weight(ctx, s), h = w.shape[1], v = w.shape[0]
         let x = BatchedExpertTests.input(s.rows, h, seed: 4), o = Self.ops(ctx)
         let all = try TensorLinearTests.run(o, w, x, rows: s.rows, gap: 8)
         #expect(o.pipelineNames == ["linear_decode_\(s.group == nil ? "bf16" : "int4")"])
@@ -58,12 +58,60 @@ struct DecodeLinearTests {
         }
     }
 
+    /// This Mac's kernels with one or two products per activation of the decode linears.
+    static func context(halves: Int) throws -> MetalContext {
+        var t = KernelTuning.builtIn(for: try MetalContext().info)
+        (t.numerics.tensorHalves, t.numerics.decodeHalves) = (1, halves)
+        return try MetalContext(tuning: t)
+    }
+    /// To the 11 bits of a half, whatever the size.
+    static func rounded(_ x: Float) -> Float {
+        guard x != 0 else { return 0 }
+        let e = Float(sign: .plus, exponent: x.exponent, significand: 1)
+        return Float(Float16(x / e)) * e
+    }
+
+    /// `numerics.decodeHalves` 1: the bits two products give for activations rounded beforehand, and a row's the same in
+    /// every number of rows, wherever it lies. Rows of very different sizes; also with a power known beforehand.
+    @Test(arguments: shapes + [.init(out: 96, inDim: 256, rows: 33), .init(out: 96, inDim: 256, rows: 33, group: 32), .init(out: 2080, inDim: 128, rows: 18, group: 32)])
+    func oneProductRoundsActivations(_ s: Shape) throws {
+        let one = try Self.context(halves: 1), two = try Self.context(halves: 2)
+        let w1 = try Self.weight(one, s), w2 = try Self.weight(two, s), h = w1.shape[1], v = w1.shape[0]
+        var x = BatchedExpertTests.input(s.rows, h, seed: 4)
+        for i in x.indices { x[i] *= [1, 1e-6, 300, 1e4, 1][i / h % 5] }
+        let o = Self.ops(one), all = try TensorLinearTests.run(o, w1, x, rows: s.rows, gap: 8)
+        #expect(o.pipelineNames == ["linear_decode\(s.rows <= 8 ? "" : v >= 2048 ? "_pairs" : "_two")_\(s.group == nil ? "bf16" : "int4")"])
+        #expect(try all == TensorLinearTests.run(Self.ops(two), w2, x.map(Self.rounded), rows: s.rows))
+        #expect(try all != TensorLinearTests.run(Self.ops(two), w2, x, rows: s.rows))
+        for n in 1...s.rows {
+            let first = s.rows - n
+            let part = try TensorLinearTests.run(o, w1, Array(x[(first * h)...]), rows: n)
+            #expect(part == Array(all[(first * v)...]), "\(n) rows")
+        }
+        for from in [0, 1000] {      // half the simdgroups per tile always, or never
+            o.decodePairsFrom = (from, 0)
+            for n in [1, 8, 9, s.rows] where n <= s.rows {
+                #expect(try TensorLinearTests.run(o, w1, Array(x[..<(n * h)]), rows: n) == Array(all[..<(n * v)]), "\(n) rows, pairs from \(from)")
+            }
+        }
+        let kinds = Set(o.pipelineNames.map { $0.dropLast(5) })
+        #expect(s.rows <= 8 ? kinds == ["linear_decode"] : kinds == ["linear_decode", "linear_decode_two", "linear_decode_pairs"])
+        func known(_ c: MetalContext, _ w: GPUTensor, _ x: [Float], rows: Int) throws -> [Float] {
+            let y = try c.floatBuffer(count: rows * v), b = try c.floatBuffer(x), o = Self.ops(c)
+            try c.run { enc in try o.linear(enc, x: BufferSlice(b), weight: w, out: BufferSlice(y), rows: rows, split: nil, power: 16) }
+            return y.floats(count: rows * v)
+        }
+        let even = BatchedExpertTests.input(s.rows, h, seed: 7), by = try known(one, w1, even, rows: s.rows)
+        #expect(try by == known(two, w2, even.map(Self.rounded), rows: s.rows))
+        for n in [1, 8, 9, 16] where n < s.rows { #expect(try known(one, w1, Array(even[..<(n * h)]), rows: n) == Array(by[..<(n * v)]), "\(n) rows") }
+    }
+
     /// Activation rows from 1e-9 to 1e5, with zeros and an outlier; weight rows (float) or
     /// scale groups (int4) of very different sizes. A known power of two is as good as a
     /// measured one, even one far too small.
     @Test(arguments: [nil, 32] as [Int?])
     func extremeMagnitudes(group: Int?) throws {
-        let ctx = try MetalContext(), out = 96, inDim = 256, rows = 16
+        let ctx = try MetalContext.accurate(), out = 96, inDim = 256, rows = 16
         // int4: one power per matrix, so a group 2^-24 of the largest is still exact.
         func size(_ o: Int) -> Float { Float(sign: .plus, exponent: group == nil ? 2 * (o % 23) - 30 : 2 * (o % 13) - 20, significand: 1) }
         var rng = SplitMix(seed: 8)
@@ -107,7 +155,10 @@ struct DecodeLinearTests {
     /// gate, up and their product in one launch, a row's bits the same in any number of rows.
     @Test(arguments: [nil, 32] as [Int?], [Activation.silu, .geluTanh])
     func swiGLU(group: Int?, activation: Activation) throws {
-        let ctx = try MetalContext(), s = Shape(out: 144, inDim: 256, rows: 11, group: group)
+        for halves in [1, 2] { try swiGLU(group: group, activation: activation, halves: halves) }
+    }
+    private func swiGLU(group: Int?, activation: Activation, halves: Int) throws {
+        let ctx = try Self.context(halves: halves), s = Shape(out: 144, inDim: 256, rows: 21, group: group)
         let gate = try Self.weight(ctx, s, seed: 5), up = try Self.weight(ctx, s, seed: 6)
         if let q = up.int4 {    // 64 times gate's: each matrix has a power of two of its own
             let v = (q.scales.buffer.contents() + q.scales.offset).assumingMemoryBound(to: UInt16.self)
@@ -131,6 +182,7 @@ struct DecodeLinearTests {
         }
         let all = try fused(s.rows), c = Comparison(all, want, atol: group == nil ? 2e-6 : 1e-4, rtol: 1e-5)
         #expect(c.passed, "\(c)")
+        if halves == 1 { for from in [0, 1000] { o.decodePairsFrom = (from, 0); #expect(try fused(s.rows) == all) } }
         for n in 1..<s.rows { #expect(try fused(n, from: s.rows - n) == Array(all[((s.rows - n) * s.out)...]), "\(n) rows") }
     }
 

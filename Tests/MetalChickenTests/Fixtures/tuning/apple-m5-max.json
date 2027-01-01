@@ -9,6 +9,7 @@
     "batchedExpertMinTokens" : 24,
     "batchedExpertMinTokensFP4" : 13,
     "decodeKernels" : "tensor",
+    "decodeHalves" : 1,
     "deltaNetChunkFrom" : 16,
     "deltaNetKernels" : "tensor",
     "expertKernels" : "tensor",

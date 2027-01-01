@@ -148,7 +148,10 @@ public struct DraftCommand {
 
     public func run(log: @escaping (String) -> Void) throws -> Outcome {
         let fm = FileManager.default
-        let context = try MetalContext(), book = try RecipeBook.standard()
+        // At float32 accuracy: this Mac's own settings may round what is compared with transformers.
+        var tuning = try MetalContext().tuning
+        tuning.numerics.tensorHalves = 2
+        let context = try MetalContext(tuning: tuning), book = try RecipeBook.standard()
         let path = URL(fileURLWithPath: source)
         if fm.fileExists(atPath: path.appendingPathComponent("probe.json").path) {
             let d = try search(DraftProbe(directory: path), book: book, context: context, log: log)
