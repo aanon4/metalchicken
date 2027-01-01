@@ -26,8 +26,6 @@ struct HyperInt8Params {
     float splitScale;// ... with this power of two
 };
 
-static inline float4 hi_load(device const ushort *p) { return float4(as_type<bfloat4>(*(device const ushort4 *)p)); }
-
 // One row: [the last block's output into the streams], each stream's RMS
 // norm times the norm's weights as codes (a scale per 64 values, the norm's factor in it), and the
 // inject logits. N: values of four per thread (streams * hidden = 4 * 512 * N at most).
@@ -52,7 +50,7 @@ static inline void hi_norm(device ushort *streams, Output y, device float *logit
         stream[i] = at / hidden4;
         v[i] = 0.0f;
         if (at >= width / 4) continue;
-        v[i] = hi_load((device const ushort *)(x + at));
+        v[i] = bf16x4((device const ushort *)(x + at));
         if (p.write) {
             if (at % hidden4 != have) {               // (the streams' same place often is one thread's)
                 have = at % hidden4;
@@ -63,9 +61,9 @@ static inline void hi_norm(device ushort *streams, Output y, device float *logit
             v[i] = float4(fresh);
         }
         ss[stream[i]] += dot(v[i], v[i]);
-        v[i] *= p.offset + hi_load(norm + at * 4);
+        v[i] *= p.offset + bf16x4(norm + at * 4);
         if (p.inject)
-            for (uint j = 0; j < p.streams; ++j) d[stream[i]][j] += dot(hi_load(wi + j * width + at * 4), v[i]);
+            for (uint j = 0; j < p.streams; ++j) d[stream[i]][j] += dot(bf16x4(wi + j * width + at * 4), v[i]);
     }
     ss = simd_sum(ss);
     for (uint s = 0; s < 4; ++s) d[s] = simd_sum(d[s]);
@@ -244,6 +242,13 @@ kernel void hc_up_mix_int8(device const char *low           [[buffer(0)]],
         xl_store_split(v * p.splitScale, c, r, p.hidden, lane, split, splitSums);
         if (c == 0) splitScale[r] = p.splitScale;
     }
+}
+
+// streams[t, s*h + j] = x[t, j], in BF16. Grid: (streams * hidden, tokens).
+kernel void hc_expand_bf16(device const float *x [[buffer(0)]], device bfloat *streams [[buffer(1)]], constant HyperParams &p [[buffer(2)]],
+                           uint2 at [[thread_position_in_grid]])
+{
+    streams[at.y * p.streams * p.hidden + at.x] = bfloat(x[at.y * p.hidden + at.x % p.hidden]);
 }
 
 // Rows of streams between float32 and BF16. Threads: values.

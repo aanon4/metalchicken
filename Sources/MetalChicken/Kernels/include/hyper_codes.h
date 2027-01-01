@@ -8,6 +8,8 @@
 
 constant constexpr uint kHCTile = 32, kHCGroup = 64;
 
+static inline float4 bf16x4(device const ushort *p) { return float4(as_type<bfloat4>(*(device const ushort4 *)p)); }
+
 // A lane's part of a tile: [t][j] values k + 16 t + x .. + 3 of output y + 8 j, and its sums' scales
 // (outputs x .. x + 3, x + 16 .. x + 19).
 static inline void hc_codes_load(device const uint *codes, device const ushort *scales, uint tile, ushort2 at,

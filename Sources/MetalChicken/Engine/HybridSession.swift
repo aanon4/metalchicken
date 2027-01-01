@@ -234,8 +234,10 @@ extension Batch {
             if let s = a.embeddingScale { try ops.scale(enc, x: x, by: s, count: n * h) }
             if let w = m.embeddingNormWeight { try ops.rmsNorm(enc, x: x, weight: w, out: x, rows: n, eps: eps) }
             if hyperModel {
-                try ops.hyperExpand(enc, x: x, streams: streams, tokens: n, hidden: h, count: sN)
-                try toNarrow(enc, runs)
+                for run in runs {
+                    try ops.hyperExpand(enc, x: rows(x, run.row0), streams: narrow(run) ? narrowRows(run.row0) : streamRows(run.row0),
+                                        tokens: run.tokens, hidden: h, count: sN, narrow: narrow(run))
+                }
             }
         }
         // The rows the blocks still run on: all, until the last layer's FFN,
@@ -246,11 +248,14 @@ extension Batch {
         var pending = false
         // Its last run's is still that run's experts' rows (`expertSum`).
         var pendingSum: MoEWeights? = nil
-        // After it `streams` hold every live row, the last block's output included.
-        func flushStreams() {
+        // After it `streams` hold every live row, the last block's output included: but for narrow runs if
+        // `onlyWide`, whose streams and block output stay as they are.
+        func flushStreams(onlyWide: Bool = false) {
             guard hyperModel, pending || live.contains(where: narrow) else { return }
-            precondition(pendingSum == nil, "a block output in pieces that no read takes")
-            let spans = pending ? spans : [], runs = live
+            precondition(onlyWide || pendingSum == nil, "a block output in pieces that no read takes")
+            let runs = onlyWide ? live.filter { !narrow($0) } : live
+            let spans = !pending ? [] : onlyWide ? runs.map { $0.row0..<($0.row0 + $0.tokens) } : spans
+            if onlyWide, spans.isEmpty { return }
             pending = false
             cur.add("hyper write") { enc in
                 try toWide(enc, runs)
@@ -338,12 +343,15 @@ extension Batch {
         func readsNext(_ layer: Model.Layer) -> Bool {
             guard let i = m.layers.firstIndex(where: { $0.index == layer.index }), i + 1 < m.layers.count, m.loop == nil else { return false }
             let next = m.layers[i + 1]
-            return !next.mixers.isEmpty && next.hyper != nil && m.ngram?.spec.layer != next.index
+            return !next.mixers.isEmpty && next.hyper != nil && (m.ngram?.spec.layer != next.index || m.ngram?.weights.codes != nil)
         }
         for layer in m.layers {
             let parallel = a.parallelBlocks && !layer.mixers.isEmpty && layer.ffn != nil
             if let g = m.ngram, g.spec.layer == layer.index {
-                flushStreams()
+                let inNarrow = g.weights.codes != nil                  // narrow runs' streams stay so
+                let write = pending ? y : nil, sum = pendingSum, last = live.last!.row0
+                flushStreams(onlyWide: inNarrow)
+                (pending, pendingSum) = (false, nil)
                 cur.host = {
                     g.table.embed(es.compactMap {
                         $0.session.ngramLookup(slot: slot, row: $0.row, start: $0.start, count: $0.tokens)
@@ -359,12 +367,20 @@ extension Batch {
                                               convIn: BufferSlice($0.session.hybrid!.ngramConv[$0.from]),
                                               convOut: BufferSlice($0.session.hybrid!.ngramConv[$0.to]))
                         }
+                        if inNarrow, narrow(run) {
+                            precondition(!run.keeps, "a prompt chunk whose inputs are kept")
+                            try run.ops.int8NGramInject(enc, w: g.weights, spec: g.spec, streams: narrowRows(run.row0), rows: run.tokens, hidden: h,
+                                                        count: sN, norm: norm, sequences: sequences, embeddingRow: run.row0, scratch: r.ngram!,
+                                                        logits: BufferSlice(r.hyper!.inject, offset: run.row0 * sN * 4), write: write.map { rows($0, run.row0) },
+                                                        sum: run.row0 == last ? sum.map { try m.moe!.sum($0, m.context, scratch: self.moeScratch!) } : nil)
+                            continue
+                        }
                         try run.ops.ngramInject(enc, w: g.weights, spec: g.spec, streams: streamRows(run.row0),
                                                 tokens: run.tokens, hidden: h, count: sN, norm: norm, sequences: sequences,
                                                 embeddingRow: run.row0, scratch: r.ngram!,
                                                 keep: !run.keeps ? nil : BufferSlice(r.keptNGram!, offset: run.row0 * sN * h * 4))
                     }
-                    try toNarrow(enc, runs)
+                    if !inNarrow { try toNarrow(enc, runs) }
                 }
             } else if layer.index != m.layers.first!.index {
                 segs.append(cur)

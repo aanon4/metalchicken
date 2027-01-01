@@ -31,7 +31,7 @@ read it before making structural decisions.
   (router and experts, `_ref` / `_fast`, `router_lanes`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
   default tiles, `experts_thin`, `experts_lanes` and `experts_int8` (M5 Max prompt chunks)), `recurrent/` (causal conv, DeltaNet
   reference / fast / fused / chunked / tensor, Mamba2, Mamba2 chunked), `hyper/` (hyper-
-  connections, `hyper_tensor` for prompt chunks, `hyper_decode` for decode steps, `hyper_int8` for chunks in 8 bits, n-gram gate), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
+  connections, `hyper_tensor` for prompt chunks, `hyper_decode` for decode steps, `hyper_int8` for chunks in 8 bits, `ngram` and, for those chunks, `ngram_int8`), `include/` (shared headers: `common.h` bf16 / sigmoid / silu /
   softplus; `load.h` element loaders `LoadF32/BF16/Int4` (int4: plain
   decode, the reference); `load8.h` 8-wide loaders `Load8F32/BF16/Int4`
   (int4: bit-built values); `select.h` the tie rule `better` and the
@@ -2923,7 +2923,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   BF16 weights when a model is loaded: no file changes, +350 MB (the BF16 ones stay mapped and locked) and +1 s of loading (10 s; half of it kernels, half the
   weights). To save that memory a converter would have to store them: not done.
   Prompt chunks also hold the streams in BF16 between the blocks (`HybridScratch.streams16`) and multiply the normed values as codes. `streams` (float32) are up to
-  date only after `flushStreams`: n-gram injection, head, MTP head; a draft model that reads the streams gets them from `capture`. A run is narrow or not for a
+  date only after `flushStreams`: head, MTP head (and the n-gram injection until the entry on it below); a draft model that reads the streams gets them from `capture`. A run is narrow or not for a
   whole step (`takesInt8Hyper`, by its class of rows). Steps (`HyperWalk<DecodeInt8>`): the weights only; one row and many have the same bits.
   Qwen4 int4-linears, reads in ms per chunk of 512 / 2048 tokens 19.0 / 72.6 -> 11.7 / 43.2 (Splash's 8-bit mode 45 at 2048); whole chunk 105.5 / 325.5 -> 97.7 / 297.8, after 2K /
   16K 337 / 358 -> 310 / 332. Per step of 1 / 3 / 8 / 16 / 32 rows 2.62 / 2.79 / 2.90 / 2.99 / 3.84 -> 1.90 / 2.12 / 2.26 / 2.36 / 3.18 (Splash 2.1 / 2.2 / 2.2 / 2.4).
@@ -3016,6 +3016,18 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   q / k norms: its projection ran 850 KB past a buffer, over caches, once until the GPU hung. Models like that are refused at load; `attention` now checks too. Mutation runs before that was found were worthless
   ("1 issue" came without any mistake): run the unmutated tests several times first.
   41 of 45 mutations in the kernels caught, 17 of 22 in Swift; the others change no result in the layers there are.
+- The n-gram injection in prompt chunks, measured from the limit (2026-12-31, M5 Max, where hyper-connections run in 8 bits; `hyper/ngram_int8`, `Engine/NGramInt8.swift`). Its two projections are 86 GFLOP per
+  2048 tokens: 1.7 ms in halves, 0.9 as int8; the rest was memory traffic that need not be. (1) Both projections in 8 bits (`NGramCodes`, made from the BF16 weights at load, +22 MB; the largest value of
+  each 64 as 127; inputs padded with zeros to whole 64s), by `linear_codes_half`. (2) The gated value, and its norm, the convolution's input, are the value's row times one number per stream: the gate kernel leaves
+  two numbers per row and stream, and the convolution works its inputs out from the value's rows (the saved history is as before, in float32: chunks and steps share it). (3) The streams stay in BF16; the gate kernel
+  adds the block before it, experts' rows included (`ExpertSum`, as `hc_norm_experts`). (4) The embedding goes into BF16 streams at once (`hc_expand_bf16`, the same bits).
+  Qwen4 int4-linears, ms per chunk of 2048 tokens: injection 4.7 -> 1.5, the streams' conversions and the write before it 1.4 -> 0.2. Splash: ~3 (its two kernels 1.1, and the BF16 projections 1.95, which
+  tables here before this day counted among its large linears: those are ~69, not 71). Whole chunk of 512 / 1024 / 2048 tokens 85.0 / 136.2 / 245 -> 83.6 / 133.0 / 239.7, of 2048 after 2K / 16K 254 / 264 -> 250.6 / 259.3.
+  Generation steps run other kernels (0.17 ms, of which reading the weights is ~0.1).
+  Quality from full accuracy (32 texts, after 2,048 and 12,288 tokens; KL before -> now): chunks 0.0134 -> 0.0127 and 0.0168 -> 0.0159, steps 0.0110 -> 0.0120 and 0.0133 -> 0.0141, loss changes -0.0009 to +0.0086, within a standard
+  error: no measurable difference. 19 of 25 replies differ from the build before, none between alone, four at once and without drafts. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
+  Trap: `headReadsTheStreams` judged one prompt whose distance was just under its limit: it takes eight now.
+  `NGramInt8Tests`: 31 of 31 mutations in the kernels caught, 21 of 24 in Swift (one rounds a scale down where the codes are clamped, the others change no result).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

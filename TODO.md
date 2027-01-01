@@ -56,6 +56,8 @@ measurements) on 2026-12-27. Remove an item when it is done.
       products (98 : 94).
       Attention's rest: done (2026-12-31, CLAUDE.md): 245 / 254 / 264 ms after 0 / 2K / 16K tokens (Splash 252 / 256 / 267), of 2048 tokens 10.0 (10.5). Next by size against its 8-bit mode: n-gram
       (5 : 1), expert products (98 : 94). Small: the indexer's query projection in 8 bits (1.0 -> ~0.5 ms, only past 2048 tokens of context).
+      N-gram injection: done (2026-12-31, CLAUDE.md): 240 / 251 / 259 ms, of 2048 tokens 1.5 (Splash ~3, its two BF16 projections included: they were counted among its large linears before, ~69 without them).
+      Next by size: expert products (99 : 94).
       Small: other blocks' outputs in BF16 into the streams (~1.6 ms by an estimate, not measured).
       A converter that stores the 8-bit hyper-connections instead of the BF16 ones would save ~680 MB of memory and 0.5 s of loading: files to convert again, Tim's decision.
       The MTP head over prompt rows (~4% of a served prompt; not with a draft model).

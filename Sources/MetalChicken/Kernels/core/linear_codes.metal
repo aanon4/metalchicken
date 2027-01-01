@@ -101,3 +101,5 @@ template [[host_name("linear_codes_half")]] kernel void linear_codes<true, half>
     device const char *, device const uint4 *, device half *, constant LinearParams &, device const ushort4 *, device const float *, uint2, uint, uint, uint);
 template [[host_name("linear_codes_short")]] kernel void linear_codes<false, float>(
     device const char *, device const uint4 *, device float *, constant LinearParams &, device const ushort4 *, device const float *, uint2, uint, uint, uint);
+template [[host_name("linear_codes_short_half")]] kernel void linear_codes<false, half>(
+    device const char *, device const uint4 *, device half *, constant LinearParams &, device const ushort4 *, device const float *, uint2, uint, uint, uint);

@@ -130,9 +130,10 @@ extension Ops {
     }
 
     /// Copies x [tokens, hidden] into every stream of [tokens, streams * hidden].
+    /// `narrow`: in BF16.
     public func hyperExpand(_ enc: MTLComputeCommandEncoder, x: BufferSlice, streams: BufferSlice, tokens: Int,
-                            hidden: Int, count: Int) throws {
-        let p = try hybridPipeline("hc_expand")
+                            hidden: Int, count: Int, narrow: Bool = false) throws {
+        let p = try hybridPipeline(narrow ? "hc_expand_bf16" : "hc_expand")
         enc.setComputePipelineState(p)
         bind(enc, x, 0); bind(enc, streams, 1); set(enc, hyperParams(tokens, hidden, count), index: 2)
         grid(enc, p, count * hidden, tokens)
@@ -1779,6 +1780,8 @@ public struct NGramWeights: Sendable {
     public let keyProj, valueProj: GPUTensor
     public let normKey, normQuery, normConv: GPUTensor
     public let conv: GPUTensor   // [streams * hidden, 1, kernel]
+    /// The same in 8 bits, for prompt chunks (`numerics.hyperBits`).
+    var codes: NGramCodes?
 
     init(weights w: ModelWeights, prefix p: String, spec g: NGramSpec, hidden: Int, streams: Int) throws {
         let width = streams * hidden
@@ -1788,6 +1791,11 @@ public struct NGramWeights: Sendable {
         normQuery = try w.tensor("\(p).norm_query.weight", shape: [width])
         normConv = try w.tensor("\(p).norm_conv.weight", shape: [width])
         conv = try w.tensor("\(p).conv1d.weight", shape: [width, 1, g.convKernel])
+        if let context = w.narrowsHyper { codes = try NGramCodes(self, spec: g, hidden: hidden, streams: streams, context: context) }
+    }
+
+    init(keyProj: GPUTensor, valueProj: GPUTensor, normKey: GPUTensor, normQuery: GPUTensor, normConv: GPUTensor, conv: GPUTensor) {
+        (self.keyProj, self.valueProj, self.normKey, self.normQuery, self.normConv, self.conv) = (keyProj, valueProj, normKey, normQuery, normConv, conv)
     }
 }
 
@@ -1798,7 +1806,8 @@ final class NGramScratch: @unchecked Sendable {
         let source = buffers ?? c
         embedding = try c.floatBuffer(count: t * g.embedDim)
         key = try source.floatBuffer(count: t * streams * hidden)
-        query = try source.floatBuffer(count: t * streams * hidden)
+        // (Or `ngram_codes`' rows: whole tiles of whole groups.)
+        query = try source.floatBuffer(count: max(t * streams * hidden, (max(t, Ops.tensorLinearTile) * (g.embedDim + LinearCodes.group) * 17 + 63) / 64))
         value = try source.floatBuffer(count: t * hidden)
         gated = try source.floatBuffer(count: t * streams * hidden)
         gatedNormed = try source.floatBuffer(count: t * streams * hidden)

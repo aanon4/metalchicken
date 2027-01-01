@@ -356,18 +356,22 @@ struct Int8HyperTests {
 
     /// The model's own head reads the streams after a chunk: they are there in float32.
     @Test func headReadsTheStreams() throws {
-        let tokens = try Self.ids(120)
-        func rate(_ m: MetalChicken.Model) throws -> [Float] {
-            let s = try m.makeSession(maxContext: 200)
-            _ = try s.forward(tokens, logits: .all)
-            return s.batch.hybrid!.streams.floats(count: tokens.count * 3 * 64)
-        }
-        let got = try rate(Self.model()), want = try rate(Self.model { $0.numerics.hyperBits = 16 })
-        let off = (0..<tokens.count).map { r -> Float in     // of a row's length
-            let i = r * 192..<(r + 1) * 192
-            return (zip(got[i], want[i]).reduce(0) { $0 + ($1.0 - $1.1) * ($1.0 - $1.1) } / want[i].reduce(0) { $0 + $1 * $1 }).squareRoot()
-        }
-        #expect(off.sorted()[tokens.count / 2] < 0.05 && off.max()! < 0.7 && off.allSatisfy { $0 > 0 }, "\(off)")
+        let model = try Self.model(), sixteen = try Self.model { $0.numerics.hyperBits = 16 }
+        // Of a row's length, over several prompts: one alone may be a near-tied expert away.
+        let off = try (0..<8).flatMap { prompt -> [Float] in
+            let tokens = try Self.ids(120, prompt)
+            func rows(_ m: MetalChicken.Model) throws -> [Float] {
+                let s = try m.makeSession(maxContext: 200)
+                _ = try s.forward(tokens, logits: .all)
+                return s.batch.hybrid!.streams.floats(count: tokens.count * 3 * 64)
+            }
+            let got = try rows(model), want = try rows(sixteen)
+            return (0..<tokens.count).map { r in
+                let i = r * 192..<(r + 1) * 192
+                return (zip(got[i], want[i]).reduce(0) { $0 + ($1.0 - $1.1) * ($1.0 - $1.1) } / want[i].reduce(0) { $0 + $1 * $1 }).squareRoot()
+            }
+        }.sorted()
+        #expect(off[off.count / 2] < 0.03 && off.last! < 0.7 && off[0] > 0, "median \(off[off.count / 2]), largest \(off.last!)")
     }
 
     /// A draft model that reads the streams between two layers and after the last one gets them with the last
