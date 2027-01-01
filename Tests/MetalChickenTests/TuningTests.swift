@@ -145,6 +145,7 @@ import Testing
         numerics.hyperBits = 8
         numerics.linearCodesMB = 2048
         numerics.attentionBits = 8
+        numerics.attentionSmallTilesFrom = 8192
         numerics.attentionWholeFrom = 16
         numerics.attentionTensorFrom = 24
         numerics.matmulMinRows = 24

@@ -3,6 +3,7 @@
     "activationBits" : 8,
     "attentionBits" : 8,
     "attentionKernels" : "fast",
+    "attentionSmallTilesFrom" : 8192,
     "attentionTensorFrom" : 24,
     "attentionWholeFrom" : 16,
     "batchedExpertMinTokens" : 24,

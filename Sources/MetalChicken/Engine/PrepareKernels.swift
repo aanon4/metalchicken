@@ -50,7 +50,8 @@ extension Model {
             // (`hasTensorAttention` asks the GPU: not on this thread.)
             DispatchQueue.global(qos: .userInitiated).async { [context] in
                 guard Ops.hasTensorAttention(a, context) else { return }
-                compile(Ops.attendPipelines(a, format: !narrow ? .floats : context.tuning.numerics.int8Attention ? .codes : .split))
+                compile(Ops.attendPipelines(a, format: !narrow ? .floats : context.tuning.numerics.int8Attention ? .codes : .split,
+                                            small: narrow && Ops.smallTileTokens(a, context) != nil))
                 if a.qkNorm, a.rope != nil { compile(["qsa_prep_d\(a.headDim)_bf16"]) }     // the file; which format is quick
             }
         }

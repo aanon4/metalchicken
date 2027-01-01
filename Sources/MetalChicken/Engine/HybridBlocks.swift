@@ -731,6 +731,8 @@ public struct AttentionWeights: Sendable {
     public let sinks: BufferSlice?
     /// The q norm's largest magnitude (nil: none, or not finite), which bounds the queries.
     let largestQNorm: Float?
+    /// The same of the indexer's query and key norms.
+    let largestIndexNorms: (q: Float, k: Float)?
     /// Everything that reads the block's input.
     var inputLinears: [GPUTensor?] { [q, k, v, gate, indexQ, indexK] }
 
@@ -792,6 +794,11 @@ public struct AttentionWeights: Sendable {
         } else {
             indexQ = nil; indexK = nil; indexQNorm = nil; indexKNorm = nil
         }
+        largestIndexNorms = Self.largest(indexQNorm, indexKNorm)
+    }
+    private static func largest(_ q: GPUTensor?, _ k: GPUTensor?) -> (q: Float, k: Float)? {
+        guard let q = q?.largestMagnitude(), let k = k?.largestMagnitude() else { return nil }
+        return (q, k)
     }
 
     /// Of tensors made elsewhere (tests), without biases and sinks.
@@ -801,6 +808,7 @@ public struct AttentionWeights: Sendable {
         (indexQ, indexK, indexQNorm, indexKNorm) = (index?.q, index?.k, index?.qNorm, index?.kNorm)
         (qBias, kBias, vBias, oBias, sinks) = (nil, nil, nil, nil, nil)
         largestQNorm = qNorm?.largestMagnitude()
+        largestIndexNorms = Self.largest(indexQNorm, indexKNorm)
     }
 }
 
@@ -882,8 +890,12 @@ extension MetalContext {
 final class AttentionScratch: @unchecked Sendable {
     let qg, q, out: MTLBuffer
     let indexQRaw, indexQ, scores: MTLBuffer?
+    /// A chunk's choice of groups: bytes [tokens, groups], bits (attention/indexer_chunk) or a generation step's lists.
     let selected: MTLBuffer?
     let maxGroups: Int
+    /// The indexer's queries of all rows (and a scale each) and one sequence's keys in halves
+    /// (attention/indexer_chunk; tests unset it).
+    var indexHalves: (q: MTLBuffer, scale: MTLBuffer, keys: MTLBuffer)?
     /// `.fast`: split-key attention (attention/decode, matrix + merge) where
     /// the shapes allow; `.reference`: `qsa_attention`. From the context's
     /// `numerics.attentionKernels`; tests override it.
@@ -897,6 +909,8 @@ final class AttentionScratch: @unchecked Sendable {
     var picks: MTLBuffer?
     /// The blocks a tile's tokens picked (attention/attend_tensor; with an indexer).
     let tileBlocks: MTLBuffer?
+    /// Whether `usesNarrowAttention` may say yes (tests: no, for comparison).
+    var narrow = true
     /// q as split rows, a head each (attention/prep_tensor; tests unset it), or where caches hold
     /// codes, q's codes in place of the halves and their scales in place of the powers of two.
     var qSplit: Ops.SplitRows?
@@ -992,7 +1006,7 @@ final class AttentionScratch: @unchecked Sendable {
             maxBlocks = 0; splitTokens = 0; scoreBytes = 0; partO = nil; partML = nil; picks = nil
         }
         tileBlocks = a.indexer != nil && Ops.hasTensorAttention(a, c)
-            ? try Ops.attendTileTokens(a, ratio: a.indexer?.compressRatio).map {
+            ? try (Ops.smallTileTokens(a, c) ?? Ops.attendTileTokens(a, ratio: a.indexer?.compressRatio)).map {
                 try source.floatBuffer(count: Ops.attendWords(tokens: t, tile: $0, positions: maxPositions))
             } : nil
         qSplit = Ops.hasTensorAttention(a, c) ? try Ops.SplitRows(c, rows: t * a.numHeads, inDim: a.headDim, from: source) : nil
@@ -1003,9 +1017,12 @@ final class AttentionScratch: @unchecked Sendable {
             maxGroups = max(maxPositions / ix.compressRatio, 1)
             indexQRaw = try source.floatBuffer(count: t * ix.numHeads * ix.headDim)
             indexQ = try source.floatBuffer(count: t * ix.numHeads * ix.headDim)
-            scores = try source.floatBuffer(count: t * maxGroups)
+            scores = try source.floatBuffer(count: t * max(maxGroups, 32))
             // Bytes, or generation steps' lists.
             selected = try source.floatBuffer(count: max((t * maxGroups + 3) / 4, t * Ops.stepListStride(a, maxGroups: maxGroups)))
+            indexHalves = tileBlocks == nil ? nil
+                : (try source.floatBuffer(count: t * ix.numHeads * ix.headDim / 2), try source.floatBuffer(count: t * ix.numHeads),
+                   try source.floatBuffer(count: Ops.pickStride(maxGroups) * ix.headDim / 2))
         } else {
             maxGroups = 0; indexQRaw = nil; indexQ = nil; scores = nil; selected = nil
         }
@@ -1089,7 +1106,9 @@ extension Ops {
         }
         // q = q_proj(x) (+ bias), then the per-head norm (from the gated
         // projection's q halves, or in place), then rope.
+        precondition(a.qkNorm || !a.gateInQ, "a gated q projection without q / k norms is twice as wide as s.q (`unsupportedFeatures`)")
         let qOut = a.qkNorm ? s.qg : s.q
+        let narrow = usesNarrowAttention(w, rows: n, sequences: sequences, ropeDim: ropeDim, scratch: s)
         // One sequence's new keys and values: straight into its cache, unless that takes them in 16 or 8 bits.
         let format = sequences.first?.cache.format ?? .floats
         precondition(sequences.allSatisfy { $0.cache.format == format }, "caches of one format")
@@ -1101,6 +1120,12 @@ extension Ops {
         if let q = direct {
             try linears(enc, x: x, [(w.q, BufferSlice(qOut)), (w.k, w.kNorm != nil ? BufferSlice(s.out) : kSlot(q)),
                                     (w.v, vSlot(q))], rows: n, split: split, power: power)
+        } else if narrow {
+            let rows = try split ?? splitRows(rows: n, inDim: w.q.shape[1]), (o, i) = (UInt32(w.q.shape[0]), UInt32(w.q.shape[1]))
+            if split == nil { try encodeSplit(enc, x: x, into: rows, rows: n, width: w.q.shape[1]) }
+            try tensorProduct(enc, rows, weight: w.q, out: BufferSlice(qOut),
+                              params: LinearParams(rows: UInt32(n), inDim: i, outDim: o, inStride: i, outStride: o, wStride: UInt32(w.q.rowStride),
+                                                   groupShift: UInt32(w.q.int4?.groupShift ?? 0)), narrow: true)
         } else {
             try linear(enc, x: x, weight: w.q, out: BufferSlice(qOut), rows: n, split: split, power: power)
         }
@@ -1113,9 +1138,17 @@ extension Ops {
             let ratio = a.indexer.flatMap { (q.start + q.tokens) / $0.compressRatio > 0 ? $0.compressRatio : nil }
             return usesTensorAttention(a, tokens: q.tokens, ratio: ratio, scratch: s)
         }
+        // A chunk whose last token still sees every indexer group needs no choice: the
+        // accelerators' tiles then walk the same keys in the same order, for the same bits.
+        func seesAll(_ q: AttentionSequence) -> Bool {
+            guard let ix = a.indexer else { return true }
+            return (q.start + q.tokens) / ix.compressRatio <= ix.budget / ix.compressRatio && onAccelerators(q)
+        }
+        let chunkIndexer = usesChunkIndexer(w, ropeDim: ropeDim, scratch: s)
+        func picksInHalves(_ q: AttentionSequence) -> Bool { chunkIndexer && onAccelerators(q) && !seesAll(q) }
         func prepare(kOut: BufferSlice) throws {
             try attendPrep(enc, w: w, q: BufferSlice(qOut), k: BufferSlice(s.out), kOut: kOut, rows: n, norm: norm, positions: positions,
-                           invFreq: invFreq, ropeDim: ropeDim, floats: !sequences.allSatisfy(onAccelerators), codes: format == .codes, scratch: s)
+                           invFreq: invFreq, ropeDim: ropeDim, floats: !sequences.allSatisfy(onAccelerators), codes: format == .codes, halves: narrow, scratch: s)
         }
         // Norm units: one head, or (qkNormWhole) a token's whole projection.
         let qUnit = a.qkNormWhole ? heads : 1, kUnit = a.qkNormWhole ? kvh : 1
@@ -1180,11 +1213,18 @@ extension Ops {
            sequences.allSatisfy({ $0.cache.rawIndexKeys != nil && $0.cache.indexKeys != nil }) {
             indexer = (ix, qn, scores, sel, ikn)
             let d = ix.headDim
-            try linear(enc, x: x, weight: iq, out: BufferSlice(qRaw), rows: n, split: split, power: power)
-            try normRows(enc, x: BufferSlice(qRaw), weight: iqn, out: BufferSlice(qn), rows: n * ix.numHeads, dim: d,
-                         eps: norm.eps, offset: norm.weightOffset)
-            try ropeHalf(enc, x: BufferSlice(qn), positions: positions, invFreq: invFreq, rows: n, heads: ix.numHeads,
-                         headStride: d, dim: ropeDim, rowStride: ix.numHeads * d)
+            if !sequences.allSatisfy(seesAll) {
+                try linear(enc, x: x, weight: iq, out: BufferSlice(qRaw), rows: n, split: split, power: power)
+            }
+            if sequences.contains(where: picksInHalves) {
+                try indexQueries(enc, w: w, raw: BufferSlice(qRaw), rows: n, norm: norm, positions: positions, invFreq: invFreq, ropeDim: ropeDim, scratch: s)
+            }
+            if sequences.contains(where: { !seesAll($0) && !picksInHalves($0) }) {
+                try normRows(enc, x: BufferSlice(qRaw), weight: iqn, out: BufferSlice(qn), rows: n * ix.numHeads, dim: d,
+                             eps: norm.eps, offset: norm.weightOffset)
+                try ropeHalf(enc, x: BufferSlice(qn), positions: positions, invFreq: invFreq, rows: n, heads: ix.numHeads,
+                             headStride: d, dim: ropeDim, rowStride: ix.numHeads * d)
+            }
             if sequences.count == 1, let q = sequences.first {
                 try linear(enc, x: x, weight: ik, out: BufferSlice(q.cache.rawIndexKeys!, offset: q.start * d * 4), rows: n, split: split, power: power)
             } else {
@@ -1195,8 +1235,9 @@ extension Ops {
             }
         }
         // Per sequence: its indexer groups and selection (rows of `selected`
-        // from q.row * maxGroups, so every selection is kept until attention).
+        // from q.row * maxGroups, so every selection is kept until attention; bits from the next whole word).
         var selections: [(ratio: Int, groups: Int)] = []
+        func pickOffset(_ q: AttentionSequence) -> Int { (q.row * s.maxGroups + 3) / 4 * 4 }
         for q in sequences {
             let c = q.cache, start = q.start, t = q.tokens
             var ratio = 1, groups = 0
@@ -1209,7 +1250,14 @@ extension Ops {
                 if groups > first {
                     try compressGroups(enc, c, from: first, to: groups, ratio: ratio, dim: d, weight: ikn, norm: norm, invFreq: invFreq, ropeDim: ropeDim)
                 }
-                if groups > 0 {
+                if seesAll(q) {
+                    groups = 0
+                } else if picksInHalves(q) {
+                    precondition(groups <= s.maxGroups && pickOffset(q) + t * Self.pickStride(groups) / 8 <= (q.row + t) * s.maxGroups, "indexer scratch too small")
+                    try pickGroups(enc, q: BufferSlice(s.indexHalves!.q, offset: q.row * ix.numHeads * d * 2), keys: keys,
+                                   picks: BufferSlice(sel, offset: pickOffset(q)), tokens: t, groups: groups, start: start, indexer: ix,
+                                   scales: Self.indexScales(w, norm: norm), scratch: s)
+                } else if groups > 0 {
                     precondition(groups <= s.maxGroups, "indexer scratch too small")
                     try groupScores(enc, q: BufferSlice(qn, offset: q.row * ix.numHeads * d * 4), keys: BufferSlice(keys),
                                     scores: BufferSlice(scores), tokens: t, heads: ix.numHeads, dim: d, ratio: ratio,
@@ -1231,16 +1279,16 @@ extension Ops {
                 try qsaAttention(enc, q: BufferSlice(s.q, offset: row * hd * 4), keys: q.cache.keys,
                                  values: q.cache.values, selected: s.selected, out: s.out, tokens: q.tokens,
                                  start: q.start, spec: a, ratio: sel.ratio, groups: sel.groups, scratch: s,
-                                 outRow: q.row, selectedOffset: q.row * s.maxGroups, sinks: w.sinks?.buffer,
-                                 split: split, format: format, scales: q.cache.scales)
+                                 outRow: q.row, selectedOffset: picksInHalves(q) ? pickOffset(q) : q.row * s.maxGroups, sinks: w.sinks?.buffer,
+                                 split: split, format: format, scales: q.cache.scales, bits: picksInHalves(q), halves: narrow)
             }
         }
-        try gateAndOutput(enc, w: w, x: x, out: out, rows: n, scratch: s, split: split, gated: false)
+        try gateAndOutput(enc, w: w, x: x, out: out, rows: n, scratch: s, split: split, gated: false, halves: narrow)
     }
 
     /// The rest of `attention` from s.out: the output gate, unless `gated` already, and the output projection.
     private func gateAndOutput(_ enc: MTLComputeCommandEncoder, w: AttentionWeights, x: BufferSlice, out: BufferSlice, rows n: Int,
-                               scratch s: AttentionScratch, split: SplitRows?, gated: Bool) throws {
+                               scratch s: AttentionScratch, split: SplitRows?, gated: Bool, halves: Bool = false) throws {
         let a = w.spec, hd = a.headDim, heads = a.numHeads
         var projected = false
         if let g = w.gate {
@@ -1249,8 +1297,9 @@ extension Ops {
             projected = try gateAndProject(enc, w: w, x: BufferSlice(s.out), gate: BufferSlice(s.qg), gateStride: hd, out: out, rows: n)
             if !projected { try mulSigmoid(enc, x: BufferSlice(s.out), gate: BufferSlice(s.qg), rows: n * heads, cols: hd) }
         } else if a.outputGate, !gated {
-            let g = BufferSlice(s.qg, offset: hd * 4)
-            projected = try gateAndProject(enc, w: w, x: BufferSlice(s.out), gate: g, gateStride: 2 * hd, out: out, rows: n)
+            let g = BufferSlice(s.qg, offset: hd * (halves ? 2 : 4))
+            projected = try gateAndProject(enc, w: w, x: BufferSlice(s.out), gate: g, gateStride: 2 * hd, out: out, rows: n, halves: halves)
+            precondition(projected || !halves, "halves that nobody reads")
             if !projected { try mulSigmoid(enc, x: BufferSlice(s.out), gate: g, rows: n * heads, cols: hd, xStride: hd, gateStride: 2 * hd) }
         }
         if !projected { try linear(enc, x: BufferSlice(s.out), weight: w.o, out: out, rows: n) }
@@ -1303,14 +1352,15 @@ extension Ops {
     /// the block partials on simdgroup matrices (headDim a multiple of 8;
     /// `keys` and `values` padded to whole key blocks, as
     /// `AttentionCache` makes them). Writes from row `outRow` of `out`.
-    /// `format` of `keys` and `values`, and their `scales`: as `AttentionCache`'s.
+    /// `format` of `keys` and `values`, and their `scales`: as `AttentionCache`'s. `halves`: what `out` gets (`usesNarrowAttention`).
     func qsaAttention(_ enc: MTLComputeCommandEncoder, q: BufferSlice, keys: MTLBuffer, values: MTLBuffer,
                       selected: MTLBuffer?, out: MTLBuffer, tokens n: Int, start: Int, spec a: AttentionSpec,
                       ratio: Int, groups: Int, scratch s: AttentionScratch, outRow: Int = 0,
-                      selectedOffset: Int = 0, sinks: MTLBuffer? = nil, split: SplitRows? = nil, format: AttentionCache.Format = .floats, scales: MTLBuffer? = nil) throws {
+                      selectedOffset: Int = 0, sinks: MTLBuffer? = nil, split: SplitRows? = nil, format: AttentionCache.Format = .floats, scales: MTLBuffer? = nil,
+                      bits: Bool = false, halves: Bool = false) throws {
         precondition(a.sinks == (sinks != nil), "attention sinks: spec and weights disagree")
         let hd = a.headDim, heads = a.numHeads, kvh = a.numKVHeads
-        let outBase = outRow * heads * hd * 4
+        let outBase = outRow * heads * hd * (halves ? 2 : 4)
         let useIndexer: UInt32 = selected != nil && groups > 0 ? 1 : 0
         let matrix = n >= matmulMinRows && hd % 8 == 0
         let fast: Bool = switch s.kernels {
@@ -1326,7 +1376,7 @@ extension Ops {
                 return try encodeTensorAttention(enc, q: q, keys: keys, values: values,
                                                  selected: useIndexer == 1 ? selected.map { BufferSlice($0, offset: selectedOffset) } : nil,
                                                  out: BufferSlice(out, offset: outBase), tokens: n, start: start, spec: a,
-                                                 groups: groups, blocks: s.tileBlocks, sinks: sinks, split: split, format: format, scales: scales)
+                                                 groups: groups, blocks: s.tileBlocks, sinks: sinks, split: split, format: format, scales: scales, bits: bits, halves: halves)
             }
             precondition(split == nil, "q only as split rows")
             if n < matmulMinRows, a.indexer == nil, useIndexer == 0, takesStepAttention(a, scratch: s) {

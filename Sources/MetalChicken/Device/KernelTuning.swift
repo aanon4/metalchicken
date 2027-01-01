@@ -111,6 +111,9 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         /// chunks, with `tensorHalves` 1: 16, or 8, integers with a scale per head (attention/attend_int8,
         /// `AttentionCache.Format.codes`), where shapes allow.
         public var attentionBits = 16
+        /// With `attentionBits` 8 and an indexer: positions from which a prompt chunk's attention takes tiles of 16 rows, not
+        /// 32 (attention/attend_int8): more reading of keys several tokens picked, less of those they did not. 0: never.
+        public var attentionSmallTilesFrom = 0
         /// `attentionBits` where it means anything.
         var int8Attention: Bool { attentionBits == 8 && tensorHalves == 1 }
         /// Bits per weight of the hyper-connections' projections (made from the BF16 ones when a model is loaded), with
@@ -257,6 +260,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         t.numerics.tensorHalves = 1
         t.numerics.activationBits = 8
         t.numerics.attentionBits = 8
+        t.numerics.attentionSmallTilesFrom = 8192
         t.numerics.hyperBits = 8
         t.numerics.linearCodesMB = 2048
         t.numerics.tensorLinearTallFrom = 1 << 20
@@ -365,6 +369,7 @@ public struct KernelTuning: Sendable, Equatable, Codable {
         try require(n.tensorHalves == 1 || n.tensorHalves == 2, "tensorHalves \(n.tensorHalves): 1 or 2")
         try require(n.activationBits == 8 || n.activationBits == 16, "activationBits \(n.activationBits): 8 or 16")
         try require(n.attentionBits == 8 || n.attentionBits == 16, "attentionBits \(n.attentionBits): 8 or 16")
+        try require(n.attentionSmallTilesFrom >= 0, "attentionSmallTilesFrom \(n.attentionSmallTilesFrom): 0 or more")
         try require(n.hyperBits == 8 || n.hyperBits == 16, "hyperBits \(n.hyperBits): 8 or 16")
         try require(n.linearCodesMB >= 0, "linearCodesMB must be >= 0")
         try require(n.tensorLinearMinWork >= 1 && n.tensorLinearMinWorkWide >= 1, "tensorLinearMinWork(Wide) must be >= 1")

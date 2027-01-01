@@ -199,7 +199,7 @@ import Testing
             let o = TensorLinearTests.ops(ctx, .tensor), n = tokens.reduce(0, +)
             (o.attentionTensorFrom, o.matmulMinRows) = (32, 9)
             let s = try AttentionScratch(context: ctx, spec: a, maxTokens: n, maxPositions: 160)
-            if apart { s.qSplit = nil }
+            if apart { (s.qSplit, s.indexHalves) = (nil, nil) }
             var x: [Float] = [], seqs: [Ops.AttentionSequence] = [], row = 0
             for (i, t) in tokens.enumerated() {
                 x += Self.randoms(t * b.hidden, UInt64(60 + (ids?[i] ?? i)))

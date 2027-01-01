@@ -182,17 +182,19 @@ struct LinearCodesTests {
     @Test func chunksReadTheCodes() throws {
         let dir = try Self.model()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let t = (0..<130).map { $0 * 17 % 190 + 2 }
+        // (Over several prompts: one token's error says little.)
+        let prompts = (0..<16).map { n in (0..<130).map { ($0 * 17 + n * 11 + $0 / 7 * n) % 190 + 2 } }, t = prompts[0]
+        func chunks(_ m: Model) throws -> [Float] { try prompts.flatMap { try m.makeSession(maxContext: 192).forward($0) } }
         func logits(_ mb: Int) throws -> (chunk: [Float], steps: [Float], names: Set<String>) {
             let model = try Model(directory: dir, context: Self.context { $0.numerics.linearCodesMB = mb })
-            let chunk = try model.makeSession(maxContext: 192).forward(t), s = try model.makeSession(maxContext: 192)
+            let chunk = try chunks(model), s = try model.makeSession(maxContext: 192)
             var steps: [Float] = []
             for i in 0..<20 { steps = try s.forward([t[i]]) }
             return (chunk, steps, Set(model.ops.pipelineNames))
         }
         let with = try logits(2048), without = try logits(0)
         #expect(with.names.contains("linear_codes") && !without.names.contains("linear_codes") && with.steps == without.steps)
-        let exact = try Model(directory: dir, context: .accurate()).makeSession(maxContext: 192).forward(t)
+        let exact = try chunks(Model(directory: dir, context: .accurate()))
         func error(_ v: [Float]) -> Double { (zip(v, exact).reduce(0.0) { $0 + pow(Double($1.0 - $1.1), 2) } / exact.reduce(0.0) { $0 + Double($1 * $1) }).squareRoot() }
         #expect(error(with.chunk) < 1.1 * error(without.chunk) && error(with.chunk) < 0.05 && with.chunk != without.chunk,
                 "\(error(with.chunk)) \(error(without.chunk))")

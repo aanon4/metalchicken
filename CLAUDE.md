@@ -26,7 +26,7 @@ read it before making structural decisions.
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
   element-wise, `linear_decode` (decode linears on the matrix units), `linear_int8` (8-bit activations), `linear_codes` (and 8-bit weights), `sample` (samplers), `sample_split` and `argmax_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
-  (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attend_tensor` and `attend_int8` (prompt chunks), `codes` (rows stored in 8 bits), `attend_step`, `merge_step` and `indexer_step` (generation steps), `attention_ref`, `decode` and `merge`
+  (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks; `indexer_chunk`: both on the matrix units), `attend_tensor` and `attend_int8` (prompt chunks), `codes` (rows stored in 8 bits), `attend_step`, `merge_step` and `indexer_step` (generation steps), `attention_ref`, `decode` and `merge`
   (split-key generation steps), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
   (router and experts, `_ref` / `_fast`, `router_lanes`, `experts_shared` (decode, shared reads), `worklist`, `experts_mm`
   default tiles, `experts_thin`, `experts_lanes` and `experts_int8` (M5 Max prompt chunks)), `recurrent/` (causal conv, DeltaNet
@@ -3000,6 +3000,22 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   is 10% faster at 2048 tokens (slower at 512). On the path of separate kernels v comes in rows of q | k | v: a wrong stride there, and a test that passed v alone, both looked like kernel bugs.
   Mutations in the kernels: 38 of 41 caught; two change no result (rows past the chunk are left out twice), the third, a barrier left out, is a race that did not show. In Swift 21 of 22 (the other: the scratch of the chunked kernels is
   already large enough for these shapes; too small would trap).
+- The rest of attention in prompt chunks, measured from the limit (2026-12-31, M5 Max; `attention/indexer_chunk`, `attend_int8`, `prep_tensor`, `Engine/ChunkIndexer.swift`; all but the large
+  linears; Splash's figures were the lead). (1) While every indexer group fits the budget nothing is scored or chosen (`seesAll`; the same bits). (2) Else scores are half products on the matrix units, the choice a bit
+  per group from two histograms (`qsa_index_pick`), the tiles' lists made from the bits. Near-ties at the cut-off can go the other way than in float32; generation steps choose as before. (3) `qsa_attend_int8`:
+  a simdgroup's run of 32 keys takes its weights relative to its own largest score, so two barriers fewer; one comparison per key, one scale per score. From `numerics.attentionSmallTilesFrom` positions (M5 Max
+  8192, others 0 = never) tiles of 2 tokens instead of 4: fewer keys that only some of a tile's tokens picked. Shorter chats are faster with 4. (4) Where q and the output projection run in 8 bits
+  (`usesNarrowAttention`: every sequence of the run with 64 tokens and more), q's projection and the attention's output pass on as halves.
+  Qwen4 int4-linears, ms per chunk of 2048 tokens after 0 / 16K tokens: the indexer (its query projection too) 2.4 / 16.8 -> 0 / 4.9, attention's kernel 7.7 / 29.0 -> 7.4 / 23.1; all of it 14.5 / 50 ->
+  10.0 / 29 (Splash 10.5 after 0). Whole chunk after 0 / 2K / 16K 250 / 260 / 283 -> 245 / 254 / 264 (Splash 252 / 256 / 267); 512 / 1024 tokens 86.4 / 137.5 -> 85.0 / 136.2. Generation steps as before.
+  Quality from full accuracy (32 texts, after 2,048 and 12,288 tokens; KL before -> now): chunks 0.0137 -> 0.0134 and 0.0166 -> 0.0168, steps 0.0106 -> 0.0110 and 0.0131 -> 0.0133, loss changes -0.0013 to +0.0065, within
+  1.4 standard errors: no measurable difference. 20 of 25 replies differ from the build before, none between alone, four at once and without drafts. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
+  Left: the kernel's products and all its reading of memory are ~8% of its time, the rest is instructions around them, spread thin.
+  No help: two accumulators at once (registers: up to 2 times slower), runs of 64 or 128 keys before scaling, products over 32 values, half `exp`.
+  Traps: a variant with half the tokens per tile launched for full tiles does half the work and looks 40% faster: fill outputs with NaN first. A test that failed now and then was a layer built by hand, gated but without
+  q / k norms: its projection ran 850 KB past a buffer, over caches, once until the GPU hung. Models like that are refused at load; `attention` now checks too. Mutation runs before that was found were worthless
+  ("1 issue" came without any mistake): run the unmutated tests several times first.
+  41 of 45 mutations in the kernels caught, 17 of 22 in Swift; the others change no result in the layers there are.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

@@ -18,6 +18,18 @@ struct SelectParams {
     uint ratio;
 };
 
+// Scores and choice of a prompt chunk in 16 bits (attention/indexer_chunk).
+struct ChunkScoreParams {
+    uint tokens;
+    uint heads;
+    uint groups;      // complete at the chunk's end
+    uint stride;      // groups rounded up to 32: row width of the scores, 32 times that of the bits
+    uint budgetGroups;
+    uint startPos;
+    uint ratio;
+    float scale;      // any power of two gives the same choice; so that scores fit a half
+};
+
 constant uint kSelectSimdgroups = 32;   // at most (Ops.selectSimdgroups)
 
 // Larger for larger scores (-0 as 0).

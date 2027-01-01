@@ -92,10 +92,9 @@ import Testing
     /// The worst error of prompt chunks against double precision over the codes, softmax weights rounded as
     /// the kernel rounds them: with the values' scales in them, the largest of a row's every 32 keys as 127,
     /// where a tile's keys are the blocks of 4 that some token of it sees.
-    static func worst(_ c: Case, chunks: [Int], _ at: [Int]) throws -> Double {
-        let got = try c.run(chunks: chunks, format: .codes), sh = c.sh, hd = sh.headDim, d = coded(c, queries: true)
+    static func worst(_ c: Case, chunks: [Int], _ at: [Int], smallFrom: Int = 0) throws -> Double {
+        let got = try c.run(chunks: chunks, format: .codes, smallFrom: smallFrom), sh = c.sh, hd = sh.headDim, d = coded(c, queries: true)
         let vs = codes(c.values, width: hd), per = sh.heads / sh.kvHeads
-        let tile = min(Ops.attendRows / per, sh.ratio == nil ? .max : 8)
         let typical = (d.values.reduce(0.0) { $0 + Double($1 * $1) } / Double(d.values.count)).squareRoot()
         let errors = UnsafeMutablePointer<Double>.allocate(capacity: at.count * sh.heads)
         defer { errors.deallocate() }
@@ -104,7 +103,9 @@ import Testing
             let p = at[i / sh.heads], h = i % sh.heads, kv = h / per, d = d2
             var start = 0
             for n in chunks { if p < start + n { break }; start += n }
-            let first = start + (p - start) / tile * tile, end = min(first + tile, start + chunks[chunks.indices.first { chunks[...$0].reduce(0, +) > p }!])
+            let stop = start + chunks[chunks.indices.first { chunks[...$0].reduce(0, +) > p }!]
+            let tile = min((smallFrom > 0 && stop >= smallFrom ? 16 : Ops.attendRows) / per, sh.ratio == nil ? .max : 8)
+            let first = start + (p - start) / tile * tile, end = min(first + tile, stop)
             let from = max(0, first + 1 - (sh.window ?? .max / 2)) / 4
             let blocks = (from...(end - 1) / 4).filter { b in sh.ratio == nil || (first..<end).contains { t in 4 * b <= t && (b >= (t + 1) / 4 || c.pick(t, b)) } }
             let keys = blocks.flatMap { b in (0..<4).map { 4 * b + $0 } }
@@ -113,7 +114,8 @@ import Testing
                 return (0..<hd).reduce(0.0) { $0 + Double(d.q[(p * sh.heads + h) * hd + $1]) * Double(d.keys[(j * sh.kvHeads + kv) * hd + $1]) } / Double(hd).squareRoot()
             }
             let sink = c.sinks.map { Double($0[h]) } ?? -.infinity, m = max(scores.max()!, sink)
-            var y = [Double](repeating: 0, count: hd), z = exp(sink - m)
+            var y = [Double](repeating: 0, count: hd), z = exp(sink - m), ties: [(key: Int, by: Double)] = []
+            let z0 = z + scores.reduce(0) { $0 + ($1 == -.infinity ? 0 : exp($1 - m)) }
             for set in stride(from: 0, to: keys.count, by: 32) {
                 let run = set..<min(set + 32, keys.count)
                 let w = run.map { scores[$0] == -.infinity ? 0 : exp(scores[$0] - m) }
@@ -121,11 +123,19 @@ import Testing
                 z += w.reduce(0, +)
                 for (k, x) in zip(run, scaled) where x > 0 {
                     let rounded = (x * 127 / most).rounded(.toNearestOrEven) * most / 127
+                    // Half-way, as far as float32 can tell: one more or less is as good.
+                    let up = (x * 127 / most).rounded(.down) + 0.5 - x * 127 / most
+                    if abs(up) < 1e-4 { ties.append((keys[k], (rounded * 127 / most < x * 127 / most ? 1 : -1) * most / 127 / z0)) }
                     for e in 0..<hd { y[e] += rounded * Double(vs.codes[(keys[k] * sh.kvHeads + kv) * hd + e]) }
                 }
             }
-            let off = (0..<hd).reduce(0.0) { let x = Double(got[(p * sh.heads + h) * hd + $1]) - y[$1] / z; return $0 + x * x }
-            out[i] = off.isFinite ? (off / Double(hd)).squareRoot() / typical : .infinity
+            var apart = (0..<hd).map { Double(got[(p * sh.heads + h) * hd + $0]) - y[$0] / z }
+            func off(_ v: [Double]) -> Double { v.reduce(0.0) { $0 + $1 * $1 } }
+            for t in ties {
+                let other = (0..<hd).map { apart[$0] - t.by * Double(vs.codes[(t.key * sh.kvHeads + kv) * hd + $0]) }
+                if off(other) < off(apart) { apart = other }
+            }
+            out[i] = off(apart).isFinite ? (off(apart) / Double(hd)).squareRoot() / typical : .infinity
         }
         return (0..<at.count * sh.heads).map { errors[$0] }.max()!
     }
@@ -139,6 +149,28 @@ import Testing
             let e = try Self.worst(c, chunks: chunks, AttendTensorTests.tokens(c.n))
             #expect(e < 2e-4, "\(sh), \(chunks): \(e)")
         }
+    }
+
+    /// Tiles of 16 rows, from some length of a sequence on.
+    @Test(arguments: [Shape(heads: 16, kvHeads: 2, headDim: 256, ratio: 4), Shape(heads: 16, kvHeads: 1, headDim: 128, ratio: 4),
+                      Shape(heads: 8, kvHeads: 2, headDim: 64, ratio: 4, sinks: true)])
+    func smallTiles(_ sh: Shape) throws {
+        let c = Case(sh, n: 401, pick: { p, g in g == 0 || FastIndexedAttentionTests.selected(pos: p, group: g) })
+        for (chunks, from) in [([401], 1), ([66, 17, 230, 88], 313)] {
+            let e = try Self.worst(c, chunks: chunks, AttendTensorTests.tokens(c.n), smallFrom: from)
+            #expect(e < 2e-4, "\(sh), \(chunks): \(e)")
+        }
+        let wide = try c.run(chunks: [313, 88], format: .codes), some = try c.run(chunks: [313, 88], format: .codes, smallFrom: 314), row = 313 * sh.heads * sh.headDim
+        #expect(wide[..<row] == some[..<row] && wide[row...] != some[row...])
+        #expect(try c.run(chunks: [313, 88], outRow: 5, offset: 77, format: .codes, smallFrom: 314) == some, "wherever its rows lie")
+    }
+
+    /// Queries that are nothing see all alike.
+    @Test(arguments: [0, 1]) func emptyQueries(_ smallFrom: Int) throws {
+        var c = Case(Shape(heads: 8, kvHeads: 2, headDim: 64, ratio: 4), n: 90, pick: { p, g in g % 2 == 0 })
+        for i in c.q.indices where i / 64 % 3 == 0 { c.q[i] = 0 }
+        let e = try Self.worst(c, chunks: [90], Array(0..<90), smallFrom: smallFrom)
+        #expect(e < 2e-4, "\(e)")
     }
 
     /// Scores that climb, fall or jump along the keys.
@@ -208,7 +240,8 @@ import Testing
     }
     static func checkSoloBits(_ m: ReferenceHarnessTests.Model) throws {
         try #require(m.available, "model weights not downloaded")
-        let model = try Self.model(m), steps = [[(0, 40)], [(0, 25), (1, 3), (2, 1)], [(2, 9), (0, 1), (1, 47), (3, 24)], [(1, 1), (3, 2), (0, 33)],
+        // (Long ones in tiles of 16 rows.)
+        let model = try Self.model(m) { $0.numerics.attentionSmallTilesFrom = 70 }, steps = [[(0, 40)], [(0, 25), (1, 3), (2, 1)], [(2, 9), (0, 1), (1, 47), (3, 24)], [(1, 1), (3, 2), (0, 33)],
                                                [(0, 1), (1, 1), (2, 1), (3, 7)], [(1, 1)],
                                                [(1, 26), (0, 30), (2, 25), (3, 29)], [(3, 41), (2, 33)], [(0, 70), (3, 66), (1, 90)]]    // chunks that share their launches
         func logits(_ only: Int?) throws -> [Int: [[UInt32]]] {

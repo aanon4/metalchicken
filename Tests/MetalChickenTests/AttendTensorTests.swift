@@ -57,10 +57,11 @@ import Testing
         /// selection `offset` bytes into its buffer. Positions not reached yet
         /// are NaN in the caches, as are the scratch buffers. Caches of split rows have
         /// NaN in the second halves, which it must not read.
-        func run(chunks: [Int], outRow: Int = 0, offset: Int = 0, tensor: Int = 16, format: AttentionCache.Format = .floats) throws -> [Float] {
+        func run(chunks: [Int], outRow: Int = 0, offset: Int = 0, tensor: Int = 16, format: AttentionCache.Format = .floats, smallFrom: Int = 0) throws -> [Float] {
             var t = KernelTuning.builtIn(for: try MetalContext().info)
             t.numerics.tensorHalves = 1
             t.numerics.attentionTensorFrom = tensor
+            t.numerics.attentionSmallTilesFrom = smallFrom
             let ctx = try MetalContext(tuning: t), ops = Ops(context: ctx), most = chunks.max()!
             ops.matmulMinRows = 16      // whatever this chip's tuning says
             let spec = AttentionSpec(numHeads: sh.heads, numKVHeads: sh.kvHeads, headDim: sh.headDim,
@@ -82,7 +83,10 @@ import Testing
             let q = try ctx.floatBuffer(count: (most + outRow) * qRow), out = try ctx.floatBuffer(count: (most + outRow) * qRow)
             let sel = try ctx.floatBuffer(count: (most * n + offset) / 4 + 1), sink = try sinks.map { try ctx.floatBuffer($0) }
             var got: [Float] = [], start = 0
-            defer { #expect(Set(ops.pipelineNames) == Set(Ops.attendPipelines(spec, format: format)), "the kernels prepared are the ones used") }
+            // (The choice is this test's own, in bytes.)
+            func named(_ names: some Sequence<String>) -> Set<String> { Set(names.filter { !$0.hasPrefix("qsa_tile_blocks") && !$0.hasPrefix("qsa_index") }) }
+            defer { #expect(named(ops.pipelineNames).symmetricDifference(named(Ops.attendPipelines(spec, format: format, small: smallFrom > 0)))
+                .isSubset(of: smallFrom > 0 ? ["qsa_attend_int8_d\(sh.headDim)"] : []), "the kernels prepared are the ones used") }
             for c in chunks {
                 for (d, bytes, b) in cache {
                     let r = start * bytes..<(start + c) * bytes

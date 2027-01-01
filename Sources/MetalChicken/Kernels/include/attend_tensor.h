@@ -27,4 +27,5 @@ struct AttendParams {
     uint window;         // 0: none
     uint sinks;
     float scale;
+    uint halves;         // attend_int8: 1: the output as halves
 };
