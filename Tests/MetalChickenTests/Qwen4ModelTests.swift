@@ -183,6 +183,30 @@ import Testing
         }
     }
 
+    /// The hyper-connections' weights in 16 bits are let go where all reads are in 8 bits, and pieces of any size then
+    /// run no kernel that takes them; of the draft model's tables only the ids it scores stay.
+    @Test(.enabled(if: enabled && hasNeuralAccelerators, "set METALCHICKEN_SLOW_TESTS=1; needs an apple10 GPU"), arguments: copies)
+    func unreadWeightsAreLetGo(_ c: Copy) throws {
+        let folder = c.directory.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent(BlockDraft.folder)
+        guard c.folder == "int4-linears", FileManager.default.fileExists(atPath: folder.path) else { return }
+        let ctx = try MetalContext()
+        guard ctx.tuning.numerics.int8Hyper else { return }
+        let model = try MetalChicken.Model(directory: c.directory, context: ctx, draft: folder), w = model.weights, d = model.blockDraft!.weights
+        func size(_ w: ModelWeights, _ names: (String) -> Bool) throws -> Int {
+            try w.store.tensorNames.filter(names).reduce(0) { try $0 + w.store.info($1).byteCount }
+        }
+        let files = w.store.files.filter { w.gpuFileNames.contains($0.url.lastPathComponent) && ModelWeights.staysInMemory($0) }.reduce(0) { $0 + $1.mappedByteCount }
+        let hyper = try size(w) { HyperWeights.isProjection($0) && !$0.hasPrefix("mtp.") }, slack = 400 * 16384
+        #expect(hyper > 600_000_000 && abs(files + (w.narrowed?.length ?? 0) - hyper - w.keptBytes) < slack)
+        let tables = try size(d) { $0.hasSuffix("_codebook") }, rows = BlockDraft.defaultVocabulary * model.blockDraft!.spec.selectorRank * 2 * 2
+        #expect(abs(d.store.files[0].mappedByteCount - tables + rows - d.keptBytes) < slack)
+        let s = try model.makeSession(maxContext: 256, maxWindow: 1)
+        for n in [1, 9, 20, 31, 32, 100] { _ = try s.forward((0..<n).map { 1000 + $0 }) }
+        let used = model.ops.pipelineNames.filter { $0.hasPrefix("hc_") }
+        #expect(used.contains("hc_down_decode_bf16_int8") && used.contains { $0.hasPrefix("hc_down_int8") })
+        #expect(!used.contains { $0.hasPrefix("hc_mix") || $0.hasPrefix("hc_down_inject") || $0.hasPrefix("hc_up_mix_tensor") || $0.hasSuffix("_bf16_bf16") }, "\(used)")
+    }
+
     /// The rows its draft model reads: the same from a chunk (whose hyper-connection reads would leave
     /// only 16-bit rows) as from single tokens. The fixtures' layers are too narrow for that.
     @Test(.enabled(if: enabled && hasNeuralAccelerators, "set METALCHICKEN_SLOW_TESTS=1; needs an apple10 GPU"), arguments: copies)

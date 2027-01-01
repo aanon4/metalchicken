@@ -3043,6 +3043,15 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Trap: the first timings of a process can be 50% off: the best of 25 passes, variants in turn, repeat to 0.5%.
   The test's own arithmetic leaves out rows with a gate within 2e-4 of the middle of two halves: float32 may round it the other way. A layer 160 wide did not show wrongly spaced pieces (the few there are were covered twice); 320 does.
   10 of 12 mutations caught; the others: gates not clamped (none come near 65504), and simdgroups past the end leaving before the barrier (no effect seen here, but undefined).
+- Weights nothing reads any more are let go (2027-01-01; `ModelWeights.apart`, `release`; model files unchanged). The GPU wires the whole of every buffer a step reads from (reading one page of the embedding's file wired all 1,017 MB), so leaving
+  bytes unlocked is not enough: such tensors get buffers of their own, and a file's buffers are made around them, in whole pages. (1) The BF16 hyper-connection projections where every read is in 8 bits (`HyperWeights.readsOnlyCodes`), 680 MB. For that,
+  prompt pieces of 9 to 31 tokens take the steps' 8-bit kernels; they were the last to read the BF16 ones. With the model's own MTP head its projections stay. (2) The draft model's selector tables, which the CPU reads: only the rows of the ids it scores stay locked,
+  156 MB less. Any setting that still reads them works, from unlocked pages.
+  Qwen4 int4-linears with its draft model, context 32768, wired GB over the Mac's own, before -> now: locked 21.8 -> 20.7, four chats at once 25.7 -> 24.8. A fourth chat fits again (6 of 25 tasks had waited over 1 s, now none): the 25 tasks four at once 48.1 -> 45.0 and 45.2 s. Chunks and
+  steps take as long as before; the 25 replies are those of before, alone and four at once; references as before. Only Qwen4 was run.
+  The rest of what is wired is read: the files' other tensors, the 8-bit large linears (1.3 GB; chunks) beside their int4 form (steps), the 8-bit hyper-connections (0.35), sessions, scratch. Two parts are larger than they must be (`TODO.md`): the token embedding (1.0 GB, not locked, but wired while
+  the GPU works, for a few rows a step) and the recurrent state's four copies per chat (~265 MB).
+  `WeightPartsTests`, `Qwen4ModelTests.unreadWeightsAreLetGo` (opt-in: the fixtures are too narrow): 9 of 10 mutations caught, the other changed no result and its code is gone.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

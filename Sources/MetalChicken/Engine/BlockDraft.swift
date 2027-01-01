@@ -41,6 +41,7 @@ public final class BlockDraft: @unchecked Sendable {
         let spec = try BlockDraftSpec.load(directory: directory, for: arch), h = spec.hidden
         let w = ModelWeights(store: try WeightStore(directory: directory), device: context.device), q = spec.quantization
         (self.spec, weights, source) = (spec, w, ModelSource.of(directory: directory))
+        w.apart = { $0.hasSuffix("_codebook") }     // no GPU work reads them
         fc = try w.linear("fc", out: h, in: spec.reads.count * h, quantization: q)
         contextNorm = try w.tensor("hidden_norm.weight", shape: [h])
         norm = try w.tensor("norm.weight", shape: [h])
@@ -63,6 +64,7 @@ public final class BlockDraft: @unchecked Sendable {
             func table(_ name: String) throws -> UnsafePointer<UInt16> {
                 let t = try w.tensor("candidate_selector.\(name)", shape: [spec.vocabSize, spec.selectorRank])
                 guard t.dtype == .bf16 else { throw EngineError.unsupportedDType(t.name, t.dtype) }
+                w.release(t, butRows: Self.defaultVocabulary)
                 return UnsafePointer((t.buffer.contents() + t.offset).bindMemory(to: UInt16.self, capacity: t.elementCount))
             }
             selector = Selector(projection: try w.linear("candidate_selector.hidden_projection", out: spec.selectorRank, in: h, quantization: q),

@@ -151,7 +151,10 @@ public final class Model: @unchecked Sendable {
         let need = bytes < memory.ignoreBelow ? bytes : bytes + ModelCatalog.sessionReserve
         if let why = memory.shortage(adding: need, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
         try self.init(arch: arch, store: store, context: context, plan: plan, loops: loops, draft: draft)
-        if let b = weights.narrowed, let why = memory.shortage(adding: need + b.length, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
+        if weights.narrowed != nil {        // what it came to
+            let all = weights.keptBytes + (blockDraft?.weights.keptBytes ?? 0) + (narrowsHyper ? HyperCodes.byteCount(arch) : 0)
+            if let why = memory.shortage(adding: all + need - bytes, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
+        }
         weights.memory = memory
         blockDraft?.weights.memory = memory
         self.options = options
@@ -172,7 +175,10 @@ public final class Model: @unchecked Sendable {
             $0.mixers.contains { if case .gatedDeltaNet = $0.mixer { true } else { false } }
         }
         let w = ModelWeights(store: store, device: context.device)
-        if case .hyper = arch.residual, context.tuning.numerics.int8Hyper, context.hasHyperLayout { w.narrowsHyper = context }
+        if case .hyper = arch.residual, context.tuning.numerics.int8Hyper, context.hasHyperLayout {
+            w.narrowsHyper = context
+            w.apart = HyperWeights.isProjection
+        }
         self.weights = w
         let h = arch.hiddenSize
         let names = arch.names
@@ -274,6 +280,10 @@ public final class Model: @unchecked Sendable {
                 finalMixer = try HyperWeights(weights: w, prefix: "\(root)hyper_connection_mixer", hidden: h,
                                               streams: streams, rank: rank, inject: false, quantization: arch.quantization)
                 finalNorm = nil
+                // Their BF16 forms were only needed to make those in 8 bits. (The MTP head's reads still take them.)
+                for h in layers.flatMap({ [$0.hyper?.attn, $0.hyper?.ffn] }) + [finalMixer] {
+                    if let h, h.readsOnlyCodes(ops, hidden: arch.hiddenSize, streams: streams) { w.release(h.down); w.release(h.up) }
+                }
                 mtp = blockDraft != nil ? nil : try MTPHead.load(weights: w, arch: arch, plan: plan)
                 if let g = arch.ngram {
                     let p = "\(root)layers.\(g.layer).ple"

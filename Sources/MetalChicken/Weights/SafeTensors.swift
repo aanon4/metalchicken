@@ -191,24 +191,27 @@ public final class SafeTensorsFile: @unchecked Sendable {
                                   dtype: t.dtype, name: name)
     }
 
-    /// Wires the whole mapping into memory (mlock): reads it in now and keeps
-    /// the OS from dropping its pages later. Throws with errno on failure
+    /// Wires bytes of the mapping (whole pages; nil: all) into memory (mlock): reads them in
+    /// now and keeps the OS from dropping the pages later. Throws with errno on failure
     /// (e.g. over vm.user_wire_limit).
-    public func lockInMemory() throws {
-        guard mlock(base, mappedLength) == 0 else { throw SafeTensorsError.lockFailed(url.path, errno) }
+    public func lockInMemory(_ range: Range<Int>? = nil) throws {
+        let r = range ?? 0..<mappedLength
+        guard mlock(base + r.lowerBound, r.count) == 0 else { throw SafeTensorsError.lockFailed(url.path, errno) }
     }
 
-    /// Undoes `lockInMemory` (one call each).
-    public func unlockFromMemory() {
-        munlock(base, mappedLength)
+    /// Undoes `lockInMemory` (one call each, the same bytes).
+    public func unlockFromMemory(_ range: Range<Int>? = nil) {
+        let r = range ?? 0..<mappedLength
+        munlock(base + r.lowerBound, r.count)
     }
 
     public var mappedByteCount: Int { mappedLength }
 
-    /// Wraps the whole mapping as a shared MTLBuffer with no copy. Address a tensor
-    /// inside it with `info(name).fileOffset`. The buffer keeps this file alive.
-    public func makeBuffer(device: MTLDevice) -> MTLBuffer? {
-        device.makeBuffer(bytesNoCopy: base, length: mappedLength, options: .storageModeShared,
+    /// Wraps bytes of the mapping (whole pages; nil: all) as a shared MTLBuffer with no copy. Address a
+    /// tensor inside it with `info(name).fileOffset` less the range's start. The buffer keeps this file alive.
+    public func makeBuffer(device: MTLDevice, _ range: Range<Int>? = nil) -> MTLBuffer? {
+        let r = range ?? 0..<mappedLength
+        return device.makeBuffer(bytesNoCopy: base + r.lowerBound, length: r.count, options: .storageModeShared,
                           deallocator: { _, _ in withExtendedLifetime(self) {} })
     }
 }

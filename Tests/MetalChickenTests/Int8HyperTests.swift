@@ -200,6 +200,33 @@ struct Int8HyperTests {
             #expect(try step(ctx, w, s, o, rows: r..<r + 1).mixed == Array(got.mixed[r * s.hidden..<(r + 1) * s.hidden]))
         }
     }
+    /// Short prompt pieces, too: 9 to 31 rows of Qwen4's shape are too few for the chunks' kernels, and took the weights in 16 bits.
+    @Test func shortPiecesRunAsSteps() throws {
+        let t = KernelTuning.m5Max, ctx = try MetalContext(tuning: t)
+        for rows in [8, 9, 16, 31, 32] {
+            let s = Shape(hidden: 2048, streams: 4, rank: 256, rows: rows), w = try Self.weights(ctx, s), o = Ops(context: ctx)
+            #expect(o.takesInt8Hyper(w, rows: rows, hidden: 2048, streams: 4) == (rows == 32))
+            guard rows < 32 else { continue }
+            let got = try step(ctx, w, s, o), want = try step(ctx, w, s, o.decodeView())
+            #expect(got.mixed == want.mixed && got.streams == want.streams && got.inject == want.inject, "\(rows) rows")
+            #expect(o.pipelineNames.filter { $0.hasPrefix("hc_") }.allSatisfy { $0.hasSuffix("int8") || $0.hasPrefix("hc_norm_decode") }, "\(o.pipelineNames)")
+        }
+    }
+    /// Only then may the weights in 16 bits be let go.
+    @Test func whenOnlyCodesAreRead() throws {
+        let s = Shape(hidden: 2048, streams: 4, rank: 256, rows: 1)
+        func only(_ s: Shape, codes: Bool = true, _ change: (inout KernelTuning) -> Void = { _ in }) throws -> Bool {
+            var t = KernelTuning.m5Max
+            change(&t)
+            let ctx = try MetalContext(tuning: t), w = codes ? try Self.weights(ctx, s) : try TensorHyperTests.weights(ctx, s)
+            return w.readsOnlyCodes(Ops(context: ctx), hidden: s.hidden, streams: s.streams)
+        }
+        #expect(try only(s) && !only(s, codes: false))
+        #expect(try !only(s) { $0.numerics.decodeKernels = .fast } && !only(s) { $0.numerics.linearKernels = .fast })
+        #expect(try !only(.init(hidden: 128, streams: 3, rank: 64, rows: 1)))      // steps of narrow streams take 16 bits
+        // Such a model's stay locked (some pages twice: with their neighbours').
+        #expect(try Self.model().weights.keptBytes >= Self.model(Self.widened) { $0.numerics.hyperBits = 16 }.weights.keptBytes)
+    }
     /// Streams that do not divide into runs of whole groups keep their weights in 16 bits.
     @Test func stepsOfNarrowStreams() throws {
         let ctx = try Self.context(), s = Shape(hidden: 128, streams: 3, rank: 64, rows: 6), o = Ops(context: ctx).decodeView()

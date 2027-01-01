@@ -63,10 +63,11 @@ extension Ops {
         enc.launchThreadgroups(groups(Int(m), rows: rows), threadsPerThreadgroup: decodeThreads)
     }
 
-    /// Whether a hyper-connection read of `rows` rows runs its projections on these kernels.
+    /// Whether a hyper-connection read of `rows` rows runs its projections on these kernels. In 8 bits any number
+    /// does that is not a prompt chunk's (`takesInt8Hyper`): the other kernels read the weights in 16.
     func takesDecodeHyper(_ w: HyperWeights, rows: Int, hidden: Int, streams n: Int) -> Bool {
         guard n <= Self.hyperDecodeStreams, hidden % Self.tensorLinearTile == 0, Self.decodeNormValues(hidden) != nil,
-              linearKernel(w.down, rows: rows) == .decode, linearKernel(w.up, rows: rows) == .decode,
+              [w.down, w.up].allSatisfy({ linearKernel($0, rows: rows) == .decode || w.codesInSteps(hidden) != nil && fastLinear && takesDecodeLinear($0) }),
               w.norm.int4 == nil, w.norm.dtype == .bf16 || w.norm.dtype == .f32 else { return false }
         guard let i = w.inject else { return true }
         return i.int4 == nil && i.dtype == w.norm.dtype && i.rowStride == n * hidden
@@ -97,8 +98,7 @@ extension Ops {
         let p = HyperDecodeParams(rows: UInt32(rows), hidden: UInt32(hidden), streams: UInt32(n), write: y == nil ? 0 : 1,
                                   inject: w.inject == nil ? 0 : 1, eps: norm.eps, offset: norm.weightOffset, scale: 1 / Float(n))
         let format = w.norm.dtype == .f32 ? "f32" : "bf16"
-        // In 8 bits where every run of the down product has whole groups of 64: the runs of a stream are scaled together.
-        let codes = hidden / Self.hyperDownRuns % HyperCodes.group == 0 ? w.codes : nil
+        let codes = w.codesInSteps(hidden)
         func weight(_ kernel: String, _ w: GPUTensor, _ c: HyperCodes?, at index: Int, scales: Int) throws {
             enc.setComputePipelineState(try c == nil ? weightPipeline("\(kernel)_\(format)", w) : pipeline("\(kernel)_bf16_int8"))
             enc.setBuffer(c?.codes ?? w.buffer, offset: c == nil ? w.offset : 0, index: index)

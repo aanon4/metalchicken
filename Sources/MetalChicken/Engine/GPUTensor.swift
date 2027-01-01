@@ -145,17 +145,30 @@ public enum EngineError: Error, CustomStringConvertible {
 /// device-buffer offset to be aligned to the type the shader reads (4 bytes
 /// minimum); a tensor that is not aligned as requested is copied into its own
 /// buffer instead. Vectorised kernels can ask for a larger alignment.
+/// The GPU wires the whole of every buffer a step reads from, so tensors
+/// that nothing may read once the model is loaded (`apart`) have buffers of
+/// their own, and the file's are made around them.
 public final class ModelWeights: @unchecked Sendable {
     public let store: WeightStore
     public let device: MTLDevice
-    private var fileBuffers: [ObjectIdentifier: MTLBuffer] = [:]
+    /// Whole pages of a file, with the buffer over them once a tensor in them is asked for.
+    private final class Part {
+        let file: SafeTensorsFile, pages: Range<Int>
+        /// What `lockGPUFiles` locks of them.
+        var keeps: Range<Int>
+        var buffer: MTLBuffer?
+        /// As they were locked (Darwin counts mlock calls per page, so each part is locked at most once and unlocked once).
+        var locked: Range<Int>?
+        init(_ file: SafeTensorsFile, _ pages: Range<Int>) { (self.file, self.pages, keeps) = (file, pages, pages) }
+        func unlock() { if let r = locked { file.unlockFromMemory(r) }; locked = nil }
+    }
+    private var parts: [ObjectIdentifier: [Part]] = [:], apartParts: [String: Part] = [:]
     private var copies: [String: MTLBuffer] = [:]
     private let lock = NSLock()
-    /// Files locked by `lockGPUFiles` (Darwin counts mlock calls per page,
-    /// so each file is locked at most once and unlocked once).
-    private var lockedFiles: Set<ObjectIdentifier> = []
     /// Asked before each file is locked. Set before the weights are used.
     var memory = SystemMemory.current
+    /// Names of tensors that get buffers of their own. Set before the weights are used.
+    var apart: (String) -> Bool = { _ in false }
     /// Where hyper-connections make their projections in 8 bits, if they do (`numerics.hyperBits`). Set before they are read.
     var narrowsHyper: MetalContext?
     /// Linears in 8 bits (`narrow`), in memory of their own.
@@ -178,7 +191,53 @@ public final class ModelWeights: @unchecked Sendable {
     /// Files wrapped as GPU buffers so far (only those holding a GPU tensor).
     var gpuFileNames: Set<String> {
         lock.lock(); defer { lock.unlock() }
-        return Set(store.files.filter { fileBuffers[ObjectIdentifier($0)] != nil }.map { $0.url.lastPathComponent })
+        return Set(used.map { $0.file.url.lastPathComponent })
+    }
+
+    /// Parts with a buffer, in the files' order.
+    private var used: [Part] { store.files.flatMap { parts[ObjectIdentifier($0)] ?? [] }.filter { $0.buffer != nil } }
+
+    /// The part a tensor lies in, its buffer made.
+    private func part(_ name: String, _ info: TensorInfo, of file: SafeTensorsFile) throws -> Part {
+        let key = ObjectIdentifier(file)
+        if parts[key] == nil {
+            let page = Int(getpagesize())
+            let own = file.tensors.values.filter { $0.byteCount > 0 && apart($0.name) }.sorted { $0.fileOffset < $1.fileOffset }
+            // The file's buffers leave out the pages nothing else is in.
+            var all: [Part] = [], from = 0
+            for t in own {
+                let first = (t.fileOffset + page - 1) / page * page, end = (t.fileOffset + t.byteCount) / page * page
+                guard first < end else { continue }
+                if from < first { all.append(Part(file, from..<first)) }
+                from = end
+            }
+            if from < file.mappedByteCount { all.append(Part(file, from..<file.mappedByteCount)) }
+            for t in own {
+                let p = Part(file, t.fileOffset / page * page..<(t.fileOffset + t.byteCount + page - 1) / page * page)
+                apartParts[t.name] = p
+                all.append(p)
+            }
+            parts[key] = all
+        }
+        let end = info.fileOffset + info.byteCount
+        guard let p = apartParts[name] ?? parts[key]!.first(where: { $0.pages.lowerBound <= info.fileOffset && end <= $0.pages.upperBound }) else {
+            throw EngineError.bufferCreationFailed(name)
+        }
+        if p.buffer == nil {
+            guard let b = file.makeBuffer(device: device, p.pages) else { throw EngineError.bufferCreationFailed(file.url.lastPathComponent) }
+            p.buffer = b
+        }
+        return p
+    }
+
+    /// Nothing reads `t` (one of `apart`) any more but, on the CPU, its first `rows`: only those are locked from now on.
+    /// It stays readable, from the file if need be.
+    func release(_ t: GPUTensor, butRows rows: Int = 0) {
+        lock.lock(); defer { lock.unlock() }
+        guard let p = apartParts[t.name], p.buffer === t.buffer else { return }
+        let page = Int(getpagesize()), bytes = t.offset + min(rows, t.shape[0]) * t.rowStride * t.dtype.byteSize
+        p.unlock()
+        p.keeps = p.pages.lowerBound..<(rows > 0 ? min(p.pages.upperBound, p.pages.lowerBound + (bytes + page - 1) / page * page) : p.pages.lowerBound)
     }
 
     public struct LockResult: Sendable, Equatable {
@@ -195,29 +254,34 @@ public final class ModelWeights: @unchecked Sendable {
         return !n.hasPrefix("embed-") && !n.hasPrefix("ngram-")
     }
 
+    /// What `lockGPUFiles` is to lock.
+    private var kept: [Part] { used.filter { Self.staysInMemory($0.file) && !$0.keeps.isEmpty } }
+    /// Its bytes.
+    var keptBytes: Int { lock.lock(); defer { lock.unlock() }; return kept.reduce(narrowed?.length ?? 0) { $0 + $1.keeps.count } }
+
     /// Wires the files wrapped as GPU buffers into memory, so their weights
     /// are never re-read from disk: on a model whose weights barely fit,
     /// macOS otherwise drops routed-expert pages between tokens (Qwen4 on
     /// 32 GB: 2.2 -> 11 tok/s). Token-embedding files (`embed-*`, written by
     /// the converter) stay unlocked: one row per token is read, so their
-    /// pages are worth little next to the system's wire limit. Locks file
-    /// by file; returns the bytes locked (including files already locked)
-    /// and those the limit refused. Calling it again retries refused files.
+    /// pages are worth little next to the system's wire limit; so do tensors
+    /// that were let go (`release`). Locks part by part; returns the bytes
+    /// locked (including those already locked) and those the limit refused.
+    /// Calling it again retries refused ones.
     /// Stops where the whole Mac runs short of memory (`shortage`: the model
     /// must not run then, as the GPU would wire the rest).
     @discardableResult
     public func lockGPUFiles() -> LockResult {
         lock.lock(); defer { lock.unlock() }
         var r = LockResult()
-        for f in store.files where fileBuffers[ObjectIdentifier(f)] != nil && Self.staysInMemory(f) {
-            let key = ObjectIdentifier(f)
-            if lockedFiles.contains(key) { r.locked += f.mappedByteCount; continue }
-            if r.shortage == nil { r.shortage = memory.shortage(adding: f.mappedByteCount, waiting: 2) }
-            if r.shortage == nil, (try? f.lockInMemory()) != nil {
-                lockedFiles.insert(key)
-                r.locked += f.mappedByteCount
+        for p in kept {
+            if p.locked != nil { r.locked += p.keeps.count; continue }
+            if r.shortage == nil { r.shortage = memory.shortage(adding: p.keeps.count, waiting: 2) }
+            if r.shortage == nil, (try? p.file.lockInMemory(p.keeps)) != nil {
+                p.locked = p.keeps
+                r.locked += p.keeps.count
             } else {
-                r.refused += f.mappedByteCount
+                r.refused += p.keeps.count
             }
         }
         if let b = narrowed {
@@ -234,8 +298,7 @@ public final class ModelWeights: @unchecked Sendable {
     /// their pages (re-read from the files when next touched).
     public func unlockGPUFiles() {
         lock.lock(); defer { lock.unlock() }
-        for f in store.files where lockedFiles.contains(ObjectIdentifier(f)) { f.unlockFromMemory() }
-        lockedFiles = []
+        for p in used { p.unlock() }
         if narrowedLocked, let b = narrowed { munlock(b.contents(), b.length) }
         narrowedLocked = false
     }
@@ -243,7 +306,7 @@ public final class ModelWeights: @unchecked Sendable {
     /// Bytes currently locked by `lockGPUFiles`.
     public var lockedBytes: Int {
         lock.lock(); defer { lock.unlock() }
-        return store.files.filter { lockedFiles.contains(ObjectIdentifier($0)) }.reduce(narrowedLocked ? narrowed!.length : 0) { $0 + $1.mappedByteCount }
+        return used.reduce(narrowedLocked ? narrowed!.length : 0) { $0 + ($1.locked?.count ?? 0) }
     }
 
     /// Looks up a tensor, optionally checking its shape.
@@ -293,15 +356,9 @@ public final class ModelWeights: @unchecked Sendable {
         }
         lock.lock(); defer { lock.unlock() }
         if info.fileOffset % alignment == 0 {
-            let key = ObjectIdentifier(file)
-            if fileBuffers[key] == nil {
-                guard let b = file.makeBuffer(device: device) else {
-                    throw EngineError.bufferCreationFailed(file.url.lastPathComponent)
-                }
-                fileBuffers[key] = b
-            }
+            let p = try part(name, info, of: file)
             return GPUTensor(name: name, dtype: info.dtype, shape: info.shape,
-                             slice: BufferSlice(fileBuffers[key]!, offset: info.fileOffset))
+                             slice: BufferSlice(p.buffer!, offset: info.fileOffset - p.pages.lowerBound))
         }
         // Copies are page-aligned, so they satisfy any alignment.
         if copies[name] == nil {

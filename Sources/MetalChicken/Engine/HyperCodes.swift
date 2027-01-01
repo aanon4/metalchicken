@@ -84,4 +84,20 @@ extension HyperWeights {
               let d = try HyperCodes(down, context: context), let u = try HyperCodes(up, context: context) else { return nil }
         return (d, u)
     }
+
+    /// The names of the projections' weights.
+    static func isProjection(_ name: String) -> Bool { name.hasSuffix(".input_mix_weight_down.weight") || name.hasSuffix(".input_mix_weight_up.weight") }
+
+    /// Those that generation steps take: where every run of the down product has whole groups of 64, as the runs of a
+    /// stream are scaled together.
+    func codesInSteps(_ hidden: Int) -> (down: HyperCodes, up: HyperCodes)? { hidden / Ops.hyperDownRuns % HyperCodes.group == 0 ? codes : nil }
+
+    /// Whether blocks read only the 8-bit projections, however many rows a step has.
+    func readsOnlyCodes(_ ops: Ops, hidden: Int, streams: Int) -> Bool {
+        codesInSteps(hidden) != nil && (1...256).allSatisfy {
+            ops.takesInt8Hyper(self, rows: $0, hidden: hidden, streams: streams)
+                || !ops.takesTensorHyper(self, rows: $0, hidden: hidden, streams: streams)
+                && ops.takesDecodeHyper(self, rows: $0, hidden: hidden, streams: streams)
+        }
+    }
 }
