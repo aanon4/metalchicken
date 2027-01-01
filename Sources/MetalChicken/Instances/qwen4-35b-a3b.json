@@ -12,7 +12,7 @@
     {"name": "High", "set": {"reasoning_effort": "xhigh"}}
   ],
   "formats": {
-    "int4": {},
+    "int4": {"fitted": true},
     "int4-linears": {
       "linears": true,
       "head": true,
@@ -29,13 +29,13 @@
     {
       "format": "int4",
       "against": "transformers 5.x float32, experts dequantised, deterministic indexer (tools/reference/qwen4_reference.py)",
-      "date": "2026-12-23",
+      "date": "2027-01-01",
       "test": "Qwen4ModelTests",
       "logits": {
-        "short": 2.9e-05
+        "short": 3.6e-05
       },
       "greedyTokens": 16,
-      "notes": "MTP head checked by draft acceptance (78.6% teacher-forced)"
+      "notes": "Scales of the least rounding error. Against the published BF16 weights on 2,560 tokens: KL 0.068 nats, 92.5% same top token (largest-value scales: 0.078, 91.4%). MTP draft agreement 78.9% (largest-value scales: 72.6%)."
     },
     {
       "format": "int4-linears",
@@ -46,7 +46,7 @@
         "short": 2.96e-05
       },
       "greedyTokens": 16,
-      "notes": "Attention, shared experts, DeltaNet qkv / z / out, MTP and head int4 too (hyper-connections float), scales of the least rounding error. Against the published BF16 weights on 2,560 tokens: KL 0.167 nats, 86.0% same top token (largest-value scales: 0.217, 84.9%; the int4 format: 0.078, 91.4%). MTP draft agreement 72.6% (int4: 72.6%)."
+      "notes": "Attention, shared experts, DeltaNet qkv / z / out, MTP and head int4 too (hyper-connections float), scales of the least rounding error. Against the published BF16 weights on 2,560 tokens: KL 0.167 nats, 86.0% same top token (largest-value scales: 0.217, 84.9%; the int4 format: 0.068, 92.5%). MTP draft agreement 72.6% (int4: 78.9%)."
     }
   ]
 }

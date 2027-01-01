@@ -417,7 +417,7 @@ import Testing
             else { #expect(plan.worldSize == 2); continue }
             moe.sharedFrom = 1
             guard moe.sharesReads(w, tokens: 1) else {
-                #expect(w.expertFormat.kernelSuffix != "int4" || !spec.gatedExperts, "\(model.name): shared reads not used")
+                #expect(!["int4", "fp4"].contains(w.expertFormat.kernelSuffix) || !spec.gatedExperts, "\(model.name): shared reads not used")
                 continue
             }
             for t in [1, 2, 5, 10, 33, 300] {

@@ -37,6 +37,9 @@ public struct BlockDraftSpec: Sendable, Equatable {
 
     /// Tokens guessed at once.
     public var guesses: Int { blockSize - 1 }
+    /// What a draft made to see the whole conversation sees here: every token more is memory for each chat (gpt-oss-20b's:
+    /// 32 KB), and the main model checks the guesses anyway.
+    static let fullWindow = 4096
     var window: Int { attention.slidingWindow! }
 
     public static func load(directory: URL, for arch: ModelArchitecture) throws -> BlockDraftSpec {
@@ -60,16 +63,10 @@ public struct BlockDraftSpec: Sendable, Equatable {
         guard (f.optString("attention_mode") ?? "gqa") == "gqa", (f.optDouble("output_multiplier") ?? 1) == 1 else {
             throw no("attention_mode or output_multiplier")
         }
-        for (o, k) in [(f, "attention_sink_bias"), (f, "capture_final_norm"), (c, "attention_sink_bias"), (c, "attention_bias")]
+        for (o, k) in [(f, "attention_sink_bias"), (f, "capture_final_norm"), (c, "attention_sink_bias")]
         where o.optBool(k) == true { throw no(k) }
         guard (c.optString("hidden_act") ?? "silu") == "silu" else { throw no("hidden_act") }
-        var theta = c.optDouble("rope_theta")
-        for k in ["rope_parameters", "rope_scaling"] {
-            guard let r = c.optObject(k) else { continue }
-            guard ["default", nil].contains(r.optString("rope_type") ?? r.optString("type")) else { throw no("\(k).rope_type") }
-            theta = r.optDouble("rope_theta") ?? theta
-        }
-        guard let theta else { throw ConfigError.missingField("rope_theta") }
+        guard (c.optObject("rope_parameters")?.optDouble("rope_theta") ?? c.optDouble("rope_theta")) != nil else { throw ConfigError.missingField("rope_theta") }
         guard (c.optDouble("partial_rotary_factor") ?? 1) == 1 else { throw no("partial_rotary_factor") }
 
         let hidden = try c.int("hidden_size"), vocab = try c.int("vocab_size"), layers = try c.int("num_hidden_layers")
@@ -79,13 +76,15 @@ public struct BlockDraftSpec: Sendable, Equatable {
         }
         guard arch.embeddingScale == nil, !arch.embeddingNorm else { throw no("beside a model that scales or norms its embeddings") }
         guard arch.loop == nil else { throw no("beside a looped model") }
-        // Full attention would need every row of the conversation kept.
-        let kinds = c.optStringList("layer_types") ?? []
-        guard let window = c.optInt("sliding_window"), window > 0, kinds.allSatisfy({ $0 == "sliding_attention" }),
-              c.optBool("use_sliding_window") != false else { throw no("attention without a window") }
+        let kinds = Set(c.optStringList("layer_types") ?? []), sliding = c.optBool("use_sliding_window") != false ? c.optInt("sliding_window") : nil
+        guard kinds.isSubset(of: ["sliding_attention", "full_attention"]), sliding.map({ $0 > 0 }) ?? !kinds.contains("sliding_attention") else {
+            throw no("layer_types or sliding_window")
+        }
+        // One window for all layers; those without one among others with one: that.
+        let window = kinds == ["full_attention"] ? fullWindow : sliding ?? fullWindow
         let heads = try c.int("num_attention_heads"), kv = c.optInt("num_key_value_heads") ?? heads
         let dim = c.optInt("head_dim") ?? hidden / max(heads, 1)
-        let block = try f.int("block_size"), mask = try f.int("mask_token_id")
+        let block = try f.optInt("block_size") ?? c.int("block_size"), mask = try f.int("mask_token_id")
         let taps = f.optInt("conv_kernel_size") ?? 0, group = f.optInt("conv_group_size") ?? 0
         let rank = f.optInt("selector_rank") ?? 0, topK = f.optInt("selector_top_k") ?? 0
         guard block > 1, block <= 32, mask >= 0, mask < vocab, layers > 0, heads > 0, kv > 0, heads % kv == 0, dim > 0, dim % 2 == 0,
@@ -112,8 +111,14 @@ public struct BlockDraftSpec: Sendable, Equatable {
                 throw no("target_layer_ids: no such row in this model")
             }
         }
-        let attention = AttentionSpec(numHeads: heads, numKVHeads: kv, headDim: dim, softmaxScale: 1 / Float(dim).squareRoot(), qkNorm: true,
-                                      slidingWindow: window, rope: RopeSpec(theta: theta, dim: dim, interleaved: false, kind: .standard))
+        let rope = try ModelArchitecture.parseRope(c, dim: dim, interleaved: false)
+        switch rope.kind {
+        case .standard, .yarn: break
+        default: throw no("rope_type")
+        }
+        var attention = AttentionSpec(numHeads: heads, numKVHeads: kv, headDim: dim, softmaxScale: 1 / Float(dim).squareRoot(), qkNorm: true,
+                                      slidingWindow: window, rope: rope)
+        if c.optBool("attention_bias") == true { (attention.qkvBias, attention.outputBias) = (true, true) }
         return BlockDraftSpec(hidden: hidden, vocabSize: vocab, layers: layers, intermediate: try c.int("intermediate_size"),
                               normEps: Float(try c.double("rms_norm_eps")), attention: attention, causal: c.optBool("is_causal") ?? false,
                               blockSize: block, maskToken: mask, reads: reads, convTaps: taps, convGroup: group, selectorRank: rank,

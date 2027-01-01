@@ -117,13 +117,16 @@ extension Ops {
         var lanes: [[LaunchStep]] = []
         for (i, l) in d.layers.enumerated() {
             let k = BufferSlice(s.keys[i]), v = BufferSlice(s.values[i])
+            func bias(_ b: GPUTensor?, _ x: BufferSlice) -> [LaunchStep] { b.map { b in [{ try self.addBias(enc, x: x, bias: b, rows: n) }] } ?? [] }
             lanes.append([
                 { try self.linear(enc, x: x, weight: l.attention.k, out: k, rows: n, split: split, ready: ready) },
+            ] + bias(l.attention.kBias, k) + [
                 { try self.normRows(enc, x: k, weight: l.attention.kNorm!, out: k, rows: n * kvh, dim: hd, eps: spec.normEps, offset: 0) },
-                { try self.ropeHalf(enc, x: k, positions: positions, invFreq: d.invFreq, rows: n, heads: kvh, headStride: hd, dim: hd, rowStride: row) },
+                { try self.ropeHalf(enc, x: k, positions: positions, invFreq: d.invFreq, rows: n, heads: kvh, headStride: hd, dim: hd, rowStride: row,
+                                    attnFactor: Float(a.rope!.attentionFactor)) },
                 store(k, { $0.keys }, i),
             ])
-            lanes.append([{ try self.linear(enc, x: x, weight: l.attention.v, out: v, rows: n, split: split, ready: ready) }, store(v, { $0.values }, i)])
+            lanes.append([{ try self.linear(enc, x: x, weight: l.attention.v, out: v, rows: n, split: split, ready: ready) }] + bias(l.attention.vBias, v) + [store(v, { $0.values }, i)])
         }
         try enc.launchLanes(lanes)
     }
@@ -232,9 +235,10 @@ extension Ops {
         let qRaw = BufferSlice(t.qg), kRaw = BufferSlice(t.qg, offset: rows * a.numHeads * hd * 4)
         let k = BufferSlice(s.keysValues), v = BufferSlice(s.keysValues, offset: rows * row * 4)
         try linears(enc, x: x, [(w.q, qRaw), (w.k, kRaw), (w.v, v)], rows: rows)
+        for (b, x) in [(w.qBias, qRaw), (w.kBias, kRaw), (w.vBias, v)] { if let b { try addBias(enc, x: x, bias: b, rows: rows) } }
         try headNormRope(enc, q: qRaw, qOut: BufferSlice(t.q), qInStride: hd, qHeads: a.numHeads, k: kRaw, kOut: k, kHeads: a.numKVHeads,
                          qNorm: w.qNorm, kNorm: w.kNorm, rows: rows, headDim: hd, eps: spec.normEps, offset: 0, positions: BufferSlice(s.positions),
-                         invFreq: d.invFreq, ropeDim: hd, attnFactor: 1, interleaved: false, longFrom: nil)
+                         invFreq: d.invFreq, ropeDim: hd, attnFactor: Float(a.rope!.attentionFactor), interleaved: false, longFrom: nil)
         let caches = blocks.map { $0.cache.layers[layer] }
         try scatterRows(enc, k, width: row, rows: 2 * rows,
                         table: BufferSlice(s.targets, offset: layer * 2 * blocks.count * MemoryLayout<ScatterTarget>.stride), count: 2 * blocks.count,
@@ -248,5 +252,6 @@ extension Ops {
         try qsaAttentionMulti(enc, sequences: sequences, selections: sequences.map { _ in (1, 0) }, rows: rows, spec: a, scratch: t,
                               table: BufferSlice(s.sequences, offset: layer * sequences.count * MemoryLayout<QSASequence>.stride))
         try linear(enc, x: BufferSlice(t.out), weight: w.o, out: out, rows: rows)
+        if let b = w.oBias { try addBias(enc, x: out, bias: b, rows: rows) }
     }
 }

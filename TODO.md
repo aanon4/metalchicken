@@ -173,9 +173,9 @@ measurements) on 2026-12-27. Remove an item when it is done.
       routed experts, linears): BF16 routed experts, then MLA's per-head
       products (`linear_mm_batched`, 0.24 ms per Moonlight layer at 512
       tokens).
-- [ ] Fitted int4 scales (`--fitted`; done: Dory2, Qwen4 int4-linears,
-      Moonlight) for the other int4 models and Qwen4's int4 (KL 0.078 -> 0.068): compare quality,
-      then convert and check each again.
+- [ ] Fitted int4 scales (`--fitted`; done: Dory2, both of Qwen4's, Moonlight) for the int4 models not on this Mac (Aya, DeepSeek-V2-Lite,
+      Granite Tiny, Muse Glimmer, Nemotron 3 Nano, Qwen3 1.7B and 30B: 249 GB to download): compare quality, convert and check each again.
+- [ ] `numerics.decodeKernels` per model: one-token steps are 11-19% slower with `.tensor` where nothing is guessed (Moonlight 7% on the 25 tasks).
 - [ ] Qwen4 with DeltaNet qkv and shared experts in BF16 (KL 0.167 -> 0.123, 92
       -> 76 tok/s): needs a converter option for which linears; or int8 there.
 - [ ] Int4 in the MLA kernels (Moonlight, DeepSeek, Kimi) and for the token

@@ -80,6 +80,7 @@ public final class BlockDraft: @unchecked Sendable {
             for n in ["input_layernorm", "post_attention_layernorm", "attention_conv.kernel_projection", "attention_conv.base_kernel",
                       "mlp_conv.kernel_projection", "mlp_conv.base_kernel", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
                 + ["q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm"].map({ "self_attn." + $0 }) { used.insert("layers.\(l).\(n)") }
+            if spec.attention.qkvBias { for n in ["q", "k", "v", "o"] { used.insert("layers.\(l).self_attn.\(n)_proj.bias") } }
         }
         for name in w.store.files.flatMap(\.tensors.keys).sorted() {
             var base = name

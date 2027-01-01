@@ -31,21 +31,27 @@ class BlockDraft:
             for k in f.keys():
                 self.w[k] = f.get_tensor(k).to(device, dtype)
         self.layers, self.heads, self.kv = c["num_hidden_layers"], c["num_attention_heads"], c["num_key_value_heads"]
-        self.dim, self.eps, self.window = c["head_dim"], c["rms_norm_eps"], c["sliding_window"]
-        self.block, self.group, self.taps = self.f["block_size"], self.f.get("conv_group_size", 0), self.f.get("conv_kernel_size", 0)
-        self.causal, self.top_k = c["is_causal"], self.f.get("selector_top_k", 0)
-        self.inv = c["rope_theta"] ** (-torch.arange(0, self.dim, 2, device=device, dtype=dtype) / self.dim)
+        self.dim, self.eps, self.window = c["head_dim"], c["rms_norm_eps"], c.get("sliding_window") or 1 << 40
+        self.block, self.group, self.taps = self.f.get("block_size", c.get("block_size")), self.f.get("conv_group_size", 0), self.f.get("conv_kernel_size", 0)
+        self.causal, self.top_k = c.get("is_causal", False), self.f.get("selector_top_k", 0)
+        self.inv, self.stretch = c["rope_theta"] ** (-torch.arange(0, self.dim, 2, device=device, dtype=dtype) / self.dim), 1.0
+        if (c.get("rope_scaling") or {}).get("rope_type", "default") != "default":     # YaRN: transformers' own frequencies and factor
+            from transformers import Qwen3Config
+            from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+            k = Qwen3Config(**{k: v for k, v in c.items() if k not in ("architectures", "auto_map", "model_type", "quantization_config")})
+            self.inv, self.stretch = ROPE_INIT_FUNCTIONS[c["rope_scaling"]["rope_type"]](k, device)
+            self.inv = self.inv.to(device, dtype)
 
     def norm(self, x, name):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.w[name + ".weight"]
 
     def linear(self, x, name):
-        return F.linear(x, self.w[name + ".weight"])
+        return F.linear(x, self.w[name + ".weight"], self.w.get(name + ".bias"))
 
     def rope(self, x, pos):
         a = pos[..., None] * self.inv
         u, v = x.chunk(2, -1)
-        return torch.cat([u * a.cos() - v * a.sin(), v * a.cos() + u * a.sin()], -1)
+        return torch.cat([u * a.cos() - v * a.sin(), v * a.cos() + u * a.sin()], -1) * self.stretch
 
     def keys_values(self, x, layer, pos):
         a = f"layers.{layer}.self_attn."

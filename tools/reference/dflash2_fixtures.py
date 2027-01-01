@@ -7,6 +7,7 @@ The rows they read come from the test models' recorded activations (transformers
 import importlib.util
 import json
 import os
+import sys
 
 import torch
 from safetensors import safe_open
@@ -32,6 +33,8 @@ CASES = {
     # Heads as wide as real drafts', for the attention kernels on the neural accelerators.
     "qwen4-wide": ("synthetic-qwen4", "layers.{next}.attn_in", "next_layer_mix", [0, 2, 3], True, 20, 8, 2, 8, 8, 1, 64),
     "llama-wide": ("synthetic-llama", "layers.{id}.output", "none", [0, 1], False, 2048, 6, 2, 8, 16, 2, 64),
+    # As the first DFlash drafts (gpt-oss-20b's): biases, YaRN, no window, neither convolutions nor a selector.
+    "llama-first-wide": ("synthetic-llama", "layers.{id}.output", "none", [0, 1], None, None, 8, 0, 0, 16, 2, 64),
 }
 
 
@@ -57,6 +60,9 @@ def make(name, seed):
         for n, rows in (("q", heads), ("k", kv), ("v", kv)):
             w[f"{p}self_attn.{n}_proj.weight"] = rand(rows * dim, h, scale=1.5 * h ** -0.5)
         w[p + "self_attn.o_proj.weight"] = rand(h, heads * dim)
+        if window is None:
+            for n, size in (("q", heads * dim), ("k", kv * dim), ("v", kv * dim), ("o", h)):
+                w[f"{p}self_attn.{n}_proj.bias"] = rand(size, scale=0.3)
         w[p + "self_attn.q_norm.weight"], w[p + "self_attn.k_norm.weight"] = ones(dim), ones(dim)
         w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"] = rand(inter, h), rand(inter, h)
         w[p + "mlp.down_proj.weight"] = rand(h, inter)
@@ -79,6 +85,13 @@ def make(name, seed):
                           "conv_group_size": group, "selector_rank": rank, "selector_top_k": 6 if rank else 0,
                           "target_hidden_reduction": reduction},
     }
+    if window is None:
+        config.update(architectures=["DFlashDraftModel"], attention_bias=True, sliding_window=None, use_sliding_window=False, block_size=block,
+                      layer_types=["full_attention"] * layers, max_position_embeddings=512,
+                      rope_scaling={"rope_type": "yarn", "factor": 32.0, "beta_fast": 32.0, "beta_slow": 1.0,
+                                    "original_max_position_embeddings": 16, "truncate": False},
+                      dflash_config={"target_layer_ids": ids, "mask_token_id": vocab - 1})
+        del config["is_causal"]
     json.dump(config, open(os.path.join(out, "config.json"), "w"), indent=1)
 
     with safe_open(os.path.join(FIXTURES, "reference", main, "forward.safetensors"), "pt") as f:
@@ -115,5 +128,6 @@ def make(name, seed):
           "distinct", len({t for x in anchors for t in x["tokens"]}))
 
 
-for i, n in enumerate(CASES):
-    make(n, 7001 + i)
+for i, n in enumerate(CASES):       # names: only these
+    if len(sys.argv) == 1 or n in sys.argv[1:]:
+        make(n, 7001 + i)

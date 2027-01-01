@@ -27,14 +27,26 @@ struct SharedParams { uint runs; };   // outputs a simdgroup computes one after 
 
 // The j-th 4-bit value of a word, less 8: 1024 + n put together from its bits, as a half
 // (exact). The products are as with int4_value (load8.h), in fewer registers: 2-3% faster.
-static inline half shared_value(uint word, uint j) {
-    ushort part = j < 4 ? ushort(word) : ushort(word >> 16);
-    return as_type<half>(ushort(0x6400 | ((part >> ushort(4 * (j % 4))) & 15))) - 1032.0h;
-}
+struct SharedInt4 {
+    static half value(uint word, uint j) {
+        ushort part = j < 4 ? ushort(word) : ushort(word >> 16);
+        return as_type<half>(ushort(0x6400 | ((part >> ushort(4 * (j % 4))) & 15))) - 1032.0h;
+    }
+    static float scale(ushort s) { return bf16(s); }
+};
+// fp4_value2 (load8.h) as a half: twice the value, and half the scale.
+struct SharedFP4 {
+    static half value(uint word, uint j) {
+        uint n = word >> (4 * j);
+        half m = as_type<half>(ushort(0x6400 | ((0xC8643210u >> (4 * (n & 7))) & 15))) - 1024.0h;
+        return as_type<half>(ushort(as_type<ushort>(m) | ((n & 8) << 12)));
+    }
+    static float scale(ushort s) { return 0.5f * bf16(s); }
+};
 
 // acc[c][r] = row r of x (x[r], `words` words of 8) . row at[c] of matrix c, as moe_gate_up_fast's
 // lanes add it up. All words are loaded before the first product.
-template <uint N, uint R>
+template <typename F, uint N, uint R>
 static inline void shared_products(device const uint *const thread *w, device const ushort *const thread *s, thread const uint *at,
                                    device const float *const thread *x, uint words, uint groupShift, uint lane, thread float (*acc)[R])
 {
@@ -51,8 +63,8 @@ static inline void shared_products(device const uint *const thread *w, device co
         for (uint c = 0; c < N; ++c) {
             uint word = w[c][(at[c] >> 3) + k];
             #pragma clang loop unroll(full)
-            for (uint j = 0; j < 8; ++j) q[c][j / 4][j % 4] = shared_value(word, j);
-            scale[c] = bf16(s[c][(at[c] + 8 * k) >> groupShift]);
+            for (uint j = 0; j < 8; ++j) q[c][j / 4][j % 4] = F::value(word, j);
+            scale[c] = F::scale(s[c][(at[c] + 8 * k) >> groupShift]);
             #pragma clang loop unroll(full)
             for (uint r = 0; r < R; ++r) a[c][r] = 0.0f;
         }
@@ -83,7 +95,7 @@ static inline void shared_products(device const uint *const thread *w, device co
 }
 
 // Units i ... i + OUTS - 1 of h (or outputs of y) for a tile of R slots.
-template <uint OUTS, uint R>
+template <typename F, uint OUTS, uint R>
 static inline void shared_gate_up(device const float *x, ExpertPtrs<uint> e, thread const uint *slots, device float *h,
                                   constant ExpertParams &p, uint i, uint lane)
 {
@@ -98,14 +110,14 @@ static inline void shared_gate_up(device const float *x, ExpertPtrs<uint> e, thr
         s[2 * c] = e.gateScale; s[2 * c + 1] = e.upScale;
         at[2 * c] = at[2 * c + 1] = (i + c) * p.hidden;
     }
-    shared_products<2 * OUTS, R>(w, s, at, rows, p.hidden / 8, ctz(p.group), lane, a);
+    shared_products<F, 2 * OUTS, R>(w, s, at, rows, p.hidden / 8, ctz(p.group), lane, a);
     if (lane != 0) return;
     for (uint r = 0; r < R; ++r)
         for (uint c = 0; c < OUTS; ++c)
             h[slots[r] * p.inter + i + c] = expert_glu(e, i + c, a[2 * c][r], a[2 * c + 1][r], p);
 }
 
-template <uint OUTS, uint R>
+template <typename F, uint OUTS, uint R>
 static inline void shared_down(device const float *h, ExpertPtrs<uint> e, thread const uint *slots, device float *y,
                                constant ExpertParams &p, uint o, uint lane)
 {
@@ -116,7 +128,7 @@ static inline void shared_down(device const float *h, ExpertPtrs<uint> e, thread
     float a[OUTS][R];
     for (uint r = 0; r < R; ++r) rows[r] = h + slots[r] * p.inter;
     for (uint c = 0; c < OUTS; ++c) { w[c] = e.down; s[c] = e.downScale; at[c] = (o + c) * p.inter; }
-    shared_products<OUTS, R>(w, s, at, rows, p.inter / 8, ctz(p.group), lane, a);
+    shared_products<F, OUTS, R>(w, s, at, rows, p.inter / 8, ctz(p.group), lane, a);
     if (lane != 0) return;
     for (uint r = 0; r < R; ++r)
         for (uint c = 0; c < OUTS; ++c) y[slots[r] * p.hidden + o + c] = expert_down(e, o + c, a[c][r]);
@@ -149,7 +161,7 @@ static inline uint shared_tile(device const int *indices, uint slot, constant Ex
 
 // Each simdgroup computes d.runs x OUTS outputs of a tile, one OUTS after another.
 // Threadgroups: (slots, dim / (4 x runs x OUTS)) x 128.
-template <uint OUTS, bool Down>
+template <typename F, uint OUTS, bool Down>
 kernel void moe_shared_product(device const float *x                   [[buffer(0)]],
                                device const ExpertPtrs<uint> *experts  [[buffer(1)]],
                                device const int *indices               [[buffer(2)]],
@@ -170,7 +182,7 @@ kernel void moe_shared_product(device const float *x                   [[buffer(
         return;
     }
 #define SHARED_ROWS(R) for (uint o = from; o < to; o += OUTS) {                                                 \
-        if (Down) shared_down<OUTS, R>(x, e, at, out, p, o, lane); else shared_gate_up<OUTS, R>(x, e, at, out, p, o, lane); } break;
+        if (Down) shared_down<F, OUTS, R>(x, e, at, out, p, o, lane); else shared_gate_up<F, OUTS, R>(x, e, at, out, p, o, lane); } break;
     switch (rows) {
         case 1: SHARED_ROWS(1)
         case 2: SHARED_ROWS(2)
@@ -180,10 +192,12 @@ kernel void moe_shared_product(device const float *x                   [[buffer(
 #undef SHARED_ROWS
 }
 
-#define INSTANTIATE_SHARED(NAME, OUTS, DOWN)                                                            \
-template [[host_name(NAME)]] kernel void moe_shared_product<OUTS, DOWN>(                                \
+#define INSTANTIATE_SHARED(NAME, F, OUTS, DOWN)                                                         \
+template [[host_name(NAME)]] kernel void moe_shared_product<F, OUTS, DOWN>(                                \
     device const float *, device const ExpertPtrs<uint> *, device const int *, device float *,          \
     constant ExpertParams &, constant SharedParams &, uint2, uint, uint, uint);
 
-INSTANTIATE_SHARED("moe_gate_up_shared_int4", 1, false)
-INSTANTIATE_SHARED("moe_down_shared_int4", 2, true)
+INSTANTIATE_SHARED("moe_gate_up_shared_int4", SharedInt4, 1, false)
+INSTANTIATE_SHARED("moe_down_shared_int4", SharedInt4, 2, true)
+INSTANTIATE_SHARED("moe_gate_up_shared_fp4", SharedFP4, 1, false)
+INSTANTIATE_SHARED("moe_down_shared_fp4", SharedFP4, 2, true)

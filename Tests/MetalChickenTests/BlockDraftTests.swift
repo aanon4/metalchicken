@@ -8,7 +8,7 @@ import Testing
 /// drafts for two test models, with and without convolutions and selector, blocks that see
 /// themselves whole or not, a window shorter than the text.
 @Suite struct BlockDraftTests {
-    static let names = ["qwen4", "qwen4-mean", "llama", "llama-plain", "qwen4-wide", "llama-wide"]
+    static let names = ["qwen4", "qwen4-mean", "llama", "llama-plain", "qwen4-wide", "llama-wide", "llama-first-wide"]
     static func directory(_ name: String) -> URL { TestPaths.fixtures.appendingPathComponent("drafts/\(name)") }
 
     struct Reference: Decodable {

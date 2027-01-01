@@ -36,9 +36,9 @@ import Testing
         let bad: [(String, JSONObject)] = [
             ("hidden size", c.setting("hidden_size", 32)), ("vocabulary", c.setting("vocab_size", 128)),
             ("draft_vocab_size", c.setting("draft_vocab_size", 100)), ("hidden_act", c.setting("hidden_act", "gelu")),
-            ("attention_bias", c.setting("attention_bias", true)), ("window", c.setting("sliding_window", NSNull())),
-            ("window", c.setting("use_sliding_window", false)), ("not a DFlash draft", c.setting("architectures", ["LlamaForCausalLM"])),
-            ("rope_type", c.setting("rope_scaling", try Self.object(#"{"rope_type": "yarn"}"#))), ("partial_rotary", c.setting("partial_rotary_factor", 0.5)),
+            ("sliding_window", c.setting("sliding_window", NSNull()).setting("layer_types", ["sliding_attention"])), ("sliding_window", c.setting("sliding_window", 0)),
+            ("layer_types", c.setting("layer_types", ["other_attention"])), ("not a DFlash draft", c.setting("architectures", ["LlamaForCausalLM"])),
+            ("rope_type", c.setting("rope_scaling", try Self.object(#"{"rope_type": "linear", "factor": 2}"#))), ("partial_rotary", c.setting("partial_rotary_factor", 0.5)),
             ("new_key", c.setting("dflash_config", f.setting("new_key", 1))), ("projector_type", c.setting("dflash_config", f.setting("projector_type", "mlp"))),
             ("no such row", c.setting("dflash_config", f.setting("target_layer_ids", [0, 40]))),
             ("sizes", c.setting("dflash_config", f.setting("block_size", 1))), ("sizes", c.setting("dflash_config", f.setting("selector_top_k", 0))),
@@ -48,6 +48,15 @@ import Testing
             #expect(throws: ConfigError.self, "\(word)") { try parse(x, arch) }
             do { _ = try parse(x, arch) } catch { #expect("\(error)".contains(word), "\(word): \(error)") }
         }
+        // The first DFlash drafts: biases, YaRN, the block's size outside, and the whole conversation, of which a part must do.
+        let first = try parse(Self.config("llama-first-wide"), arch)
+        #expect(first.attention.qkvBias && first.attention.outputBias && first.blockSize == 8 && !first.causal && first.convTaps == 0 && first.selectorRank == 0)
+        #expect(first.window == BlockDraftSpec.fullWindow && first.attention.rope!.attentionFactor > 1.3)
+        #expect(!s.attention.qkvBias && s.window == 2048)
+        let kinds = ["full_attention", "sliding_attention"]
+        #expect(try parse(c.setting("layer_types", kinds), arch).window == 2048)
+        #expect(try parse(c.setting("use_sliding_window", false), arch).window == BlockDraftSpec.fullWindow)
+        #expect(try parse(c.setting("sliding_window", NSNull()), arch).window == BlockDraftSpec.fullWindow)
         // Several streams: how a layer's row is made of them has to be said.
         #expect(throws: ConfigError.self) { try parse(try Self.config("qwen4").setting("dflash_config",
             (try Self.config("qwen4")["dflash_config"] as! JSONObject).setting("target_hidden_reduction", NSNull())), hyper) }
@@ -62,7 +71,7 @@ import Testing
                 try ModelInstance(name: "t", json: Data(#"{"instance": 1, "repo": "a/b", "revision": "\#(Self.rev)", "recipe": "llama", "formats": {"bf16": {}}, "draft": \#(d)}"#.utf8))
             }
         }
-        #expect(try InstanceBook.bundled.get().instance(named: "qwen4-35b-a3b")?.draft != nil)
+        for n in ["qwen4-35b-a3b", "gpt-oss-20b"] { #expect(try InstanceBook.bundled.get().instance(named: n)?.draft != nil) }
     }
 
     /// Matrices int4, everything else bit for bit; the settings of the instance written in; it runs, and

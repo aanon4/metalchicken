@@ -12,6 +12,10 @@
   "formats": {
     "mxfp4": {}
   },
+  "draft": {
+    "repo": "z-lab/gpt-oss-20b-DFlash",
+    "revision": "d53f6551543204c859e8bbaaddbd15d11b447af9"
+  },
   "verified": [
     {
       "format": "mxfp4",
