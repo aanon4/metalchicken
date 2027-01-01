@@ -183,9 +183,10 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Files using Metal 4 TensorOps: compiled only for `KernelFamily.tensor`,
     /// which `KernelTuning.validate(for:)` allows on GPUs with neural accelerators.
-    static let tensorKernelFiles: Set<String> = ["attention/attend_int8", "attention/attend_tensor", "attention/prep_tensor", "core/linear_decode", "core/linear_int8", "core/linear_lanes", "core/linear_tall", "core/linear_tensor", "hyper/hyper_decode", "hyper/hyper_tensor",
+    static let tensorKernelFiles: Set<String> = ["attention/attend_int8", "attention/attend_step", "attention/attend_tensor", "attention/indexer_step", "attention/prep_tensor",
+                                                  "core/linear_codes", "core/linear_decode", "core/linear_int8", "core/linear_lanes", "core/linear_tall", "core/linear_tensor", "hyper/hyper_decode", "hyper/hyper_int8", "hyper/hyper_tensor",
                                                   "moe/experts_tensor", "moe/experts_direct", "moe/experts_int8", "moe/experts_lanes",
-                                                  "recurrent/deltanet_gate_tensor", "recurrent/deltanet_tensor"]
+                                                  "recurrent/deltanet_gate_tensor", "recurrent/deltanet_tensor", "recurrent/deltanet_tensor_prep"]
 
     /// The engine kernel files this device can use.
     static func kernelFiles(for device: DeviceInfo) -> [String] {

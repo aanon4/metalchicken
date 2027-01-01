@@ -34,7 +34,8 @@ template [[host_name("causal_conv_silu_bf16")]] kernel void causal_conv_silu<Loa
     device const float *, uint2);
 
 // stateOut = the last stateRows rows of [stateIn; x]. Grid: (channels, stateRows).
-kernel void conv_state_update(device const float *x       [[buffer(0)]],
+template <typename T>
+kernel void conv_state_update(device const T *x           [[buffer(0)]],
                               device const float *stateIn [[buffer(1)]],
                               device float *stateOut      [[buffer(2)]],
                               constant ConvParams &p      [[buffer(3)]],
@@ -43,5 +44,9 @@ kernel void conv_state_update(device const float *x       [[buffer(0)]],
     uint c = gid.x, s = gid.y;
     if (c >= p.channels || s >= p.stateRows) return;
     uint r = p.tokens + s;   // row in [stateIn; x]
-    stateOut[s * p.channels + c] = r < p.stateRows ? stateIn[r * p.channels + c] : x[(r - p.stateRows) * p.channels + c];
+    stateOut[s * p.channels + c] = r < p.stateRows ? stateIn[r * p.channels + c] : float(x[(r - p.stateRows) * p.channels + c]);
 }
+template [[host_name("conv_state_update")]] kernel void conv_state_update<float>(
+    device const float *, device const float *, device float *, constant ConvParams &, uint2);
+template [[host_name("conv_state_update_half")]] kernel void conv_state_update<half>(
+    device const half *, device const float *, device float *, constant ConvParams &, uint2);

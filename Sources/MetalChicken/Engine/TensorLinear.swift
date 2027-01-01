@@ -213,15 +213,18 @@ extension Ops {
         tensorLinearOneRunFrom > 0 && w.int4 == nil && linearClass(rows: rows).tensorRows * w.shape[0] >= tensorLinearOneRunFrom
     }
 
-    /// Split rows times w (`kernel`: for tests).
+    /// Split rows times w (`kernel`: for tests). `narrow`: the results in 16 bits (half), which only
+    /// products in 8 bits of whole tiles can write.
     func tensorProduct(_ enc: MTLComputeCommandEncoder, _ s: SplitRows, weight w: GPUTensor, out: BufferSlice,
-                       params p: LinearParams, kernel chosen: (name: String, tileRows: Int)? = nil) throws {
+                       params p: LinearParams, kernel chosen: (name: String, tileRows: Int)? = nil, narrow halfOut: Bool = false) throws {
         let rows = Int(p.rows)
+        precondition(!halfOut || (chosen == nil && usesInt8(w, rows: rows) && rows >= Self.tensorLinearTile), "no kernel for results in 16 bits")
         if chosen == nil, usesInt8(w, rows: rows) {
             let codes = try int8Rows(enc, s, rows: rows, width: Int(p.inDim)), tile = Self.tensorLinearTile
             let narrow = context.tuning.numerics.linearCodes ? w.int4?.codes : nil            // the weights in 8 bits too
-            enc.setComputePipelineState(try pipeline(narrow != nil ? (rows < tile ? "linear_codes_short" : "linear_codes")
-                : rows < tile ? "linear_int8_short_int4" : "linear_int8_int4"))
+            enc.setComputePipelineState(try pipeline(narrow != nil
+                ? (rows < tile ? "linear_codes_short" : halfOut ? "linear_codes_half" : "linear_codes")
+                : rows < tile ? "linear_int8_short_int4" : halfOut ? "linear_int8_int4_half" : "linear_int8_int4"))
             bind(enc, codes.values, 0)
             bind(enc, narrow?.codes ?? w.slice, 1)
             bind(enc, out, 2)

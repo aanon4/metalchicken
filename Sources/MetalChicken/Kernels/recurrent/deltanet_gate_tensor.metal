@@ -80,3 +80,43 @@ INSTANTIATE_DELTA_GATE("deltanet_gate_codes_n4_f32", LoadF32, float, 4, true)
 INSTANTIATE_DELTA_GATE("deltanet_gate_codes_n1_bf16", LoadBF16, ushort, 1, true)
 INSTANTIATE_DELTA_GATE("deltanet_gate_codes_n2_bf16", LoadBF16, ushort, 2, true)
 INSTANTIATE_DELTA_GATE("deltanet_gate_codes_n4_bf16", LoadBF16, ushort, 4, true)
+
+// The same into codes where the recurrence and z's projection left their results in 16 bits. core: by
+// block of 16 tokens, [blocks][heads][128][16 tokens] (deltanet_tensor_scan); z: [rows, heads, 128]. A
+// simdgroup takes four tokens of a head. Threadgroups: (blocks, heads) x 128.
+template <typename L>
+kernel void deltanet_gate_blocks(device const half *core                 [[buffer(0)]],
+                                 device const half *z                    [[buffer(1)]],
+                                 device const typename L::storage *norm  [[buffer(2)]],
+                                 device char4 *codes                     [[buffer(3)]],
+                                 device float *scale                     [[buffer(4)]],
+                                 constant uint &rows                     [[buffer(5)]],
+                                 constant DeltaGateParams &p             [[buffer(6)]],
+                                 uint2 tg   [[threadgroup_position_in_grid]],
+                                 uint sg    [[simdgroup_index_in_threadgroup]],
+                                 uint lane  [[thread_index_in_simdgroup]])
+{
+    uint width = p.heads * kDGHead, at = tg.y * 32 + lane;
+    device const half *x = core + ((ulong(tg.x) * p.heads + tg.y) * kDGHead + 4 * lane) * 16 + 4 * sg;
+    float4 weight = L::load4(norm, lane), c[4];                // c[i]: value i of the four tokens
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) c[i] = float4(*(device const half4 *)(x + 16 * i));
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+        uint r = tg.x * 16 + 4 * sg + i;
+        if (r >= rows) return;
+        float4 a = {c[0][i], c[1][i], c[2][i], c[3][i]};
+        float4 b = float4(((device const half4 *)(z + ulong(r) * width))[at]);
+        float inv = rsqrt(simd_sum(dot(a, a)) / float(kDGHead) + p.eps);
+        float4 s = 1.0f / (1.0f + exp(-b));
+        int8_store((a * inv) * weight * (p.silu ? b * s : s), at, width, 1.0f, codes + ulong(r) * (width / 4),
+                   scale + ulong(r) * (width / 64), lane);
+    }
+}
+
+#define INSTANTIATE_DELTA_GATE_BLOCKS(NAME, L, W)                                                         \
+template [[host_name(NAME)]] kernel void deltanet_gate_blocks<L>(                                        \
+    device const half *, device const half *, device const W *, device char4 *, device float *,          \
+    constant uint &, constant DeltaGateParams &, uint2, uint, uint);
+INSTANTIATE_DELTA_GATE_BLOCKS("deltanet_gate_blocks_f32", LoadF32, float)
+INSTANTIATE_DELTA_GATE_BLOCKS("deltanet_gate_blocks_bf16", LoadBF16, ushort)

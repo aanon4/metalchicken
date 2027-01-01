@@ -41,6 +41,10 @@ using XTAccumulator = decltype(metal::declval<thread XTOp &>()
                                    .template get_destination_cooperative_tensor<XTAct, XTStaged<WT>, float>());
 typedef XTAccumulator<half> XTAcc;
 
+// As a result stored in 16 bits: T half (what half cannot hold becomes its largest value) or float.
+template <typename T>
+static inline vec<T, 4> xt_stored(float4 v) { return is_same_v<T, half> ? vec<T, 4>(clamp(v, -65504.0f, 65504.0f)) : vec<T, 4>(v); }
+
 // 2^(target - exponent of m) for a row's largest magnitude m; 1 for zero or
 // non-finite rows (those give the NaN / infinity they should).
 static inline float xt_scale(float m, int target) {

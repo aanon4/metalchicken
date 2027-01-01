@@ -39,7 +39,7 @@ read it before making structural decisions.
   reference and fast kernels; `rows.h` (row_sum, also LayerNorm's),
   `recurrent.h`, `hyper.h`, `attention.h` (split / matrix block size and
   params), `fragment.h` / `whole.h` (8 x 8 cache fragments, whole-key
-  attention tiles), `tensor.h` (TensorOps staging), `linear_tensor.h` (tiles read in place), `lanes.h` / `moe_lanes.h` (operands in registers), `int8.h` (8-bit products), `hyper_codes.h` (8-bit hyper-connection weights), `expert_sum.h` (experts' 8-bit outputs and their sum), `attend_tensor.h` / `attend_codes.h`, `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
+  attention tiles), `tensor.h` (TensorOps staging), `deltanet_tensor.h` (what prep leaves for the scan), `linear_tensor.h` (tiles read in place), `lanes.h` / `moe_lanes.h` (operands in registers), `int8.h` (8-bit products), `hyper_codes.h` (8-bit hyper-connection weights), `expert_sum.h` (experts' 8-bit outputs and their sum), `attend_tensor.h` / `attend_codes.h`, `decode.h` (decode tiles in registers), `sample.h`; per-group `core.h`, `moe_ref.h`, `moe_fast.h`),
   `blockdraft/` (what only draft models need), `basic.metal` (selftest). Each `.metal` file is
   one library; `#include "../include/x.h"` is pasted in by
   `MetalContext.kernelSource` (each file once). Kernels are looked up by
@@ -2982,6 +2982,24 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   alone, four at once and without drafts. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
   Trap: float32 scales took half of the gain (84 TFLOPS): they fill twice the registers while the products run. Bench the engine's own source: the prototype had BF16.
   `LinearCodesTests`: 23 of 23 mutations in the kernel caught, 23 of 24 in Swift (the other locks memory twice).
+- The rest of DeltaNet in prompt chunks, measured from the limit (2026-12-31, M5 Max; `recurrent/deltanet_tensor_prep`, `deltanet_tensor`, `deltanet_gate_tensor` (`deltanet_gate_blocks`),
+  `include/deltanet_tensor.h`, `narrowDeltaNet` in `Engine/TensorDeltaNet.swift`; Splash's figures and rows in 16 bits were the lead). Everything but the large linears, per layer: the recurrence's
+  products alone are ~4 of 30 layers' 12.4 ms, the rest was memory (290 MB per layer at 2048 tokens) and waiting for it.
+  (1) v is convolved by the prep kernel, which reads the rows in order, and stored as halves in the order the scan loads them (a power of two per token and 128 values): in the scan, column by
+  column, it took 5.3 of 12.4 ms. Every setting; with two products as two halves. (2) Where a layer's three large products run in 8 bits (`usesNarrowDeltaNet`: chunks of 64 tokens and more), qkv, z and
+  the recurrence's outputs are halves (`linear_codes_half`, `linear_int8_int4_half`; 65504 at most), the outputs by blocks of 16 tokens, so a lane stores four at once; the gate reads them so, a
+  launch per sequence. Else float32 as before.
+  Qwen4 int4-linears, ms per chunk of 512 / 2048 tokens 7.8 / 25.8 -> 6.3 / 19.4 (Splash 19.1 at 2048): of 2048 prep 6.4 -> 7.7, scan 12.8 -> 6.6, gate 4.8 -> 3.4, the small linears b and a ~1.7.
+  Whole chunk of 512 / 1024 / 2048 tokens 87.8 / 141.3 / 254.8 -> 86.4 / 137.5 / 248.8, of 2048 after 2K / 16K 267 / 289 -> 261 / 282. Generation steps run other kernels.
+  Quality from full accuracy (32 texts, after 2,048 and 12,288 tokens; KL before -> now): chunks 0.0110 -> 0.0137 and 0.0153 -> 0.0166, steps 0.0131 -> 0.0106 and 0.0139 -> 0.0131, loss changes +0.0037 +- 0.0037,
+  +0.0009 +- 0.010, +0.0085 +- 0.010, -0.0044 +- 0.014 (chunks, then steps): within about a standard error, no measurable difference. (The reference, two products, was made with this build: v's halves are in it too.)
+  20 of 25 replies differ from the build before, none between alone, four at once and without drafts. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
+  Left: prep runs near the speed of memory (64 MB per layer), its solves 1.2 ms; b and a in one launch ~0.3 ms (not built); keys or values in 8 bits ~1 ms each (not tried: accuracy).
+  No help: loading the next block's operands ahead (slower: registers), `fast::exp`, the value convolution as a launch of its own, both simdgroups loading all values.
+  Traps: loading a `vec<half, 1>` crashes Metal's compiler ("interrupted connection", no line): load elements. 10 KB of threadgroup memory let only three threadgroups share a core: less of it in prep
+  is 10% faster at 2048 tokens (slower at 512). On the path of separate kernels v comes in rows of q | k | v: a wrong stride there, and a test that passed v alone, both looked like kernel bugs.
+  Mutations in the kernels: 38 of 41 caught; two change no result (rows past the chunk are left out twice), the third, a barrier left out, is a race that did not show. In Swift 21 of 22 (the other: the scratch of the chunked kernels is
+  already large enough for these shapes; too small would trap).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

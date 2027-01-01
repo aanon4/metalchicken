@@ -32,6 +32,15 @@ extension Model {
                 DispatchQueue.global(qos: .userInitiated).async { compile(["hc_down_int8_r4"]) }
             }
         }
+        let delta = arch.layers.lazy.flatMap(\.mixers).compactMap { b -> GatedDeltaNetSpec? in
+            if case .gatedDeltaNet(let d) = b.mixer { d } else { nil }
+        }.first
+        if let d = delta, ops.deltaNetKernels == .tensor, [64, 128].contains(d.keyHeadDim) {
+            let half = context.tuning.numerics.int8Activations ? "_half" : ""             // (a few files; which format is quick)
+            for name in ["deltanet_tensor_prep_k\(d.keyHeadDim)_conv_bf16\(half)", "deltanet_tensor_scan_k\(d.keyHeadDim)_conv\(half)", "deltanet_gate_blocks_bf16"] {
+                DispatchQueue.global(qos: .userInitiated).async { compile([name]) }
+            }
+        }
         let attention = arch.layers.lazy.flatMap(\.mixers).compactMap { b -> AttentionSpec? in
             if case .attention(let a) = b.mixer { a } else { nil }
         }.first

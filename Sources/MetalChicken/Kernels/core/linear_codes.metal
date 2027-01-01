@@ -21,10 +21,10 @@ typedef matmul2d<matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_de
 
 // y = codes . w, outputs and inputs in whole tiles and groups. Rows, FULL and threadgroups as `linear_int8`.
 // (Loading ahead, or a barrier every so many groups to keep a threadgroup together: slower.)
-template <bool FULL>
+template <bool FULL, typename T>
 kernel void linear_codes(device const char *codes      [[buffer(0)]],
                          device const uint4 *w         [[buffer(1)]],
-                         device float *y               [[buffer(2)]],
+                         device T *y                   [[buffer(2)]],
                          constant LinearParams &p      [[buffer(3)]],
                          device const ushort4 *s       [[buffer(4)]],
                          device const float *scales    [[buffer(5)]],
@@ -90,11 +90,14 @@ kernel void linear_codes(device const char *codes      [[buffer(0)]],
         if (!FULL && r >= p.rows) return;
         #pragma clang loop unroll(full)
         for (ushort h = 0; h < 2; ++h)
-            *(device float4 *)(y + ulong(r) * p.outStride + o0 + at.x + 16 * h) = int8_four(sums, q, h);
+            *(device vec<T, 4> *)(y + ulong(r) * p.outStride + o0 + at.x + 16 * h) = xt_stored<T>(int8_four(sums, q, h));
     }
 }
 
-template [[host_name("linear_codes")]] kernel void linear_codes<true>(
+// _half: the results in 16 bits, for a kernel that reads them so (DeltaNet's).
+template [[host_name("linear_codes")]] kernel void linear_codes<true, float>(
     device const char *, device const uint4 *, device float *, constant LinearParams &, device const ushort4 *, device const float *, uint2, uint, uint, uint);
-template [[host_name("linear_codes_short")]] kernel void linear_codes<false>(
+template [[host_name("linear_codes_half")]] kernel void linear_codes<true, half>(
+    device const char *, device const uint4 *, device half *, constant LinearParams &, device const ushort4 *, device const float *, uint2, uint, uint, uint);
+template [[host_name("linear_codes_short")]] kernel void linear_codes<false, float>(
     device const char *, device const uint4 *, device float *, constant LinearParams &, device const ushort4 *, device const float *, uint2, uint, uint, uint);

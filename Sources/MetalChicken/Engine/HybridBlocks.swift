@@ -219,8 +219,8 @@ extension Ops {
 
     /// The convolution's next history: the last rows of [stateIn; x].
     func convHistory(_ enc: MTLComputeCommandEncoder, x: BufferSlice, stateIn: BufferSlice, stateOut: BufferSlice,
-                     params cp: ConvParams) throws {
-        let pu = try hybridPipeline("conv_state_update")
+                     params cp: ConvParams, narrow: Bool = false) throws {
+        let pu = try hybridPipeline(narrow ? "conv_state_update_half" : "conv_state_update")
         enc.setComputePipelineState(pu)
         bind(enc, x, 0); bind(enc, stateIn, 1); bind(enc, stateOut, 2); set(enc, cp, index: 3)
         grid(enc, pu, Int(cp.channels), Int(cp.stateRows))
@@ -436,7 +436,8 @@ final class DeltaNetScratch: @unchecked Sendable {
         kn = try source.floatBuffer(count: t * d.keyDim)
         core = try source.floatBuffer(count: t * d.valueDim)
         normed = try source.floatBuffer(count: t * d.valueDim)
-        chunk = try source.floatBuffer(count: Ops.deltaNetChunkScratchFloats(spec: d, tokens: t))
+        chunk = try source.floatBuffer(count: max(Ops.deltaNetChunkScratchFloats(spec: d, tokens: t),
+                                                  Ops.deltaNetTensorBytes(Ops.deltaParams(d, tokens: t), halves: c.tuning.numerics.tensorHalves).total / 4))
     }
 }
 
@@ -509,6 +510,7 @@ extension Ops {
         let dp = deltaParams(d, tokens: n)
         let split = try inputSplit(enc, input, x: x, rows: n, for: w.inputLinears)
         let power = input?.power ?? 0
+        if keep == nil, try narrowDeltaNet(enc, w: w, x: x, split: split, out: out, rows: n, sequences: sequences, eps: eps, scratch: s) { return }
         let qkv: LaunchStep = { try self.linear(enc, x: x, weight: w.qkv, out: qkvRows, rows: n, split: split, power: power) }
         let z: LaunchStep = { try self.linear(enc, x: x, weight: w.z, out: BufferSlice(s.z), rows: n, split: split, power: power) }
         // The fused kernels below are bit-identical to the dispatches they replace.
@@ -529,15 +531,7 @@ extension Ops {
                 enc.launchThreadgroups(MTLSize(width: d.numValueHeads, height: (n + rowsPer - 1) / rowsPer, depth: 1),
                                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             } else {
-                try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n, split: split)
-                try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n, split: split)
-                let pg = try weightPipeline("deltanet_gates", w.aLog)
-                enc.setComputePipelineState(pg)
-                bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
-                enc.setBuffer(w.aLog.buffer, offset: w.aLog.offset, index: 2)
-                enc.setBuffer(w.dtBias.buffer, offset: w.dtBias.offset, index: 3)
-                bind(enc, betaRows, 4); bind(enc, decayRows, 5); set(enc, dp, index: 6)
-                grid(enc, pg, d.numValueHeads, n)
+                try deltaNetGates(enc, w: w, x: x, split: split, rows: n, beta: betaRows, decay: decayRows, scratch: s)
             }
         }
         func fusedConv(_ q: DeltaNetSequence) -> Bool { fusedDecode && q.tokens < matmulMinRows }
@@ -577,6 +571,20 @@ extension Ops {
                            silu: d.outputGate == .silu)
         }
         try linear(enc, x: BufferSlice(s.normed), weight: w.out, out: out, rows: n)
+    }
+
+    /// beta and decay of every row, from the b and a projections.
+    func deltaNetGates(_ enc: MTLComputeCommandEncoder, w: DeltaNetWeights, x: BufferSlice, split: SplitRows?, rows n: Int,
+                       beta: BufferSlice, decay: BufferSlice, scratch s: DeltaNetScratch) throws {
+        try linear(enc, x: x, weight: w.b, out: BufferSlice(s.b), rows: n, split: split)
+        try linear(enc, x: x, weight: w.a, out: BufferSlice(s.a), rows: n, split: split)
+        let pg = try weightPipeline("deltanet_gates", w.aLog)
+        enc.setComputePipelineState(pg)
+        bind(enc, BufferSlice(s.a), 0); bind(enc, BufferSlice(s.b), 1)
+        enc.setBuffer(w.aLog.buffer, offset: w.aLog.offset, index: 2)
+        enc.setBuffer(w.dtBias.buffer, offset: w.dtBias.offset, index: 3)
+        bind(enc, beta, 4); bind(enc, decay, 5); set(enc, deltaParams(w.spec, tokens: n), index: 6)
+        grid(enc, pg, w.spec.numValueHeads, n)
     }
 
     /// One sequence's convolution and q / k norms: rows of `qkv` (its rows
@@ -623,7 +631,8 @@ extension Ops {
                                row: q.row)
     }
 
-    func deltaParams(_ d: GatedDeltaNetSpec, tokens: Int) -> DeltaParams {
+    func deltaParams(_ d: GatedDeltaNetSpec, tokens: Int) -> DeltaParams { Self.deltaParams(d, tokens: tokens) }
+    static func deltaParams(_ d: GatedDeltaNetSpec, tokens: Int) -> DeltaParams {
         DeltaParams(tokens: UInt32(tokens), kHeads: UInt32(d.numKeyHeads), vHeads: UInt32(d.numValueHeads),
                     kDim: UInt32(d.keyHeadDim), vDim: UInt32(d.valueHeadDim), convDim: UInt32(d.convDim))
     }

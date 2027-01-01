@@ -64,10 +64,10 @@ kernel void int8_rows(device const half *x          [[buffer(0)]],
 // Tiles of 64 rows spill (2.5 times slower). A threadgroup's simdgroups take tiles
 // side by side: with many tiles, 4 that read the same rows are 2% faster than 1.
 // Threadgroups: (ceil(out / 32 / simdgroups), ceil(rows / 32)) x (32 simdgroups).
-template <bool FULL>
+template <bool FULL, typename T>
 kernel void linear_int8(device const char *codes      [[buffer(0)]],
                         device const uint *w          [[buffer(1)]],
-                        device float *y               [[buffer(2)]],
+                        device T *y                   [[buffer(2)]],
                         constant LinearParams &p      [[buffer(3)]],
                         device const ushort *s        [[buffer(4)]],
                         device const float *scales    [[buffer(5)]],
@@ -92,11 +92,14 @@ kernel void linear_int8(device const char *codes      [[buffer(0)]],
         if (!FULL && r >= p.rows) return;
         #pragma clang loop unroll(full)
         for (ushort h = 0; h < 2; ++h)
-            *(device float4 *)(y + ulong(r) * p.outStride + o0 + at.x + 16 * h) = int8_four(sums, q, h);
+            *(device vec<T, 4> *)(y + ulong(r) * p.outStride + o0 + at.x + 16 * h) = xt_stored<T>(int8_four(sums, q, h));
     }
 }
 
-template [[host_name("linear_int8_int4")]] kernel void linear_int8<true>(
+// _half: the results in 16 bits, for a kernel that reads them so (DeltaNet's).
+template [[host_name("linear_int8_int4")]] kernel void linear_int8<true, float>(
     device const char *, device const uint *, device float *, constant LinearParams &, device const ushort *, device const float *, uint2, uint, uint, uint);
-template [[host_name("linear_int8_short_int4")]] kernel void linear_int8<false>(
+template [[host_name("linear_int8_int4_half")]] kernel void linear_int8<true, half>(
+    device const char *, device const uint *, device half *, constant LinearParams &, device const ushort *, device const float *, uint2, uint, uint, uint);
+template [[host_name("linear_int8_short_int4")]] kernel void linear_int8<false, float>(
     device const char *, device const uint *, device float *, constant LinearParams &, device const ushort *, device const float *, uint2, uint, uint, uint);

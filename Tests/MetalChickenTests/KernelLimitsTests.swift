@@ -76,11 +76,18 @@ extension KernelLimitsTests {
             let p = try ctx.pipeline(function: "hc_norm_decode_\(n)")
             #expect(p.maxTotalThreadsPerThreadgroup >= Ops.hyperNormThreads && p.threadExecutionWidth == 32, "\(n)")
         }
-        for k in ["k64", "k64_conv_f32", "k64_conv_bf16", "k128", "k128_conv_f32", "k128_conv_bf16"] {
-            for (base, threads) in [("deltanet_tensor_prep", 128), ("deltanet_tensor_scan", 64)] {
-                let p = try ctx.pipeline(file: "recurrent/deltanet_tensor", function: "\(base)_\(k)")
-                #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(base)_\(k)")
+        for k in ["k64", "k128"] {
+            for (base, threads, kinds) in [("deltanet_tensor_prep", 128, ["", "_conv_f32", "_conv_bf16", "_conv_f32_half", "_conv_bf16_half"]),
+                                           ("deltanet_tensor_scan", 64, ["", "_conv", "_conv_half"])] {
+                for kind in kinds {
+                    let p = try ctx.pipeline(function: "\(base)_\(k)\(kind)")
+                    #expect(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32, "\(base)_\(k)\(kind)")
+                }
             }
+        }
+        for k in ["f32", "bf16"] {
+            let p = try ctx.pipeline(function: "deltanet_gate_blocks_\(k)")
+            #expect(p.maxTotalThreadsPerThreadgroup >= 128 && p.threadExecutionWidth == 32, "\(k)")
         }
         for k in ["n1_f32", "n2_f32", "n4_f32", "n1_bf16", "n2_bf16", "n4_bf16"] {
             for base in ["split", "codes"] {
@@ -91,7 +98,7 @@ extension KernelLimitsTests {
         for k in ["split_n1", "split_n2", "split_n4", "codes_n1", "codes_n2", "codes_n4"] {
             #expect(try ctx.pipeline(function: "qsa_gate_\(k)").maxTotalThreadsPerThreadgroup >= 512, "\(k)")
         }
-        for name in ["linear_int8_int4", "linear_int8_short_int4", "linear_codes", "linear_codes_short"] {
+        for name in ["linear_int8_int4", "linear_int8_short_int4", "linear_codes", "linear_codes_short", "linear_int8_int4_half", "linear_codes_half"] {
             #expect(try ctx.pipeline(function: name).maxTotalThreadsPerThreadgroup >= 128, "\(name)")
         }
         for rows in MoEFFN.tensorRowChoices {
