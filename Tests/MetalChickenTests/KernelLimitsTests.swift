@@ -91,7 +91,7 @@ extension KernelLimitsTests {
         for k in ["split_n1", "split_n2", "split_n4", "codes_n1", "codes_n2", "codes_n4"] {
             #expect(try ctx.pipeline(function: "qsa_gate_\(k)").maxTotalThreadsPerThreadgroup >= 512, "\(k)")
         }
-        for name in ["linear_int8_int4", "linear_int8_short_int4"] {
+        for name in ["linear_int8_int4", "linear_int8_short_int4", "linear_codes", "linear_codes_short"] {
             #expect(try ctx.pipeline(function: name).maxTotalThreadsPerThreadgroup >= 128, "\(name)")
         }
         for rows in MoEFFN.tensorRowChoices {

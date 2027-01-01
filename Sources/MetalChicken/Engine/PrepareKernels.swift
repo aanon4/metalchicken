@@ -20,7 +20,8 @@ extension Model {
                     Ops.tensorProductKernel(int4: $0.0, rows: $0.1, context).name
                 } + (context.tuning.numerics.tensorLinearTallFrom > 0 ? ["linear_tall_int4"] : [])
                     + (context.tuning.numerics.tensorLinearOneRunFrom > 0 ? ["linear_tensor_run_bf16"] : [])
-                    + (context.tuning.numerics.int8Activations ? ["linear_int8_int4"] : []))
+                    + (context.tuning.numerics.int8Activations ? ["linear_int8_int4"] : [])
+                    + (context.tuning.numerics.linearCodes ? ["linear_codes"] : []))
             }
         }
         if ops.linearKernels == .tensor, ops.decodeKernels == .tensor {

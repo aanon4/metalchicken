@@ -11,6 +11,7 @@ extension MetalContext {
         var t = KernelTuning.builtIn(for: try MetalContext().info)
         t.numerics.tensorHalves = tensorHalves
         (t.numerics.activationBits, t.numerics.attentionBits, t.numerics.hyperBits) = (16, 16, 16)
+        t.numerics.linearCodesMB = 0
         return try MetalContext(tuning: t)
     }
 }

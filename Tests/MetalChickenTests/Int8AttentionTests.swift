@@ -233,10 +233,10 @@ import Testing
 
     /// Random models with heads of 64 and no indexer: with norms of q and k, and with a sliding window.
     static let plain = ["qwen3", "mistral"]
-    static func plainModel(_ type: String) throws -> (dir: URL, model: ReferenceHarnessTests.Model) {
+    static func plainModel(_ type: String, hidden: Int = 128, inter: Int = 192) throws -> (dir: URL, model: ReferenceHarnessTests.Model) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wide-\(type)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let (hidden, inter, vocab, heads, kv, layers) = (128, 192, 200, 16, 2, 3)
+        let (vocab, heads, kv, layers) = (200, 16, 2, 3)
         var config: [String: Any] = ["model_type": type, "hidden_size": hidden, "intermediate_size": inter, "vocab_size": vocab, "num_attention_heads": heads,
                                      "num_key_value_heads": kv, "head_dim": 64, "num_hidden_layers": layers, "max_position_embeddings": 512, "rms_norm_eps": 1e-6,
                                      "rope_theta": 10000.0, "hidden_act": "silu", "tie_word_embeddings": false, "torch_dtype": "float32", "eos_token_id": 1]

@@ -51,8 +51,8 @@ measurements) on 2026-12-27. Remove an item when it is done.
       hyper-connections 73, DeltaNet's rest 25, attention's rest 15, n-gram 4.
       Hyper-connections in 8 bits: done (2026-12-31, CLAUDE.md): 298 / 310 / 332 ms, of 2048 tokens 43 (Splash 45).
       Steps around the experts: done (2026-12-31, CLAUDE.md): 282 / 293 / 315 ms, of 2048 tokens 8 (Splash 12.5).
-      Large linears: done (2026-12-31, CLAUDE.md): 272 / 283 / 307 ms, of 2048 tokens 74 (Splash 71). Next by size against its 8-bit mode: DeltaNet's rest (26 : 19), attention's rest
-      (14 : 10.5), n-gram (5 : 1), expert products (98 : 94). For memory, Tim's decision: scales of the large linears in tile order (~2.4 ms, 79 MB), their weights as int8 (perhaps 13 ms, ~1.3 GB).
+      Large linears: done (2026-12-31, CLAUDE.md): 255 / 267 / 289 ms, of 2048 tokens 59 (Splash 71), with their weights in 8 bits too (1.3 GB more memory, Tim's decision). Next by size against its
+      8-bit mode: DeltaNet's rest (26 : 19), attention's rest (14.5 : 10.5), n-gram (5 : 1), expert products (98 : 94).
       Small: other blocks' outputs in BF16 into the streams (~1.6 ms by an estimate, not measured).
       A converter that stores the 8-bit hyper-connections instead of the BF16 ones would save ~680 MB of memory and 0.5 s of loading: files to convert again, Tim's decision.
       The MTP head over prompt rows (~4% of a served prompt; not with a draft model).

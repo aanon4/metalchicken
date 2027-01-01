@@ -219,12 +219,14 @@ extension Ops {
         let rows = Int(p.rows)
         if chosen == nil, usesInt8(w, rows: rows) {
             let codes = try int8Rows(enc, s, rows: rows, width: Int(p.inDim)), tile = Self.tensorLinearTile
-            enc.setComputePipelineState(try pipeline(rows < tile ? "linear_int8_short_int4" : "linear_int8_int4"))
+            let narrow = context.tuning.numerics.linearCodes ? w.int4?.codes : nil            // the weights in 8 bits too
+            enc.setComputePipelineState(try pipeline(narrow != nil ? (rows < tile ? "linear_codes_short" : "linear_codes")
+                : rows < tile ? "linear_int8_short_int4" : "linear_int8_int4"))
             bind(enc, codes.values, 0)
-            enc.setBuffer(w.buffer, offset: w.offset, index: 1)
+            bind(enc, narrow?.codes ?? w.slice, 1)
             bind(enc, out, 2)
             set(enc, p, index: 3)
-            _ = bindScales(enc, w, index: 4)
+            if let narrow { bind(enc, narrow.scales, 4) } else { _ = bindScales(enc, w, index: 4) }
             bind(enc, codes.scales, 5)
             let across = 4 * tile                         // a threadgroup's 4 simdgroups: tiles side by side
             return enc.launchThreadgroups(MTLSize(width: (Int(p.outDim) + across - 1) / across, height: (rows + tile - 1) / tile, depth: 1),

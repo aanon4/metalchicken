@@ -31,6 +31,9 @@ public struct GPUTensor: @unchecked Sendable {
         /// Of the whole matrix, also in its views (set by the tensor).
         fileprivate(set) var largestScale: LargestScale?
         var largest: LargestScale { largestScale! }
+        /// The matrix in 8 bits, for prompt chunks (`numerics.linearCodesMB`).
+        let narrow = LinearCodes.Holder()
+        var codes: LinearCodes? { narrow.codes }
         public init(scales: BufferSlice, groupSize: Int) { (self.scales, self.groupSize) = (scales, groupSize) }
     }
     public let name: String
@@ -155,6 +158,9 @@ public final class ModelWeights: @unchecked Sendable {
     var memory = SystemMemory.current
     /// Where hyper-connections make their projections in 8 bits, if they do (`numerics.hyperBits`). Set before they are read.
     var narrowsHyper: MetalContext?
+    /// Linears in 8 bits (`narrow`), in memory of their own.
+    var narrowed: MTLBuffer?
+    private var narrowedLocked = false
 
     /// Default required offset alignment: Metal's minimum for device buffers.
     public static let defaultAlignment = 4
@@ -214,6 +220,13 @@ public final class ModelWeights: @unchecked Sendable {
                 r.refused += f.mappedByteCount
             }
         }
+        if let b = narrowed {
+            if !narrowedLocked, r.shortage == nil {
+                r.shortage = memory.shortage(adding: b.length, waiting: 2)
+                narrowedLocked = r.shortage == nil && mlock(b.contents(), b.length) == 0
+            }
+            if narrowedLocked { r.locked += b.length } else { r.refused += b.length }
+        }
         return r
     }
 
@@ -223,12 +236,14 @@ public final class ModelWeights: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         for f in store.files where lockedFiles.contains(ObjectIdentifier(f)) { f.unlockFromMemory() }
         lockedFiles = []
+        if narrowedLocked, let b = narrowed { munlock(b.contents(), b.length) }
+        narrowedLocked = false
     }
 
     /// Bytes currently locked by `lockGPUFiles`.
     public var lockedBytes: Int {
         lock.lock(); defer { lock.unlock() }
-        return store.files.filter { lockedFiles.contains(ObjectIdentifier($0)) }.reduce(0) { $0 + $1.mappedByteCount }
+        return store.files.filter { lockedFiles.contains(ObjectIdentifier($0)) }.reduce(narrowedLocked ? narrowed!.length : 0) { $0 + $1.mappedByteCount }
     }
 
     /// Looks up a tensor, optionally checking its shape.

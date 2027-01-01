@@ -13,6 +13,7 @@
     "expertKernels" : "tensor",
     "hyperBits" : 8,
     "hyperKernels" : "tensor",
+    "linearCodesMB" : 2048,
     "linearKernels" : "tensor",
     "linearWideRatio" : 8,
     "mamba2ChunkFrom" : 40,

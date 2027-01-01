@@ -151,6 +151,7 @@ public final class Model: @unchecked Sendable {
         let need = bytes < memory.ignoreBelow ? bytes : bytes + ModelCatalog.sessionReserve
         if let why = memory.shortage(adding: need, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
         try self.init(arch: arch, store: store, context: context, plan: plan, loops: loops, draft: draft)
+        if let b = weights.narrowed, let why = memory.shortage(adding: need + b.length, waiting: 5) { throw MetalChickenError.outOfMemory(why) }
         weights.memory = memory
         blockDraft?.weights.memory = memory
         self.options = options
@@ -264,6 +265,9 @@ public final class Model: @unchecked Sendable {
                     ffn: try HyperWeights(weights: w, prefix: "\(p).mlp_hyper_connection", hidden: h, streams: streams,
                                           rank: rank, inject: true, quantization: arch.quantization))
                 return Layer(index: l.index, mixers: mixers, ffn: ffn, attnNorm: nil, ffnNorm: nil, hyper: pair)
+            }
+            if context.tuning.numerics.linearCodes, context.hasInt8Layout, plan.worldSize == 1 {
+                try w.narrow(Self.largeLinears(layers), limit: context.tuning.numerics.linearCodesMB << 20)
             }
             narrowsHyper = hyperShape != nil && layers.allSatisfy { l in l.hyper.map { $0.attn.codes != nil && $0.ffn.codes != nil } ?? false }
             if let (streams, rank) = hyperShape {

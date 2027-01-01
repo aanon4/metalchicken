@@ -24,7 +24,7 @@ read it before making structural decisions.
 - `Sources/MetalChicken/` — library (Swift) + `Kernels/` (Metal sources,
   compiled at runtime) as resources: `core/` (embedding, norms, per-row
   (1 + w) norms and gates `rows`, linear decode / prefill tiles,
-  element-wise, `linear_decode` (decode linears on the matrix units), `linear_int8` (8-bit activations), `sample` (samplers), `sample_split` and `argmax_split` (over many cores), `logprobs`), `attention/` (the
+  element-wise, `linear_decode` (decode linears on the matrix units), `linear_int8` (8-bit activations), `linear_codes` (and 8-bit weights), `sample` (samplers), `sample_split` and `argmax_split` (over many cores), `logprobs`), `attention/` (the
   general path's attention: `rope` (every model, MLA too), `indexer`
   (Qwen4's group scores and selection; `indexer_matrix`: scores of chunks), `attend_tensor` and `attend_int8` (prompt chunks), `codes` (rows stored in 8 bits), `attend_step`, `merge_step` and `indexer_step` (generation steps), `attention_ref`, `decode` and `merge`
   (split-key generation steps), `matrix`, `whole` and `whole_picked` (prefill)), `mla/`, `moe/`
@@ -2964,10 +2964,24 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   before, none between alone, four at once and without drafts. References as before. Only Qwen4 was run.
   No help: loading ahead, codes or weights in tile order, scales as halves, other ways to unpack, one activation scale per 64 values with the weights' applied per 32, 8-row tiles. The same
   loop in the hyper-connections' products: down the same, up + mix 13% slower (left as it was). The experts' products do not change with it.
-  Not done, for memory (Tim's decision): the weights' scales in tile order, ~+3% (2.4 ms a chunk) for 79 MB; the weights as int8 with a scale per 64 values, made when loading,
-  perhaps 13 ms (an estimate) for ~1.3 GB.
+  The weights in 8 bits too, for memory: next entry.
   Traps: the prototype was 10% faster than the same loop in the engine's source until (3): bench the engine's own source. Differences of the first k launches moved 1 to 3 ms between neighbours from run to
   run: compare blocks, not launches. 29 of 31 mutations caught, the others change no result.
+- Large linears with 8-bit weights, for 1.3 GB (2026-12-31; Tim's decision; `numerics.linearCodesMB`, the most they may take for a model: M5 Max 2048, others 0 = never; only where the
+  activations are in 8 bits; `core/linear_codes`, `Engine/LinearCodes.swift`). When a model is loaded, its int4 linears of attention, DeltaNet and dense MLPs (from 512 outputs, whole tiles of 32,
+  inputs in whole 64s) get an int8 form beside the int4 one, with a BF16 scale per 64 values, in the order the lanes load them. All or none, by the limit, so what runs depends on the model alone; a
+  matrix that several layers read (loops) has one. Only products that were in 8 bits take them (`usesInt8`); generation steps keep the int4 weights, half the bytes. Locked and unlocked with the files, and
+  checked against free memory once made.
+  64 values of k are summed in the matrix units before any scale: 73 -> 93 TFLOPS (2048 rows x 2048 -> 8192), their limit; 512 rows 71 -> 86, 64 rows 56 -> 51. Bytes with int4's scales gain nothing.
+  The scale is fitted: of the 96 BF16 values from the smallest that holds the group's largest value, the one with the least squared error, from how often each 4-bit value occurs (measured with float32 scales on the
+  real weights: ~0.4% of their size, 2 to 3 times less squared error than the largest value's own scale).
+  Qwen4 int4-linears, all large linears in ms per chunk of 2048 tokens 74 -> 59 (Splash 71), whole chunk of 512 / 1024 / 2048 tokens 91.3 / 148.8 / 271.2 -> 87.8 / 141.3 / 254.8, of 2048 after 2K / 16K
+  281 / 303 -> 267 / 289. Loading 9.5 -> 10.6 s. Wired after loading 24.8 -> 26.2 GB; most seen with four chats at once 30.0 (the guard is at 31.5). Generation steps as before.
+  Quality from full accuracy (32 texts, after 2,048 and 12,288 tokens; KL before -> now): chunks 0.0113 -> 0.0110 and 0.0161 -> 0.0153, steps 0.0113 -> 0.0131 and 0.0129 -> 0.0139. The same top token came
+  out less often in these 512 steps (97.1 -> 94.3%); over 2,560 it did not (95.7 -> 95.6%, KL 0.0165 -> 0.0166, loss -0.0006 +- 0.004): noise. 9 of 25 replies differ from the build before, none between
+  alone, four at once and without drafts. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
+  Trap: float32 scales took half of the gain (84 TFLOPS): they fill twice the registers while the products run. Bench the engine's own source: the prototype had BF16.
+  `LinearCodesTests`: 23 of 23 mutations in the kernel caught, 23 of 24 in Swift (the other locks memory twice).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /
