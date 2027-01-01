@@ -3072,6 +3072,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   No help: tiles of 32 rows that load the weights once for two products (registers: slower than twice 16), the row groups of a tile's outputs one after another (no difference), 4 runs per simdgroup.
   Traps: the time at the step sizes that are replayed (27 rows) is not the gain served (22 on average, many of 16). A test that compares two runs of the same wrong rows passes: the draft's context is compared with one token at a time (`contextOfChecksKeepsTheBits`).
   25 of 28 mutations in the kernels caught, 10 of 13 in Swift; the others change no result.
+- Between two steps of four chats (measured 2027-01-01, M5 Max, Qwen4; tried and dropped): from a step's end to the next one's start on the GPU 2.6 ms: the draft pass 1.6, 0.35 that `Batch.redo` takes from it (~0.2 per partly kept chat: its states read and written
+  once, at the speed of memory), then ~0.65 idle: waking the CPU 0.09, choosing guesses 0.10 to 0.20, scheduler 0.04, building the segments 0.14, encoding the first layers 0.15, the GPU's start 0.10. The redo of all chats and layers side by side (two stages, not up to 240 launches one after
+  another) takes half the time, but the pass beside it gets that much slower; the chats' guesses chosen on several cores save 0.1 ms; together 0.04 ms of a 30 ms cycle, so neither was kept. Having the next step catch the states up instead of a redo would save the 0.35 and cost about as much
+  (the kept tokens once more, ~0.65 us each per layer).
+- Experts of four chats on the matrix units (prototype, 2027-01-01, M5 Max; Tim was ready to give up "a row has the same bits in every step" for it; not built: it does not pay). Products of a Qwen4 layer, us at 8 / 16 / 24 / 32 rows of four chats (45 / 68 / 85 / 101 different experts): only reading each
+  expert once 213 / 330 / 397 / 475, `experts_shared` 209 / 323 / 421 / 520, matrix units for every expert (16-row tiles, rows prepared once, h as halves) 242 / 350 / 432 / 508, for experts of 3 rows and more only - / 340 / 422 / 499. So 0.8 ms a step at 32 rows, nothing below.
+  ~5 us per different expert is what Splash takes too. Its steps do not choose fewer: 64 / 78 / 90 at 16 / 24 / 32 rows (trees, averages of 24 steps), ours ~59 / 73 / 84 (consecutive tokens, 14 steps). In the engine the products take what they take alone (429 at 24 rows), the shared expert beside them 10, the rest 16.
+  Traps: how many experts a single step chooses says little (81 and 90 for the same setting); stage times at different rows or choices are not a gap.
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /
