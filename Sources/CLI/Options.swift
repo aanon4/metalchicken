@@ -18,7 +18,7 @@ struct CommandOptions {
         "convert": .init(options: ["--linears": .none, "--head": .none, "--fitted": .none, "--floats": .none, "--source": .text,
                                    "--chat-template": .text], words: 2...2),
         "inspect": .init(options: ["--json": .none], words: 1...1),
-        "draft": .init(options: ["--no-check": .none, "--output": .text, "--hide": .text, "--verbose": .none,
+        "import": .init(options: ["--no-check": .none, "--output": .text, "--hide": .text, "--verbose": .none,
                                  "--thinking-only": .none], words: 1...1),
         "generate": .init(options: ["-n": .count, "--no-lock": .none, "--no-speculative": .none, "--draft-vocab": .count, "--draft-model": .text,
                                     "--loops": .count, "--temperature": .number, "--top-k": .count, "--top-p": .number, "--seed": .count],

@@ -241,7 +241,7 @@ public final class WeightStore: @unchecked Sendable {
     public let directory: URL
     public let files: [SafeTensorsFile]
     private let owner: [String: Int]
-    /// The tensors asked for, after `startRecording` (`metalchicken draft`:
+    /// The tensors asked for, after `startRecording` (`metalchicken import`:
     /// which weights a description reads).
     private var use: Set<String>?
     private let useLock = NSLock()

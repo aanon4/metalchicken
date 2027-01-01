@@ -42,7 +42,7 @@ import Foundation
 //   config       values merged over config.json (its text config when
 //                nested) before the recipe reads it: what transformers'
 //                config class derives that the file leaves out (written
-//                by `metalchicken draft`)
+//                by `metalchicken import`)
 //   overrides    {"let", "checks", "architecture"} as in a recipe
 //   verified     [{format, against, date, test, logits {prompt: max abs
 //                error}, greedyTokens, tokenizer, notes}]

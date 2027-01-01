@@ -1,6 +1,6 @@
 import Foundation
 
-/// The Python `metalchicken draft` checks its drafts with: transformers' own
+/// The Python `metalchicken import` checks its drafts with: transformers' own
 /// model code is the reference, and that is Python. It is ours alone (in
 /// ~/Library/Application Support/MetalChicken/Python, $METALCHICKEN_PYTHON):
 /// uv, a fixed release checked by its SHA-256, installs a Python and the
@@ -29,11 +29,11 @@ struct ReferencePython {
     /// model, the newest release.
     func probe(config: URL, out: URL, repo: String?, revision: String?) throws {
         func run(_ python: URL) throws {
-            var args = ["-I", Self.resources.appendingPathComponent("draft_probe.py").path, config.path, out.path]
+            var args = ["-I", Self.resources.appendingPathComponent("import_probe.py").path, config.path, out.path]
             if let repo, let revision { args += ["--repo", repo, "--revision", revision] }
             let (status, tail) = try Self.run(python, args, environment: environment, log: log)
             if status == 3 { throw Unsupported(why: tail.last { $0.hasPrefix("unsupported: ") }.map { String($0.dropFirst(13)) } ?? "unsupported") }
-            guard status == 0 else { throw DraftError("the transformers probe failed:\n" + tail.suffix(12).joined(separator: "\n")) }
+            guard status == 0 else { throw ImportError("the transformers probe failed:\n" + tail.suffix(12).joined(separator: "\n")) }
         }
         do { try run(install()) } catch let e as Unsupported {
             guard let v = try newest() else { throw e }
@@ -62,7 +62,7 @@ struct ReferencePython {
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         // One installation at a time.
         let fd = open(directory.appendingPathComponent("lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard fd >= 0, flock(fd, LOCK_EX) == 0 else { throw DraftError("cannot lock \(directory.path)") }
+        guard fd >= 0, flock(fd, LOCK_EX) == 0 else { throw ImportError("cannot lock \(directory.path)") }
         defer { close(fd) }
         if (try? String(contentsOf: stampFile, encoding: .utf8)) == stamp, fm.isExecutableFile(atPath: python.path) { return python }
         log("setting up the reference Python in \(directory.path) (once; about 1 GB on disk)")
@@ -70,7 +70,7 @@ struct ReferencePython {
         func step(_ what: String, _ args: [String]) throws {
             log("  \(what)")
             let (status, tail) = try Self.run(uv, args, environment: environment, log: { _ in })
-            guard status == 0 else { throw DraftError("\(what) failed:\n" + tail.suffix(8).joined(separator: "\n")) }
+            guard status == 0 else { throw ImportError("\(what) failed:\n" + tail.suffix(8).joined(separator: "\n")) }
         }
         try step("Python \(Self.pythonVersion)", ["venv", "--clear", "--python", Self.pythonVersion, env.path])
         try step("PyTorch and transformers", ["pip", "install", "--python", python.path, "--only-binary", ":all:", "--require-hashes", "-r", lockFile.path])
@@ -93,10 +93,10 @@ struct ReferencePython {
         defer { try? fm.removeItem(at: work) }
         let archive = work.appendingPathComponent("uv.tar.gz")
         try data.write(to: archive)
-        guard try FileHash.sha256(archive) == Self.uvSHA256 else { throw DraftError("uv \(Self.uvVersion): the download has the wrong SHA-256") }
+        guard try FileHash.sha256(archive) == Self.uvSHA256 else { throw ImportError("uv \(Self.uvVersion): the download has the wrong SHA-256") }
         let (status, tail) = try Self.run(URL(fileURLWithPath: "/usr/bin/tar"),
                                           ["-xzf", archive.path, "-C", work.path, "--strip-components", "1"], environment: environment, log: { _ in })
-        guard status == 0 else { throw DraftError("unpacking uv failed: " + tail.joined(separator: "\n")) }
+        guard status == 0 else { throw ImportError("unpacking uv failed: " + tail.joined(separator: "\n")) }
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         try fm.moveItem(at: work.appendingPathComponent("uv"), to: uv)
         return uv

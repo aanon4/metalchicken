@@ -207,7 +207,7 @@ read it before making structural decisions.
   what its chat template offers, by template variable, least first; the one
   without "set" is the default. Labels (Tim): Off, Low, Medium, High whatever
   the template calls them (Qwen4's "high" is Medium, "xhigh" High), Off / On
-  for a switch. `metalchicken draft` always looks for them (`Draft/ThinkingDraft.swift`;
+  for a switch. `metalchicken import` always looks for them (`Import/ThinkingImport.swift`;
   `--thinking-only`: nothing else, for an instance already here): it renders the
   template with each variable named like thinking or effort set to true, false
   and the usual level names, and what changes the prompt is a mode; what it
@@ -1376,14 +1376,14 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   `InstanceTests` (overrides, named recipes, sources, refusals, user
   recipes, local models read the same through their instances; 6
   mutations caught).
-  Drafting (2026-12-27, `metalchicken draft`, `Draft/`; decision: a recipe
+  Importing (2026-12-27, `metalchicken import`, called `metalchicken draft` until 2027-01-01; `Import/`; decision: a recipe
   and an instance drafted from transformers' own classes, checked
   numerically, rather than read from its modelling code).
   One command since 2026-12-28 (Tim's decision: a single tool others can use;
   Python only where transformers itself is needed, set up and run by the
-  tool): `metalchicken draft ORG/NAME[@REV] | MODEL_DIR | PROBE_DIR [--no-check]
-  [--output DIR] [--hide RECIPES]` (`DraftCommand`), 1 to 7 s a model:
-  (1) `WeightDraft`: config.json and the weight files' headers (ranged
+  tool): `metalchicken import ORG/NAME[@REV] | MODEL_DIR | PROBE_DIR [--no-check]
+  [--output DIR] [--hide RECIPES]` (`ImportCommand`), 1 to 7 s a model:
+  (1) `WeightImport`: config.json and the weight files' headers (ranged
   requests, no weights downloaded) written as sparse files of the full size,
   so that `Model` itself loads them: a recipe fits when every tensor it wants
   is there at its shape and no decoder tensor is left over (`WeightFit`,
@@ -1419,7 +1419,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   TinyLlama; Mistral Small 4 (DeepSeek-V2's recipe with renormalized top-k;
   its fp8 weights cannot be converted yet). Kimi K2.6's real weight list fits
   deepseek_v3 (--no-check). Not: NemoChonk / Mistral 5 Nano (params.json only, no transformers class).
-  `Reference/draft_probe.py MODEL_DIR OUT` (no remote code; quantization
+  `Reference/import_probe.py MODEL_DIR OUT` (no remote code; quantization
   left out; refuses a "tiny" model over 50 M parameters, a size its
   shrink_rules do not know) builds
   a tiny random model of the checkpoint's class (sizes shrunk, 4-8
@@ -1431,9 +1431,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   checked at several layer counts), the scalar keys that change the
   tiny logits when changed alone, repo and revision (no paths). Fused
   experts (gpt-oss) are then split as `metalchicken convert --floats` does.
-  The search (`Drafter`): every
+  The search (`Importer`): every
   recipe (and piece, with lets its leaves give) runs the tiny model;
-  from each, a search over the engine's switches (`DraftSwitch`: global
+  from each, a search over the engine's switches (`ImportSwitch`: global
   and per-layer switches, every rope's interleaving, scalars from unread
   numeric keys by identity / reciprocal / sqrt / 1/sqrt) layer prefix by
   prefix: a passing change (uniform before model-wide before one layer),
@@ -1442,7 +1442,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   changes, then the change most lowering the RMS error; differences not
   needed are pruned; the base with every prefix agreeing in the fewest
   changes wins. Changes are consolidated (uniform, pattern by a config
-  list, scalar from a key) and emitted (`DraftEmit.swift`): a recipe
+  list, scalar from a key) and emitted (`ImportEmit.swift`): a recipe
   extending the base (each change as the let whose override gives it,
   found by trial, else an architecture value; patterns as a `$map` over
   the config list with the derivation as default; checks pinning keys it
@@ -1453,7 +1453,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   and on the real raw config against the base plus the changes; the
   instance must give it. Probes `Fixtures/probes/{qwen3_5, smollm3,
   granite}` (from Qwen3.5-0.8B, SmolLM3-3B, granite-4.1-3b):
-  `DraftTests` rediscover Qwen3.5's SiLU DeltaNet gate with its recipes
+  `ImportTests` rediscover Qwen3.5's SiLU DeltaNet gate with its recipes
   hidden (drafted recipe = bundled on the real config), SmolLM3 (llama,
   rope off where no_rope_layers is 0) and Granite dense (llama with
   four multipliers), each drafted recipe equal to the bundled one on
@@ -2037,7 +2037,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   parse. Generate ~79 tok/s on M1 Pro. Larger members (2B, 4B, 35B-A3B)
   need only instance files once checked.
 - SmolLM3 and Granite dense (2026-12-27, `Recipes/smollm3.json`,
-  `granite.json`; family Llama; tidied from `metalchicken draft`'s output, no
+  `granite.json`; family Llama; tidied from `metalchicken import`'s output, no
   engine change): smollm3 is llama with rope off where no_rope_layers is
   0 (absent: every no_rope_layer_interval-th layer, default 4), tied,
   32768 positions and 4 KV heads by default (`kvHeadsDefault`, a decoder
@@ -2083,9 +2083,9 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   vision_adapter. / vision_projection. dropped, `self_attn.gate_proj` int4
   with --linears. `SafeTensorsWriter` writes large pieces in 1 GB slices
   (write(2) refuses > 2 GB: the 2.7 GB embedding failed with EINVAL).
-  Drafting: draft_probe.py probes a multimodal checkpoint through its
+  Drafting: import_probe.py probes a multimodal checkpoint through its
   wrapper class (`Family`: other sub-models one narrow layer; the
-  wrapper's logit processing is probed too) and DraftProbe reads the tiny
+  wrapper's logit processing is probed too) and ImportProbe reads the tiny
   config's text part; the bundled recipe agrees on every prefix with no
   change. With it hidden the drafter does not find Glimmer (seven
   differences on layer 1 at once, from Gemma 3); new switches in its
@@ -2181,7 +2181,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   Not worse at 4 loops (0.114 -> 0.108). For scale: 2 against 4 loops is 0.024.
   One group int4 at a time (largest-value scales): MLP 0.043, head 0.028,
   DeltaProduct out 0.017, attention 0.009, v 0.008, z 0.005, k / q 0.003.
-  `metalchicken draft` on a model nothing fits now lists what the weights hold
+  `metalchicken import` on a model nothing fits now lists what the weights hold
   by kind of layer (`WeightContents`) and the config keys no recipe names
   (`RecipeBook.unknownKeys`).
 - Int4 Linears (2026-12-25, step 3 of the family plan; opt-in at
@@ -3060,7 +3060,7 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   3.84 -> 3.34, head 1.33 -> 0.85, attention 1.19 -> 1.06; what is left to Splash there is the experts (12.5 : 10.4). Served, one chat: no difference; four at once, short prompts 441 / 422 -> 455 / 446 tok/s, the 25 tasks 48.8 -> 48.5 s (nothing measurable).
   Quality from full accuracy (32 texts, steps after 2,048 and 12,288 tokens; KL two products -> one): 0.0113 -> 0.0119 and 0.0111 -> 0.0113, loss changes within a standard error: no measurable difference. 19 of 25 replies differ from those with two
   products, none between alone, four at once and without drafts. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
-  `metalchicken draft` now always runs at `tensorHalves` 2: it compares with transformers, and refused right recipes otherwise.
+  `metalchicken import` now always runs at `tensorHalves` 2: it compares with transformers, and refused right recipes otherwise.
   No help: 8 runs of k (one row 10% slower where there are 4096 outputs). Traps: a kernel that could do several kinds of tiles cost one-token steps 4 to 7% by its registers alone; relaxed maths regroups the sum of pairs unless told not to (`decode_pair`).
   25 of 27 mutations caught, the others only guard reads past the last row.
 - Activations of generation steps prepared once (2027-01-01, M5 Max; same bits; `linear_decode_rows`, `linear_decode_ready`, `decode_walk_ready` in `include/decode.h`, `Ops.decodeRows`). With 32 rows the decode linears ran at 20 of the matrix units' 50 TFLOPS,

@@ -8,22 +8,22 @@ protocol HubHeaders: Sendable {
 }
 extension HubClient: HubHeaders {}
 
-/// `metalchicken draft`: a recipe and an instance for a model, from the hub
+/// `metalchicken import`: a recipe and an instance for a model, from the hub
 /// (ORG/NAME[@REVISION]; its weights are not downloaded, only their
 /// headers), a checkpoint folder, or a probe folder.
 ///
-/// 1. The weights: which recipe gives every tensor a place (`WeightDraft`).
+/// 1. The weights: which recipe gives every tensor a place (`WeightImport`).
 /// 2. transformers, run by `ReferencePython`: a tiny random model of the same
-///    class, which the search must reproduce exactly (`Drafter`); the result
+///    class, which the search must reproduce exactly (`Importer`); the result
 ///    must fit the weights too. Where transformers does not know the model,
 ///    or with `check` false, the draft of step 1 is written, marked
 ///    unverified.
 ///
 /// The instance also gets the thinking modes its chat template offers
-/// (`ThinkingDraft`); `thinking(log:)` finds only those.
-public struct DraftCommand {
+/// (`ThinkingImport`); `thinking(log:)` finds only those.
+public struct ImportCommand {
     public var source: String
-    /// Where Recipes/, Instances/ and probe/ go (default draft-NAME here; a
+    /// Where Recipes/, Instances/ and probe/ go (default import-NAME here; a
     /// probe folder: itself).
     public var output: URL?
     public var hide: Set<String> = []
@@ -73,8 +73,8 @@ public struct DraftCommand {
         let commit = try hub.commit(repo: repo, revision: revision)
         let files = try hub.files(repo: repo, revision: commit)
         guard let config = files.first(where: { $0.path == "config.json" }), config.size < 64 << 20 else {
-            throw DraftError("\(repo) has no config.json" + (files.contains { $0.path == "params.json" }
-                ? ": it is published in Mistral's own format only (params.json), which metalchicken draft does not read" : ""))
+            throw ImportError("\(repo) has no config.json" + (files.contains { $0.path == "params.json" }
+                ? ": it is published in Mistral's own format only (params.json), which metalchicken import does not read" : ""))
         }
         let data = try hub.bytes(repo: repo, revision: commit, path: "config.json", offset: 0, count: Int(config.size))
         try data.write(to: work.appendingPathComponent("config.json"))
@@ -106,10 +106,10 @@ public struct DraftCommand {
 
     /// The thinking modes of the folder's chat template (nil: it has none
     /// that can be read).
-    static func thinking(_ dir: URL, log: (String) -> Void) -> ThinkingDraft? {
+    static func thinking(_ dir: URL, log: (String) -> Void) -> ThinkingImport? {
         do {
             guard let t = try ChatTemplate.load(directory: dir) else { log("thinking       no chat template"); return nil }
-            let d = try ThinkingDraft(t)
+            let d = try ThinkingImport(t)
             d.report(log)
             return d
         } catch { log("thinking       the chat template cannot be read: \(error)"); return nil }
@@ -121,9 +121,9 @@ public struct DraftCommand {
         let fm = FileManager.default, path = URL(fileURLWithPath: source)
         if fm.fileExists(atPath: path.path) { return Self.thinking(path, log: log) == nil ? .failed : .checked }
         guard let (repo, rev) = Self.parse(source) else {
-            throw DraftError("\(source): neither a folder nor a Hugging Face model (ORG/NAME[@REVISION])")
+            throw ImportError("\(source): neither a folder nor a Hugging Face model (ORG/NAME[@REVISION])")
         }
-        let work = fm.temporaryDirectory.appendingPathComponent("chicken-draft-\(UUID().uuidString)")
+        let work = fm.temporaryDirectory.appendingPathComponent("chicken-import-\(UUID().uuidString)")
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }
         let commit = try hub.commit(repo: repo, revision: rev), files = try hub.files(repo: repo, revision: commit)
@@ -133,7 +133,7 @@ public struct DraftCommand {
     }
 
     static func config(_ data: Data) throws -> [String: RValue] {
-        guard let c = try ModelArchitecture.configObject(data).flatMap({ RValue($0).members }) else { throw DraftError("config.json: not an object") }
+        guard let c = try ModelArchitecture.configObject(data).flatMap({ RValue($0).members }) else { throw ImportError("config.json: not an object") }
         return c
     }
 
@@ -154,18 +154,18 @@ public struct DraftCommand {
         let context = try MetalContext(tuning: tuning), book = try RecipeBook.standard()
         let path = URL(fileURLWithPath: source)
         if fm.fileExists(atPath: path.appendingPathComponent("probe.json").path) {
-            let d = try search(DraftProbe(directory: path), book: book, context: context, log: log)
+            let d = try search(ImportProbe(directory: path), book: book, context: context, log: log)
             guard let d else { return .failed }
             try write(d, to: output ?? path, log: log)
             return .checked
         }
-        let work = fm.temporaryDirectory.appendingPathComponent("chicken-draft-\(UUID().uuidString)")
+        let work = fm.temporaryDirectory.appendingPathComponent("chicken-import-\(UUID().uuidString)")
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }
         var m: Material
         if fm.fileExists(atPath: path.appendingPathComponent("config.json").path) { m = try local(path) }
         else if !fm.fileExists(atPath: path.path), let (repo, rev) = Self.parse(source) { m = try fetch(repo: repo, revision: rev, work: work, log: log) }
-        else { throw DraftError("\(source): neither a folder with config.json nor a Hugging Face model (ORG/NAME[@REVISION])") }
+        else { throw ImportError("\(source): neither a folder with config.json nor a Hugging Face model (ORG/NAME[@REVISION])") }
         // Formats `metalchicken convert` rewrites: the tensors are not yet the ones the engine loads.
         let quantized = (m.config["text_config"]?.members?["quantization_config"] ?? m.config["quantization_config"])?.members?["quant_method"]?.string
         if let quantized, quantized != "compressed-tensors" {
@@ -175,16 +175,16 @@ public struct DraftCommand {
             m.store = nil
             m.noStore = "its experts are fused, which `metalchicken convert` splits first"
         }
-        let out = output ?? URL(fileURLWithPath: "draft-\(m.name)")
+        let out = output ?? URL(fileURLWithPath: "import-\(m.name)")
 
         // 1. The weights.
-        let plain = try DraftProbe(config: m.config, repo: m.repo, revision: m.revision)
+        let plain = try ImportProbe(config: m.config, repo: m.repo, revision: m.revision)
         log("model          \(plain.className), type \(plain.modelType), \(plain.layers) layers" + (m.revision.map { ", revision \($0)" } ?? ""))
-        var found: WeightDraft.Found?
-        let drafter = try Drafter(probe: plain, recipes: book, hide: hide, context: context, log: log)
+        var found: WeightImport.Found?
+        let drafter = try Importer(probe: plain, recipes: book, hide: hide, context: context, log: log)
         if let store = m.store {
             log("fitting the recipes to the weights' names and shapes")
-            found = try WeightDraft(drafter: drafter, store: store, context: context, log: log).run()
+            found = try WeightImport(drafter: drafter, store: store, context: context, log: log).run()
             if let f = found { Self.report(f.fit, "recipe \(f.result.base.recipe)", f.result.changeDescriptions, log) }
             else { log("weights        no recipe reads this config") }
         } else { log("weights        not compared: \(m.noStore ?? "none")") }
@@ -202,10 +202,10 @@ public struct DraftCommand {
                 try fm.createDirectory(at: probeDir, withIntermediateDirectories: true)
                 try make(clean, probeDir, m.repo, m.revision)
                 try Self.splitExperts(in: probeDir.appendingPathComponent("tiny"))
-                guard let d = try search(DraftProbe(directory: probeDir), book: book, context: context, log: log) else { return .failed }
+                guard let d = try search(ImportProbe(directory: probeDir), book: book, context: context, log: log) else { return .failed }
                 if let store = m.store {
                     let fit = WeightFit(d.architecture, store: store, context: context)
-                    Self.report(fit, "the checked draft", [], log)
+                    Self.report(fit, "the checked recipe", [], log)
                     guard fit.fits else {
                         log("result         agrees with transformers but not with the weights: nothing written")
                         return .failed
@@ -264,8 +264,8 @@ public struct DraftCommand {
     }
 
     /// The search against transformers' logits (nil: no description agrees).
-    func search(_ probe: DraftProbe, book: RecipeBook, context: MetalContext, log: @escaping (String) -> Void) throws -> Drafter.Draft? {
-        let drafter = try Drafter(probe: probe, recipes: book, hide: hide, context: context, log: log)
+    func search(_ probe: ImportProbe, book: RecipeBook, context: MetalContext, log: @escaping (String) -> Void) throws -> Importer.Proposal? {
+        let drafter = try Importer(probe: probe, recipes: book, hide: hide, context: context, log: log)
         drafter.verbose = verbose
         let r = try drafter.run()
         log("base recipe    \(r.base.recipe)" + (r.base.claimsType ? " (claims \(probe.modelType))" : ""))
@@ -277,7 +277,7 @@ public struct DraftCommand {
         return r.failingLayers == nil ? try drafter.emit(r) : nil
     }
 
-    func write(_ d: Drafter.Draft, to out: URL, thinking: ThinkingDraft? = nil, log: (String) -> Void) throws {
+    func write(_ d: Importer.Proposal, to out: URL, thinking: ThinkingImport? = nil, log: (String) -> Void) throws {
         let fm = FileManager.default
         let recipes = out.appendingPathComponent("Recipes"), instances = out.appendingPathComponent("Instances")
         if let name = d.recipeName, let data = d.recipe {

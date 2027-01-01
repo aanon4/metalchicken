@@ -1,10 +1,10 @@
 import Foundation
 
-// Drafting without running anything (`metalchicken draft`): a checkpoint's
+// Drafting without running anything (`metalchicken import`): a checkpoint's
 // config.json and the headers of its weight files say which recipe reads
 // it, as the engine's own loader finds every tensor it wants, at the shape
 // it wants, and no other. Nothing here can tell what the numbers and the
-// order of operations should be: that takes transformers (`DraftProbe`).
+// order of operations should be: that takes transformers (`ImportProbe`).
 
 /// What the weight files hold: their headers in sparse files of the full
 /// size (zeros, no disk used), so that `Model` loads them as it would the
@@ -17,7 +17,7 @@ enum WeightHeaders {
         let length = header.prefix(8).enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
         guard length > 0, header.count == 8 + length, size >= header.count,
               var text = String(data: header.dropFirst(8), encoding: .utf8) else {
-            throw DraftError("\(url.lastPathComponent): not a safetensors header")
+            throw ImportError("\(url.lastPathComponent): not a safetensors header")
         }
         text = text.replacing(#/"dtype"\s*:\s*"F16"/#, with: "\"dtype\":\"BF16\"")
         var body = Data(text.utf8)
@@ -53,7 +53,7 @@ enum WeightHeaders {
                     var data = try hub.bytes(repo: repo, revision: revision, path: f.path, offset: 0, count: min(Int(f.size), first))
                     let length = data.prefix(8).enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
                     guard data.count >= 8, length > 0, length <= SafeTensorsFile.maxHeaderLength, 8 + length <= Int(f.size) else {
-                        throw DraftError("\(f.path): not a safetensors file")
+                        throw ImportError("\(f.path): not a safetensors file")
                     }
                     if data.count < 8 + length {
                         data += try hub.bytes(repo: repo, revision: revision, path: f.path, offset: data.count, count: 8 + length - data.count)
@@ -127,7 +127,7 @@ extension RecipeBook {
             v.members?.values.forEach(walk)
         }
         for f in files.values { [f.lets, f.checks, f.architecture].forEach { $0.values.forEach(walk) } }
-        return config.keys.filter { !named.contains($0) && !WeightDraft.notTheForwardPass.contains($0) }.sorted()
+        return config.keys.filter { !named.contains($0) && !WeightImport.notTheForwardPass.contains($0) }.sorted()
     }
 }
 
@@ -173,23 +173,23 @@ struct WeightFit {
 }
 
 /// A recipe for a checkpoint from its config and headers alone.
-struct WeightDraft {
-    let drafter: Drafter
+struct WeightImport {
+    let drafter: Importer
     let store: WeightStore
     let context: MetalContext
     let log: (String) -> Void
 
     struct Found {
-        let result: Drafter.Result
+        let result: Importer.Result
         let fit: WeightFit
         /// Other recipes that fit as well (their descriptions differ).
         let alternatives: [String]
     }
 
     private struct Trial {
-        let base: Drafter.Base
+        let base: Importer.Base
         var arch: RValue        // on the text config
-        var changes: [DraftChange] = []
+        var changes: [ImportChange] = []
         var fit: WeightFit
         var unread: Int
         func better(than o: Trial) -> Bool {
@@ -212,7 +212,7 @@ struct WeightDraft {
             do {
                 let (text, reads) = try drafter.evaluate(r, config: probe.tinyConfig)
                 let (real, _) = try drafter.evaluateReal(r, resolved: false)
-                let base = Drafter.Base(recipe: r.name, claimsType: r.name == claimed?.name, supplied: [:], architecture: text, reads: reads)
+                let base = Importer.Base(recipe: r.name, claimsType: r.name == claimed?.name, supplied: [:], architecture: text, reads: reads)
                 let fit = WeightFit(real, store: store, context: context)
                 trials.append(Trial(base: base, arch: text, fit: fit, unread: Self.unread(probe, reads).count))
                 log("  \(r.name): " + (fit.error.map { "does not load (\($0))" }
@@ -233,7 +233,7 @@ struct WeightDraft {
                 var t = start
                 for _ in 0..<4 where !t.fit.fits {
                     guard let next = Self.changes(t.arch).compactMap({ c -> Trial? in
-                        guard let text = Drafter.apply(c, to: t.arch, config: probe.tinyConfig, defaults: [:]) else { return nil }
+                        guard let text = Importer.apply(c, to: t.arch, config: probe.tinyConfig, defaults: [:]) else { return nil }
                         var n = t
                         n.arch = text
                         n.changes.append(c)
@@ -258,21 +258,21 @@ struct WeightDraft {
     static let notTheForwardPass: Set<String> = ["architectures", "initializer_range", "transformers_version", "torch_dtype", "dtype", "use_cache",
                                   "auto_map", "_name_or_path", "model_type", "attention_dropout", "pretraining_tp"]
 
-    private static func unread(_ p: DraftProbe, _ reads: Set<String>) -> [String] {
+    private static func unread(_ p: ImportProbe, _ reads: Set<String>) -> [String] {
         p.tinyConfig.keys.filter { !reads.contains($0) && !notTheForwardPass.contains($0) }.sorted()
     }
 
     /// Every switch, model-wide, away from what `arch` has.
-    private static func changes(_ arch: RValue) -> [DraftChange] {
-        var out: [DraftChange] = []
-        for s in DraftSwitch.global {
-            let cur = Drafter.effective(arch.at(s.path), path: s.path, layer: false)
+    private static func changes(_ arch: RValue) -> [ImportChange] {
+        var out: [ImportChange] = []
+        for s in ImportSwitch.global {
+            let cur = Importer.effective(arch.at(s.path), path: s.path, layer: false)
             out += s.domain.filter { $0 != cur }.map { .global(path: s.path, value: $0) }
         }
-        for s in DraftSwitch.layer {
-            let on = arch.layerList.filter { DraftSwitch.applies(s.path, to: $0) }
+        for s in ImportSwitch.layer {
+            let on = arch.layerList.filter { ImportSwitch.applies(s.path, to: $0) }
             guard !on.isEmpty, s.absent != nil || on.contains(where: { !$0.at(s.path).isNull }) else { continue }
-            out += s.domain.filter { v in on.contains { Drafter.effective($0.at(s.path), path: s.path, layer: true) != v } }
+            out += s.domain.filter { v in on.contains { Importer.effective($0.at(s.path), path: s.path, layer: true) != v } }
                 .map { .uniform(path: s.path, value: $0) }
         }
         return out

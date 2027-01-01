@@ -3,7 +3,7 @@
   "repo": "HuggingFaceTB/SmolLM3-3B",
   "revision": "fcdab600285a1a9288ed2b08a38e2499bb9cca79",
   "recipe": "smollm3",
-  "description": "SmolLM3 3B: 36 GQA layers (16 / 4 heads), rope off on every fourth layer, tied head; recipe drafted by `metalchicken draft`",
+  "description": "SmolLM3 3B: 36 GQA layers (16 / 4 heads), rope off on every fourth layer, tied head; recipe drafted by `metalchicken import`",
   "license": "Apache-2.0",
   "thinking": [
     {"name": "Off", "set": {"enable_thinking": false}},

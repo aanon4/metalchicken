@@ -35,17 +35,17 @@ func usage() -> Never {
       selftest                   compile the trivial kernel and run it on the GPU
       inspect <model-dir> [--json]  parse config.json and summarise the weights
                                  (--json: the architecture description as JSON)
-      draft <org/name[@rev] | model-dir | probe-dir> [--no-check] [--output DIR]
+      import <org/name[@rev] | model-dir | probe-dir> [--no-check] [--output DIR]
             [--hide RECIPES] [--verbose] [--thinking-only]
-                                 draft a recipe and an instance for a model,
+                                 write a recipe and an instance for a model,
                                  without downloading its weights: fits the
                                  recipes to the weights' names and shapes, then
                                  checks against transformers on a tiny model
                                  (the first time this sets up a Python of its
                                  own, about 1 GB); --no-check, or a model
-                                 transformers does not know: the draft is
+                                 transformers does not know: the result is
                                  marked unverified; writes Recipes/ and
-                                 Instances/ to DIR (default draft-NAME);
+                                 Instances/ to DIR (default import-NAME);
                                  --hide leaves recipes out (comma-separated);
                                  --verbose logs every base's search. The
                                  instance always gets the thinking modes its
@@ -222,18 +222,18 @@ do {
             exit(1)
         }
         print("selftest OK: vector_add over \(n) elements on \(ctx.device.name)")
-    case "draft":
+    case "import":
         guard args.count > 1 else { usage() }
         let rest = Array(args.dropFirst(2))
-        var draft = DraftCommand(source: args[1])
+        var importer = ImportCommand(source: args[1])
         if let i = rest.firstIndex(of: "--hide"), i + 1 < rest.count {
-            draft.hide = Set(rest[i + 1].split(separator: ",").map(String.init))
+            importer.hide = Set(rest[i + 1].split(separator: ",").map(String.init))
         }
-        if let i = rest.firstIndex(of: "--output"), i + 1 < rest.count { draft.output = URL(fileURLWithPath: rest[i + 1]) }
-        draft.check = !rest.contains("--no-check")
-        draft.verbose = rest.contains("--verbose")
+        if let i = rest.firstIndex(of: "--output"), i + 1 < rest.count { importer.output = URL(fileURLWithPath: rest[i + 1]) }
+        importer.check = !rest.contains("--no-check")
+        importer.verbose = rest.contains("--verbose")
         setvbuf(stdout, nil, _IOLBF, 0)     // in order with errors when piped
-        let done = try rest.contains("--thinking-only") ? draft.thinking(log: { print($0) }) : draft.run(log: { print($0) })
+        let done = try rest.contains("--thinking-only") ? importer.thinking(log: { print($0) }) : importer.run(log: { print($0) })
         if done == .failed { exit(1) }
     case "get":
         guard args.count > 1 else { usage() }

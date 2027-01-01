@@ -1,14 +1,14 @@
 import Foundation
 
-// Drafting a description for a model family (`metalchicken draft`): the probe
-// that Reference/draft_probe.py writes from transformers' own
+// Importing a model family (`metalchicken import`): the probe
+// that Reference/import_probe.py writes from transformers' own
 // classes. A tiny random model of the checkpoint's class (OUT/tiny), the
 // logits of its first K layers for K = 1 ... layers (OUT/probe.safetensors),
 // and what the class makes of the real config (OUT/probe.json: raw,
 // resolved, the class's defaults, and recipe expressions for the per-layer
 // lists it derives when config.json leaves them out).
 
-public struct DraftProbe: Sendable {
+public struct ImportProbe: Sendable {
     public let directory: URL
     public var tiny: URL { directory.appendingPathComponent("tiny") }
     public let modelType: String
@@ -40,10 +40,10 @@ public struct DraftProbe: Sendable {
         self.directory = directory
         let data = try Data(contentsOf: directory.appendingPathComponent("probe.json"))
         guard let p = RValue(try JSONSerialization.jsonObject(with: data)).members, p["probe"] == .num(1) else {
-            throw DraftError("probe.json: not a probe (format 1)")
+            throw ImportError("probe.json: not a probe (format 1)")
         }
         func str(_ k: String) throws -> String {
-            guard let s = p[k]?.string else { throw DraftError("probe.json: \(k) missing") }
+            guard let s = p[k]?.string else { throw ImportError("probe.json: \(k) missing") }
             return s
         }
         modelType = try str("modelType")
@@ -53,7 +53,7 @@ public struct DraftProbe: Sendable {
         repo = p["repo"]?.string
         revision = p["revision"]?.string
         guard let t = p["tokens"]?.items?.compactMap(\.int), let l = p["layers"]?.int, l > 0 else {
-            throw DraftError("probe.json: tokens / layers missing")
+            throw ImportError("probe.json: tokens / layers missing")
         }
         tokens = t
         layers = l
@@ -71,12 +71,12 @@ public struct DraftProbe: Sendable {
     }
 
     /// Without transformers: the config as written, no reference logits and
-    /// no class defaults (`WeightDraft`).
+    /// no class defaults (`WeightImport`).
     init(config: [String: RValue], repo: String?, revision: String?) throws {
         directory = URL(fileURLWithPath: "/nonexistent")
         rawConfig = config
         let text = config["text_config"]?.members ?? config
-        guard let type = text["model_type"]?.string ?? config["model_type"]?.string else { throw DraftError("config.json: no model_type") }
+        guard let type = text["model_type"]?.string ?? config["model_type"]?.string else { throw ImportError("config.json: no model_type") }
         modelType = type
         wrapperModelType = config["text_config"] == nil ? nil : config["model_type"]?.string
         className = config["architectures"]?.items?.first?.string ?? type
@@ -97,7 +97,7 @@ public struct DraftProbe: Sendable {
     var hasReference: Bool { !reference.isEmpty }
 
     /// The same probe with other reference logits (tests).
-    func withReference(_ r: [[Float]]) -> DraftProbe {
+    func withReference(_ r: [[Float]]) -> ImportProbe {
         var p = self
         p.reference = r
         return p
@@ -107,7 +107,7 @@ public struct DraftProbe: Sendable {
     var rawText: [String: RValue] { rawConfig["text_config"]?.members ?? rawConfig }
 }
 
-public struct DraftError: Error, CustomStringConvertible {
+public struct ImportError: Error, CustomStringConvertible {
     public let description: String
     init(_ m: String) { description = m }
 }

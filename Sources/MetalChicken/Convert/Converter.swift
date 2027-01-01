@@ -104,7 +104,7 @@ public final class Converter {
         if mxfp4 && !options.experts {
             throw ConversionError.refused("an MXFP4 checkpoint's experts can only be rewritten, not kept as floats")
         }
-        // Floats alone need no recipe (`metalchicken draft` splits the experts of
+        // Floats alone need no recipe (`metalchicken import` splits the experts of
         // models that have none yet).
         let arch: ModelArchitecture?
         do {

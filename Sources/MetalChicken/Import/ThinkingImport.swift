@@ -6,7 +6,7 @@ import Foundation
 /// a mode. The one that changes nothing is the default. Names follow the chat
 /// window's: Off, Low, Medium, High (whatever the template calls them), Off /
 /// On for a switch. What rendering cannot settle is said in `notes`.
-struct ThinkingDraft {
+struct ThinkingImport {
     private(set) var modes: [ThinkingMode] = []
     private(set) var notes: [String] = []
 

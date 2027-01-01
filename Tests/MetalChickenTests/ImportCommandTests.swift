@@ -2,10 +2,10 @@ import Foundation
 import Testing
 @testable import MetalChicken
 
-/// `metalchicken draft` on a model that is not downloaded (DraftCommand,
-/// WeightDraft): headers from a stand-in hub, recipes fitted to the tensors,
+/// `metalchicken import` on a model that is not downloaded (ImportCommand,
+/// WeightImport): headers from a stand-in hub, recipes fitted to the tensors,
 /// with and without transformers' probe.
-@Suite(.serialized) struct DraftCommandTests {
+@Suite(.serialized) struct ImportCommandTests {
     static let models = TestPaths.fixtures.appendingPathComponent("models")
 
     /// A folder as a hub repo; counts the bytes read.
@@ -46,8 +46,8 @@ import Testing
     }
 
     static func run(_ dir: URL, probe: ((URL, URL, String?, String?) throws -> Void)? = nil, hide: Set<String> = [])
-        throws -> (outcome: DraftCommand.Outcome, out: URL, log: [String]) {
-        var c = DraftCommand(source: "org/Some-Model")
+        throws -> (outcome: ImportCommand.Outcome, out: URL, log: [String]) {
+        var c = ImportCommand(source: "org/Some-Model")
         c.hub = FolderHub(dir)
         c.check = probe != nil
         c.probe = probe
@@ -90,7 +90,7 @@ import Testing
         try WeightHeaders.write(header, size: header.count + 20, to: dir.appendingPathComponent("x.safetensors"))
         let s = try WeightStore(directory: dir)
         #expect(try s.info("a.weight").dtype == .bf16 && s.info("a.weight").shape == [4, 2] && s.info("b").dtype == .f32)
-        #expect(throws: DraftError.self) { try WeightHeaders.write(header.dropLast(), size: 200, to: dir.appendingPathComponent("y.safetensors")) }
+        #expect(throws: ImportError.self) { try WeightHeaders.write(header.dropLast(), size: 200, to: dir.appendingPathComponent("y.safetensors")) }
     }
 
     /// gpt-oss's class saves fused, transposed experts: split without
@@ -99,9 +99,9 @@ import Testing
         let src = TestPaths.fixtures.appendingPathComponent("convert/gpt-oss-float")
         let tiny = try Self.temp().appendingPathComponent("tiny")
         try FileManager.default.copyItem(at: src, to: tiny)
-        try DraftCommand.splitExperts(in: tiny)
+        try ImportCommand.splitExperts(in: tiny)
         let was = try WeightStore(directory: src), now = try WeightStore(directory: tiny)
-        #expect(!now.tensorNames.contains(where: DraftCommand.isFused))
+        #expect(!now.tensorNames.contains(where: ImportCommand.isFused))
         let p = "model.layers.0.mlp.experts."
         let s = try was.info(p + "gate_up_proj").shape, (h, w) = (s[1], s[2])       // [E, H, 2I]
         let fused = try was.floats(p + "gate_up_proj"), gate = try now.floats(p + "1.gate_proj.weight"), up = try now.floats(p + "1.up_proj.weight")
@@ -244,9 +244,9 @@ import Testing
     }
 
     @Test func sources() throws {
-        #expect(DraftCommand.parse("org/Na.me-1")! == ("org/Na.me-1", "main"))
-        #expect(DraftCommand.parse("https://huggingface.co/org/name@v1")! == ("org/name", "v1"))
-        for bad in ["name", "a/b/c", "../x", "a/..", "a/b@", "a/b@../c", "a/b?x", "/a/b", "a/b c"] { #expect(DraftCommand.parse(bad) == nil, "\(bad)") }
+        #expect(ImportCommand.parse("org/Na.me-1")! == ("org/Na.me-1", "main"))
+        #expect(ImportCommand.parse("https://huggingface.co/org/name@v1")! == ("org/name", "v1"))
+        for bad in ["name", "a/b/c", "../x", "a/..", "a/b@", "a/b@../c", "a/b?x", "/a/b", "a/b c"] { #expect(ImportCommand.parse(bad) == nil, "\(bad)") }
         let dir = try Self.temp()
         try Data("{}".utf8).write(to: dir.appendingPathComponent("params.json"))
         #expect { try Self.run(dir) } throws: { "\($0)".contains("params.json") }

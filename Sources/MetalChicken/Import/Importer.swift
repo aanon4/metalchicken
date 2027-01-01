@@ -1,8 +1,8 @@
 import Foundation
 
-// The search behind `metalchicken draft`: run candidate descriptions of the
+// The search behind `metalchicken import`: run candidate descriptions of the
 // probe's tiny model on this engine and compare their logits with
-// transformers' (DraftProbe), layer prefix by layer prefix.
+// transformers' (ImportProbe), layer prefix by layer prefix.
 //
 // 1. Base: the recipe that claims the model type, else every recipe that
 //    reads the tiny config, the closest kept.
@@ -11,7 +11,7 @@ import Foundation
 //    layer of that kind, then for layer K alone; global switches; scalars
 //    from config keys the recipe did not read), one at a time, then pairs
 //    of the most promising; keep one that makes layers 1 ... K agree.
-// 3. Consolidate (DraftChange): what changed everywhere, for every layer of
+// 3. Consolidate (ImportChange): what changed everywhere, for every layer of
 //    a kind, or by a per-layer pattern a config list gives.
 //
 // Switches are the description's choices between things the engine runs.
@@ -19,7 +19,7 @@ import Foundation
 // that still disagrees.
 
 /// How a config value becomes a scalar of the description.
-public enum DraftTransform: String, Sendable, CaseIterable {
+public enum ImportTransform: String, Sendable, CaseIterable {
     case identity, reciprocal, sqrt, reciprocalSqrt
 
     func apply(_ x: Double) -> Double {
@@ -43,7 +43,7 @@ public enum DraftTransform: String, Sendable, CaseIterable {
 }
 
 /// One difference between the base description and the drafted one.
-enum DraftChange: Sendable, CustomStringConvertible {
+enum ImportChange: Sendable, CustomStringConvertible {
     /// A model-wide field (path from the top).
     case global(path: [String], value: RValue)
     /// Every rope's half-split / interleaved choice.
@@ -53,7 +53,7 @@ enum DraftChange: Sendable, CustomStringConvertible {
     /// A layer field on the layers where config[key][i] == match.
     case pattern(path: [String], value: RValue, key: String, match: RValue)
     /// A scalar from a config value (layer: on every layer that has it).
-    case scalar(path: [String], layer: Bool, key: String, transform: DraftTransform)
+    case scalar(path: [String], layer: Bool, key: String, transform: ImportTransform)
     /// Layer fields no rule explains (the tiny model's layers, as found).
     case literal(path: [String], layers: [Int: RValue])
 
@@ -73,7 +73,7 @@ enum DraftChange: Sendable, CustomStringConvertible {
     }
 }
 
-struct DraftSwitch {
+struct ImportSwitch {
     let path: [String]
     let domain: [RValue]
     /// The value when the key is absent (nil: the switch applies only
@@ -85,7 +85,7 @@ struct DraftSwitch {
     }
     static let bools: [RValue] = [.bool(false), .bool(true)]
 
-    static let global: [DraftSwitch] = [
+    static let global: [ImportSwitch] = [
         .init(path: ["norm", "weightOffset"], domain: [.num(0), .num(1)], absent: .num(0)),
         .init(path: ["norm", "kind"], domain: strings(NormSpec.Kind.self), absent: .str("rms")),
         .init(path: ["norm", "placement"], domain: strings(NormSpec.Placement.self), absent: .str("pre")),
@@ -99,7 +99,7 @@ struct DraftSwitch {
         .init(path: ["norm", "finalWeightOffset"], domain: [.num(0), .num(1)], absent: nil),
     ]
 
-    static let layer: [DraftSwitch] = [
+    static let layer: [ImportSwitch] = [
         .init(path: ["mixer", "attention", "outputGate"], domain: bools, absent: .bool(false)),
         .init(path: ["mixer", "attention", "qkNorm"], domain: bools, absent: .bool(false)),
         .init(path: ["mixer", "attention", "qkNormWhole"], domain: bools, absent: .bool(false)),
@@ -130,8 +130,8 @@ struct DraftSwitch {
     }
 }
 
-public final class Drafter {
-    public let probe: DraftProbe
+public final class Importer {
+    public let probe: ImportProbe
     /// Log every base's search, not only the chosen one's.
     public var verbose = false
     let book: RecipeBook
@@ -143,7 +143,7 @@ public final class Drafter {
 
     /// `hide`: recipes left out of the book (to check that a family is found
     /// again from its neighbours).
-    public init(probe: DraftProbe, recipes: RecipeBook, hide: Set<String> = [], context: MetalContext,
+    public init(probe: ImportProbe, recipes: RecipeBook, hide: Set<String> = [], context: MetalContext,
                 log: @escaping (String) -> Void = { _ in }) throws {
         self.probe = probe
         book = hide.isEmpty ? recipes : try RecipeBook(files: recipes.files.filter { !hide.contains($0.key) })
@@ -176,7 +176,7 @@ public final class Drafter {
         let model = try Model(arch: cut, store: WeightStore(directory: probe.tiny), context: context)
         let logits = try model.makeSession(maxContext: probe.tokens.count + 1).forward(probe.tokens, logits: .all)
         let want = probe.reference[k - 1]
-        guard logits.count == want.count else { throw DraftError("logits of \(logits.count) values, want \(want.count)") }
+        guard logits.count == want.count else { throw ImportError("logits of \(logits.count) values, want \(want.count)") }
         var worst = 0.0, sum = 0.0
         for (a, e) in zip(logits, want) {
             guard a.isFinite else { return (.infinity, .infinity) }
@@ -264,7 +264,7 @@ public final class Drafter {
             }
             consider(r, supplied: supplied, claims: false)
         }
-        guard !found.isEmpty else { throw DraftError("no recipe reads this config and runs the tiny model") }
+        guard !found.isEmpty else { throw ImportError("no recipe reads this config and runs the tiny model") }
         return found.sorted { $0.0.claimsType != $1.0.claimsType ? $0.0.claimsType : $0.1 < $1.1 }.map(\.0)
     }
 
@@ -282,7 +282,7 @@ public final class Drafter {
     /// A recipe extending `name` with `lets` (and `modelTypes`, `family`).
     static func extending(_ name: String, lets: [String: RValue], modelTypes: [String] = [], family: String? = nil,
                           architecture: [String: RValue] = [:], book: RecipeBook,
-                          as fileName: String = "draft") throws -> Recipe {
+                          as fileName: String = "import") throws -> Recipe {
         var o: [String: RValue] = ["recipe": .num(1), "extends": .str(name), "let": .obj(lets),
                                    "modelTypes": .list(modelTypes.map { .str($0) }), "architecture": .obj(architecture)]
         if let family { o["family"] = .str(family) }
@@ -301,7 +301,7 @@ public final class Drafter {
         let rank: Int
         var scalars: [Scalar] = []
     }
-    typealias Scalar = (path: [String], layer: Bool, key: String, transform: DraftTransform)
+    typealias Scalar = (path: [String], layer: Bool, key: String, transform: ImportTransform)
 
     /// Config keys that might hold a scalar: numeric, not read by the
     /// recipe, not 0 or 1.
@@ -321,13 +321,13 @@ public final class Drafter {
         var out: [Candidate] = []
         let layers = arch.layerList
         guard i < layers.count else { return out }
-        for s in DraftSwitch.layer where DraftSwitch.applies(s.path, to: layers[i]) {
+        for s in ImportSwitch.layer where ImportSwitch.applies(s.path, to: layers[i]) {
             let cur = layers[i].at(s.path)
             if cur.isNull && s.absent == nil { continue }
             let current = cur.isNull ? s.absent! : cur
             for v in s.domain where v != current {
                 let set = { (l: RValue) in l.setting(s.path, v == s.absent ? .null : v) }
-                let all = layers.map { DraftSwitch.applies(s.path, to: $0) ? set($0) : $0 }
+                let all = layers.map { ImportSwitch.applies(s.path, to: $0) ? set($0) : $0 }
                 out.append(Candidate(arch: arch.settingLayers(all), note: "layers[*].\(s.path.joined(separator: ".")) = \(v.canonical)",
                                      rank: 0))
                 var one = layers
@@ -336,7 +336,7 @@ public final class Drafter {
                                      rank: 2))
             }
         }
-        for s in DraftSwitch.global {
+        for s in ImportSwitch.global {
             let cur = arch.at(s.path)
             let current = cur.isNull ? (s.absent ?? .null) : cur
             for v in s.domain where v != current {
@@ -354,14 +354,14 @@ public final class Drafter {
         })
         out.append(Candidate(arch: ropes, note: "rope.interleaved = \(!inter) (every rope)", rank: 1))
         for (key, x) in scalarKeys(reads: reads) {
-            for t in DraftTransform.allCases {
+            for t in ImportTransform.allCases {
                 let v = RValue.num(t.apply(x))
-                for p in DraftSwitch.globalScalars {
+                for p in ImportSwitch.globalScalars {
                     out.append(Candidate(arch: arch.setting(p, v), note: "\(p.joined(separator: ".")) = \(t.rawValue)(\(key))",
                                          rank: 1, scalars: [(p, false, key, t)]))
                 }
-                for p in DraftSwitch.layerScalars where DraftSwitch.applies(p, to: layers[i]) {
-                    let all = layers.map { DraftSwitch.applies(p, to: $0) ? $0.setting(p, v) : $0 }
+                for p in ImportSwitch.layerScalars where ImportSwitch.applies(p, to: layers[i]) {
+                    let all = layers.map { ImportSwitch.applies(p, to: $0) ? $0.setting(p, v) : $0 }
                     out.append(Candidate(arch: arch.settingLayers(all), note: "layers[*].\(p.joined(separator: ".")) = \(t.rawValue)(\(key))",
                                          rank: 1, scalars: [(p, true, key, t)]))
                 }
@@ -374,7 +374,7 @@ public final class Drafter {
         public let base: Base
         /// The description found for the tiny model.
         let architecture: RValue
-        let changes: [DraftChange]
+        let changes: [ImportChange]
         public var changeDescriptions: [String] { changes.map(\.description) }
         /// The first prefix of layers that still disagrees (nil: all agree).
         public let failingLayers: Int?
@@ -390,7 +390,7 @@ public final class Drafter {
         let scalars: [String: Scalar]
         let failing: Int?
         let notes: [String]
-        let changes: [DraftChange]
+        let changes: [ImportChange]
     }
 
     func search(from b: Base, verbose: Bool) -> Outcome {
@@ -468,13 +468,13 @@ public final class Drafter {
         guard !keys.isEmpty, let begin = rms(start, k: k) else { return nil }
         let layers = start.layerList
         typealias Slot = (path: [String], layer: Bool)
-        let slots: [Slot] = DraftSwitch.globalScalars.map { ($0, false) }
-            + DraftSwitch.layerScalars.filter { p in layers.contains { DraftSwitch.applies(p, to: $0) } }.map { ($0, true) }
+        let slots: [Slot] = ImportSwitch.globalScalars.map { ($0, false) }
+            + ImportSwitch.layerScalars.filter { p in layers.contains { ImportSwitch.applies(p, to: $0) } }.map { ($0, true) }
         func set(_ a: RValue, _ slot: Slot, _ v: RValue) -> RValue {
             guard slot.layer else { return a.setting(slot.path, v) }
             let bl = base.layerList
             return a.settingLayers(a.layerList.enumerated().map { i, l in
-                guard DraftSwitch.applies(slot.path, to: l) else { return l }
+                guard ImportSwitch.applies(slot.path, to: l) else { return l }
                 return l.setting(slot.path, v.isNull && i < bl.count ? bl[i].at(slot.path) : v)
             })
         }
@@ -483,7 +483,7 @@ public final class Drafter {
         func options(_ slot: Slot) -> [(RValue, Scalar?)] {
             var out: [(RValue, Scalar?)] = [(slot.layer ? .null : base.at(slot.path), nil)]
             for (key, x) in keys {
-                for t in DraftTransform.allCases { out.append((.num(t.apply(x)), (slot.path, slot.layer, key, t))) }
+                for t in ImportTransform.allCases { out.append((.num(t.apply(x)), (slot.path, slot.layer, key, t))) }
             }
             return out
         }
@@ -539,7 +539,7 @@ public final class Drafter {
             cur = trial
             return true
         }
-        for p in DraftSwitch.global.map(\.path) + DraftSwitch.globalScalars where cur.at(p) != base.at(p) {
+        for p in ImportSwitch.global.map(\.path) + ImportSwitch.globalScalars where cur.at(p) != base.at(p) {
             if keep(cur.setting(p, base.at(p))) { scalars[p.joined(separator: ".")] = nil }
         }
         let wasInterleaved = base.at(["rope", "interleaved"]) == .bool(true)
@@ -548,7 +548,7 @@ public final class Drafter {
             _ = keep(t)
         }
         let bl = base.layerList
-        for p in DraftSwitch.layer.map(\.path) + DraftSwitch.layerScalars {
+        for p in ImportSwitch.layer.map(\.path) + ImportSwitch.layerScalars {
             let diff = cur.layerList.indices.filter { $0 < bl.count && cur.layerList[$0].at(p) != bl[$0].at(p) }
             guard !diff.isEmpty else { continue }
             var all = cur.layerList
@@ -587,7 +587,7 @@ public final class Drafter {
 
     /// Rope settings `parseRope` does not know: they may act only on
     /// positions past the probe's few tokens.
-    static func unreadRope(_ p: DraftProbe) -> [String] {
+    static func unreadRope(_ p: ImportProbe) -> [String] {
         let known: Set<String> = ["rope_type", "type", "rope_theta", "factor", "beta_fast", "beta_slow", "mscale", "mscale_all_dim",
                                   "original_max_position_embeddings", "attention_factor", "truncate", "low_freq_factor",
                                   "high_freq_factor", "short_factor", "long_factor", "partial_rotary_factor", "mrope_interleaved",
@@ -600,8 +600,8 @@ public final class Drafter {
 
     // MARK: consolidation
 
-    func consolidate(base: RValue, found: RValue, scalars: [Scalar]) -> [DraftChange] {
-        var out: [DraftChange] = []
+    func consolidate(base: RValue, found: RValue, scalars: [Scalar]) -> [ImportChange] {
+        var out: [ImportChange] = []
         let scalarPaths = Set(scalars.map { $0.path.joined(separator: ".") })
         // Rope interleaving first: it touches the model's and every layer's rope.
         var b = base
@@ -611,16 +611,16 @@ public final class Drafter {
             b = Self.apply(.ropeInterleaved(ropeFound), to: b, config: [:], defaults: [:]) ?? b
         }
         for s in scalars { out.append(.scalar(path: s.path, layer: s.layer, key: s.key, transform: s.transform)) }
-        for s in DraftSwitch.global where b.at(s.path) != found.at(s.path) && !scalarPaths.contains(s.path.joined(separator: ".")) {
+        for s in ImportSwitch.global where b.at(s.path) != found.at(s.path) && !scalarPaths.contains(s.path.joined(separator: ".")) {
             out.append(.global(path: s.path, value: found.at(s.path)))
         }
         let bl = b.layerList, fl = found.layerList
-        for s in DraftSwitch.layer {
+        for s in ImportSwitch.layer {
             let path = s.path
             if scalarPaths.contains(path.joined(separator: ".")) { continue }
             var changed: [Int: RValue] = [:]
             var having: [Int] = []
-            for i in bl.indices where DraftSwitch.applies(path, to: bl[i]) {
+            for i in bl.indices where ImportSwitch.applies(path, to: bl[i]) {
                 having.append(i)
                 if bl[i].at(path) != fl[i].at(path) { changed[i] = fl[i].at(path) }
             }
@@ -654,7 +654,7 @@ public final class Drafter {
 
     /// `arch` with `change` made, reading scalars and patterns from `config`
     /// (nil: a value it needs is missing).
-    static func apply(_ change: DraftChange, to arch: RValue, config: [String: RValue],
+    static func apply(_ change: ImportChange, to arch: RValue, config: [String: RValue],
                       defaults: [String: RValue]) -> RValue? {
         let layers = arch.layerList
         switch change {
@@ -668,16 +668,16 @@ public final class Drafter {
                     : l.setting(["mixer", "attention", "rope", "interleaved"], b ? .bool(true) : .null)
             })
         case .uniform(let path, let v):
-            return arch.settingLayers(layers.map { DraftSwitch.applies(path, to: $0) ? $0.setting(path, v) : $0 })
+            return arch.settingLayers(layers.map { ImportSwitch.applies(path, to: $0) ? $0.setting(path, v) : $0 })
         case .pattern(let path, let v, let key, let match):
             guard let l = config[key]?.items, l.count == layers.count else { return nil }
             return arch.settingLayers(layers.indices.map { i in
-                DraftSwitch.applies(path, to: layers[i]) && l[i] == match ? layers[i].setting(path, v) : layers[i]
+                ImportSwitch.applies(path, to: layers[i]) && l[i] == match ? layers[i].setting(path, v) : layers[i]
             })
         case .scalar(let path, let layer, let key, let t):
             guard let x = (config[key] ?? defaults[key])?.number else { return nil }
             let v = RValue.num(t.apply(x))
-            return layer ? arch.settingLayers(layers.map { DraftSwitch.applies(path, to: $0) ? $0.setting(path, v) : $0 })
+            return layer ? arch.settingLayers(layers.map { ImportSwitch.applies(path, to: $0) ? $0.setting(path, v) : $0 })
                          : arch.setting(path, v)
         case .literal(let path, let changed):
             return arch.settingLayers(layers.indices.map { i in changed[i].map { layers[i].setting(path, $0) } ?? layers[i] })

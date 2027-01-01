@@ -448,7 +448,7 @@ import Testing
         // attention on one stream, SiLU-gated DeltaNet output, dense SwiGLU,
         // tied head; A_log F32 beside a BF16 dt_bias).
         Case(id: "Qwen/Qwen3.5-0.8B@2fc06364715b967f1860aea9cf38778875588b17", referenceDir: "qwen3.5-0.8b"),
-        // SmolLM3 (recipe drafted by `metalchicken draft`): Llama with rope off on
+        // SmolLM3 (recipe drafted by `metalchicken import`): Llama with rope off on
         // every fourth layer, tied head.
         Case(id: "HuggingFaceTB/SmolLM3-3B@fcdab600285a1a9288ed2b08a38e2499bb9cca79", referenceDir: "smollm3-3b"),
         // Granite 4.1 dense (drafted): Llama with embedding, residual,

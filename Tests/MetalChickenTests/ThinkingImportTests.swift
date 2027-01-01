@@ -2,9 +2,9 @@ import Foundation
 import Testing
 @testable import MetalChicken
 
-/// Thinking modes found in chat templates (`ThinkingDraft`).
-@Suite struct ThinkingDraftTests {
-    static func draft(_ source: String) throws -> ThinkingDraft { try ThinkingDraft(ChatTemplate(source: source)) }
+/// Thinking modes found in chat templates (`ThinkingImport`).
+@Suite struct ThinkingImportTests {
+    static func draft(_ source: String) throws -> ThinkingImport { try ThinkingImport(ChatTemplate(source: source)) }
     static func set(_ name: String, _ k: String, _ v: ModelOption.Value) -> ThinkingMode { .init(name: name, set: [k: v]) }
     static let body = "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% if m.reasoning_content %}<think>{{ m.reasoning_content }}{% endif %}{% endfor %}"
 
@@ -46,7 +46,7 @@ import Testing
         #expect(try Self.draft(Self.body).modes.isEmpty)
         // Only earlier turns change: not a mode. An attribute is no variable.
         #expect(try Self.draft(Self.body + "{% if preserve_thinking and messages | length > 1 %}x{% endif %}").modes.isEmpty)
-        #expect(try ThinkingDraft.candidates("{{ m.reasoning_content }}{{ thinking }}{{ m['x'].effort }}{{ low_effort or thinking }}") == ["thinking", "low_effort"])
+        #expect(try ThinkingImport.candidates("{{ m.reasoning_content }}{{ thinking }}{{ m['x'].effort }}{{ low_effort or thinking }}") == ["thinking", "low_effort"])
         let no = try Self.draft(Self.body + "{% if disable_thinking %}</think>{% endif %}")
         #expect(no.modes == [Self.set("Off", "disable_thinking", .bool(true)), ThinkingMode(name: "On")] && no.notes.count == 1)
         // Two different ways off: said, not chosen between.
@@ -60,26 +60,26 @@ import Testing
     @Test func declaredModesAreFound() throws {
         for e in ModelCatalog(gpuBudget: .max).entries {
             guard let c = e.copies.first, let t = try ChatTemplate.load(directory: c.directory) else { continue }
-            #expect(try ThinkingDraft(t).modes == e.thinking, "\(e.id)")
+            #expect(try ThinkingImport(t).modes == e.thinking, "\(e.id)")
         }
     }
 
     /// The drafted instance has them, read from the hub with little else.
     @Test func draftedInstancesHaveThem() throws {
-        let dir = try DraftCommandTests.copy("synthetic-qwen3") { $0["model_type"] = "newcomer" }
+        let dir = try ImportCommandTests.copy("synthetic-qwen3") { $0["model_type"] = "newcomer" }
         try (Self.body + "{% if enable_thinking is defined and enable_thinking is false %}<think></think>{% endif %}")
             .write(to: dir.appendingPathComponent("chat_template.jinja"), atomically: true, encoding: .utf8)
         let want = [Self.set("Off", "enable_thinking", .bool(false)), ThinkingMode(name: "On")]
-        let r = try DraftCommandTests.run(dir)
+        let r = try ImportCommandTests.run(dir)
         let inst = try ModelInstance(name: "some-model", json: Data(contentsOf: r.out.appendingPathComponent("Instances/some-model.json")))
         #expect(inst.thinking == want)
-        var c = DraftCommand(source: "org/Some-Model")
-        let hub = DraftCommandTests.FolderHub(dir)
+        var c = ImportCommand(source: "org/Some-Model")
+        let hub = ImportCommandTests.FolderHub(dir)
         c.hub = hub
         nonisolated(unsafe) var lines: [String] = []
         #expect(try c.thinking { lines.append($0) } == .checked)
         #expect(lines.contains { $0.contains(#"{"name": "Off", "set": {"enable_thinking": false}}"#) })
-        let sizes = try DraftCommand.templateFiles.map { try FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) ? Data(contentsOf: dir.appendingPathComponent($0)).count : 0 }
+        let sizes = try ImportCommand.templateFiles.map { try FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) ? Data(contentsOf: dir.appendingPathComponent($0)).count : 0 }
         #expect(hub.read == sizes.reduce(0, +))
     }
 }

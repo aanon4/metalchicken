@@ -1,10 +1,10 @@
-"""Probe a model family for `metalchicken draft`: what transformers' own classes
+"""Probe a model family for `metalchicken import`: what transformers' own classes
 say a checkpoint's config means, and a tiny random model of the same class
 with reference logits.
 
-    python -I draft_probe.py MODEL_DIR OUT_DIR [--seed N] [--layers N] [--repo ORG/NAME --revision REV]
+    python -I import_probe.py MODEL_DIR OUT_DIR [--seed N] [--layers N] [--repo ORG/NAME --revision REV]
 
-`metalchicken draft` runs it in its own Python (Draft/ReferencePython.swift).
+`metalchicken import` runs it in its own Python (Import/ReferencePython.swift).
 Exit status 3: this transformers has no class for the model.
 
 MODEL_DIR is a checkpoint folder (only its config.json is read). A

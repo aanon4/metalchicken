@@ -2,40 +2,40 @@ import Foundation
 import Testing
 @testable import MetalChicken
 
-/// `metalchicken draft` (Draft/): the search over the engine's switches and the
+/// `metalchicken import` (Import/): the search over the engine's switches and the
 /// recipe and instance it writes, on committed probes of three real
-/// checkpoints (Fixtures/probes, made by Reference/draft_probe.py:
+/// checkpoints (Fixtures/probes, made by Reference/import_probe.py:
 /// transformers' own class on a tiny random model of the checkpoint's
 /// config, with the logits of each layer prefix).
-@Suite(.serialized) struct DraftTests {
-    static func probe(_ name: String) throws -> DraftProbe {
-        try DraftProbe(directory: TestPaths.fixtures.appendingPathComponent("probes/\(name)"))
+@Suite(.serialized) struct ImportTests {
+    static func probe(_ name: String) throws -> ImportProbe {
+        try ImportProbe(directory: TestPaths.fixtures.appendingPathComponent("probes/\(name)"))
     }
 
-    static func draft(_ name: String, hide: Set<String> = []) throws -> (DraftProbe, Drafter, Drafter.Result, Drafter.Draft) {
+    static func draft(_ name: String, hide: Set<String> = []) throws -> (ImportProbe, Importer, Importer.Result, Importer.Proposal) {
         let p = try probe(name)
-        let d = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), hide: hide, context: MetalContext.accurate())
+        let d = try Importer(probe: p, recipes: RecipeBook.bundled.get(), hide: hide, context: MetalContext.accurate())
         let r = try d.run()
         #expect(r.failingLayers == nil, "\(name): \(r.notes)")
         return (p, d, r, try d.emit(r))
     }
 
     /// The bundled recipes plus the drafted one.
-    static func book(with draft: Drafter.Draft) throws -> RecipeBook {
+    static func book(with draft: Importer.Proposal) throws -> RecipeBook {
         var files = try RecipeBook.bundled.get().files
         if let name = draft.recipeName, let data = draft.recipe { files[name] = try Recipe.File(name: name, json: data) }
         return try RecipeBook(files: files)
     }
 
-    static func rawConfig(_ p: DraftProbe) throws -> Data {
+    static func rawConfig(_ p: ImportProbe) throws -> Data {
         try JSONSerialization.data(withJSONObject: RValue.obj(p.rawConfig).json)
     }
 
-    static func instance(_ draft: Drafter.Draft) throws -> ModelInstance {
+    static func instance(_ draft: Importer.Proposal) throws -> ModelInstance {
         try ModelInstance(name: draft.instanceName, json: draft.instance)
     }
 
-    static func allChecksPass(_ draft: Drafter.Draft) {
+    static func allChecksPass(_ draft: Importer.Proposal) {
         #expect(draft.gaps.isEmpty)
         #expect(draft.recipeGeneral)
         // (Defaults matched by a let are fine; a default that differs is not.)
@@ -46,7 +46,7 @@ import Testing
 
     /// The drafted and the bundled recipe read the real config alike
     /// (family aside: a draft names the class).
-    static func sameAsBundled(_ p: DraftProbe, _ d: Drafter.Draft) throws {
+    static func sameAsBundled(_ p: ImportProbe, _ d: Importer.Proposal) throws {
         let raw = try rawConfig(p)
         let drafted = try ModelArchitecture.parse(json: raw, recipes: book(with: d)).jsonValue
         let bundled = try ModelArchitecture.parse(json: raw, recipes: RecipeBook.bundled.get()).jsonValue
@@ -57,7 +57,7 @@ import Testing
     @Test(arguments: ["qwen3_5", "smollm3", "granite"])
     func bundledRecipesMatchTheProbes(_ name: String) throws {
         let p = try Self.probe(name)
-        let d = try Drafter(probe: p, recipes: RecipeBook.bundled.get(), context: MetalContext.accurate())
+        let d = try Importer(probe: p, recipes: RecipeBook.bundled.get(), context: MetalContext.accurate())
         let r = try d.run()
         #expect(r.base.claimsType && r.changes.isEmpty && r.failingLayers == nil, "\(name): \(r.changeDescriptions)")
         // Its defaults are the config class's: a config.json leaving out
@@ -179,7 +179,7 @@ import Testing
     @Test func reportsWhatItCannotExplain() throws {
         let p = try Self.probe("granite")
         let bad = p.withReference(p.reference.map { $0.enumerated().map { i, v in i % 7 == 0 ? v + 0.5 : v } })
-        let r = try Drafter(probe: bad, recipes: RecipeBook.bundled.get(), context: MetalContext.accurate()).run()
+        let r = try Importer(probe: bad, recipes: RecipeBook.bundled.get(), context: MetalContext.accurate()).run()
         #expect(r.failingLayers == 1)
         #expect(!r.notes.isEmpty)
     }
