@@ -2872,8 +2872,8 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   (up to 3 times slower: registers), an output per lane with rows shared by the lanes (slower), tiles of 2, 3 or 8 rows, other group sizes, a table for the
   4-bit values, matrix units (49 / 108 / 190 / 289 / 413: worth it at 32 rows only, and one row must have the same bits in every step).
   Around the products: router 7, choice 9.5, shared expert 3, sum 3 us per layer, about as much as Splash.
-  Splash takes 234 us for its products at 16 rows, but its text chose 47 different experts there, ours 56: at equal choices about 1.1 ms per step are between us, not the
-  2.3 the tables show. It gets that by taking other kernels for experts that 3 or more rows chose, with rows in 16 bits: a row's bits then depend on its step.
+  Splash on the same choices (2027-01-01: its own, recorded, given to our whole expert stage), ms a step, Splash : ours: 8 rows 8.13 : 7.80, 16 rows 10.50 : 11.65, so 1.15 ms are between us there. The rest of what
+  the tables show is not the text (the prompt is the same) but the rows: its 16 are a tree of guesses, 7 of them alternatives for a place another row has, and choose 45 different experts; ours are 16 consecutive tokens (52). Splash gains its 1.15 ms by taking other kernels for experts that 3 or more rows chose, with rows in 16 bits: a row's bits then depend on its step.
   Trap: a single timing can be 20% off (121 us once, 99 in nine repeats): repeat before believing or dropping a variant.
 - The draft model's cache in float32, and an archive for kernels nothing runs (2026-12-31; Tim's decision: moved to `Archive/`,
   not deleted, and no longer tested). The draft's keys and values were BF16, so on M5 Max its pass ran M1 Pro kernels; now it takes the
