@@ -3028,6 +3028,21 @@ Always read dims from config.json; never hard-code them. Kernels are templated
   error: no measurable difference. 19 of 25 replies differ from the build before, none between alone, four at once and without drafts. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
   Trap: `headReadsTheStreams` judged one prompt whose distance was just under its limit: it takes eight now.
   `NGramInt8Tests`: 31 of 31 mutations in the kernels caught, 21 of 24 in Swift (one rounds a scale down where the codes are clamped, the others change no result).
+- The experts' products in prompt chunks, measured from the limit (2027-01-01, M5 Max; `moe/experts_int8`). Gate + up and down of one Qwen4 layer and 2048 tokens take 1.63 + 0.72 ms alone. Only reading the chosen
+  experts' weights: 0.47 + 0.21; the products without scales, unpacking or memory traffic: 0.99 + 0.55. So from 2048 tokens on it is not memory (at 512 it is: 0.39 + 0.18 of 0.60 + 0.28). The rest is spread: of gate + up
+  scales and unpacking 0.22, activations 0.13, weights from memory 0.11, storing 0.10.
+  Built: a gate / up threadgroup computes four pieces of 32 outputs side by side (`kGateColumns`), which share the rows they read, and passes the gates on as halves: 1.63 -> 1.48 ms (with float gates, the same bits as
+  before, 1.52). h moves by 0.2% of its size, its codes' own rounding is about 0.7%. Every simdgroup must reach the barrier, also those past the last output.
+  Qwen4 int4-linears, ms per chunk of 2048 tokens: gate + up 66.5 -> 61.3, both products 99 -> 94 (Splash 94); whole chunk of 512 / 1024 / 2048 tokens 83.6 / 133.0 / 239.7 -> 83.2 / 131.5 / 232.4, of 2048 after 2K / 16K
+  250.6 / 259.3 -> 245.7 / 251.5 (one run each: the kernel saves ~5 ms of 2048 tokens, what is beyond that is variation between runs; 512 tokens: no change, 84.2 in a second run). Generation steps run other kernels.
+  Quality from full accuracy (32 texts, after 2,048 and 12,288 tokens; KL before -> now): chunks 0.0127 -> 0.0123 and 0.0159 -> 0.0165, steps 0.0120 -> 0.0116 and 0.0141 -> 0.0111, loss changes +0.0004 to +0.0062, within 1.5 standard
+  errors: no measurable difference. 10 of 25 replies differ from the build before, none between alone, four at once and without drafts. References (at `tensorHalves` 2) as before. Only Qwen4 was run.
+  No help: one scale per 64 values of k, each pair of int4 scales folded into the codes as factors up to 15 (working the factors out costs more than the scaling, 1.63 -> 1.85; free ones would give 1.39 but take 2 GB for the
+  model); tiles of 64 rows (1.83 even so); activations' scales applied per 64 and weights' per 32 (1.89: registers); leaving out the work for 8 missing rows of a tile; 8 pieces side by side; down with 4 or 8 simdgroups.
+  int8 x int8 into float needs Apple's block scales: operands in memory and powers of two only, so not for these weights.
+  Trap: the first timings of a process can be 50% off: the best of 25 passes, variants in turn, repeat to 0.5%.
+  The test's own arithmetic leaves out rows with a gate within 2e-4 of the middle of two halves: float32 may round it the other way. A layer 160 wide did not show wrongly spaced pieces (the few there are were covered twice); 320 does.
+  10 of 12 mutations caught; the others: gates not clamped (none come near 65504), and simdgroups past the end leaving before the barrier (no effect seen here, but undefined).
 - Larger weights do not feed the matrix units better (measured 2026-12-28,
   M5 Max, Qwen4; prototype kernels): memory reading is the limit. One
   token's experts, 4-bit / 8-bit / BF16: 1.42 / 2.31 / 4.50 ms at ~400 /

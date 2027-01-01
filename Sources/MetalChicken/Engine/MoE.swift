@@ -571,6 +571,7 @@ public final class MoEFFN: @unchecked Sendable {
     /// Int4 experts with operands in registers (moe_*_lanes): rows per tile; its
     /// gate / up outputs (the ungated kernel and down: twice as many) and threads.
     static let laneRows = 32, laneOuts = 32, laneThreads = 64
+    static let codesColumns = 4     // kGateColumns in moe/experts_int8
     /// From this many slots a down threadgroup computes 4 of a tile's output tiles
     /// (M5 Max: 512 tokens x 8 0.65 -> 0.68 ms, 1024 1.12 -> 1.05, 2048 2.07 -> 1.76).
     var laneWideDownFrom = 8192
@@ -738,7 +739,7 @@ public final class MoEFFN: @unchecked Sendable {
             let thin = !tensor && tokens * spec.topK < thinBelow * spec.numRoutedExperts
             if direct { gateUp = "moe_gate_up_" }   // ungated experts: gate = up
             let rows = direct ? Self.directRows : lanes ? Self.laneRows : tensor ? tensorRows : thin ? Self.thinRows : Self.batchRows(ops.context)
-            let gateUpOuts = direct ? Self.directOuts : lanes ? (ungated ? 2 : 1) * Self.laneOuts : tensor ? Self.tensorOuts
+            let gateUpOuts = direct ? Self.directOuts : lanes ? (ungated ? 2 : codes ? Self.codesColumns : 1) * Self.laneOuts : tensor ? Self.tensorOuts
                 : thin ? (ungated ? Self.thinDownOuts : Self.thinGateUpOuts) : Self.batchOuts
             let wideDown = tokens * slotsPerToken >= laneWideDownFrom ? 4 : 1
             let downOuts = direct ? Self.directOuts : lanes ? 2 * Self.laneOuts * wideDown : tensor ? Self.tensorOuts : thin ? Self.thinDownOuts : Self.batchOuts
@@ -798,8 +799,9 @@ public final class MoEFFN: @unchecked Sendable {
                     ops.bind(enc, BufferSlice(s.tiles), 3)
                     ops.bind(enc, output, 4)
                     ops.set(enc, groupParams, index: 5)
+                    let wide = codes && argOffset == 0 && !ungated      // a gate's and an up's simdgroup per column
                     enc.launchThreadgroups(indirectBuffer: s.dispatchArgs, indirectBufferOffset: argOffset,
-                                           threadsPerThreadgroup: tg)
+                                           threadsPerThreadgroup: wide ? MTLSize(width: 2 * 32 * Self.codesColumns, height: 1, depth: 1) : tg)
                 }
             }
         } else if fast && sharesReads(w, tokens: tokens) {

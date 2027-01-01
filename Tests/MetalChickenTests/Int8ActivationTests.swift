@@ -218,7 +218,7 @@ struct Int8ActivationTests {
     static let layers: [Layer] = [
         .init(), .init(hidden: 192, inter: 96, shared: false, sigmoid: false, tokens: 200), .init(gated: false, sigmoid: false),
         .init(hidden: 320, inter: 160, gated: false, shared: false, sigmoid: false, tokens: 64),
-        .init(shared: false, sigmoid: false, latent: 64),
+        .init(shared: false, sigmoid: false, latent: 64), .init(inter: 320),      // 320: three threadgroups, the last with two pieces of four
     ]
     static let count = 4
     static func layer(_ l: Layer) -> (entries: [LaneExpertTests.Entry], spec: MoESpec) {
@@ -252,7 +252,7 @@ struct Int8ActivationTests {
         return (0..<w.3.count * 2).map { Double(Int(w.3[$0 / 2] >> (4 * UInt8($0 % 2)) & 15) - 8) * scales[$0 / 32] }
     }
 
-    /// Each token's experts by the loop above: codes of x (a scale per 64) times gate and up,
+    /// Each token's experts by the loop above: codes of x (a scale per 64) times gate (as halves) and up,
     /// codes of h (per 32) times down; each output within half a step of its code (per 32), and the codes summed by the router's weights.
     @Test(arguments: layers) func experts(_ l: Layer) throws {
         let ctx = try Self.context(), ops = TensorLinearTests.ops(ctx, .tensor), (entries, spec) = Self.layer(l), w = try Self.load(entries, spec, hidden: l.hidden, ctx)
@@ -269,27 +269,30 @@ struct Int8ActivationTests {
         let got = l.latent == nil ? out.floats(count: t * l.hidden) : s.latentSum!.floats(count: t * width)
         let input = try Self.coded(ops, l.latent == nil ? x : s.latentX!.floats(count: t * width), width: width)
         let indices = s.indices.contents().assumingMemoryBound(to: Int32.self), weights = s.weights.floats(count: 2 * t), gates = s.sharedGate.floats(count: t)
-        func output(_ name: String, _ rows: [Int]) -> [Double] {
+        // `tied`: rows with a gate so near the middle of two halves that float32 may round it the other way (4e-4 of all gates).
+        func output(_ name: String, _ rows: [Int]) -> (values: [Double], tied: [Bool]) {
             let xs = rows.flatMap { input[($0 * width)..<(($0 + 1) * width)] }
             let up = Self.product(xs, Self.numbers(entries, "\(name).up_proj")!, inner: width)
-            let gate = Self.numbers(entries, "\(name).gate_proj").map { Self.product(xs, $0, inner: width) }
+            let exact = Self.numbers(entries, "\(name).gate_proj").map { Self.product(xs, $0, inner: width) }, gate = exact.map { $0.map { Double(Float16($0)) } }
+            let tied = rows.indices.map { n in exact.map { $0[(n * l.inter)..<((n + 1) * l.inter)].contains { abs(abs($0 - Double(Float16($0))) / Double(Float16($0).ulp) - 0.5) < 2e-4 } } ?? false }
             let h = up.indices.map { i in gate.map { $0[i] / (1 + exp(-$0[i])) * up[i] } ?? max(up[i], 0) * up[i] }
-            return Self.product(Self.rounded(h, group: 32), Self.numbers(entries, "\(name).down_proj")!, inner: l.inter)
+            return (Self.product(Self.rounded(h, group: 32), Self.numbers(entries, "\(name).down_proj")!, inner: l.inter), tied)
         }
         let each = l.shared ? 3 : 2, slotRow = s.slotRow.contents().assumingMemoryBound(to: Int32.self)
         let codes = y8.codes.contents().assumingMemoryBound(to: Int8.self), scales = y8.scales.contents().assumingMemoryBound(to: UInt16.self)
-        var want = [Double](repeating: 0, count: t * width), off = 0.0, steps = 0.0
+        var want = [Double](repeating: 0, count: t * width), off = 0.0, steps = 0.0, checked = 0
         /// `exact`: the outputs of the tokens' slot k; what is stored for them, times `weight`, joins the sum.
-        func add(_ exact: [Double], slots: [(token: Int, k: Int)], weight: (Int) -> Double) {
+        func add(_ exact: (values: [Double], tied: [Bool]), slots: [(token: Int, k: Int)], weight: (Int) -> Double) {
             for (n, slot) in slots.enumerated() {
                 let row = Int(slotRow[slot.token * each + slot.k])
+                checked += exact.tied[n] ? 0 : 1
                 for g in stride(from: 0, to: width, by: 32) {
-                    let scale = Double(Float(bitPattern: UInt32(scales[g / 32 * t * each + row]) << 16)), v = exact[(n * width + g)..<(n * width + g + 32)]
+                    let scale = Double(Float(bitPattern: UInt32(scales[g / 32 * t * each + row]) << 16)), v = exact.values[(n * width + g)..<(n * width + g + 32)]
                     let largest = v.map(abs).max()!
-                    steps = max(steps, scale * 127 / largest)
+                    if !exact.tied[n] { steps = max(steps, scale * 127 / largest) }
                     for i in 0..<32 {
                         let stored = Double(codes[row * width + g + i]) * scale
-                        off = max(off, abs(stored - v[v.startIndex + i]) / (0.5 * scale + 1e-5 * largest))
+                        if !exact.tied[n] { off = max(off, abs(stored - v[v.startIndex + i]) / (0.5 * scale + 1e-5 * largest)) }
                         want[slot.token * width + g + i] += weight(n) * stored
                     }
                 }
@@ -304,7 +307,7 @@ struct Int8ActivationTests {
                 l.sigmoid ? 1 / (1 + exp(-Double(gates[$0]))) : 1
             }
         }
-        #expect(off <= 1 && steps < 1.02, "\(off) of half a step, steps \(steps)")
+        #expect(off <= 1 && steps < 1.02 && checked * 10 > t * each * 8, "\(off) of half a step, steps \(steps), \(checked) rows checked")
         let e = Self.error(got, want, width: width)
         #expect(e < 1e-6, "\(e)")
     }

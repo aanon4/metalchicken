@@ -12,8 +12,12 @@
 // measured, an expert's rows side by side in slotList's order; h's scales
 // after all of its codes. Scale groups of 32.
 
-// h = expert_glu(x . gate, x . up). Threadgroups (indirect): (inter / 32, tiles) x 64, a
-// simdgroup per matrix; Gated false (up only, expert_glu(u, u)): (ceil(inter / 64), tiles) x 64.
+// h = expert_glu(x . gate, x . up). Threadgroups (indirect): (ceil(inter / 128), tiles) x 256, for
+// kGateColumns pieces of 32 outputs side by side, simdgroups 0-3 their gates and 4-7 their ups: they
+// share the rows they read (with one piece per threadgroup 10% slower; 8: slower again). Gated false
+// (up only, expert_glu(u, u)): (ceil(inter / 64), tiles) x 64.
+constant constexpr ushort kGateColumns = 4;
+
 template <bool Gated>
 kernel void moe_gate_up_codes(device const char *x                           [[buffer(0)]],
                               device const ExpertPtrs<uint> *experts         [[buffer(1)]],
@@ -26,12 +30,14 @@ kernel void moe_gate_up_codes(device const char *x                           [[b
                               uint lane  [[thread_index_in_simdgroup]],
                               uint sg    [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float4 gates[32][8];
+    threadgroup half4 gates[kGateColumns][32][8];       // floats: 3% slower, h 0.2% different
     uint4 tile = tiles[tg.y];
     ExpertPtrs<uint> e = experts[tile.x];
     if (e.gate == nullptr) return;              // not owned: h unused (down writes zeros)
-    uint o0 = Gated ? tg.x * 32 : (2 * tg.x + sg) * 32, n = tile.z;
-    if (o0 >= p.inter) return;
+    ushort column = sg % kGateColumns;
+    uint o0 = (Gated ? tg.x * kGateColumns + column : 2 * tg.x + sg) * 32, n = tile.z;
+    bool some = o0 < p.inter;                   // without outputs a simdgroup still has to reach the barrier
+    if (!Gated && !some) return;
     device const int *slots = slotList + tile.y;
     device float *hScales = (device float *)(h + ulong(p.tokens) * p.topK * p.inter);
     ushort2 at = lane_at(lane);
@@ -41,28 +47,29 @@ kernel void moe_gate_up_codes(device const char *x                           [[b
     uint4 from = token * p.hidden + 2 * at.x, scaleFrom = token * (p.hidden / 64);
     auto load = [&](ushort i, uint k) { return *(device const uint2 *)(x + (from[i] + k)); };
     auto scale = [&](ushort i, uint k) { return xScales[scaleFrom[i] + k / 64]; };
-    bool gate = Gated && sg == 0;
+    bool gate = Gated && sg < kGateColumns;
     device const uint *w = (gate ? e.gate : e.up) + ulong(o0) * (p.hidden / 8);
     device const ushort *s = (gate ? e.gateScale : e.upScale) + ulong(o0) * (p.hidden / 32);
     Int8Sums sums;
-    if (n <= 16) int8_walk<1>(load, scale, w, s, p.hidden, p.hidden, lane, sums);
+    if (!some) {}
+    else if (n <= 16) int8_walk<1>(load, scale, w, s, p.hidden, p.hidden, lane, sums);
     else int8_walk<2>(load, scale, w, s, p.hidden, p.hidden, lane, sums);
     if (Gated) {
-        if (gate) {
+        if (gate && some) {
             #pragma clang loop unroll(full)
             for (ushort q = 0; q < 4; ++q) {
-                gates[at.y + 8 * q][at.x / 4] = int8_four(sums, q, 0);
-                gates[at.y + 8 * q][at.x / 4 + 4] = int8_four(sums, q, 1);
+                gates[column][at.y + 8 * q][at.x / 4] = half4(clamp(int8_four(sums, q, 0), -65504.0f, 65504.0f));
+                gates[column][at.y + 8 * q][at.x / 4 + 4] = half4(clamp(int8_four(sums, q, 1), -65504.0f, 65504.0f));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (gate) return;
+        if (gate || !some) return;
     }
     #pragma clang loop unroll(full)
     for (ushort q = 0; q < 4; ++q) {
         uint r = at.y + 8 * q;
         float4 u0 = int8_four(sums, q, 0), u1 = int8_four(sums, q, 1);
-        float4 g0 = Gated ? gates[r][at.x / 4] : u0, g1 = Gated ? gates[r][at.x / 4 + 4] : u1, v0, v1;
+        float4 g0 = Gated ? float4(gates[column][r][at.x / 4]) : u0, g1 = Gated ? float4(gates[column][r][at.x / 4 + 4]) : u1, v0, v1;
         #pragma clang loop unroll(full)
         for (ushort j = 0; j < 4; ++j) {
             v0[j] = expert_glu(e, o0 + at.x + j, g0[j], u0[j], p);
